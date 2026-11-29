@@ -16,7 +16,7 @@ class Parser(argparse.ArgumentParser):
 
 
 def parser():
-    root = Parser(prog="manager-sensei", description="Local operator-driven coordinator; automatic component dispatch is unsupported.")
+    root = Parser(prog="manager-sensei", description="Local fixed-plan coordinator with native CLI and operator handoffs.")
     root.add_argument("--version", action="version", version=__version__)
     root.add_argument("--json", action="store_true")
     sub = root.add_subparsers(dest="command", required=True)
@@ -32,6 +32,12 @@ def parser():
     p.add_argument("--operation-id", required=True); p.add_argument("--expected-revision", type=int, default=0)
     p = command("claim"); p.add_argument("--db", required=True); p.add_argument("--task-id", required=True)
     p.add_argument("--operation-id", required=True); p.add_argument("--expected-revision", type=int, required=True)
+    p = command("dispatch")
+    p.add_argument("--db", required=True)
+    p.add_argument("--task-id", required=True)
+    p.add_argument("--operation-id", required=True)
+    p.add_argument("--expected-revision", required=True, type=int)
+    p.add_argument("--input", required=True, help="Trusted adapter settings JSON for this task's fixed CLI.")
     for name in ("record", "observe"):
         p = command(name); p.add_argument("--db", required=True); p.add_argument("--receipt", required=True)
         p.add_argument("--operation-id", required=True); p.add_argument("--expected-revision", type=int, required=True)
@@ -44,10 +50,10 @@ def parser():
 
 def capabilities():
     return {"schema": "sensei.manager.capabilities/1.0", "version": __version__,
-            "operations": ["plan", "validate", "interview", "init", "claim", "record", "observe", "status", "resume", "report", "gate", "events", "export-artifact"],
+            "operations": ["plan", "validate", "interview", "init", "claim", "dispatch", "record", "observe", "status", "resume", "report", "gate", "events", "export-artifact"],
             "schemas": ["sensei.manager.plan/1.0", "sensei.manager.handoff/1.0", "sensei.manager.receipt/1.0", "sensei.candidate/1.0"],
-            "automatic_dispatch": False, "native_status_reconciliation": False,
-            "resume": "read retained state and require operator reconciliation of unresolved component operations",
+            "automatic_dispatch": True, "fixed_adapters": ["cli:qa-sensei"], "native_status_reconciliation": True,
+            "resume": "inspect the original native run or retained receipt for unresolved fixed-adapter handoffs",
             "budget_enforcement": {"handoff_count": "enforced", "provider_cost": "unsupported", "tokens": "unsupported", "provider_time": "unsupported"},
             "limits": {"input_bytes": MAX_BYTES, "artifact_bytes": MAX_BYTES, "artifacts_per_receipt": MAX_ARTIFACTS, "tasks": 32},
             "repairs": "new separately reviewed plan required", "criterion_spelling": "passed (legacy pass accepted without rewriting native receipts)",
@@ -71,6 +77,12 @@ def execute(args):
     try:
         if cmd == "init": return journal.init(load(args.plan), args.operation_id, args.expected_revision), 0
         if cmd == "claim": return journal.claim(args.task_id, args.operation_id, args.expected_revision), 0
+        if cmd == "dispatch":
+            from .native import dispatch
+            return dispatch(journal, args.task_id, args.operation_id, args.expected_revision, load(args.input)), 0
+        if cmd == "resume":
+            from .native import resume
+            return resume(journal), 0
         if cmd in {"record", "observe"}:
             return journal.record(load(args.receipt), args.operation_id, args.expected_revision, external_observation=cmd == "observe"), 0
         if cmd == "events": return {"events": journal.events(args.after_seq)}, 0

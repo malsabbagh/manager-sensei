@@ -1,0 +1,177 @@
+"""QASensei's public candidate/run/export interface and native v1 bundle."""
+from pathlib import Path
+
+from .core import canonical, closed, ident, parse, sha, validate_candidate
+from .native import check, digest, freeze, invoke, read
+
+COMPONENT = "qa-sensei"
+EXPORT_FIELDS = ("schema", "task_id", "suite", "workflow_id", "candidate_commit", "candidate",
+                 "environment_ref", "checks", "coverage", "verdict", "execution_status",
+                 "plan_sha256", "native_receipt", "manifest")
+
+
+def prepare(h, settings, root):
+    imported = "bundle" in settings
+    fields = ["bundle", "export", "export_sha256"] if imported else ["plan"]
+    closed(settings, fields + ["plan_sha256", "suite", "expected_verdict"], "QA dispatch")
+    check(h["profile_ref"] == "cli:qa-sensei", "The QA route must select cli:qa-sensei.")
+    ident(settings["suite"], "QA suite")
+    baseline = "baseline" in h["task"]["inputs"] and "candidate" not in h["task"]["inputs"]
+    check(settings["expected_verdict"] == "passed" or (baseline and settings["expected_verdict"] == "failed"),
+          "Only a baseline qualification can expect a failed verdict.")
+    if imported:
+        bundle = Path(settings["bundle"]).resolve()
+        exported = parse(freeze(root, "export.json", settings["export"], settings["export_sha256"]))
+        closed(exported, EXPORT_FIELDS, "sensei.qa/1.0 export")
+        check(exported["schema"] == "sensei.qa/1.0", "Unsupported QA export version.")
+        source = bundle / "plan.json"
+    else:
+        bundle, source = root / "bundle", settings["plan"]
+    frozen = parse(freeze(root, "plan.json", source, settings["plan_sha256"]))
+    check(type(frozen["version"]) is int and frozen["version"] == 1 and frozen["kind"] == "qa_plan",
+          "Unsupported QASensei plan.")
+    spec = frozen["spec"]
+    candidate = h["candidate"]
+    target = h["source"]["base_commit"] if baseline else (candidate or {}).get("commit")
+    check(spec["workflow_id"] == h["workflow_id"] and spec["repository"] == h["source"]["repository"]
+          and spec["candidate_commit"] == target, "The QA plan belongs to another workflow or candidate.")
+    required = {c["id"] for c in spec["checks"] if c["required"] is True}
+    check(set(h["task"]["acceptance"]) <= required, "Each QA criterion needs a required native check with its ID.")
+    return {"run_ref": str(bundle)}
+
+
+def launch(h, journal):
+    n = h["native"]
+    root = Path(n["root"])
+    settings = n["settings"]
+    if "bundle" in settings:
+        return
+    check(digest(read(root / "plan.json")) == settings["plan_sha256"], "The frozen QA plan changed.")
+    candidate_file = root / "candidate.json"
+    code, _ = invoke(n["tool"], ["candidate", "--plan", root / "plan.json", "--base-commit",
+                                  h["source"]["base_commit"], "--out", candidate_file], root)
+    check(code == 0, "QASensei refused the frozen plan or candidate.")
+    shared = validate_candidate(parse(read(candidate_file)), h["source"])
+    if "candidate" in h["task"]["inputs"]:
+        check(shared == h["candidate"], "QASensei selected another source, fixture or environment.")
+    else:
+        check(shared["commit"] == h["source"]["base_commit"], "Qualification needs the frozen baseline.")
+    invoke(n["tool"], ["run", "--plan", root / "plan.json", "--plan-sha256", settings["plan_sha256"],
+                       "--out", n["run_ref"]], root, timeout=2010)
+
+
+def observe(h, journal, evidence):
+    n = h["native"]
+    root, bundle = Path(n["root"]), Path(n["run_ref"])
+    settings = n["settings"]
+    candidate_file = root / "candidate.json"
+    check((bundle / "COMPLETE").is_file(), "QASensei has no completed bundle for this operation.")
+    if "bundle" in settings:
+        raw = read(root / "export.json")
+        check(digest(raw) == settings["export_sha256"], "The retained native export changed.")
+    else:
+        code, raw = invoke(n["tool"], ["export", "--bundle", bundle, "--candidate", candidate_file,
+                                       "--task-id", h["task_id"], "--suite", settings["suite"]], root)
+        check(code == 0, "QASensei could not verify and export the reserved bundle.")
+    gate_code, gate_raw = invoke(n["tool"], ["gate", "--bundle", bundle], root)
+    gate = parse(gate_raw)
+    data = parse(raw)
+    closed(data, EXPORT_FIELDS, "sensei.qa/1.0 export")
+    candidate = validate_candidate(data["candidate"], h["source"])
+    check(gate["execution_status"] == "completed" and gate["evidence_integrity"] == "passed"
+          and gate["verdict"] == data["verdict"] and gate_code == {"passed": 0, "failed": 1, "incomplete": 2}.get(gate["verdict"])
+          and gate["receipt"]["sha256"] == data["native_receipt"]["sha256"]
+          and gate["manifest"]["sha256"] == data["manifest"]["sha256"], "Native QA gate conflicts with the export.")
+    check(data["schema"] == "sensei.qa/1.0" and data["execution_status"] == "completed"
+          and data["workflow_id"] == h["workflow_id"] and data["task_id"] == h["task_id"]
+          and data["suite"] == settings["suite"] and data["plan_sha256"] == settings["plan_sha256"]
+          and ("bundle" in settings or candidate == parse(read(candidate_file))) and data["candidate_commit"] == candidate["commit"]
+          and data["environment_ref"] == candidate["environment_sha256"], "QA export identity mismatch.")
+    target = h["candidate"]
+    check(candidate == target if "candidate" in h["task"]["inputs"] else candidate["commit"] == h["source"]["base_commit"],
+          "QA export differs from the reserved candidate.")
+    receipt_path, manifest_path = bundle / "receipt.json", bundle / "manifest.json"
+    receipt_raw, manifest_raw = read(receipt_path), read(manifest_path)
+    receipt, manifest = parse(receipt_raw), parse(manifest_raw)
+    native_digest = digest(receipt_raw)
+    check(receipt["version"] == 1 and receipt["kind"] == "qa_report" and receipt["producer"] == "qasensei"
+          and receipt["plan_sha256"] == settings["plan_sha256"] and receipt["workflow_id"] == h["workflow_id"]
+          and receipt["candidate"]["commit"] == candidate["commit"] and receipt["candidate"]["tree"] == candidate["tree"]
+          and sha(receipt["environment"]) == candidate["environment_sha256"]
+          and manifest["version"] == 1 and manifest["kind"] == "qa_bundle_manifest"
+          and manifest["receipt_sha256"] == native_digest and manifest["plan_sha256"] == settings["plan_sha256"],
+          "The native receipt, manifest and export disagree.")
+    # Keep the transitive bytes referenced by the *native* manifest (up to 32 two-stream checks).
+    entries = manifest["artifacts"]
+    check(isinstance(entries, list) and 2 <= len(entries) <= 66, "Unexpected QA artifact inventory.")
+    paths = {}
+    for item in entries:
+        rel = Path(item["path"])
+        check(not rel.is_absolute() and (bundle / rel).resolve().is_relative_to(bundle)
+              and item["path"] not in paths, "Invalid QA bundle artifact location.")
+        content = read(bundle / rel)
+        key = digest(content)
+        check(item["sha256"] == key and type(item["size"]) is int and item["size"] == len(content),
+              "QA manifest binds different bytes.")
+        evidence.blobs[key] = content
+        paths[item["path"]] = key
+    check(paths.get("receipt.json") == native_digest and paths.get("plan.json") == settings["plan_sha256"],
+          "QA manifest omits required native evidence.")
+    frozen = parse(evidence.blobs[settings["plan_sha256"]])
+    fixtures = {item["path"]: item["sha256"] for c in frozen["checks"] for item in c["fixtures"]}
+    check(frozen["candidate"] == receipt["candidate"] and candidate["repository"] == receipt["candidate"]["repository"]
+          and candidate["dirty"] is False and candidate["untracked_sha256"] == sha([])
+          and candidate["fixture_sha256"] == sha(fixtures), "The exported shared candidate differs from the QA plan.")
+    spec = frozen["spec"]
+    checks = receipt["checks"]
+    check(len(checks) == len(spec["checks"]) == len(data["checks"]), "Incomplete QA check inventory.")
+    outcomes = {}
+    for rc, sc, exported in zip(checks, spec["checks"], data["checks"]):
+        status = rc["status"]
+        check(rc["id"] == sc["id"] and rc["required"] is sc["required"] and rc["id"] not in outcomes
+              and status in {"passed", "failed", "blocked", "skipped", "flaky", "not_run"}
+              and rc["check_spec_sha256"] == digest(canonical(sc) + b"\n")
+              and canonical(rc["expected"]) == canonical(sc["expected"])
+              and all(paths.get(rc[k]["path"]) == rc[k]["sha256"] for k in ("stdout", "stderr")),
+              "A QA check differs from its frozen specification or evidence.")
+        projection = {"id": rc["id"], "execution": "completed" if rc["exit_code"] is not None else "not_run",
+                      "outcome": status, "expected": rc["expected"], "observed": rc["observed"],
+                      "check_spec_sha256": rc["check_spec_sha256"], "evidence_refs": [native_digest],
+                      "effects": rc["effects"]}
+        check(canonical(exported) == canonical(projection), "A QA check conflicts with its native receipt.")
+        outcomes[rc["id"]] = status
+    expected_coverage = {"required": sum(c["required"] for c in checks),
+                         "executed": sum(c["exit_code"] is not None for c in checks),
+                         "not_run": sum(c["exit_code"] is None for c in checks)}
+    verdict = data["verdict"]
+    check(canonical(data["coverage"]) == canonical(expected_coverage) and verdict == receipt["verdict"]
+          and verdict in {"passed", "failed", "incomplete"}, "QA verdict or coverage conflict.")
+    evidence.add("qa_export", raw, root / "export.stdout")
+    evidence.add("qa_gate", gate_raw, root / "gate.stdout")
+    evidence.add("qa_bundle_manifest", manifest_raw, manifest_path, ref=data["manifest"])
+    for kind in ("native_receipt", "check_receipts", "effect_trace", "qualification_report"):
+        evidence.add(kind, receipt_raw, receipt_path, ref=data["native_receipt"])
+    criteria = {name: outcomes[name] for name in h["task"]["acceptance"]}
+    # v1 check effects are free-form observations. It defines no settlement protocol.
+    counted = all(isinstance(effect, dict) and set(effect) == {"kind", "count"}
+                  and isinstance(effect["kind"], str) and bool(effect["kind"])
+                  and type(effect["count"]) is int and effect["count"] >= 0
+                  for c in checks for effect in c["effects"])
+    inconclusive = (not counted or verdict == "incomplete" or receipt["candidate_unchanged"] is not True
+                    or receipt["error"] is not None or any(c["timeout"] or c["output_capped"] for c in checks))
+    if inconclusive:
+        return evidence.receipt("blocked", "QA execution, evidence or effects remain inconclusive.", candidate=candidate,
+                                criteria=criteria, effects="unknown", obligations=["resolve QA evidence or effects"])
+    if settings["expected_verdict"] == "failed":
+        witnessed = {c["id"] for c in checks if c["status"] == "failed" and c["reason"] == "expected_mismatch"
+                     and c["exit_code"] == 0 and c["reported_status"] == "passed"
+                     and canonical(c["observed"]) != canonical(c["expected"])}
+        passed = verdict == "failed" and set(criteria) <= witnessed and all(
+            c["status"] == "passed" or c["id"] in witnessed for c in checks if c["required"])
+        criteria = dict.fromkeys(criteria, "passed" if passed else "failed")
+    else:
+        passed = verdict == "passed" and all(c["status"] == "passed" and c["exit_code"] == 0
+                 and c["reported_status"] == "passed" and canonical(c["observed"]) == canonical(c["expected"])
+                 for c in checks if c["required"])
+    return evidence.receipt("passed" if passed else "failed", f"Native QA verdict {verdict}.",
+                            candidate=candidate, criteria=criteria)
