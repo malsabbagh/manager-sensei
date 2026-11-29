@@ -132,6 +132,41 @@ def validate_candidate(candidate, source):
     return candidate
 
 
+def validate_receipt(receipt):
+    closed(receipt, ["schema", "workflow_id", "task_id", "handoff_operation_id", "component_run_ref", "state",
+                     "candidate", "effects", "obligations", "criteria", "artifacts", "reason"], "receipt")
+    require(receipt["schema"] == "sensei.manager.receipt/1.0", "unsupported_schema", "Unsupported receipt schema.")
+    require(type(receipt["state"]) is str and receipt["state"] in {"passed", "failed", "blocked", "needs_decision", "cancelled"}, "invalid_state", "Invalid terminal/blocked state.")
+    require(type(receipt["effects"]) is str and receipt["effects"] in {"confirmed", "not_sent", "unknown"}, "invalid_effects", "Record effect certainty separately.")
+    strings(receipt["obligations"], "obligations", empty=True)
+    string(receipt["component_run_ref"], "component run reference"); string(receipt["reason"], "reason")
+    require(type(receipt["criteria"]) is dict and type(receipt["artifacts"]) is list
+            and len(receipt["artifacts"]) <= MAX_ARTIFACTS, "invalid_receipt", "Criteria and at most 16 artifacts are required.")
+    for artifact in receipt["artifacts"]:
+        closed(artifact, ["kind", "path", "sha256", "bytes", "media_type", "producer", "created_at"], "artifact")
+        for key in ("kind", "path", "media_type", "producer", "created_at"): string(artifact[key], key)
+        require(type(artifact["bytes"]) is int and 0 <= artifact["bytes"] <= MAX_BYTES, "invalid_artifact", "Artifact size must be 0–1 MiB.")
+        require(type(artifact["sha256"]) is str and bool(HEX.fullmatch(artifact["sha256"])), "invalid_artifact", "Artifact needs a SHA-256.")
+
+
+def stored_receipt(raw):
+    receipt = parse(raw.encode("utf-8"))
+    validate_receipt(receipt)
+    return receipt
+
+
+def qa_manifest_entries(manifest):
+    entries = manifest.get("artifacts") if isinstance(manifest, dict) else None
+    require(type(entries) is list and 2 <= len(entries) <= 66, "artifact_integrity",
+            "The QA manifest needs a bounded artifact inventory.", 3)
+    for item in entries:
+        require(type(item) is dict and set(item) == {"path", "sha256", "size"}
+                and type(item["path"]) is str and type(item["sha256"]) is str and HEX.fullmatch(item["sha256"])
+                and type(item["size"]) is int and 0 <= item["size"] <= MAX_BYTES,
+                "artifact_integrity", "Invalid QA manifest artifact.", 3)
+    return entries
+
+
 def validate(plan):
     closed(plan, ["schema", "workflow_id", "behavior", "source", "limits", "routes", "approvals", "tasks"], "plan")
     require(plan["schema"] == "sensei.manager.plan/1.0", "unsupported_schema", "Unsupported plan schema.")
@@ -175,7 +210,7 @@ def validate(plan):
         require(task["task_id"] not in by_id, "invalid_graph", "Task IDs must be unique.")
         by_id[task["task_id"]] = task
         string(task["outcome"], "task outcome")
-        require(task["role"] in ROLES, "invalid_role", "Unknown role.")
+        require(type(task["role"]) is str and task["role"] in ROLES, "invalid_role", "Unknown role.")
         require(type(task["mandatory"]) is bool, "invalid_contract", "mandatory must be boolean.")
         for field in ("dependencies", "inputs", "acceptance", "permitted_effects", "write_paths", "required_capabilities", "required_evidence"):
             strings(task[field], field, empty=field in {"dependencies", "write_paths"})
@@ -333,6 +368,8 @@ class Journal:
         else:
             validate(plan)
         def action():
+            require(native or self._workflow_table() == "workflow", "route_mismatch",
+                    "An existing native journal requires its original mode.", 3)
             require(self.db.execute(f"SELECT 1 FROM {self._workflow_table()}").fetchone() is None, "workflow_exists", "Workflow already exists.", 3)
             if native:
                 # Opt in only on an empty journal, atomically with the original plan.
@@ -380,7 +417,11 @@ class Journal:
                 return False
             if artifact["kind"] == "qa_bundle_manifest" and native:
                 # The native manifest also binds plan.json, receipt.json and every check log.
-                for entry in parse(stored[0])["artifacts"]:
+                try:
+                    entries = qa_manifest_entries(parse(stored[0]))
+                except Refusal:
+                    return False
+                for entry in entries:
                     row = self.db.execute("SELECT content FROM artifact WHERE sha256=?", (entry["sha256"],)).fetchone()
                     if row is None or len(row[0]) != entry["size"] or hashlib.sha256(row[0]).hexdigest() != entry["sha256"]:
                         return False
@@ -401,7 +442,7 @@ class Journal:
         by_id = {item["task_id"]: item for item in plan["tasks"]}
         for dependency in task["dependencies"]:
             if rows[dependency]["state"] != "passed": blockers.append(f"dependency:{dependency}")
-            elif not rows[dependency]["receipt"] or not self._evidence_ok(json.loads(rows[dependency]["receipt"]), by_id[dependency]):
+            elif not rows[dependency]["receipt"] or not self._evidence_ok(stored_receipt(rows[dependency]["receipt"]), by_id[dependency]):
                 blockers.append(f"dependency_evidence:{dependency}")
         route = plan["routes"][task["role"]]
         if not route["available"]: blockers.append(f"route_unavailable:{task['role']}")
@@ -419,7 +460,7 @@ class Journal:
         for task in plan["tasks"]:
             row = rows[task["task_id"]]
             if task["role"] == "code" and row["state"] == "passed" and row["receipt"]:
-                receipt = json.loads(row["receipt"])
+                receipt = stored_receipt(row["receipt"])
                 if receipt["state"] == "passed":
                     candidates.append(receipt["candidate"])
         require(len({sha(c) for c in candidates}) <= 1, "candidate_conflict", "Code tasks disagree on final candidate.", 3)
@@ -485,10 +526,12 @@ class Journal:
         def action():
             intent = self.operation(operation_id, kind="dispatch.v1")
             require(self._workflow_table() == "native_workflow" and intent and intent.get("dispatch") == "intent_committed"
+                    and intent["workflow_id"] == self._workflow()[0]["workflow_id"]
+                    and intent["task_id"] == intent["task"]["task_id"] and intent["operation_id"] == operation_id
                     and intent["task"]["role"] == "review" and intent["native"]["component"] == "review-sensei",
                     "handoff_mismatch", "Capture requires an existing native review intent.", 3)
             row = self._rows()[intent["task_id"]]
-            previous = json.loads(row["receipt"]) if row["receipt"] else None
+            previous = stored_receipt(row["receipt"]) if row["receipt"] else None
             require(row["active_operation"] == operation_id and
                     (row["state"] == "running" or previous and self._unresolved(previous)),
                     "handoff_mismatch", "The original review is no longer pending.", 3)
@@ -506,31 +549,16 @@ class Journal:
         return receipt["effects"] == "unknown" or bool(receipt["obligations"])
 
     def _store_blob(self, digest, content):
-        require(len(content) <= MAX_BYTES and hashlib.sha256(content).hexdigest() == digest,
+        require(type(content) is bytes and len(content) <= MAX_BYTES and hashlib.sha256(content).hexdigest() == digest,
                 "artifact_integrity", "Artifact bytes or SHA-256 do not match.", 3)
         self.db.execute("INSERT OR IGNORE INTO artifact VALUES(?,?)", (digest, content))
         self.artifact(digest)
 
     def record(self, receipt, operation_id, expected_revision, *, external_observation=False, native_blobs=None):
-        closed(receipt, ["schema", "workflow_id", "task_id", "handoff_operation_id", "component_run_ref", "state",
-                         "candidate", "effects", "obligations", "criteria", "artifacts", "reason"], "receipt")
-        require(receipt["schema"] == "sensei.manager.receipt/1.0", "unsupported_schema", "Unsupported receipt schema.")
-        require(receipt["state"] in {"passed", "failed", "blocked", "needs_decision", "cancelled"}, "invalid_state", "Invalid terminal/blocked state.")
+        validate_receipt(receipt)
         if external_observation:
             require(receipt["state"] in {"blocked", "needs_decision"}, "observation_not_acceptance",
                     "External observation imports facts and blockers; it cannot establish acceptance or authorize dispatch.", 3)
-        require(receipt["effects"] in {"confirmed", "not_sent", "unknown"}, "invalid_effects", "Record effect certainty separately.")
-        strings(receipt["obligations"], "obligations", empty=True)
-        string(receipt["component_run_ref"], "component run reference"); string(receipt["reason"], "reason")
-        require(type(receipt["criteria"]) is dict and type(receipt["artifacts"]) is list
-                and len(receipt["artifacts"]) <= MAX_ARTIFACTS, "invalid_receipt", "Criteria and at most 16 artifacts are required.")
-        # Imports happen inside the transaction, after operation replay lookup.
-        # A replay remains usable after the original transport files are removed.
-        for artifact in receipt["artifacts"]:
-            closed(artifact, ["kind", "path", "sha256", "bytes", "media_type", "producer", "created_at"], "artifact")
-            for key in ("kind", "path", "media_type", "producer", "created_at"): string(artifact[key], key)
-            require(type(artifact["bytes"]) is int and 0 <= artifact["bytes"] <= MAX_BYTES, "invalid_artifact", "Artifact size must be 0–1 MiB.")
-            require(type(artifact["sha256"]) is str and bool(HEX.fullmatch(artifact["sha256"])), "invalid_artifact", "Artifact needs a SHA-256.")
         # Persist paths only as original transport provenance, never re-execute them.
         def action():
             plan, _ = self._workflow(); rows = self._rows()
@@ -547,7 +575,7 @@ class Journal:
                         "handoff_mismatch", "The receipt must bind the reserved native run.", 3)
             row = rows[receipt["task_id"]]
             if native_blobs is not None and row["receipt"]:
-                previous = json.loads(row["receipt"])
+                previous = stored_receipt(row["receipt"])
                 require(self._unresolved(previous), "native_receipt_conflict",
                         "The original native operation already has a settled receipt.", 3)
                 # A completed native QA bundle is immutable, including inconclusive
@@ -557,7 +585,7 @@ class Journal:
                 require(not before or before == after, "native_receipt_conflict",
                         "The original native QA evidence must be preserved for reconciliation.", 3)
             if external_observation:
-                previous = json.loads(row["receipt"]) if row["receipt"] else None
+                previous = stored_receipt(row["receipt"]) if row["receipt"] else None
                 unclaimed = row["state"] == "proposed" and row["active_operation"] is None
                 known_not_sent = (row["state"] in {"blocked", "needs_decision"}
                                   and row["attempts"] == 0 and previous is not None
@@ -588,13 +616,19 @@ class Journal:
                 if "candidate" in task["inputs"]:
                     require(candidate == self._candidate(rows, plan), "stale_candidate", "Verdict does not bind the current candidate.", 3)
             if native_blobs is not None:
-                require(all(a["sha256"] in native_blobs for a in receipt["artifacts"]), "artifact_integrity",
+                expected = {a["sha256"] for a in receipt["artifacts"]}
+                require(type(native_blobs) is dict and expected <= native_blobs.keys(), "artifact_integrity",
                         "Each native reference needs the bytes observed for this handoff.", 3)
                 for artifact in receipt["artifacts"]:
                     if artifact["kind"] == "qa_bundle_manifest":
-                        manifest = parse(native_blobs[artifact["sha256"]])
-                        require(all(entry["sha256"] in native_blobs for entry in manifest["artifacts"]), "artifact_integrity",
-                                "The current QA observation must include every manifest entry.", 3)
+                        raw = native_blobs[artifact["sha256"]]
+                        require(type(raw) is bytes, "artifact_integrity", "Expected native manifest bytes.", 3)
+                        for entry in qa_manifest_entries(parse(raw)):
+                            blob = native_blobs.get(entry["sha256"])
+                            require(type(blob) is bytes and len(blob) == entry["size"], "artifact_integrity",
+                                    "Each QA manifest entry needs its exact observed bytes.", 3)
+                            expected.add(entry["sha256"])
+                require(native_blobs.keys() == expected, "artifact_integrity", "Unreferenced native evidence bytes.", 3)
                 for digest, content in native_blobs.items():
                     self._store_blob(digest, content)
             for artifact in receipt["artifacts"]:
@@ -633,9 +667,9 @@ class Journal:
                 blockers = self._blockers(plan, task, rows) if state == "proposed" else []
                 if state == "proposed":
                     state = "awaiting_approval" if any("authority" in b for b in blockers) else ("blocked" if blockers else "ready")
-                receipt = json.loads(row["receipt"]) if row["receipt"] else None
-                handoff = self.operation(row["active_operation"]) if row["active_operation"] else None
-                native = handoff.get("native") if handoff else None
+                receipt = stored_receipt(row["receipt"]) if row["receipt"] else None
+                handoff = self.operation(row["active_operation"], kind="dispatch.v1") if native_workflow and row["active_operation"] else None
+                native = handoff.get("native") if handoff and handoff.get("dispatch") == "intent_committed" else None
                 if state == "passed" and native_workflow:
                     if (not receipt or receipt["state"] != "passed" or not native
                         or handoff["task_id"] != task["task_id"] or receipt["task_id"] != task["task_id"]

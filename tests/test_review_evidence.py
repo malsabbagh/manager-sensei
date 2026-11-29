@@ -24,26 +24,31 @@ class ReviewEvidenceTests(unittest.TestCase):
         verdict = {"schema_version": "1.0", "policy_digest": "f" * 64,
                    "unselected_blocking_defect": False, "unselected_human_decision": False,
                    "selected_comments_sha256": digest(b"[]"), "selected_admission": ""}
-        for change in (
-            lambda r, o: o.update(head_sha="e" * 40),
-            lambda r, o: r.update(review_status="partial"),
-            lambda r, o: r["coverage"].update(hunks=[]),
-            lambda r, o: r["coverage"]["files"][0].update(outcome="excluded-by-policy"),
-            lambda r, o: o["stage_summary"].update(second="incomplete"),
-            lambda r, o: r.update(finding_lifecycles=[{"state": "uncertain"}]),
-            lambda r, o: r.update(review_verdict={"unselected_blocking_defect": True}),
-            lambda r, o: r.update(review_verdict=verdict | {"selected_admission": []}),
-            lambda r, o: r.update(review_verdict=verdict | {"policy_digest": None}),
-            lambda r, o: r.pop("coverage"),
-            lambda r, o: o.pop("stage_summary"),
-            lambda r, o: r.update(comments=[{"blocking": True}]),
-            lambda r, o: r.update(provider="another"),
-        ):
-            r, o = deepcopy(result), deepcopy(outcome)
-            change(r, o)
+        def assess(r, o):
             blobs = {digest(b): b for b in (patch, canonical(r), canonical(o))}
             journal = Mock()
             journal.artifact.side_effect = blobs.__getitem__
             journal.operation.return_value = {"result": digest(canonical(r)), "outcome": digest(canonical(o)), "exit_code": 0}
-            with self.subTest(result=r, outcome=o), self.assertRaises(Refusal):
-                observe(handoff, journal, Evidence(handoff))
+            return observe(handoff, journal, Evidence(handoff))
+
+        self.assertEqual(assess(result, outcome)["state"], "passed")
+        self.assertEqual(assess(result | {"review_verdict": verdict}, outcome)["state"], "passed")
+        for reason, change in (
+            ("conflicting provider or candidate", lambda r, o: o.update(head_sha="e" * 40)),
+            ("incomplete assessment work", lambda r, o: r.update(review_status="partial")),
+            ("cover every candidate", lambda r, o: r["coverage"].update(hunks=[])),
+            ("cover every candidate", lambda r, o: r["coverage"]["files"][0].update(outcome="excluded-by-policy")),
+            ("incomplete assessment work", lambda r, o: o["stage_summary"].update(second="incomplete")),
+            ("open finding dispositions", lambda r, o: r.update(finding_lifecycles=[{"state": "uncertain"}])),
+            ("verdict requires exactly", lambda r, o: r.update(review_verdict={"unselected_blocking_defect": True})),
+            ("Conflicting native review verdict", lambda r, o: r.update(review_verdict=verdict | {"selected_admission": []})),
+            ("Conflicting native review verdict", lambda r, o: r.update(review_verdict=verdict | {"policy_digest": None})),
+            ("Incomplete ReviewSensei result", lambda r, o: r.pop("coverage")),
+            ("Incomplete ReviewSensei outcome", lambda r, o: o.pop("stage_summary")),
+            ("requires a decision", lambda r, o: r.update(comments=[{"blocking": True}])),
+            ("conflicting provider or candidate", lambda r, o: r.update(provider="another")),
+        ):
+            r, o = deepcopy(result), deepcopy(outcome)
+            change(r, o)
+            with self.subTest(result=r, outcome=o), self.assertRaisesRegex(Refusal, reason):
+                assess(r, o)

@@ -6,6 +6,7 @@ import hashlib
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import tempfile
 
@@ -82,13 +83,23 @@ async def _read_process(program, argv, cwd, timeout):
                     complete.set_exception(error)
             closed.set()
 
+    grouped = os.name == "posix"
     transport, _ = await loop.subprocess_exec(Output, program, *argv, cwd=cwd, stdin=subprocess.DEVNULL,
-                                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=grouped)
     try:
         await asyncio.wait_for(complete, timeout)
         return transport.get_returncode(), bytes(output)
-    except TimeoutError:
-        raise Refusal("native_timeout", "The CLI deadline expired. Its effects require reconciliation.", 3)
+    except BaseException as exc:
+        # Terminate the local invocation and any children still in its group.
+        # The component's durable operation always needs its own reconciliation.
+        if grouped:
+            try:
+                os.killpg(transport.get_pid(), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        if isinstance(exc, TimeoutError):
+            raise Refusal("native_timeout", "The CLI deadline expired. Its effects require reconciliation.", 3) from exc
+        raise
     finally:
         # Close inherited pipes and reap the direct child on every return path.
         transport.close()
@@ -151,22 +162,30 @@ def adapter(role):
 
 
 def dispatch(journal, task_id, operation_id, revision, settings):
+    root = None
+
     def prepare(h):
+        nonlocal root
         impl = adapter(h["task"]["role"])
         tool = executable(impl.COMPONENT)
         private = journal.path.with_name(journal.path.name + ".runs")
         private.mkdir(exist_ok=True, mode=0o700)
         check(private.is_dir() and not private.is_symlink(), "Select a private local run directory.")
         root = Path(tempfile.mkdtemp(prefix="run-", dir=private)).resolve()
-        try:
-            details = impl.prepare(h, settings, root, journal)
-        except BaseException:
-            shutil.rmtree(root)
-            raise
+        details = impl.prepare(h, settings, root, journal)
         return {"component": impl.COMPONENT, "tool": tool, "root": str(root),
                 "created_at": now(), "settings": settings, **details}
 
-    h, launch = journal.dispatch_intent(task_id, operation_id, revision, settings, prepare)
+    try:
+        h, launch = journal.dispatch_intent(task_id, operation_id, revision, settings, prepare)
+    except BaseException:
+        if root is not None:
+            # If the transaction outcome is uncertain, keep inputs for the
+            # owning operation. A failed lookup also leaves the files in place.
+            intent = journal.operation(operation_id, kind="dispatch.v1")
+            if not intent or intent["native"]["root"] != str(root):
+                shutil.rmtree(root)
+        raise
     if launch:
         collect(journal, h, launch=True)
     return journal.report()

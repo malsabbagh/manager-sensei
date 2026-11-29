@@ -56,6 +56,18 @@ class ContractTests(CLI):
             with self.subTest(key=key), self.assertRaisesRegex(Refusal, "incompatible envelope"):
                 code_adapter.command_result(canonical(changed), "status")
 
+    def test_taskalong_export_requires_command_evidence_fields(self):
+        run = {"qualification": "synthetic"}
+        row = {"type": "command", "inputs": {"check_digest": "f" * 64}, "subject": {},
+               "result": "passed", "qualification": "synthetic"}
+        manifest = {"kind": "run_export", "schema_version": "1.0", "run": run, "evidence": [row]}
+        self.assertEqual(code_adapter.command_evidence(manifest, run), [row])
+        for missing in row:
+            with self.subTest(missing=missing), self.assertRaisesRegex(Refusal, "Incomplete TaskAlong"):
+                code_adapter.command_evidence(manifest | {"evidence": [{k: v for k, v in row.items() if k != missing}]}, run)
+        with self.assertRaisesRegex(Refusal, "evidence inventory"):
+            code_adapter.command_evidence(manifest | {"evidence": {}}, run)
+
     def test_failed_taskalong_attempt_has_a_failed_receipt(self):
         registration = self.root / "registration.json"
         registration.write_bytes(b'{}')
@@ -69,13 +81,18 @@ class ContractTests(CLI):
         result = {"kind": "result_view", "schema_version": "2.2", "run_id": "r", "revision": 4,
                   "state": "failed", "outcome": "failed"}
         result["digest"] = sha(result)
-        events = {"events": [{"type": "attempt.prepared", "run_id": "r", "operation_key": "op",
-                              "payload": {"attempt_id": "a1"}}]}
+        events = {"events": [{"type": "attempt.prepared", "seq": 1, "run_id": "r", "operation_key": "op",
+                              "payload": {"attempt_id": "a1"}},
+                             {"type": "executor.failed", "seq": 2, "run_id": "r",
+                              "payload": {"attempt_id": "a1", "termination_confirmed": True}}]}
         def observed(handoff, command, *args):
             envelope = {"data": {"status": run, "result": result, "events": events}[command]}
             return envelope, canonical(envelope)
         with patch.object(code_adapter, "call", side_effect=observed):
             receipt = code_adapter.observe(h, None, Evidence(h))
+            events["events"].pop()
+            with self.assertRaisesRegex(Refusal, "confirmed terminal event"):
+                code_adapter.observe(h, None, Evidence(h))
         self.assertEqual((receipt["state"], receipt["criteria"]), ("failed", {"sum": "failed"}))
 
     def test_continuity_proves_only_its_criterion_with_both_candidate_gates(self):
@@ -174,6 +191,8 @@ class JournalSettlementTests(CLI):
         receipt = evidence.receipt("blocked", "Waiting", effects="unknown")
         with closing(Journal(self.db)) as journal:
             for changed, blobs, code in [(receipt | {"component_run_ref": "different-run"}, evidence.blobs, "handoff_mismatch"),
+                                         (receipt, evidence.blobs | {digest(b"other"): b"other"}, "artifact_integrity"),
+                                         (receipt, {digest(b"{}"): "{}"}, "artifact_integrity"),
                                          (receipt, {}, "artifact_integrity")]:
                 with self.assertRaises(Refusal) as refused:
                     journal.record(changed, "observation", 2, native_blobs=blobs)
@@ -182,3 +201,27 @@ class JournalSettlementTests(CLI):
                 journal._capture_review(self.h["operation_id"], {"exit_code": 0}, {})
             self.assertEqual(refused.exception.code, "handoff_mismatch")
             self.assertEqual(journal.report()["revision"], 2)
+
+    def test_older_incomplete_receipt_cannot_be_used_to_reconcile(self):
+        evidence = Evidence(self.h)
+        receipt = evidence.receipt("blocked", "Missing observations", effects="unknown")
+        with closing(Journal(self.db)) as journal:
+            journal.record(receipt, "observation", 2, native_blobs={})
+            journal.db.execute("UPDATE task SET receipt=? WHERE id='qualify'",
+                               (canonical(receipt | {"artifacts": [None]}).decode(),))
+            with self.assertRaises(Refusal) as refused:
+                journal.record(receipt, "next-observation", 3, native_blobs={})
+            self.assertEqual(refused.exception.code, "invalid_contract")
+            with self.assertRaises(Refusal):
+                journal.report()
+
+    def test_incomplete_native_manifest_rolls_back_before_settlement(self):
+        with closing(Journal(self.db)) as journal:
+            for data in ({}, {"artifacts": {}}, {"artifacts": [{}, {}]}):
+                evidence = Evidence(self.h)
+                evidence.add("qa_bundle_manifest", canonical(data), self.root / "manifest.json")
+                receipt = evidence.receipt("blocked", "Missing observations", effects="unknown")
+                with self.assertRaises(Refusal) as refused:
+                    journal.record(receipt, "observation", 2, native_blobs=evidence.blobs)
+                self.assertEqual(refused.exception.code, "artifact_integrity")
+                self.assertEqual(journal.report()["revision"], 2)

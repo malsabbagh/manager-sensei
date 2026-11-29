@@ -30,23 +30,45 @@ def bind_spec(spec, task):
     for item in spec["checks"]:
         fields(item, ("id", "required", "criterion_ids"), "TaskAlong check")
         ident(item["id"], "TaskAlong check ID")
-        check(item["id"] not in checks and type(item["required"]) is bool and type(item["criterion_ids"]) is list,
+        check(item["id"] not in checks and type(item["required"]) is bool and type(item["criterion_ids"]) is list
+              and all(type(key) is str for key in item["criterion_ids"]),
               "Conflicting TaskAlong developer checks.")
         checks[item["id"]] = item
-    covered = set()
+    covered = {}
     for criterion in spec["criteria"]:
         fields(criterion, ("id", "check_ids"), "TaskAlong criterion")
         key = criterion["id"]
         ident(key, "TaskAlong criterion ID")
         check(key not in covered, "Duplicate TaskAlong criterion.")
-        covered.add(key)
+        ids = criterion["check_ids"]
+        check(type(ids) is list and all(type(i) is str and i in checks and key in checks[i]["criterion_ids"] for i in ids),
+              "A TaskAlong criterion references an unbound check.")
+        covered[key] = ids
         if key in task["acceptance"]:
-            ids = criterion["check_ids"]
-            check(type(ids) is list and ids and all(isinstance(i, str) and i in checks and checks[i]["required"]
-                  and key in checks[i]["criterion_ids"] for i in ids),
+            check(ids and all(checks[i]["required"] for i in ids),
                   "Each implementation criterion needs a required developer check bound to that criterion.")
-    check(set(task["acceptance"]) <= covered, "Code criteria are missing from the native task.")
+    check(set(task["acceptance"]) <= covered.keys(), "Code criteria are missing from the native task.")
+    for i, check_spec in checks.items():
+        check(all(key in covered and i in covered[key] for key in check_spec["criterion_ids"]),
+              "A TaskAlong check references an unbound criterion.")
     return checks
+
+
+def command_evidence(manifest, run):
+    fields(manifest, ("kind", "schema_version", "run", "evidence"), "TaskAlong export")
+    check(manifest["kind"] == "run_export" and manifest["schema_version"] == "1.0" and manifest["run"] == run
+          and run["qualification"] in ("synthetic", "production") and type(manifest["evidence"]) is list,
+          "TaskAlong export conflicts with status or has no evidence inventory.")
+    reports = []
+    for row in manifest["evidence"]:
+        fields(row, ("type",), "TaskAlong evidence row")
+        if row["type"] == "command":
+            fields(row, ("inputs", "result", "subject", "qualification"), "TaskAlong command evidence")
+            fields(row["inputs"], ("check_digest",), "TaskAlong command evidence inputs")
+            check(type(row["inputs"]["check_digest"]) is str and type(row["subject"]) is dict,
+                  "Invalid TaskAlong command evidence binding.")
+            reports.append(row)
+    return reports
 
 
 def prepare(h, settings, root, journal):
@@ -135,6 +157,15 @@ def observe(h, journal, evidence):
           and isinstance(started[0]["payload"].get("attempt_id"), str)
           and started[0]["payload"]["attempt_id"] == run["attempts"][0].get("attempt_id"),
           "No unique native attempt binds the reserved start operation.")
+    attempt_id = started[0]["payload"]["attempt_id"]
+    terminal = [event for event in history if event.get("run_id") == n["run_ref"]
+                and event.get("type") in ("executor.completed", "executor.failed", "cancel.confirmed")
+                and isinstance(event.get("payload"), dict) and event["payload"].get("attempt_id") == attempt_id]
+    check(len(terminal) == 1 and terminal[0]["payload"].get("termination_confirmed") is True
+          and type(terminal[0].get("seq")) is int and type(started[0].get("seq")) is int
+          and terminal[0]["seq"] > started[0]["seq"]
+          and (run["state"] != "accepted" or terminal[0]["type"] == "executor.completed"),
+          "TaskAlong has no later confirmed terminal event for the reserved attempt.")
     evidence.add("taskalong_events", events_raw, root / "events.stdout")
     registration = read(root / "registration.json")
     check(digest(registration) == settings["registration_sha256"], "The reserved repository registration changed.")
@@ -160,15 +191,12 @@ def observe(h, journal, evidence):
         directory = Path(temporary) / "export"
         call(h, "export", n["run_ref"], "--output", directory)
         exported = read(directory / "manifest.json")
-    manifest = parse(exported)
-    check(manifest["kind"] == "run_export" and manifest["schema_version"] == "1.0" and manifest["run"] == run
-          and run["qualification"] in {"synthetic", "production"}, "TaskAlong export conflicts with status.")
+    reports = command_evidence(parse(exported), run)
     spec_raw = read(root / "spec.json")
     check(digest(spec_raw) == settings["spec_sha256"], "TaskAlong spec pin changed.")
     spec = parse(spec_raw)
     subject = {"base_commit": c["base_commit"], "candidate_commit": c["commit"],
                "candidate_tree": c["tree"], "diff_sha256": c["diff_sha256"]}
-    reports = [row for row in manifest["evidence"] if row["type"] == "command"]
     checks = bind_spec(spec, h["task"])
     for item in checks.values():
         if item["required"]:

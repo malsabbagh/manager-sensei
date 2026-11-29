@@ -1,15 +1,39 @@
 """QASensei's public candidate/run/export interface and native v1 bundle."""
+from contextlib import ExitStack
 import json
+import os
 from pathlib import Path
+import stat
 import tempfile
 
-from .core import HEX, canonical, closed, ident, parse, sha, validate_candidate
+from .core import HEX, MAX_BYTES, canonical, closed, ident, parse, qa_manifest_entries, sha, validate_candidate
 from .native import check, digest, fields, freeze, invoke, read
 
 COMPONENT = "qa-sensei"
 EXPORT_FIELDS = ("schema", "task_id", "suite", "workflow_id", "candidate_commit", "candidate",
                  "environment_ref", "checks", "coverage", "verdict", "execution_status",
                  "plan_sha256", "native_receipt", "manifest")
+
+
+def bundle_bytes(bundle, relative):
+    """Open each native bundle component relative to its already-open parent."""
+    parts = relative.split("/")
+    check(all(part and part not in (".", "..") for part in parts) and "\\" not in relative,
+          "Invalid QA bundle artifact location.")
+    directories = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with ExitStack() as stack:
+        parent = os.open(bundle, directories)
+        stack.callback(os.close, parent)
+        for part in parts[:-1]:
+            parent = os.open(part, directories, dir_fd=parent)
+            stack.callback(os.close, parent)
+        fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        with os.fdopen(fd, "rb") as stream:
+            entry = os.fstat(fd)
+            check(stat.S_ISREG(entry.st_mode) and entry.st_size <= MAX_BYTES, "Expected a bounded, regular QA artifact.")
+            raw = stream.read(MAX_BYTES + 1)
+        check(len(raw) <= MAX_BYTES, "QA artifact exceeds the byte limit.")
+        return raw
 
 
 def frozen_plan(raw):
@@ -167,7 +191,7 @@ def observe(h, journal, evidence):
         closed(ref, ("path", "bytes", "sha256", "media_type", "producer", "created_at"), "QA artifact reference")
     candidate = validate_candidate(data["candidate"], h["source"])
     check(gate["execution_status"] == "completed" and gate["evidence_integrity"] == "passed"
-          and gate["verdict"] == data["verdict"] and gate_code == {"passed": 0, "failed": 1, "incomplete": 2}.get(gate["verdict"])
+          and gate["verdict"] == data["verdict"] and gate_code == {"passed": 0, "failed": 1, "incomplete": 2}[gate["verdict"]]
           and gate["receipt"]["sha256"] == data["native_receipt"]["sha256"]
           and gate["manifest"]["sha256"] == data["manifest"]["sha256"], "Native QA gate conflicts with the export.")
     check(data["schema"] == "sensei.qa/1.0" and data["execution_status"] == "completed"
@@ -180,7 +204,7 @@ def observe(h, journal, evidence):
     check(candidate == target if "candidate" in h["task"]["inputs"] else candidate["commit"] == h["source"]["base_commit"],
           "QA export differs from the reserved candidate.")
     receipt_path, manifest_path = bundle / "receipt.json", bundle / "manifest.json"
-    receipt_raw, manifest_raw = read(receipt_path), read(manifest_path)
+    receipt_raw, manifest_raw = bundle_bytes(bundle, "receipt.json"), bundle_bytes(bundle, "manifest.json")
     receipt, manifest = parse(receipt_raw), parse(manifest_raw)
     closed(receipt, ("version", "kind", "producer", "workflow_id", "started_at", "ended_at", "candidate",
                      "candidate_unchanged", "plan_sha256", "runner_sha256", "environment", "checks",
@@ -199,23 +223,19 @@ def observe(h, journal, evidence):
           and manifest["receipt_sha256"] == native_digest and manifest["plan_sha256"] == settings["plan_sha256"],
           "The native receipt, manifest and export disagree.")
     # Keep the transitive bytes referenced by the *native* manifest (up to 32 two-stream checks).
-    entries = manifest["artifacts"]
-    check(isinstance(entries, list) and 2 <= len(entries) <= 66, "Unexpected QA artifact inventory.")
     paths = {}
-    for item in entries:
-        closed(item, ("path", "sha256", "size"), "QA manifest entry")
-        rel = Path(item["path"])
-        check(not rel.is_absolute() and (bundle / rel).resolve().is_relative_to(bundle)
-              and item["path"] not in paths, "Invalid QA bundle artifact location.")
-        content = read(bundle / rel)
+    transitive = {}
+    for item in qa_manifest_entries(manifest):
+        check(item["path"] not in paths, "Duplicate QA bundle artifact location.")
+        content = bundle_bytes(bundle, item["path"])
         key = digest(content)
         check(item["sha256"] == key and type(item["size"]) is int and item["size"] == len(content),
               "QA manifest binds different bytes.")
-        evidence.blobs[key] = content
+        transitive[key] = content
         paths[item["path"]] = key
     check(paths.get("receipt.json") == native_digest and paths.get("plan.json") == settings["plan_sha256"],
           "QA manifest omits required native evidence.")
-    frozen = frozen_plan(evidence.blobs[paths["plan.json"]])
+    frozen = frozen_plan(transitive[paths["plan.json"]])
     fixtures = {item["path"]: item["sha256"] for c in frozen["checks"] for item in c["fixtures"]}
     check(frozen["candidate"] == receipt["candidate"] and candidate["repository"] == receipt["candidate"]["repository"]
           and candidate["dirty"] is False and candidate["untracked_sha256"] == sha([])
@@ -255,6 +275,7 @@ def observe(h, journal, evidence):
     evidence.add("qa_export", raw, root / "export.stdout")
     evidence.add("qa_gate", gate_raw, root / "gate.stdout")
     evidence.add("qa_bundle_manifest", manifest_raw, manifest_path, ref=data["manifest"])
+    evidence.blobs.update(transitive)
     evidence.add("native_receipt", receipt_raw, receipt_path, ref=data["native_receipt"])
     # Older approved plans request these sections of the same native document.
     for kind in ("check_receipts", "effect_trace", "qualification_report"):

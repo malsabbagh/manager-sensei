@@ -241,6 +241,9 @@ class CompatibilityTests(CLI):
 
     def test_native_journal_fences_old_clients_and_manual_bypass(self):
         self.init(self.plan)
+        old_mode = self.cli("init", "--plan", self.plan_path, "--operation-id", "legacy",
+                            "--expected-revision", 1, expected=3)
+        self.assertEqual(old_mode["error"]["code"], "route_mismatch")
         self.cli("claim", "--task-id", "qualify", "--operation-id", "manual", "--expected-revision", 1, expected=3)
         with closing(sqlite3.connect(self.db)) as db:
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 1)
