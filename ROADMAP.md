@@ -4,12 +4,12 @@ Unstarted work is not a completion claim or an execution authorization.
 
 - [x] Thin durable Manager CLI and deterministic local controls.
 - [x] MIT source packaging and local repository progress scaffolding.
-- [ ] Publish the reviewed source under the owner-selected public repository name.
-- [ ] M1: Add fixed CLI receipt adapters, preserving original native evidence and unknown effects.
-- [ ] M2: Prove one candidate through Code, Review and QA with independently checked receipts.
-- [ ] M3: Resume after interruption without repeating a completed external effect.
+- [x] Publish the reviewed source under the owner-selected public repository name.
+- [x] M1: Fixed QASensei run and retained-export adapters preserve exact evidence, candidate identity and unknown effects.
+- [ ] M2: The installed four-CLI fixture binds one TaskAlong candidate to independent Review and QA. The provider-driven product pilot remains open.
+- [x] M3: Local installed-CLI controls interrupt Code and QA after dispatch, restore a recorded Review exit and block a lost one-shot outcome. Live-provider recovery remains unqualified.
 - [ ] M4: Generalize planning beyond the fixed five-stage graph with reviewed schema evolution.
-- [ ] M5: Add explicit migration, retention and export/import policy for the local journal.
+- [ ] M5: New native journals have a version fence and legacy journals retain their operator semantics. Full export/import, retention and migration remain open.
 
 Each milestone needs a linked issue with concrete success/failure fixtures before
 implementation. Budgets, authority, releases and unresolved provider operations

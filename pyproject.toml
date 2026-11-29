@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "manager-sensei"
 version = "0.1.0a1"
-description = "Local, operator-driven workflow coordinator bootstrap"
+description = "Local fixed-plan coordinator with recoverable native CLI handoffs"
 requires-python = ">=3.11"
 dependencies = []
 license = "MIT"

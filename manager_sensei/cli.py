@@ -59,8 +59,8 @@ def capabilities():
             "budget_enforcement": {"handoff_count": "enforced", "provider_cost": "unsupported", "tokens": "unsupported", "provider_time": "unsupported"},
             "limits": {"input_bytes": MAX_BYTES, "artifact_bytes": MAX_BYTES, "artifacts_per_receipt": MAX_ARTIFACTS, "tasks": 32},
             "repairs": "new separately reviewed plan required", "criterion_spelling": "passed (legacy pass accepted without rewriting native receipts)",
-            "effects": ["local_journal_write", "explicit_artifact_import_export"],
-            "unsupported": ["provider_execution", "provider_fallback", "remote_cancel", "release", "PR_approval", "live_recovery"]}
+            "effects": ["local_journal_write", "explicit_artifact_import_export", "reserved_component_cli_dispatch"],
+            "unsupported": ["direct_provider_execution", "provider_fallback", "remote_cancel", "release", "PR_approval", "live_recovery"]}
 
 
 def execute(args):

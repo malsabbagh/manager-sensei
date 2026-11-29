@@ -1,8 +1,9 @@
 """One independent ReviewSensei invocation for the exact retained text diff."""
+import json
 from pathlib import Path
 import re
 
-from .core import closed, parse, sha
+from .core import HEX, closed, parse, sha
 from .native import check, digest, freeze, invoke, read
 
 COMPONENT = "review-sensei"
@@ -63,6 +64,8 @@ def prepare(h, settings, root, journal):
 def launch(h, journal):
     n = h["native"]
     root, c, settings = Path(n["root"]), h["candidate"], n["settings"]
+    version_code, version = invoke(n["tool"], ["--version"], root)
+    check(version_code == 0 and version.strip() == b"0.9.0", "This review CLI version needs qualification.")
     check(digest(read(root / "config.yml")) == settings["config_sha256"], "The reserved review configuration changed.")
     patch = journal.artifact(c["diff_sha256"])
     with (root / "input.diff").open("xb") as f:
@@ -116,6 +119,16 @@ def observe(h, journal, evidence):
           for i in result.get("finding_lifecycles", [])), "ReviewSensei has open finding dispositions.")
     # This conservative pilot admits a clean result. Preserve advisory or undecided findings for disposition.
     verdict = result.get("review_verdict", {})
+    if "review_verdict" in result:
+        closed(verdict, ["schema_version", "policy_digest", "unselected_blocking_defect", "unselected_human_decision",
+                         "selected_comments_sha256", "selected_admission"], "ReviewSensei verdict")
+        selection = json.dumps(result["comments"], ensure_ascii=True, allow_nan=False,
+                               sort_keys=True, separators=(",", ":")).encode()
+        check(verdict["schema_version"] == "1.0" and HEX.fullmatch(verdict["policy_digest"])
+              and type(verdict["unselected_blocking_defect"]) is bool and type(verdict["unselected_human_decision"]) is bool
+              and verdict["selected_comments_sha256"] == digest(selection)
+              and len(verdict["selected_admission"]) == len(result["comments"])
+              and all(char in "ABH" for char in verdict["selected_admission"]), "Conflicting native review verdict.")
     undecided = bool(result["comments"] or verdict.get("unselected_blocking_defect")
                      or verdict.get("unselected_human_decision") or verdict.get("selected_admission"))
     state = "failed" if capture["exit_code"] == 1 else "passed"

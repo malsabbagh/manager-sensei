@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import threading
 
-from .core import MAX_BYTES, Refusal, canonical, now, parse, require, sha
+from .core import MAX_BYTES, Refusal, now, parse, require, sha
 
 
 def check(condition, message):
@@ -130,7 +130,11 @@ def dispatch(journal, task_id, operation_id, revision, settings):
         private.mkdir(exist_ok=True, mode=0o700)
         check(private.is_dir() and not private.is_symlink(), "Select a private local run directory.")
         root = Path(tempfile.mkdtemp(prefix="run-", dir=private)).resolve()
-        details = impl.prepare(h, settings, root, journal)
+        try:
+            details = impl.prepare(h, settings, root, journal)
+        except BaseException:
+            shutil.rmtree(root)
+            raise
         return {"component": impl.COMPONENT, "tool": tool, "root": str(root),
                 "created_at": now(), "settings": settings, **details}
 
@@ -141,7 +145,7 @@ def dispatch(journal, task_id, operation_id, revision, settings):
 
 
 def collect(journal, handoff, *, launch=False):
-    # Fence the observation at the revision read BEFORE contacting the component.
+    # An already-settled intent never invokes another component process.
     before = journal.report()
     if not any(op["operation_id"] == handoff["operation_id"] for op in before["unresolved_operations"]):
         return

@@ -20,3 +20,6 @@ evidence/
 artifacts/
 private/
 .DS_Store
+
+# Private native adapter working directories beside the workflow database.
+*.runs/

@@ -2,21 +2,28 @@
 from pathlib import Path
 import tempfile
 
-from .core import canonical, closed, ident, parse, path_scope, sha, validate_candidate
+from .core import closed, ident, parse, path_scope, sha, validate_candidate
 from .native import check, digest, executable, freeze, invoke, read
 
 COMPONENT = "taskalong"
 
 
 def prepare(h, settings, root, journal):
-    closed(settings, ["state_dir", "run_id", "run_revision", "spec", "spec_sha256", "spec_digest",
-                      "candidate"], "TaskAlong dispatch")
+    closed(settings, ["state_dir", "run_id", "run_revision", "registration", "registration_sha256",
+                      "spec", "spec_sha256", "spec_digest", "candidate"], "TaskAlong dispatch")
     check(h["profile_ref"] == "cli:taskalong", "The Code route must select cli:taskalong.")
     ident(settings["run_id"], "TaskAlong run ID")
     check(type(settings["run_revision"]) is int and settings["run_revision"] >= 1
           and Path(settings["state_dir"]).is_absolute() and Path(settings["state_dir"]).is_dir()
           and Path(settings["candidate"]).is_absolute(), "Select an existing native run and its candidate handoff path.")
     spec = parse(freeze(root, "spec.json", settings["spec"], settings["spec_sha256"]))
+    registration = parse(freeze(root, "registration.json", settings["registration"], settings["registration_sha256"]))
+    repo = registration["data"]
+    check(registration["kind"] == "command_result" and registration["schema_version"] == "1.0"
+          and registration["ok"] is True and registration["command"] == "register-repository"
+          and not registration["errors"] and repo["path"] == repo["repository_path"] == h["source"]["repository"]
+          and repo["registration_id"] == spec["repository"]["registration_id"],
+          "TaskAlong's repository registration differs from the selected source.")
     check(spec.get("schema_version", "1.0") == "1.0" and spec["repository"]["base_commit"] == h["source"]["base_commit"]
           and spec["publication"] is None and set(spec["permissions"]["allowed_effects"]) <= {"execute", "verify", "commit_candidate"},
           "Only scoped, single-unit TaskAlong tasks without publication are supported.")
@@ -26,7 +33,7 @@ def prepare(h, settings, root, journal):
               "TaskAlong write scope exceeds the approved Manager task.")
     present = {c["id"] for c in spec["criteria"]}
     check(set(h["task"]["acceptance"]) <= present, "Code criteria are missing from the native task.")
-    return {"run_ref": settings["run_id"], "git": executable("git")}
+    return {"run_ref": settings["run_id"], "registration_id": repo["registration_id"], "git": executable("git")}
 
 
 def call(h, command, *arguments):
@@ -52,6 +59,7 @@ def launch(h, journal):
     run = status["data"]
     check(verified["data"]["valid"] is True and verified["data"]["spec_digest"] == run["spec_digest"] == settings["spec_digest"]
           and run["schema_version"] == "1.0" and run["kind"] == "task_run"
+          and run["repository_registration_id"] == n["registration_id"]
           and run["revision"] == settings["run_revision"] and run["state"] in {"created", "ready"}
           and not run["attempts"] and not run["active_attempt_id"] and not run["pending_effect_ids"],
           "TaskAlong's admitted spec, revision or run state differs from the reservation.")
@@ -67,6 +75,7 @@ def observe(h, journal, evidence):
     check(run["kind"] == "task_run" and run["schema_version"] == "1.0" and run["spec_digest"] == settings["spec_digest"]
           and result["kind"] == "result_view" and result["schema_version"] == "2.2"
           and result["digest"] == sha({k: v for k, v in result.items() if k != "digest"})
+          and run["repository_registration_id"] == n["registration_id"]
           and run["run_id"] == result["run_id"] == n["run_ref"] and run["revision"] == result["revision"]
           and run["state"] == result["state"], "TaskAlong status and result belong to different runs or revisions.")
     evidence.add("native_receipt", result_raw, root / "result.stdout")
@@ -81,6 +90,9 @@ def observe(h, journal, evidence):
           and started[0]["payload"]["attempt_id"] == run["attempts"][0]["attempt_id"],
           "No unique native attempt binds the reserved start operation.")
     evidence.add("taskalong_events", events_raw, root / "events.stdout")
+    registration = read(root / "registration.json")
+    check(digest(registration) == settings["registration_sha256"], "The reserved repository registration changed.")
+    evidence.add("taskalong_registration", registration, root / "registration.json")
     if run["state"] == "failed" and result["outcome"] == "failed":
         return evidence.receipt("failed", "TaskAlong reports a failed implementation.",
                                 criteria=dict.fromkeys(h["task"]["acceptance"], "failed"))

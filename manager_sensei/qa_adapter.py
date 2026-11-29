@@ -12,6 +12,18 @@ EXPORT_FIELDS = ("schema", "task_id", "suite", "workflow_id", "candidate_commit"
                  "plan_sha256", "native_receipt", "manifest")
 
 
+def witnessed_mismatch(check):
+    expected, observed = check["expected"], check["observed"]
+    if (check["status"] != "failed" or not expected or observed.keys() != expected.keys()
+            or canonical(observed) == canonical(expected)):
+        return False
+    if check["reported_status"] == "passed":
+        return check["reason"] == "expected_mismatch" and check["exit_code"] == 0
+    return check["reported_status"] == "failed" and (
+        (check["reason"] == "reported_failed" and check["exit_code"] == 0)
+        or (check["reason"] == "nonzero_exit" and check["exit_code"] == 1))
+
+
 def prepare(h, settings, root, journal):
     imported = "bundle" in settings
     fields = ["bundle", "export", "export_sha256"] if imported else ["plan"]
@@ -66,6 +78,16 @@ def capabilities(h):
           and {"sensei.candidate/1.0", "sensei.qa/1.0"} <= set(response["schemas"])
           and {"candidate", "run", "gate", "export"} <= set(response["operations"]),
           "The selected QASensei CLI does not support the pinned v1 interface.")
+    if "schema" in response["operations"]:
+        candidate_fields = {"schema", "repository", "base_commit", "commit", "tree", "diff_sha256", "dirty",
+                            "untracked_sha256", "fixture_sha256", "environment_sha256"}
+        for name, fields, version in (("export", set(EXPORT_FIELDS), "sensei.qa/1.0"),
+                                      ("candidate", candidate_fields, "sensei.candidate/1.0")):
+            code, raw = invoke(n["tool"], ["schema", name], n["root"])
+            schema = parse(raw)
+            check(code == 0 and schema["additionalProperties"] is False and set(schema["required"]) == fields
+                  and schema["properties"]["schema"].get("const") == version,
+                  "The installed QA contract needs compatibility qualification.")
     return response["operations"]
 
 
@@ -207,9 +229,7 @@ def observe(h, journal, evidence):
         return evidence.receipt("blocked", "QA execution, evidence or effects remain inconclusive.", candidate=candidate,
                                 criteria=criteria, effects="unknown", obligations=["resolve QA evidence or effects"])
     if settings["expected_verdict"] == "failed":
-        witnessed = {c["id"] for c in checks if c["status"] == "failed" and c["reason"] == "expected_mismatch"
-                     and c["exit_code"] == 0 and c["reported_status"] == "passed"
-                     and canonical(c["observed"]) != canonical(c["expected"])}
+        witnessed = {c["id"] for c in checks if witnessed_mismatch(c)}
         passed = verdict == "failed" and set(criteria) <= witnessed and all(
             c["status"] == "passed" or c["id"] in witnessed for c in checks if c["required"])
         criteria = dict.fromkeys(criteria, "passed" if passed else "failed")

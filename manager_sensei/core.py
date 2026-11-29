@@ -222,6 +222,30 @@ def interview(plan):
             "unavailable_routes": [role for role, route in plan["routes"].items() if not route["available"]]}
 
 
+def validate_native_plan(plan):
+    profiles = {"qa": {"cli:qa-sensei"}, "code": {"cli:taskalong"},
+                "review": {"cli:review-sensei:fixture", "cli:review-sensei:local-ollama"},
+                "manager": {"cli:manager-sensei"}}
+    require(all(plan["routes"][role]["profile_ref"] in allowed for role, allowed in profiles.items()),
+            "unsupported_adapter", "Native journals require an explicit fixed CLI route for every role.", 3)
+    stages = {"qualify_route": ("qa", "baseline", set()), "propose_patch": ("code", "baseline", {"qualify_route"}),
+              "review_candidate": ("review", "candidate", {"propose_patch"}),
+              "verify_candidate": ("qa", "candidate", {"propose_patch"}),
+              "prove_continuity": ("manager", "candidate", {"review_candidate", "verify_candidate"})}
+    tasks = plan["tasks"]
+    require(len(tasks) == len(stages) and all(t["mandatory"] and len(t["required_capabilities"]) == 1 for t in tasks),
+            "unsupported_native_plan", "The native pilot requires five mandatory stages.", 3)
+    by_stage = {t["required_capabilities"][0]: t for t in tasks}
+    require(by_stage.keys() == stages.keys(), "unsupported_native_plan", "Missing a fixed native stage.", 3)
+    for stage, (role, subject, dependencies) in stages.items():
+        task = by_stage[stage]
+        require(task["role"] == role and subject in task["inputs"] and not {"candidate", "baseline"} <= set(task["inputs"])
+                and set(task["dependencies"]) == {by_stage[d]["task_id"] for d in dependencies},
+                "unsupported_native_plan", "Native stages must follow the fixed baseline and candidate dependencies.", 3)
+    require(set(by_stage["qualify_route"]["acceptance"]) == set(by_stage["verify_candidate"]["acceptance"]),
+            "unsupported_native_plan", "Baseline and candidate QA must observe the same product criteria.", 3)
+
+
 class Journal:
     """SQLite transactions serialize writers and atomically retain events/receipts."""
     def __init__(self, path, *, create=False):
@@ -257,9 +281,9 @@ class Journal:
         require(row is not None, "workflow_missing", "Initialize a workflow first.")
         return json.loads(row["plan"]), row["revision"]
 
-    def _mutate(self, operation_id, payload, expected_revision, action):
+    def _mutate(self, operation_id, payload, expected_revision, action, *, internal_capture=False):
         ident(operation_id, "operation ID")
-        require(type(expected_revision) is int and expected_revision >= 0, "invalid_revision", "Revision must be nonnegative.")
+        require(internal_capture or type(expected_revision) is int and expected_revision >= 0, "invalid_revision", "Revision must be nonnegative.")
         self.db.execute("BEGIN IMMEDIATE")
         try:
             old = self.db.execute("SELECT * FROM operation WHERE id=?", (operation_id,)).fetchone()
@@ -269,7 +293,7 @@ class Journal:
             else:
                 row = self.db.execute(f"SELECT revision FROM {self._workflow_table()} WHERE id=1").fetchone()
                 revision = row["revision"] if row else 0
-                require(revision == expected_revision, "revision_conflict", "Refresh status before changing this workflow.", 3)
+                require(internal_capture or revision == expected_revision, "revision_conflict", "Refresh status before changing this workflow.", 3)
                 result = action()
                 revision += 1
                 self.db.execute(f"UPDATE {self._workflow_table()} SET revision=? WHERE id=1", (revision,))
@@ -286,11 +310,7 @@ class Journal:
     def init(self, plan, operation_id, expected_revision=0, *, native=False):
         validate(plan)
         if native:
-            profiles = {"qa": {"cli:qa-sensei"}, "code": {"cli:taskalong"},
-                        "review": {"cli:review-sensei:fixture", "cli:review-sensei:local-ollama"},
-                        "manager": {"cli:manager-sensei"}}
-            require(all(plan["routes"][role]["profile_ref"] in allowed for role, allowed in profiles.items()),
-                    "unsupported_adapter", "Native journals require an explicit fixed CLI route for every role.", 3)
+            validate_native_plan(plan)
         def action():
             require(self.db.execute(f"SELECT 1 FROM {self._workflow_table()}").fetchone() is None, "workflow_exists", "Workflow already exists.", 3)
             if native:
@@ -309,11 +329,16 @@ class Journal:
         return {row["id"]: dict(row) for row in self.db.execute("SELECT * FROM task")}
 
     def _evidence_ok(self, receipt):
+        native = self._workflow_table() == "native_workflow"
+        if native and receipt["state"] == "passed":
+            settlement = self.operation("receipt." + sha(receipt))
+            if not settlement or settlement.get("receipt_digest") != sha(receipt):
+                return False
         for artifact in receipt["artifacts"]:
             stored = self.db.execute("SELECT content FROM artifact WHERE sha256=?", (artifact["sha256"],)).fetchone()
             if stored is None or len(stored[0]) != artifact["bytes"] or hashlib.sha256(stored[0]).hexdigest() != artifact["sha256"]:
                 return False
-            if artifact["kind"] == "qa_bundle_manifest" and self._workflow_table() == "native_workflow":
+            if artifact["kind"] == "qa_bundle_manifest" and native:
                 # The native manifest also binds plan.json, receipt.json and every check log.
                 for entry in parse(stored[0])["artifacts"]:
                     row = self.db.execute("SELECT content FROM artifact WHERE sha256=?", (entry["sha256"],)).fetchone()
@@ -335,7 +360,7 @@ class Journal:
         if any(value is None for value in plan["limits"].values()): blockers.append("unresolved_limits")
         for dependency in task["dependencies"]:
             if rows[dependency]["state"] != "passed": blockers.append(f"dependency:{dependency}")
-            elif not self._evidence_ok(json.loads(rows[dependency]["receipt"])):
+            elif not rows[dependency]["receipt"] or not self._evidence_ok(json.loads(rows[dependency]["receipt"])):
                 blockers.append(f"dependency_evidence:{dependency}")
         route = plan["routes"][task["role"]]
         if not route["available"]: blockers.append(f"route_unavailable:{task['role']}")
@@ -352,8 +377,10 @@ class Journal:
         candidates = []
         for task in plan["tasks"]:
             row = rows[task["task_id"]]
-            if task["role"] == "code" and row["state"] == "passed":
-                candidates.append(json.loads(row["receipt"])["candidate"])
+            if task["role"] == "code" and row["state"] == "passed" and row["receipt"]:
+                receipt = json.loads(row["receipt"])
+                if receipt["state"] == "passed":
+                    candidates.append(receipt["candidate"])
         require(len({sha(c) for c in candidates}) <= 1, "candidate_conflict", "Code tasks disagree on final candidate.", 3)
         return candidates[0] if candidates else None
 
@@ -408,9 +435,8 @@ class Journal:
                 self._store_blob(digest, content)
             return result.copy()
 
-        _, revision = self._workflow()
         return self._mutate(key, {"kind": "native_capture.v1", "operation": operation_id, "result": result},
-                            revision, action)
+                            None, action, internal_capture=True)
 
     def _store_blob(self, digest, content):
         require(len(content) <= MAX_BYTES and hashlib.sha256(content).hexdigest() == digest,
@@ -452,6 +478,14 @@ class Journal:
                 require(native_route and op and op.get("dispatch") == "intent_committed"
                         and op["task_id"] == task["task_id"], "handoff_mismatch", "Missing native intent.", 3)
             row = rows[receipt["task_id"]]
+            if native_blobs is not None and row["receipt"]:
+                previous = json.loads(row["receipt"])
+                # A completed native QA bundle is immutable, including inconclusive
+                # outcomes. A different bundle cannot settle the same dispatch.
+                before = [a["sha256"] for a in previous["artifacts"] if a["kind"] == "qa_bundle_manifest"]
+                after = [a["sha256"] for a in receipt["artifacts"] if a["kind"] == "qa_bundle_manifest"]
+                require(not before or before == after, "native_receipt_conflict",
+                        "The original native QA evidence must be preserved for reconciliation.", 3)
             if external_observation:
                 previous = json.loads(row["receipt"]) if row["receipt"] else None
                 unclaimed = row["state"] == "proposed" and row["active_operation"] is None
@@ -511,6 +545,7 @@ class Journal:
             native_roles = set()
             native_workflow = self._workflow_table() == "native_workflow"
             fixture = native_workflow and plan["routes"]["review"]["profile_ref"].endswith(":fixture")
+            candidate = self._candidate(rows, plan)
             for task in plan["tasks"]:
                 row = rows[task["task_id"]]; state = row["state"]
                 blockers = self._blockers(plan, task, rows) if state == "proposed" else []
@@ -519,17 +554,22 @@ class Journal:
                 receipt = json.loads(row["receipt"]) if row["receipt"] else None
                 handoff = self.operation(row["active_operation"]) if row["active_operation"] else None
                 native = handoff.get("native") if handoff else None
+                if state == "passed" and native_workflow:
+                    if (not receipt or receipt["state"] != "passed" or not native
+                        or handoff["task_id"] != task["task_id"] or receipt["task_id"] != task["task_id"]
+                        or receipt["handoff_operation_id"] != handoff["operation_id"]
+                        or receipt["component_run_ref"] != native["run_ref"]
+                        or "candidate" in task["inputs"] and (candidate is None or receipt["candidate"] != candidate)):
+                        blockers.append("native_receipt_required")
+                        state = "blocked"
                 if receipt:
-                    if state == "passed" and native_workflow and task["mandatory"]:
-                        recorded = self.operation("receipt." + sha(receipt))
-                        if native and recorded and recorded.get("receipt_digest") == sha(receipt):
-                            native_roles.add(task["role"])
-                            if task["role"] == "code" and self._evidence_ok(receipt):
-                                status = next(a for a in receipt["artifacts"] if a["kind"] == "taskalong_status")
-                                fixture |= parse(self.artifact(status["sha256"]))["data"]["qualification"] == "synthetic"
-                        else:
-                            blockers.append("native_receipt_required")
-                    if not self._evidence_ok(receipt): blockers.append("retained_artifact_integrity")
+                    evidence_ok = self._evidence_ok(receipt)
+                    if state == "passed" and native_workflow and task["mandatory"] and evidence_ok:
+                        native_roles.add(task["role"])
+                        if task["role"] == "code":
+                            status = next(a for a in receipt["artifacts"] if a["kind"] == "taskalong_status")
+                            fixture |= parse(self.artifact(status["sha256"]))["data"]["qualification"] == "synthetic"
+                    if not evidence_ok: blockers.append("retained_artifact_integrity")
                     if blockers and state == "passed": state = "blocked"
                 unresolved = row["active_operation"] and (receipt is None or receipt["effects"] == "unknown" or bool(receipt["obligations"]))
                 if unresolved:
@@ -538,13 +578,23 @@ class Journal:
                         obligation.update(effects="unknown", execution_status="indeterminate",
                                           component_run_ref=native["run_ref"])
                     obligations.append(obligation)
-                tasks.append({"task_id": task["task_id"], "role": task["role"], "state": state,
-                              "attempts": row["attempts"], "blockers": blockers, "receipt": receipt,
-                              "next_action": "reconcile_existing_component" if unresolved else ("claim" if state == "ready" else "none")})
+                next_action = "none"
+                if unresolved:
+                    next_action = "reconcile_existing_component"
+                elif state == "ready":
+                    next_action = "dispatch" if native_workflow else "claim"
+                view = {"task_id": task["task_id"], "role": task["role"], "state": state, "attempts": row["attempts"],
+                        "blockers": blockers, "receipt": receipt, "next_action": next_action}
+                if native:
+                    view["native_operation"] = {
+                        "operation_id": handoff["operation_id"], "attempt_id": handoff["attempt_id"],
+                        "component": native["component"], "component_run_ref": native["run_ref"],
+                        "input_sha256": sha(native["settings"]), "executable_sha256": native["tool"]["sha256"]}
+                tasks.append(view)
             mandatory = {t["task_id"] for t in plan["tasks"] if t["mandatory"]}
             complete = all(t["state"] == "passed" for t in tasks if t["task_id"] in mandatory) and not obligations
             return {"schema": "sensei.manager.report/1.0", "workflow_id": plan["workflow_id"], "revision": revision,
-                    "behavior_digest": behavior_digest(plan), "candidate": self._candidate(rows, plan),
+                    "behavior_digest": behavior_digest(plan), "candidate": candidate,
                     "tasks": tasks, "complete": complete, "unresolved_operations": obligations,
                     "handoffs_used": sum(t["attempts"] for t in tasks), "limits": plan["limits"],
                     "usage": {"status": "not_aggregated", "tokens": None, "cost": None},

@@ -1,6 +1,6 @@
 # Progress
 
-Snapshot: November 9, 2026. This is an alpha source bootstrap.
+November 29, 2026. The native pilot and the original operator workflow are alpha source capabilities.
 
 ## Implemented
 
@@ -11,7 +11,26 @@ Snapshot: November 9, 2026. This is an alpha source bootstrap.
 - Fresh-process resume/report and a fail-closed acceptance gate.
 - Portable source, deterministic controls, MIT packaging and initial CI configuration.
 
-## Validation
+## Native CLI qualification
+
+On macOS with Python 3.14.6 the installed Manager, TaskAlong, ReviewSensei and
+QASensei exercised a bounded arithmetic regression. The required QA check
+records the observed sum. The published synthetic TaskAlong worker corrects
+the generated function, and the separate ReviewSensei fixture reviews its
+entire diff. Manager retains all five receipts and reports the exact common
+candidate with `proof_scope=deterministic_fixture`.
+All 32 controls passed with the installed Manager wheel and the public component
+pins. The source distribution, wheel integrity and fresh CLI smoke check passed.
+
+The installed entry-point control killed Manager after TaskAlong start and after
+QA execution. Native events showed one implementation attempt. The QA ledger
+contained one candidate observation after repeated resume. A captured review exit
+and both documents remained usable after removing the review output directory.
+Losing the one-shot exit before capture left that operation unresolved.
+Copied QA bundles round-trip with the original export and native receipt digests.
+[Source pins and commands](docs/native-pilot.md#qualification)
+
+## Original operator workflow validation
 
 Local macOS / Python 3.14.6: 20 deterministic controls passed (10.458 seconds).
 The local source distribution and wheel build passed. A fresh installed wheel
@@ -25,10 +44,11 @@ The workflow reruns on every push. No package-registry release is claimed.
 
 ## Not implemented or not qualified
 
-Automatic child CLI dispatch, authenticated native receipt adapters, automatic
-reconciliation, dynamic repair and hard provider cost/token/time enforcement are
-not implemented. A fixture journey is not proof of a live automated four-CLI
-workflow. Existing external obligations are outside this public source snapshot.
+The provider-driven four-tool pilot, native App approval, provider accounting,
+authenticated cross-host receipts and a general retention/migration policy remain
+open. The integration control uses local synthetic component state. Manager
+supports the fixed TaskAlong lifecycle and the listed Review and QA profiles.
+Delivery, repair and provider budgets remain component or operator decisions.
 
 ## Recording future progress
 

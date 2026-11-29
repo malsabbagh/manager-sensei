@@ -26,3 +26,45 @@ jobs:
           python -m pip install --no-deps dist/*.whl
           cd "$RUNNER_TEMP"
           manager-sensei capabilities --json
+  native-pilot:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - uses: actions/checkout@v4
+        with:
+          repository: malsabbagh/qa-sensei
+          ref: 83d1d97878b07d700a66c823648a5f0be4040b87
+          path: component-src/qa
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: malsabbagh/taskalong
+          ref: 7c9ac710a2c26c5c82d2cd21f7efb7f77d6de62e
+          path: component-src/code
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: malsabbagh/review-sensei
+          ref: 6a8bece004b5c4d99da00f324239d93d75c09eab
+          path: component-src/review
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: malsabbagh/review-sensei
+          ref: a69fb60915f9d3046fcbb1a4b8dc796f2e9e57ea
+          path: component-src/embedded-review
+          persist-credentials: false
+      - name: Install pinned CLIs and exercise interruption controls
+        run: |
+          python -m venv "$RUNNER_TEMP/pilot"
+          python -m venv "$RUNNER_TEMP/embedded"
+          "$RUNNER_TEMP/embedded/bin/python" -m pip install ./component-src/embedded-review
+          "$RUNNER_TEMP/pilot/bin/python" -m pip install . ./component-src/code ./component-src/review ./component-src/qa
+          export PATH="$RUNNER_TEMP/pilot/bin:$PATH"
+          export MANAGER_CLI="$RUNNER_TEMP/pilot/bin/manager-sensei"
+          export MANAGER_EMBEDDED_REVIEW="$RUNNER_TEMP/embedded/bin/review-sensei"
+          export TASKALONG_FIXTURE_SOURCE="$GITHUB_WORKSPACE/component-src/code"
+          python -m unittest discover -s tests -v

@@ -1,0 +1,221 @@
+"""Opt-in four-installed-CLI control using disposable synthetic state only."""
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import sqlite3
+import sys
+import time
+import unittest
+
+from test_native import CLI, pilot, save, sha
+
+
+@unittest.skipUnless(all(os.environ.get(k) for k in ("TASKALONG_FIXTURE_SOURCE",
+                  "MANAGER_EMBEDDED_REVIEW", "MANAGER_CLI")) and all(shutil.which(n) for n in
+                  ("taskalong", "review-sensei", "qa-sensei", "manager-sensei")), "needs four pinned installed CLIs and the published TaskAlong fixture worker")
+class InstalledPilot(CLI):
+    def setUp(self):
+        super().setUp()
+        if os.environ.get("MANAGER_PILOT_OUT"):
+            # An explicitly selected new output preserves the complete disposable
+            # pilot for inspection; ordinary unittest runs clean up their fixtures.
+            self.root = Path(os.environ["MANAGER_PILOT_OUT"]).resolve()
+            self.root.mkdir(mode=0o700, parents=False, exist_ok=False)
+            self.db = self.root / "journal.db"
+
+    def ta(self, *args):
+        return json.loads(self.call(["taskalong", "--state-dir", self.root / "state", "--json", *map(str, args)]))["data"]
+
+    def fixture_run(self):
+        # Same disposable synthetic worker protocol and admission as TaskAlong's
+        # installed walkthrough. It can correct one generated arithmetic function.
+        published = Path(os.environ["TASKALONG_FIXTURE_SOURCE"]) / "tests/fixtures/fake_codex.py"
+        worker = self.root / "worker"
+        worker_text = published.read_text().replace("#!/usr/bin/env python3", "#!" + sys.executable, 1)
+        worker.write_text(worker_text)
+        worker.chmod(0o700)
+        runner = self.root / "check-launcher"
+        runner.write_text("#!" + sys.executable + "\nimport os,sys\na=sys.argv[sys.argv.index('--')+1:]\nos.execv(a[0],a)\n")
+        runner.chmod(0o700)
+        registration = self.root / "registration.json"
+        registration.write_bytes(self.call(["taskalong", "--state-dir", self.root / "state", "--json",
+            "register-repository", self.repo, "--workspace-root", self.root / "worktrees"]))
+        reg = json.loads(registration.read_bytes())["data"]
+        fixture = {"profile_id": "addition-test-only", "qualification": "synthetic", "adapter": "codex-cli",
+                   "executable_path": str(worker), "executable_sha256": sha(worker.read_bytes()),
+                   "runtime_version": "0.163.0", "model": "synthetic", "reasoning_effort": "low",
+                   "service_tier": None, "inference_destination_id": "local-fixture", "permission_policy": {},
+                   "permission_policy_digest": sha(b"{}"), "toolchain_read_roots": [], "credential_source_ref": None,
+                   "qualification_receipt_ids": []}
+        profile = self.ta("register-profile", "--profile", save(self.root / "profile.json", fixture))
+        self.ta("configure-sandbox", "--executable", runner)
+        reviewer = Path(os.environ["MANAGER_EMBEDDED_REVIEW"])
+        self.ta("configure-review", "--config", self.config, "--fixture-response", self.response,
+                "--executable", reviewer, "--python-executable", reviewer.with_name("python"))
+        spec = {"task_id": "addition-fix", "revision": 1, "goal": "Correct the addition function.",
+                "non_goals": ["No network, publication or other changes."],
+                "repository": {"registration_id": reg["registration_id"], "base_commit": self.base, "base_ref": "main"},
+                "scope": {"files": ["arithmetic.py"], "operations": ["modify"]},
+                "criteria": [{"id": "sum", "description": "Correct sum.", "check_ids": ["developer-total"]}],
+                "checks": [{"id": "developer-total", "argv": [sys.executable, "-B", "check.py"], "cwd": ".",
+                            "timeout_seconds": 10, "expected_exit_code": 0, "criterion_ids": ["sum"], "required": True}],
+                "execution": {"adapter": "codex-cli", "profile_id": profile["profile_id"], "profile_digest": profile["digest"]},
+                "permissions": {"local_edit": True, "local_commit": True, "inference_destination_id": "local-fixture",
+                                "allowed_effects": ["execute", "verify", "commit_candidate"]},
+                "budget": {"max_attempts": 1, "attempt_seconds": 15, "total_active_seconds": 60,
+                           "max_output_bytes": 1048576, "hard_cost_usd": None, "hard_tokens": None},
+                "review": {"required": True, "integration": "reviewsensei", "contract": "0.8.8/v1",
+                           "config_digest": sha(self.config.read_bytes()), "require_full_coverage": True},
+                "publication": None, "qualification": "synthetic"}
+        path = self.root / "task.json"
+        run = self.ta("submit", "--spec", save(path, spec), "--key", "fixture-submit")
+        self.ta("authorize", run["run_id"], "--decision-digest", run["spec_digest"],
+                "--scope", "execute", "verify", "commit_candidate")
+        return {"state_dir": str(self.root / "state"), "registration": str(registration),
+                "registration_sha256": sha(registration.read_bytes()), "spec": str(path), "spec_sha256": sha(path.read_bytes()),
+                "spec_digest": run["spec_digest"], "run_id": run["run_id"], "run_revision": run["revision"],
+                "candidate": str(self.root / "shared.json")}
+
+    def instrument(self):
+        # Kill only this test's Manager process after the real child CLI returns.
+        # The production adapter has no crash switch or arbitrary command option.
+        folder = self.root / "instrumented"
+        folder.mkdir()
+        self.calls = self.root / "calls.jsonl"
+        for name in ("taskalong", "qa-sensei", "review-sensei"):
+            actual = shutil.which(name)
+            script = folder / name
+            script.write_text("#!" + sys.executable + "\nimport json,os,signal,subprocess,sys\n"
+                + f"name={name!r}\nargs=sys.argv[1:]\n"
+                + f"with open({str(self.calls)!r},'a') as f: f.write(json.dumps([name,args])+'\\n')\n"
+                + f"rc=subprocess.call([{actual!r},*args])\n"
+                + "if os.environ.get('PILOT_LOSE_ACK')==name and "
+                  "(('start' in args and '--key' in args) or args[0]=='run' or '--outcome' in args):\n"
+                  "    os.kill(os.getppid(),signal.SIGKILL)\nsys.exit(rc)\n")
+            script.chmod(0o700)
+        self.env["PATH"] = str(folder) + os.pathsep + self.env["PATH"]
+
+    def interrupted(self, task, settings, binary):
+        revision = self.cli("status")["data"]["revision"]
+        self.env["PILOT_LOSE_ACK"] = binary
+        try:
+            self.call([*self.manager, "dispatch", "--task-id", task, "--db", self.db,
+                       "--operation-id", "op-" + task, "--expected-revision", str(revision),
+                       "--input", save(self.root / "settings.json", settings)], expected=-signal.SIGKILL)
+        finally:
+            self.env.pop("PILOT_LOSE_ACK")
+        report = self.cli("gate", expected=3)["data"]
+        self.assertEqual([o["operation_id"] for o in report["unresolved_operations"]], ["op-" + task])
+
+    def test_candidate_across_installed_components(self):
+        self.make_product()
+        self.config = self.root / "review.yml"
+        self.config.write_text("schema: 1\n")
+        self.response = self.root / "fixture.json"
+        save(self.response, {"summary": "Checked the arithmetic correction.", "comments": []})
+        original = pilot(str(self.repo), self.base)
+        request = {k: original[k] for k in ("workflow_id", "behavior", "source", "routes", "limits")}
+        request.update(schema="sensei.manager.request/1.0", write_paths=["arithmetic.py"])
+        planned = self.call([*self.manager, "plan", "--native", "--input", save(self.root / "request.json", request),
+                             "--behavior-authority-ref", "fixture:existing", "--implementation-authority-ref", "fixture:existing"])
+        self.init(json.loads(planned)["data"])
+        self.instrument()
+        first = self.dispatch("qualify", self.freeze_qa("baseline"))["data"]
+        self.assertEqual(self.task(first, "qualify")["state"], "passed", self.task(first, "qualify"))
+        self.assertEqual((self.repo / ".qa-observations").read_text(), "-1\n")
+        # TaskAlong registration also checks ignored files. Preserve this disposable
+        # baseline observation outside its source before admitting the implementation.
+        (self.repo / ".qa-observations").rename(self.root / "baseline-observations")
+        settings = self.fixture_run()
+        wrong_registration = json.loads(Path(settings["registration"]).read_bytes())
+        wrong_registration["data"]["path"] = str(self.root / "other-checkout")
+        wrong_file = Path(save(self.root / "other-registration.json", wrong_registration))
+        self.dispatch("implement", settings | {"registration": str(wrong_file),
+                      "registration_sha256": sha(wrong_file.read_bytes())}, expected=3)
+        self.assertEqual(self.cli("status")["data"]["handoffs_used"], 1)
+        self.interrupted("implement", settings, "taskalong")
+        deadline = time.monotonic() + 45
+        while True:
+            native = self.ta("status", settings["run_id"])
+            if native["state"] in {"blocked", "failed", "accepted"} or time.monotonic() >= deadline:
+                break
+            time.sleep(.1)
+        self.assertEqual(native["state"], "accepted", native["blockers"])
+        # TaskAlong owns its worktree. Freeze a disposable checkout of its exact
+        # committed candidate and let the public QA CLI supply the shared manifest.
+        self.git("checkout", "--detach", native["candidate"]["commit"])
+        qa = self.freeze_qa("candidate")
+        self.call(["qa-sensei", "candidate", "--plan", qa["plan"], "--base-commit", self.base,
+                   "--out", settings["candidate"]])
+        code = self.cli("resume")["data"]
+        self.assertEqual(self.task(code, "implement")["state"], "passed", self.task(code, "implement"))
+        review_settings = {"config": str(self.config), "config_sha256": sha(self.config.read_bytes()),
+                           "fixture_response": str(self.response), "fixture_sha256": sha(self.response.read_bytes())}
+        # A separate copy at this revision demonstrates the one-shot status gap.
+        main_db = self.db
+        self.db = self.root / "lost-review.db"
+        with closing(sqlite3.connect(main_db)) as source, closing(sqlite3.connect(self.db)) as target:
+            source.backup(target)
+        self.interrupted("review", review_settings, "review-sensei")
+        lost = self.cli("resume")["data"]
+        self.assertEqual(self.task(lost, "review")["receipt"]["effects"], "unknown")
+        self.assertFalse(self.cli("gate", expected=3)["data"]["complete"])
+        self.dispatch("review", review_settings, revision=0)
+        self.assertEqual(self.cli("resume")["data"]["revision"], lost["revision"])
+        self.db = main_db
+        # Lose just the journal settlement after the one-shot exit/documents were
+        # durably captured. A new Manager process can verify the captured bytes.
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("CREATE TRIGGER lose_settlement BEFORE INSERT ON event WHEN NEW.kind='native_receipt.v1' "
+                       "BEGIN SELECT RAISE(ABORT, 'simulated lost settlement'); END")
+        self.dispatch("review", review_settings, expected=4)
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("DROP TRIGGER lose_settlement")
+            h = json.loads(db.execute("SELECT result FROM operation WHERE id='op-review'").fetchone()[0])
+        shutil.rmtree(h["native"]["root"])
+        review = self.cli("resume")["data"]
+        self.assertEqual(self.task(review, "review")["state"], "passed", self.task(review, "review"))
+        self.assertFalse(review["complete"])
+        self.interrupted("qa", qa, "qa-sensei")
+        ledger = self.repo / ".qa-observations"
+        before_resume = ledger.read_bytes()
+        self.assertEqual(before_resume, b"5\n")
+        verified = self.cli("resume")["data"]
+        self.assertEqual(ledger.read_bytes(), before_resume)
+        self.assertEqual(self.task(verified, "qa")["state"], "passed", self.task(verified, "qa"))
+        self.dispatch("continuity", {})
+        final = self.cli("gate")["data"]
+        self.assertTrue(final["native_evidence_complete"])
+        self.assertEqual(final["proof_scope"], "deterministic_fixture")
+        calls = [json.loads(line) for line in self.calls.read_text().splitlines()]
+        self.assertEqual(sum(name == "qa-sensei" and args[0] == "run" for name, args in calls), 2)
+        self.assertEqual(sum(name == "taskalong" and "start" in args for name, args in calls), 1)
+        self.assertEqual(sum(name == "review-sensei" and "--outcome" in args for name, args in calls), 2)
+        self.assertEqual(final["unresolved_operations"], [])
+        self.assertEqual(final["handoffs_used"], 5)
+        self.assertEqual(final["candidate"], json.loads(Path(settings["candidate"]).read_bytes()))
+        self.assertEqual(self.cli("resume")["data"], final)
+        self.assertEqual(len(self.ta("status", settings["run_id"])["attempts"]), 1)
+        if os.environ.get("MANAGER_PILOT_OUT"):
+            (self.root / "final-report.json").write_bytes(self.call([*self.manager, "report", "--db", self.db]))
+        # Independently remove each mandatory native result from a copy, leaving
+        # the retained complete journal available to inspect.
+        for name, kind in (("implement", "developer_tests"), ("review", "assessment"), ("qa", "native_receipt")):
+            with self.subTest(missing=kind):
+                key = next(a["sha256"] for a in self.task(final, name)["receipt"]["artifacts"] if a["kind"] == kind)
+                self.db = self.root / ("missing-" + name + ".db")
+                with closing(sqlite3.connect(main_db)) as source, closing(sqlite3.connect(self.db)) as target, target:
+                    source.backup(target)
+                    target.execute("DELETE FROM artifact WHERE sha256=?", (key,))
+                self.assertFalse(self.cli("gate", expected=3)["data"]["native_evidence_complete"])
+        self.db = self.root / "missing-settlement.db"
+        with closing(sqlite3.connect(main_db)) as source, closing(sqlite3.connect(self.db)) as target, target:
+            source.backup(target)
+            target.execute("UPDATE task SET receipt=NULL, active_operation=NULL WHERE id='qa'")
+        damaged = self.cli("gate", expected=3)["data"]
+        self.assertEqual(self.task(damaged, "qa")["state"], "blocked")
+        self.assertFalse(damaged["native_evidence_complete"])
+        self.db = main_db
