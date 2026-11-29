@@ -260,11 +260,12 @@ class CompatibilityTests(CLI):
         self.assertEqual(result["error"]["code"], "unsupported_native_plan")
 
     def test_unknown_version_fails_before_writes(self):
-        with closing(sqlite3.connect(self.db)) as db:
+        with closing(sqlite3.connect(self.db)) as db, db:
             db.execute("PRAGMA user_version=17")
         self.assertEqual(self.cli("init", "--native", "--plan", self.plan_path, "--operation-id", "new",
                                   expected=3)["error"]["code"], "unsupported_journal")
         with closing(sqlite3.connect(self.db)) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 17)
             self.assertEqual(db.execute("SELECT count(*) FROM sqlite_master").fetchone()[0], 0)
 
 

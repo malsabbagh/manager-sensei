@@ -24,7 +24,8 @@ def bind_spec(spec, task):
     check(type(files) is list and files, "The native write scope must name its files.")
     # Manager paths are the maximum permitted scope. A native unit can write less.
     for path in map(path_scope, files):
-        check(any(p == path or p in path.parents for p in scopes), "TaskAlong write scope exceeds the approved Manager task.")
+        check(any(path.is_relative_to(p) for p in scopes),
+              "TaskAlong write scope exceeds the approved Manager task.")
     check(type(spec["criteria"]) is list and type(spec["checks"]) is list, "Missing native criteria or checks.")
     checks = {}
     for item in spec["checks"]:
@@ -149,7 +150,12 @@ def observe(h, journal, evidence):
           "TaskAlong reports an open attempt, effect or blocker.")
     events, events_raw = call(h, "events", n["run_ref"])
     history = events["data"].get("events")
-    check(type(history) is list and all(isinstance(e, dict) for e in history), "Incomplete TaskAlong event history.")
+    check(type(history) is list and all(isinstance(e, dict) and e.get("run_id") == n["run_ref"]
+          and type(e.get("seq")) is int and type(e.get("event_id")) is str for e in history),
+          "Incomplete TaskAlong event history.")
+    sequence = [event["seq"] for event in history]
+    check(sequence == sorted(set(sequence)) and len({e["event_id"] for e in history}) == len(history),
+          "TaskAlong event history has duplicate or unordered entries.")
     started = [event for event in history if event.get("type") == "attempt.prepared"
                and event.get("run_id") == n["run_ref"] and event.get("operation_key") == h["operation_id"]]
     check(len(started) == 1 and type(run["attempts"]) is list and len(run["attempts"]) == 1
@@ -183,9 +189,10 @@ def observe(h, journal, evidence):
     check(c["dirty"] is False and c["untracked_sha256"] == sha([])
           and run["candidate"] == {k: c[k] for k in ("base_commit", "commit", "tree", "diff_sha256")},
           "The shared candidate differs from TaskAlong's accepted source or patch.")
-    git_args = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-C", h["source"]["repository"],
-                "diff", "--no-ext-diff", "--no-textconv", "--binary", c["base_commit"], c["commit"], "--"]
-    code, patch = invoke(n["git"], git_args, root)
+    git_diff = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-C", h["source"]["repository"],
+                "diff", "--no-ext-diff", "--no-textconv"]
+    revisions = [c["base_commit"], c["commit"], "--"]
+    code, patch = invoke(n["git"], [*git_diff, "--binary", *revisions], root)
     check(code == 0 and digest(patch) == c["diff_sha256"] and bool(patch), "Git patch differs from the accepted candidate.")
     with tempfile.TemporaryDirectory(dir=root) as temporary:
         directory = Path(temporary) / "export"
@@ -195,9 +202,16 @@ def observe(h, journal, evidence):
     spec_raw = read(root / "spec.json")
     check(digest(spec_raw) == settings["spec_sha256"], "TaskAlong spec pin changed.")
     spec = parse(spec_raw)
+    checks = bind_spec(spec, h["task"])
+    # Bind the changed tree entries independently of the worker's scope claim.
+    code, names = invoke(n["git"], [*git_diff, "--no-renames", "--name-only", "-z", *revisions], root)
+    check(code == 0 and names.endswith(b"\0"), "Git did not report the frozen candidate's changed paths.")
+    scopes = [path_scope(p) for p in spec["scope"]["files"]]
+    paths = [path_scope(name.decode("utf-8")) for name in names[:-1].split(b"\0")]
+    check(all(any(path.is_relative_to(approved) for approved in scopes) for path in paths),
+          "The candidate changes a path outside the reserved TaskAlong scope.")
     subject = {"base_commit": c["base_commit"], "candidate_commit": c["commit"],
                "candidate_tree": c["tree"], "diff_sha256": c["diff_sha256"]}
-    checks = bind_spec(spec, h["task"])
     for item in checks.values():
         if item["required"]:
             matches = [row for row in reports if row["inputs"]["check_digest"] == sha(item)]

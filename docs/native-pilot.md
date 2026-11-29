@@ -16,6 +16,9 @@ Start with a `sensei.manager.request/1.0` such as the supplied
 checkout path, immutable base commit, actual write scope, existing routes and
 handoff limit. Supply each actual product criterion with the corresponding
 required native QA check ID. The template gives continuity a separate criterion.
+The example starts with every route unavailable. Mark a route available only
+after confirming it in the selected environment. An unavailable route blocks
+dispatch before it consumes a handoff.
 The independent review covers the frozen diff for those product criteria. QA
 observes their behavior with the qualified oracle. Both results must pass.
 Existing reviewed `sensei.manager.plan/1.0` plans can also be supplied when

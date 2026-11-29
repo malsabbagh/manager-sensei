@@ -2,13 +2,14 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from copy import deepcopy
+import os
 import sys
 from threading import Barrier, current_thread
 from unittest.mock import Mock, patch
 
 from manager_sensei import code_adapter, continuity, qa_adapter
 from manager_sensei.core import Journal, Refusal, canonical, sha, validate_native_plan
-from manager_sensei.native import Evidence, collect, digest, file_digest, invoke
+from manager_sensei.native import Evidence, collect, digest, file_digest, invoke, read
 from manager_sensei.review_adapter import inventory
 from test_native import CLI, pilot
 
@@ -81,9 +82,9 @@ class ContractTests(CLI):
         result = {"kind": "result_view", "schema_version": "2.2", "run_id": "r", "revision": 4,
                   "state": "failed", "outcome": "failed"}
         result["digest"] = sha(result)
-        events = {"events": [{"type": "attempt.prepared", "seq": 1, "run_id": "r", "operation_key": "op",
+        events = {"events": [{"type": "attempt.prepared", "seq": 1, "event_id": "prepare", "run_id": "r", "operation_key": "op",
                               "payload": {"attempt_id": "a1"}},
-                             {"type": "executor.failed", "seq": 2, "run_id": "r",
+                             {"type": "executor.failed", "seq": 2, "event_id": "finish", "run_id": "r",
                               "payload": {"attempt_id": "a1", "termination_confirmed": True}}]}
         def observed(handoff, command, *args):
             envelope = {"data": {"status": run, "result": result, "events": events}[command]}
@@ -142,6 +143,17 @@ class ContractTests(CLI):
         with self.assertRaises(Refusal) as refused:
             invoke(tool, ["-c", "import time; time.sleep(1)"], self.root, timeout=0.05)
         self.assertEqual(refused.exception.code, "native_timeout")
+
+    def test_native_file_validation_uses_the_open_descriptor(self):
+        source = self.root / "check.json"
+        source.write_bytes(b"{}\n")
+        with patch("manager_sensei.native.os.open", wraps=os.open) as opened:
+            self.assertEqual(read(source), b"{}\n")
+        flags = opened.call_args.args[1]
+        self.assertTrue(flags & os.O_NOFOLLOW)
+        self.assertTrue(flags & os.O_NONBLOCK)
+        with self.assertRaisesRegex(Refusal, "regular native"):
+            read(self.root)
 
     def test_expected_value_mismatch_at_successful_checker_exit(self):
         check = {"status": "failed", "reported_status": "passed", "reason": "expected_mismatch", "exit_code": 0,

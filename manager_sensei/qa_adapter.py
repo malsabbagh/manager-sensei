@@ -3,10 +3,9 @@ from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
-import stat
 import tempfile
 
-from .core import HEX, MAX_BYTES, canonical, closed, ident, parse, qa_manifest_entries, sha, validate_candidate
+from .core import HEX, canonical, closed, ident, parse, qa_manifest_entries, sha, validate_candidate
 from .native import check, digest, fields, freeze, invoke, read
 
 COMPONENT = "qa-sensei"
@@ -27,13 +26,7 @@ def bundle_bytes(bundle, relative):
         for part in parts[:-1]:
             parent = os.open(part, directories, dir_fd=parent)
             stack.callback(os.close, parent)
-        fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-        with os.fdopen(fd, "rb") as stream:
-            entry = os.fstat(fd)
-            check(stat.S_ISREG(entry.st_mode) and entry.st_size <= MAX_BYTES, "Expected a bounded, regular QA artifact.")
-            raw = stream.read(MAX_BYTES + 1)
-        check(len(raw) <= MAX_BYTES, "QA artifact exceeds the byte limit.")
-        return raw
+        return read(parts[-1], dir_fd=parent)
 
 
 def frozen_plan(raw):

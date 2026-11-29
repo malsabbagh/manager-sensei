@@ -395,9 +395,12 @@ class Journal:
         except Refusal:
             return None
         data = message.get("data") if isinstance(message, dict) else None
-        if (isinstance(data, dict) and message.get("kind") == "command_result" and message.get("schema_version") == "1.0"
+        intent = self.operation(receipt["handoff_operation_id"], kind="dispatch.v1")
+        if (intent and isinstance(data, dict) and message.get("kind") == "command_result" and message.get("schema_version") == "1.0"
                 and message.get("ok") is True and message.get("command") == "status" and message.get("errors") == []
-                and message.get("run_id") == data.get("run_id") == receipt["component_run_ref"]
+                and message.get("run_id") == data.get("run_id") == receipt["component_run_ref"] == intent["native"]["run_ref"]
+                and type(data.get("spec_digest")) is str and data["spec_digest"] == intent["native"]["settings"].get("spec_digest")
+                and data.get("state") == "accepted" and type(data.get("revision")) is int
                 and data.get("qualification") in ("synthetic", "production")):
             return data["qualification"]
         return None
@@ -570,8 +573,12 @@ class Journal:
                     "native_receipt_required", "A native route requires evidence from its reserved CLI.", 3)
             if native_blobs is not None:
                 op = self.operation(receipt["handoff_operation_id"], kind="dispatch.v1")
+                profile = plan["routes"][task["role"]]["profile_ref"]
                 require(native_route and op and op.get("dispatch") == "intent_committed"
-                        and op["task_id"] == task["task_id"] and op["native"]["run_ref"] == receipt["component_run_ref"],
+                        and op.get("workflow_id") == plan["workflow_id"] and op.get("task_id") == task["task_id"]
+                        and op.get("operation_id") == receipt["handoff_operation_id"] and op.get("profile_ref") == profile
+                        and op["native"]["component"] == profile.split(":")[1]
+                        and op["native"]["run_ref"] == receipt["component_run_ref"],
                         "handoff_mismatch", "The receipt must bind the reserved native run.", 3)
             row = rows[receipt["task_id"]]
             if native_blobs is not None and row["receipt"]:

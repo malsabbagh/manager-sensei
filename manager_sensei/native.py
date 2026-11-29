@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import stat
 import subprocess
 import tempfile
 
@@ -26,13 +27,22 @@ def digest(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
-def read(path):
-    path = Path(path)
-    check(path.is_file() and not path.is_symlink(), "A regular native input or evidence file is missing.")
-    with path.open("rb") as stream:
-        data = stream.read(MAX_BYTES + 1)
-    check(len(data) <= MAX_BYTES, "Native file exceeds the 1 MiB artifact limit.")
-    return data
+def read(path, *, dir_fd=None):
+    """Validate and read the same open file, including files in a native QA bundle."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    except OSError as exc:
+        raise Refusal("native_evidence", "A regular native input or evidence file is unavailable.", 3) from exc
+    try:
+        entry = os.fstat(fd)
+        check(stat.S_ISREG(entry.st_mode), "Expected a regular native input or evidence file.")
+        check(entry.st_size <= MAX_BYTES, "Native file exceeds the 1 MiB artifact limit.")
+        with open(fd, "rb", closefd=False) as stream:
+            data = stream.read(MAX_BYTES + 1)
+        check(len(data) <= MAX_BYTES, "Native file exceeds the 1 MiB artifact limit.")
+        return data
+    finally:
+        os.close(fd)
 
 
 def freeze(root, name, source, expected):

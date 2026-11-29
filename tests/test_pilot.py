@@ -173,9 +173,12 @@ class InstalledPilot(CLI):
         with closing(sqlite3.connect(self.db)) as db, db:
             db.execute("CREATE TRIGGER lose_settlement BEFORE INSERT ON event WHEN NEW.kind='native_receipt.v1' "
                        "BEGIN SELECT RAISE(ABORT, 'simulated lost settlement'); END")
-        self.dispatch("review", review_settings, expected=4)
-        with closing(sqlite3.connect(self.db)) as db, db:
-            db.execute("DROP TRIGGER lose_settlement")
+        try:
+            self.dispatch("review", review_settings, expected=4)
+        finally:
+            with closing(sqlite3.connect(self.db)) as db, db:
+                db.execute("DROP TRIGGER IF EXISTS lose_settlement")
+        with closing(sqlite3.connect(self.db)) as db:
             h = json.loads(db.execute("SELECT result FROM operation WHERE id='op-review'").fetchone()[0])
         with closing(Journal(self.db)) as journal:
             checkpoint = journal.operation("capture." + document_sha("op-review"), kind="native_capture.v1")
