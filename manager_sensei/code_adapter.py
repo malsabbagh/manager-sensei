@@ -3,9 +3,50 @@ from pathlib import Path
 import tempfile
 
 from .core import closed, ident, parse, path_scope, sha, validate_candidate
-from .native import check, digest, executable, freeze, invoke, read
+from .native import check, digest, executable, fields, freeze, invoke, read
 
 COMPONENT = "taskalong"
+
+
+def command_result(raw, command):
+    msg = parse(raw)
+    check(isinstance(msg, dict) and msg.get("kind") == "command_result" and msg.get("schema_version") == "1.0"
+          and msg.get("ok") is True and msg.get("command") == command and msg.get("errors") == []
+          and isinstance(msg.get("data"), dict), f"TaskAlong {command} returned an incompatible envelope.")
+    return msg
+
+
+def bind_spec(spec, task):
+    fields(spec, ("repository", "permissions", "publication", "scope", "criteria", "checks"), "TaskAlong task spec")
+    fields(spec["scope"], ("files",), "TaskAlong write scope")
+    scopes = [path_scope(p) for p in task["write_paths"]]
+    files = spec["scope"]["files"]
+    check(type(files) is list and files, "The native write scope must name its files.")
+    # Manager paths are the maximum permitted scope. A native unit can write less.
+    for path in map(path_scope, files):
+        check(any(p == path or p in path.parents for p in scopes), "TaskAlong write scope exceeds the approved Manager task.")
+    check(type(spec["criteria"]) is list and type(spec["checks"]) is list, "Missing native criteria or checks.")
+    checks = {}
+    for item in spec["checks"]:
+        fields(item, ("id", "required", "criterion_ids"), "TaskAlong check")
+        ident(item["id"], "TaskAlong check ID")
+        check(item["id"] not in checks and type(item["required"]) is bool and type(item["criterion_ids"]) is list,
+              "Conflicting TaskAlong developer checks.")
+        checks[item["id"]] = item
+    covered = set()
+    for criterion in spec["criteria"]:
+        fields(criterion, ("id", "check_ids"), "TaskAlong criterion")
+        key = criterion["id"]
+        ident(key, "TaskAlong criterion ID")
+        check(key not in covered, "Duplicate TaskAlong criterion.")
+        covered.add(key)
+        if key in task["acceptance"]:
+            ids = criterion["check_ids"]
+            check(type(ids) is list and ids and all(isinstance(i, str) and i in checks and checks[i]["required"]
+                  and key in checks[i]["criterion_ids"] for i in ids),
+                  "Each implementation criterion needs a required developer check bound to that criterion.")
+    check(set(task["acceptance"]) <= covered, "Code criteria are missing from the native task.")
+    return checks
 
 
 def prepare(h, settings, root, journal):
@@ -17,22 +58,19 @@ def prepare(h, settings, root, journal):
           and Path(settings["state_dir"]).is_absolute() and Path(settings["state_dir"]).is_dir()
           and Path(settings["candidate"]).is_absolute(), "Select an existing native run and its candidate handoff path.")
     spec = parse(freeze(root, "spec.json", settings["spec"], settings["spec_sha256"]))
-    registration = parse(freeze(root, "registration.json", settings["registration"], settings["registration_sha256"]))
+    bind_spec(spec, h["task"])
+    registration = command_result(freeze(root, "registration.json", settings["registration"], settings["registration_sha256"]),
+                                  "register-repository")
     repo = registration["data"]
-    check(registration["kind"] == "command_result" and registration["schema_version"] == "1.0"
-          and registration["ok"] is True and registration["command"] == "register-repository"
-          and not registration["errors"] and repo["path"] == repo["repository_path"] == h["source"]["repository"]
+    fields(repo, ("path", "repository_path", "registration_id"), "TaskAlong repository registration")
+    fields(spec["repository"], ("base_commit", "registration_id"), "TaskAlong selected repository")
+    fields(spec["permissions"], ("allowed_effects",), "TaskAlong permissions")
+    check(repo["path"] == repo["repository_path"] == h["source"]["repository"]
           and repo["registration_id"] == spec["repository"]["registration_id"],
           "TaskAlong's repository registration differs from the selected source.")
     check(spec.get("schema_version", "1.0") == "1.0" and spec["repository"]["base_commit"] == h["source"]["base_commit"]
           and spec["publication"] is None and set(spec["permissions"]["allowed_effects"]) <= {"execute", "verify", "commit_candidate"},
           "Only scoped, single-unit TaskAlong tasks without publication are supported.")
-    scopes = [path_scope(p) for p in h["task"]["write_paths"]]
-    for path in spec["scope"]["files"]:
-        check(any(p == path_scope(path) or p in path_scope(path).parents for p in scopes),
-              "TaskAlong write scope exceeds the approved Manager task.")
-    present = {c["id"] for c in spec["criteria"]}
-    check(set(h["task"]["acceptance"]) <= present, "Code criteria are missing from the native task.")
     return {"run_ref": settings["run_id"], "registration_id": repo["registration_id"], "git": executable("git")}
 
 
@@ -40,12 +78,10 @@ def call(h, command, *arguments):
     n = h["native"]
     args = ["--state-dir", n["settings"]["state_dir"], "--json", command, *arguments]
     code, raw = invoke(n["tool"], args, n["root"])
-    msg = parse(raw)
-    check(code == 0 and msg["kind"] == "command_result" and msg["schema_version"] == "1.0"
-          and msg["ok"] is True and msg["command"] == command and msg["errors"] == [],
-          f"TaskAlong {command} could not confirm the reserved operation.")
+    check(code == 0, f"TaskAlong {command} could not confirm the reserved operation.")
+    msg = command_result(raw, command)
     if command in ("start", "status", "result", "export"):
-        check(msg["run_id"] == n["run_ref"], "TaskAlong returned a different run.")
+        check(msg.get("run_id") == n["run_ref"], "TaskAlong returned a different run.")
     return msg, raw
 
 
@@ -57,7 +93,9 @@ def launch(h, journal):
     verified, _ = call(h, "validate", "--spec", spec_file)
     status, _ = call(h, "status", n["run_ref"])
     run = status["data"]
-    check(verified["data"]["valid"] is True and verified["data"]["spec_digest"] == run["spec_digest"] == settings["spec_digest"]
+    fields(run, ("spec_digest", "schema_version", "kind", "repository_registration_id", "revision", "state",
+                 "attempts", "active_attempt_id", "pending_effect_ids"), "TaskAlong admitted status")
+    check(verified["data"].get("valid") is True and verified["data"].get("spec_digest") == run["spec_digest"] == settings["spec_digest"]
           and run["schema_version"] == "1.0" and run["kind"] == "task_run"
           and run["repository_registration_id"] == n["registration_id"]
           and run["revision"] == settings["run_revision"] and run["state"] in {"created", "ready"}
@@ -71,7 +109,11 @@ def observe(h, journal, evidence):
     settings, root = n["settings"], Path(n["root"])
     run_msg, run_raw = call(h, "status", n["run_ref"])
     result_msg, result_raw = call(h, "result", n["run_ref"])
-    run, result = run_msg["data"], result_msg["data"]
+    run = fields(run_msg["data"], ("kind", "schema_version", "spec_digest", "repository_registration_id", "run_id",
+                                   "revision", "state", "pending_effect_ids", "active_attempt_id", "blockers", "attempts"),
+                 "TaskAlong status")
+    result = fields(result_msg["data"], ("kind", "schema_version", "digest", "run_id", "revision", "state", "outcome"),
+                    "TaskAlong result")
     check(run["kind"] == "task_run" and run["schema_version"] == "1.0" and run["spec_digest"] == settings["spec_digest"]
           and result["kind"] == "result_view" and result["schema_version"] == "2.2"
           and result["digest"] == sha({k: v for k, v in result.items() if k != "digest"})
@@ -84,10 +126,14 @@ def observe(h, journal, evidence):
     check(not run["pending_effect_ids"] and not run["active_attempt_id"] and not run["blockers"],
           "TaskAlong reports an open attempt, effect or blocker.")
     events, events_raw = call(h, "events", n["run_ref"])
-    started = [event for event in events["data"]["events"] if event["type"] == "attempt.prepared"
-               and event["run_id"] == n["run_ref"] and event["operation_key"] == h["operation_id"]]
-    check(len(started) == 1 and len(run["attempts"]) == 1
-          and started[0]["payload"]["attempt_id"] == run["attempts"][0]["attempt_id"],
+    history = events["data"].get("events")
+    check(type(history) is list and all(isinstance(e, dict) for e in history), "Incomplete TaskAlong event history.")
+    started = [event for event in history if event.get("type") == "attempt.prepared"
+               and event.get("run_id") == n["run_ref"] and event.get("operation_key") == h["operation_id"]]
+    check(len(started) == 1 and type(run["attempts"]) is list and len(run["attempts"]) == 1
+          and isinstance(started[0].get("payload"), dict) and isinstance(run["attempts"][0], dict)
+          and isinstance(started[0]["payload"].get("attempt_id"), str)
+          and started[0]["payload"]["attempt_id"] == run["attempts"][0].get("attempt_id"),
           "No unique native attempt binds the reserved start operation.")
     evidence.add("taskalong_events", events_raw, root / "events.stdout")
     registration = read(root / "registration.json")
@@ -96,6 +142,8 @@ def observe(h, journal, evidence):
     if run["state"] == "failed" and result["outcome"] == "failed":
         return evidence.receipt("failed", "TaskAlong reports a failed implementation.",
                                 criteria=dict.fromkeys(h["task"]["acceptance"], "failed"))
+    fields(run, ("candidate", "qualification"), "accepted TaskAlong status")
+    fields(result, ("independently_accepted", "acceptance_digest", "worker_result_digest"), "accepted TaskAlong result")
     check(run["state"] == "accepted" and result["outcome"] == "accepted" and result["independently_accepted"] is True
           and result["acceptance_digest"] and result["worker_result_digest"],
           "TaskAlong has no settled, accepted candidate for this operation.")
@@ -104,7 +152,7 @@ def observe(h, journal, evidence):
     check(c["dirty"] is False and c["untracked_sha256"] == sha([])
           and run["candidate"] == {k: c[k] for k in ("base_commit", "commit", "tree", "diff_sha256")},
           "The shared candidate differs from TaskAlong's accepted source or patch.")
-    git_args = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-C", c["repository"],
+    git_args = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-C", h["source"]["repository"],
                 "diff", "--no-ext-diff", "--no-textconv", "--binary", c["base_commit"], c["commit"], "--"]
     code, patch = invoke(n["git"], git_args, root)
     check(code == 0 and digest(patch) == c["diff_sha256"] and bool(patch), "Git patch differs from the accepted candidate.")
@@ -121,11 +169,7 @@ def observe(h, journal, evidence):
     subject = {"base_commit": c["base_commit"], "candidate_commit": c["commit"],
                "candidate_tree": c["tree"], "diff_sha256": c["diff_sha256"]}
     reports = [row for row in manifest["evidence"] if row["type"] == "command"]
-    checks = {item["id"]: item for item in spec["checks"]}
-    for criterion in spec["criteria"]:
-        if criterion["id"] in h["task"]["acceptance"]:
-            check(bool(criterion["check_ids"]) and all(checks[i]["required"] for i in criterion["check_ids"]),
-                  "Each implementation criterion needs a required developer check.")
+    checks = bind_spec(spec, h["task"])
     for item in checks.values():
         if item["required"]:
             matches = [row for row in reports if row["inputs"]["check_digest"] == sha(item)]

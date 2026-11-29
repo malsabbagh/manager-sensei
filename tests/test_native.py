@@ -10,8 +10,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from manager_sensei.core import behavior_digest
+from manager_sensei import qa_adapter
+from manager_sensei.core import Journal, behavior_digest, canonical
+from manager_sensei.native import dispatch as native_dispatch, invoke
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -189,6 +192,34 @@ class RetainedBundleTests(CLI):
         self.dispatch("qa", self.settings, expected=3)
         self.assertEqual(self.cli("report")["data"]["handoffs_used"], 0)
 
+    def test_incomplete_frozen_plan_refused_before_reservation(self):
+        path = self.copy / "bundle/plan.json"
+        original = path.read_bytes()
+        for edit in (lambda doc: doc.pop("spec"), lambda doc: doc.pop("checks"),
+                     lambda doc: doc["checks"][0].pop("fixtures")):
+            doc = json.loads(original)
+            edit(doc)
+            save(path, doc)
+            refused = self.dispatch("qa", self.settings | {"plan_sha256": sha(path.read_bytes())}, expected=2)
+            self.assertEqual(refused["error"]["code"], "invalid_contract")
+        self.assertEqual(self.cli("status")["data"]["handoffs_used"], 0)
+
+    def test_bundle_without_verify_export_still_requires_a_complete_gate(self):
+        calls = []
+        def incomplete_gate(tool, args, cwd):
+            calls.append(args[0])
+            code, raw = invoke(tool, args, cwd)
+            gate = json.loads(raw)
+            del gate["verdict"]
+            return code, canonical(gate)
+        with closing(Journal(self.db)) as journal, patch.object(qa_adapter, "capabilities",
+                return_value=["candidate", "run", "gate", "export"]), patch.object(qa_adapter, "invoke", side_effect=incomplete_gate):
+            report = native_dispatch(journal, "qa", "observe-bundle", 1, self.settings)
+        self.assertEqual(calls, ["gate"])
+        receipt = self.task(report, "qa")["receipt"]
+        self.assertEqual((receipt["state"], receipt["effects"]), ("blocked", "unknown"))
+        self.assertIn("QA gate", receipt["reason"])
+
 
 class CompatibilityTests(CLI):
     def setUp(self):
@@ -198,6 +229,7 @@ class CompatibilityTests(CLI):
 
     def test_legacy_journal_keeps_existing_routes_and_operations(self):
         self.cli("init", "--plan", self.plan_path, "--operation-id", "initialize")
+        self.assertEqual(self.dispatch("qualify", {}, expected=3)["error"]["code"], "route_mismatch")
         h = self.cli("claim", "--task-id", "qualify", "--operation-id", "existing", "--expected-revision", 1)
         self.assertEqual(h["data"]["dispatch"], "not_performed")
         self.assertEqual(self.cli("resume")["data"]["dispatch"], "operator_driven_only")

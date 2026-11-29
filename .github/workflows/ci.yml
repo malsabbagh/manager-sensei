@@ -67,4 +67,6 @@ jobs:
           export MANAGER_CLI="$RUNNER_TEMP/pilot/bin/manager-sensei"
           export MANAGER_EMBEDDED_REVIEW="$RUNNER_TEMP/embedded/bin/review-sensei"
           export TASKALONG_FIXTURE_SOURCE="$GITHUB_WORKSPACE/component-src/code"
+          test "$("$MANAGER_EMBEDDED_REVIEW" --version)" = '0.8.8'
+          test "$(review-sensei --version)" = '0.9.0'
           python -m unittest discover -s tests -v

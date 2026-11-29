@@ -1,0 +1,184 @@
+"""Benign contract and concurrency controls for the fixed CLI handoffs."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from copy import deepcopy
+import sys
+from threading import Barrier, current_thread
+from unittest.mock import Mock, patch
+
+from manager_sensei import code_adapter, continuity, qa_adapter
+from manager_sensei.core import Journal, Refusal, canonical, sha, validate_native_plan
+from manager_sensei.native import Evidence, collect, digest, file_digest, invoke
+from manager_sensei.review_adapter import inventory
+from test_native import CLI, pilot
+
+
+class ContractTests(CLI):
+    def test_fixed_plan_refuses_missing_routes_and_unproved_criteria(self):
+        valid = pilot(str(self.root), "a" * 40)
+        for edit, expected in (
+            (lambda p: p["routes"].pop("review"), "invalid_contract"),
+            (lambda p: p["routes"]["qa"].pop("profile_ref"), "invalid_contract"),
+            (lambda p: p["tasks"][-1].update(acceptance=["sum"]), "uncovered_criterion"),
+            (lambda p: p["tasks"][2].update(acceptance=["continuity"]), "unsupported_native_plan"),
+            (lambda p: p["tasks"][-1].update(mandatory=False), "uncovered_criterion"),
+            (lambda p: p["routes"]["review"].update(profile_ref="cli:unselected"), "unsupported_adapter"),
+        ):
+            plan = deepcopy(valid)
+            plan["approvals"] = {"behavior": None, "implementation": None}
+            edit(plan)
+            with self.subTest(expected=expected), self.assertRaises(Refusal) as refused:
+                validate_native_plan(plan)
+            self.assertEqual(refused.exception.code, expected)
+
+    def test_native_code_scope_and_check_links(self):
+        task = {"write_paths": ["pkg"], "acceptance": ["sum"]}
+        spec = {"repository": {}, "publication": None, "permissions": {}, "scope": {"files": ["pkg/add.py"]},
+                "criteria": [{"id": "sum", "check_ids": ["developer"]}],
+                "checks": [{"id": "developer", "required": True, "criterion_ids": ["sum"]}]}
+        self.assertIn("developer", code_adapter.bind_spec(spec, task))
+        for path, approved in [("pkg", "pkg/add.py"), ("pkg/subtract.py", "pkg/add.py")]:
+            with self.subTest(path=path), self.assertRaises(Refusal):
+                code_adapter.bind_spec(spec | {"scope": {"files": [path]}}, task | {"write_paths": [approved]})
+        for criterion, checks in [("other", ["sum"]), ("sum", ["other"])]:
+            changed = deepcopy(spec)
+            changed["criteria"][0]["id"] = criterion
+            changed["checks"][0]["criterion_ids"] = checks
+            with self.assertRaises(Refusal):
+                code_adapter.bind_spec(changed, task)
+
+    def test_incomplete_taskalong_envelopes_are_refused(self):
+        envelope = {"kind": "command_result", "schema_version": "1.0", "ok": True, "errors": [],
+                    "command": "status", "data": {}, "run_id": "native-run"}
+        for key in envelope.keys() - {"run_id"}:
+            changed = envelope.copy()
+            del changed[key]
+            with self.subTest(key=key), self.assertRaisesRegex(Refusal, "incompatible envelope"):
+                code_adapter.command_result(canonical(changed), "status")
+
+    def test_failed_taskalong_attempt_has_a_failed_receipt(self):
+        registration = self.root / "registration.json"
+        registration.write_bytes(b'{}')
+        h = {"workflow_id": "w", "task_id": "code", "operation_id": "op", "task": {"acceptance": ["sum"]},
+             "native": {"settings": {"spec_digest": "s", "registration_sha256": digest(b'{}')},
+                        "run_ref": "r", "registration_id": "reg", "root": str(self.root),
+                        "created_at": "fixture", "component": "taskalong"}}
+        run = {"kind": "task_run", "schema_version": "1.0", "run_id": "r", "revision": 4, "state": "failed",
+               "spec_digest": "s", "repository_registration_id": "reg", "pending_effect_ids": [],
+               "active_attempt_id": None, "blockers": [], "attempts": [{"attempt_id": "a1"}]}
+        result = {"kind": "result_view", "schema_version": "2.2", "run_id": "r", "revision": 4,
+                  "state": "failed", "outcome": "failed"}
+        result["digest"] = sha(result)
+        events = {"events": [{"type": "attempt.prepared", "run_id": "r", "operation_key": "op",
+                              "payload": {"attempt_id": "a1"}}]}
+        def observed(handoff, command, *args):
+            envelope = {"data": {"status": run, "result": result, "events": events}[command]}
+            return envelope, canonical(envelope)
+        with patch.object(code_adapter, "call", side_effect=observed):
+            receipt = code_adapter.observe(h, None, Evidence(h))
+        self.assertEqual((receipt["state"], receipt["criteria"]), ("failed", {"sum": "failed"}))
+
+    def test_continuity_proves_only_its_criterion_with_both_candidate_gates(self):
+        native = {"component": "manager-sensei", "run_ref": str(self.root), "root": str(self.root),
+                  "tool": {}, "created_at": "fixture"}
+        h = {"profile_ref": "cli:manager-sensei", "workflow_id": "w", "task_id": "recover", "operation_id": "check",
+             "task": {"acceptance": ["continuity"], "required_capabilities": ["prove_continuity"],
+                      "dependencies": ["inspect", "verify"]}, "candidate": {"commit": "candidate"},
+             "behavior_digest": "bound", "native": native}
+        self.assertEqual(continuity.prepare(h, {}, self.root, None)["run_ref"], str(self.root))
+        with self.assertRaises(Refusal):
+            continuity.prepare(h, {"extra": True}, self.root, None)
+        rows = []
+        for task_id, role in [("build", "code"), ("inspect", "review"), ("verify", "qa")]:
+            receipt = {"state": "passed", "effects": "confirmed", "obligations": [], "candidate": h["candidate"],
+                       "task_id": task_id, "handoff_operation_id": task_id, "component_run_ref": task_id}
+            rows.append({"task_id": task_id, "role": role, "state": "passed", "receipt": receipt,
+                         "native_operation": {"operation_id": task_id, "component_run_ref": task_id}})
+        report = {"schema": "sensei.manager.report/1.0", "behavior_digest": "bound", "workflow_id": "w",
+                  "candidate": h["candidate"], "unresolved_operations": [{"operation_id": "check", "task_id": "recover"}],
+                  "tasks": rows}
+        def observe(body):
+            envelope = canonical({"schema": "sensei.manager.command/1.0", "command": "report", "ok": True, "data": body})
+            with patch.object(continuity, "invoke", return_value=(0, envelope)) as called:
+                receipt = continuity.observe(h, Mock(path=self.db), Evidence(h))
+                called.assert_called_once_with(native["tool"], ["report", "--db", self.db], str(self.root))
+                return receipt
+        self.assertEqual(observe(report)["criteria"], {"continuity": "passed"})
+        for change in (
+            lambda r: r.update(unresolved_operations=r["unresolved_operations"] + [{"operation_id": "another"}]),
+            lambda r: r["tasks"][2].update(task_id="baseline"),
+            lambda r: r["tasks"][0].update(receipt=None),
+            lambda r: r.pop("tasks"),
+        ):
+            changed = deepcopy(report)
+            change(changed)
+            with self.assertRaises(Refusal):
+                observe(changed)
+
+    def test_stdout_limits_and_timeout_preserve_uncertain_effects(self):
+        tool = {"path": sys.executable, "sha256": file_digest(sys.executable)}
+        with self.assertRaises(Refusal):
+            invoke(tool, ["-c", {}], self.root)
+        with patch("manager_sensei.native.MAX_BYTES", 16):
+            with self.assertRaisesRegex(Refusal, "stdout exceeded"):
+                invoke(tool, ["-c", "print('ordinary text output')"], self.root)
+        with self.assertRaises(Refusal) as refused:
+            invoke(tool, ["-c", "import time; time.sleep(1)"], self.root, timeout=0.05)
+        self.assertEqual(refused.exception.code, "native_timeout")
+
+    def test_expected_value_mismatch_at_successful_checker_exit(self):
+        check = {"status": "failed", "reported_status": "passed", "reason": "expected_mismatch", "exit_code": 0,
+                 "expected": {"sum": 5}, "observed": {"sum": -1}}
+        self.assertTrue(qa_adapter.witnessed_mismatch(check))
+        self.assertFalse(qa_adapter.witnessed_mismatch(check | {"observed": {"sum": 5}}))
+
+    def test_newline_only_change_has_one_reviewable_hunk(self):
+        patch_bytes = (b"diff --git a/sum.py b/sum.py\n--- a/sum.py\n+++ b/sum.py\n"
+                       b"@@ -1 +1 @@\n-total = 5\n\\ No newline at end of file\n+total = 5\n")
+        self.assertEqual(inventory(patch_bytes), (["sum.py"], [(1, "sum.py")]))
+
+
+class JournalSettlementTests(CLI):
+    def setUp(self):
+        super().setUp()
+        self.init(pilot(str(self.root), "a" * 40))
+        with closing(Journal(self.db)) as journal:
+            def reserve(h):
+                return {"component": "qa-sensei", "run_ref": "baseline-run", "root": str(self.root),
+                        "created_at": "fixture", "tool": {"sha256": "0" * 64}, "settings": {}}
+            self.h, first = journal.dispatch_intent("qualify", "baseline", 1, {}, reserve)
+            self.assertTrue(first)
+
+    def test_concurrent_observers_cannot_replace_a_settled_native_receipt(self):
+        barrier = Barrier(2)
+        def observe(h, journal, evidence):
+            barrier.wait(timeout=5)
+            return evidence.receipt("failed", "Observation " + current_thread().name)
+        def reconcile(_):
+            with closing(Journal(self.db)) as journal:
+                try:
+                    collect(journal, self.h)
+                    return "recorded"
+                except Refusal as exc:
+                    return exc.code
+        with patch.object(qa_adapter, "observe", side_effect=observe), ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertCountEqual(pool.map(reconcile, range(2)), ["recorded", "native_receipt_conflict"])
+        final = self.cli("resume")["data"]
+        self.assertEqual(final["unresolved_operations"], [])
+        self.assertEqual(self.task(final, "qualify")["state"], "failed")
+        self.assertEqual(final["handoffs_used"], 1)
+
+    def test_receipt_and_capture_are_bound_to_the_reserved_run_and_bytes(self):
+        evidence = Evidence(self.h)
+        evidence.add("qa_export", b"{}", self.root / "export.json")
+        receipt = evidence.receipt("blocked", "Waiting", effects="unknown")
+        with closing(Journal(self.db)) as journal:
+            for changed, blobs, code in [(receipt | {"component_run_ref": "different-run"}, evidence.blobs, "handoff_mismatch"),
+                                         (receipt, {}, "artifact_integrity")]:
+                with self.assertRaises(Refusal) as refused:
+                    journal.record(changed, "observation", 2, native_blobs=blobs)
+                self.assertEqual(refused.exception.code, code)
+            with self.assertRaises(Refusal) as refused:
+                journal._capture_review(self.h["operation_id"], {"exit_code": 0}, {})
+            self.assertEqual(refused.exception.code, "handoff_mismatch")
+            self.assertEqual(journal.report()["revision"], 2)

@@ -1,19 +1,24 @@
 """Single local dispatch boundary. Only fixed adapter code constructs argv."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
-import threading
 
-from .core import MAX_BYTES, Refusal, now, parse, require, sha
+from .core import MAX_BYTES, Refusal, closed, now, require, sha
 
 
 def check(condition, message):
     require(condition, "native_evidence", message, 3)
+
+
+def fields(value, required, where):
+    check(type(value) is dict and set(required) <= value.keys(), f"Incomplete {where}.")
+    return value
 
 
 def digest(raw):
@@ -54,27 +59,48 @@ def file_digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+async def _read_process(program, argv, cwd, timeout):
+    loop = asyncio.get_running_loop()
+    output = bytearray()
+    complete = loop.create_future()
+    closed = asyncio.Event()
+
+    class Output(asyncio.SubprocessProtocol):
+        def pipe_data_received(self, fd, data):
+            if complete.done():
+                return
+            if len(output) + len(data) > MAX_BYTES:
+                complete.set_exception(Refusal("native_evidence", "Native stdout exceeded 1 MiB.", 3))
+            else:
+                output.extend(data)
+
+        def connection_lost(self, error):
+            if not complete.done():
+                if error is None:
+                    complete.set_result(None)
+                else:
+                    complete.set_exception(error)
+            closed.set()
+
+    transport, _ = await loop.subprocess_exec(Output, program, *argv, cwd=cwd, stdin=subprocess.DEVNULL,
+                                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        await asyncio.wait_for(complete, timeout)
+        return transport.get_returncode(), bytes(output)
+    except TimeoutError:
+        raise Refusal("native_timeout", "The CLI deadline expired. Its effects require reconciliation.", 3)
+    finally:
+        # Close inherited pipes and reap the direct child on every return path.
+        transport.close()
+        await closed.wait()
+
+
 def invoke(tool, argv, cwd, *, timeout=120):
     """Bound the direct CLI's output. A process error conveys no effect certainty."""
     check(file_digest(tool["path"]) == tool["sha256"], "The reserved CLI executable changed.")
-    with subprocess.Popen([tool["path"], *map(str, argv)], cwd=cwd, stdin=subprocess.DEVNULL,
-                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, shell=False) as child:
-        output = []
-        def drain():
-            with child.stdout:
-                output.append(child.stdout.read(MAX_BYTES + 1))
-
-        reader = threading.Thread(target=drain, daemon=True)
-        reader.start()
-        try:
-            code = child.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            child.kill()
-            child.wait()
-            raise Refusal("native_timeout", "The CLI deadline expired. Its effects require reconciliation.", 3)
-        reader.join(timeout=2)
-        check(output and len(output[0]) <= MAX_BYTES, "Native stdout was incomplete or exceeded 1 MiB.")
-        return code, output[0]
+    check(isinstance(argv, (tuple, list)) and all(isinstance(arg, (str, Path)) for arg in argv),
+          "Native arguments must be explicit text or paths.")
+    return asyncio.run(_read_process(tool["path"], argv, cwd, timeout))
 
 
 class Evidence:
@@ -89,8 +115,10 @@ class Evidence:
         details = {"path": str(path), "bytes": len(raw), "sha256": key, "media_type": media_type,
                    "producer": native["component"], "created_at": native["created_at"]}
         if ref is not None:
+            closed(ref, details.keys(), "native artifact reference")
+            producer = "qasensei" if native["component"] == "qa-sensei" else native["component"]
             check(ref["sha256"] == key and type(ref["bytes"]) is int and ref["bytes"] == len(raw)
-                  and Path(ref["path"]).name == Path(path).name and ref["producer"] == "qasensei"
+                  and Path(ref["path"]).name == Path(path).name and ref["producer"] == producer
                   and ref["media_type"] == media_type, "Native ArtifactRef does not match the selected bytes.")
             details = ref
         self.blobs[key] = raw
@@ -161,16 +189,14 @@ def collect(journal, handoff, *, launch=False):
         receipt = evidence.receipt("blocked", reason, effects="unknown",
                                    obligations=["reconcile the original native operation"])
     op = "receipt." + sha(receipt)
-    # Another completed observation wins. Never overwrite a terminal state.
-    current = journal.report()
-    if not any(item["operation_id"] == handoff["operation_id"] for item in current["unresolved_operations"]):
-        return
+    # Retry only the atomic write of these exact bytes if another stage advanced
+    # the journal. A competing settlement must agree or return a visible refusal.
     try:
-        journal.record(receipt, op, current["revision"], native_blobs=evidence.blobs)
+        journal.record(receipt, op, before["revision"], native_blobs=evidence.blobs)
     except Refusal as exc:
         if exc.code != "revision_conflict":
             raise
-        # Leave the intent and native output for the next read-only reconciliation.
+        journal.record(receipt, op, journal.report()["revision"], native_blobs=evidence.blobs)
 
 
 def resume(journal):

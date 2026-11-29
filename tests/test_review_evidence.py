@@ -21,6 +21,9 @@ class ReviewEvidenceTests(unittest.TestCase):
                                "hunks": [{"index": 1, "path": "a.py", "outcome": "reviewed"}]}}
         outcome = {"schema_version": "1.0", "status": "reviewed", "base_sha": c["base_commit"], "head_sha": c["commit"],
                    "stage_summary": {"default": "complete"}}
+        verdict = {"schema_version": "1.0", "policy_digest": "f" * 64,
+                   "unselected_blocking_defect": False, "unselected_human_decision": False,
+                   "selected_comments_sha256": digest(b"[]"), "selected_admission": ""}
         for change in (
             lambda r, o: o.update(head_sha="e" * 40),
             lambda r, o: r.update(review_status="partial"),
@@ -29,6 +32,10 @@ class ReviewEvidenceTests(unittest.TestCase):
             lambda r, o: o["stage_summary"].update(second="incomplete"),
             lambda r, o: r.update(finding_lifecycles=[{"state": "uncertain"}]),
             lambda r, o: r.update(review_verdict={"unselected_blocking_defect": True}),
+            lambda r, o: r.update(review_verdict=verdict | {"selected_admission": []}),
+            lambda r, o: r.update(review_verdict=verdict | {"policy_digest": None}),
+            lambda r, o: r.pop("coverage"),
+            lambda r, o: o.pop("stage_summary"),
             lambda r, o: r.update(comments=[{"blocking": True}]),
             lambda r, o: r.update(provider="another"),
         ):

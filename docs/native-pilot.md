@@ -16,6 +16,8 @@ Start with a `sensei.manager.request/1.0` such as the supplied
 checkout path, immutable base commit, actual write scope, existing routes and
 handoff limit. Supply each actual product criterion with the corresponding
 required native QA check ID. The template gives continuity a separate criterion.
+The independent review covers the frozen diff for those product criteria. QA
+observes their behavior with the qualified oracle. Both results must pass.
 Existing reviewed `sensei.manager.plan/1.0` plans can also be supplied when
 they use the same five mandatory stages and dependencies. Task IDs are retained.
 
@@ -72,15 +74,28 @@ the original bytes including trailing newlines.
 ## Recovery and local storage
 
 The transaction reserving the handoff commits before the first child invocation.
-Only that writer may launch it. A lost response leaves the original operation
+Only that writer may launch it. TaskAlong's file list may narrow the approved
+write scope. Each product criterion must reference a required developer check
+that names the same criterion. A lost response leaves the original operation
 open. On restart, Manager inspects TaskAlong with read-only status/result and
 its original start event, and QASensei with its recorded bundle. A one-shot
 Review has no native status handle. Manager commits its observed exit and
 exact result/outcome bytes together before normalizing them. A crash before
 that checkpoint leaves the operation indeterminate even if files exist.
+SQLite serializes concurrent observers. Identical settlements replay the
+original receipt. A conflicting settlement is refused. The continuity adapter
+has no dispatch settings. Its fresh process reads the original journal via
+`--db`. The per-attempt directory identifies that invocation and labels its
+retained stdout. Only the continuity operation may be open at this point.
 A missing bundle, incompatible result or unknown check effect likewise keeps
 the gate blocked. V1 QA effects with a named kind and a concrete nonnegative
 count retain their observations. An uninterpreted trace remains unresolved.
+
+New native QA plans require the original export, gate, manifest and receipt.
+The v1 receipt carries the individual check rows and their effects. Older
+plans may request the labels `check_receipts`, `effect_trace` or
+`qualification_report`. Those labels refer to sections of the same original
+receipt, and exporting their digest returns the complete native document.
 
 Default initialization retains SQLite `user_version=0` and the original manual
 behavior, including historical profile names. `init --native` creates format 1

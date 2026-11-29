@@ -10,6 +10,7 @@ import sys
 import time
 import unittest
 
+from manager_sensei.core import Journal, Refusal, sha as document_sha
 from test_native import CLI, pilot, save, sha
 
 
@@ -53,6 +54,7 @@ class InstalledPilot(CLI):
         profile = self.ta("register-profile", "--profile", save(self.root / "profile.json", fixture))
         self.ta("configure-sandbox", "--executable", runner)
         reviewer = Path(os.environ["MANAGER_EMBEDDED_REVIEW"])
+        self.assertEqual(self.call([reviewer, "--version"]).strip(), b"0.8.8")
         self.ta("configure-review", "--config", self.config, "--fixture-response", self.response,
                 "--executable", reviewer, "--python-executable", reviewer.with_name("python"))
         spec = {"task_id": "addition-fix", "revision": 1, "goal": "Correct the addition function.",
@@ -175,6 +177,15 @@ class InstalledPilot(CLI):
         with closing(sqlite3.connect(self.db)) as db, db:
             db.execute("DROP TRIGGER lose_settlement")
             h = json.loads(db.execute("SELECT result FROM operation WHERE id='op-review'").fetchone()[0])
+        with closing(Journal(self.db)) as journal:
+            checkpoint = journal.operation("capture." + document_sha("op-review"), kind="native_capture.v1")
+            original = {k: v for k, v in checkpoint.items() if k != "revision"}
+            blobs = {original[k]: journal.artifact(original[k]) for k in ("result", "outcome")}
+            self.assertEqual(journal._capture_review("op-review", original, blobs), checkpoint)
+            with self.assertRaises(Refusal) as refused:
+                journal._capture_review("op-review", original | {"exit_code": 1}, blobs)
+            self.assertEqual(refused.exception.code, "operation_conflict")
+            self.assertEqual(journal.report()["revision"], checkpoint["revision"])
         shutil.rmtree(h["native"]["root"])
         review = self.cli("resume")["data"]
         self.assertEqual(self.task(review, "review")["state"], "passed", self.task(review, "review"))

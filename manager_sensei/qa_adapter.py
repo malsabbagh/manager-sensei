@@ -3,13 +3,38 @@ import json
 from pathlib import Path
 import tempfile
 
-from .core import canonical, closed, ident, parse, sha, validate_candidate
-from .native import check, digest, freeze, invoke, read
+from .core import HEX, canonical, closed, ident, parse, sha, validate_candidate
+from .native import check, digest, fields, freeze, invoke, read
 
 COMPONENT = "qa-sensei"
 EXPORT_FIELDS = ("schema", "task_id", "suite", "workflow_id", "candidate_commit", "candidate",
                  "environment_ref", "checks", "coverage", "verdict", "execution_status",
                  "plan_sha256", "native_receipt", "manifest")
+
+
+def frozen_plan(raw):
+    plan = parse(raw)
+    closed(plan, ("version", "kind", "created_at", "spec", "candidate", "checks", "environment"), "QA plan")
+    check(type(plan["version"]) is int and plan["version"] == 1 and plan["kind"] == "qa_plan", "Unsupported QASensei plan.")
+    spec = plan["spec"]
+    closed(spec, ("version", "workflow_id", "repository", "candidate_commit", "checks"), "QA spec")
+    check(type(spec["version"]) is int and spec["version"] == 1 and type(spec["checks"]) is list
+          and 1 <= len(spec["checks"]) <= 32 and type(plan["checks"]) is list
+          and len(plan["checks"]) == len(spec["checks"]), "Incomplete frozen QA inventory.")
+    ids = set()
+    for item, fingerprint in zip(spec["checks"], plan["checks"]):
+        closed(item, ("id", "required", "argv", "expected", "fixtures", "timeout_seconds"), "QA check")
+        closed(fingerprint, ("id", "executable", "fixtures"), "QA check fingerprint")
+        check(type(item["id"]) is str and item["id"] not in ids and item["id"] == fingerprint["id"]
+              and type(item["required"]) is bool and type(item["expected"]) is dict
+              and type(item["fixtures"]) is list and type(fingerprint["fixtures"]) is list, "Conflicting QA check inventory.")
+        ids.add(item["id"])
+        for fixture in fingerprint["fixtures"]:
+            closed(fixture, ("path", "sha256", "size"), "QA fixture")
+            check(type(fixture["path"]) is str and type(fixture["sha256"]) is str and HEX.fullmatch(fixture["sha256"])
+                  and type(fixture["size"]) is int and fixture["size"] >= 0, "Invalid frozen QA fixture.")
+        check([f["path"] for f in fingerprint["fixtures"]] == item["fixtures"], "Frozen QA fixtures differ from the check.")
+    return plan
 
 
 def witnessed_mismatch(check):
@@ -41,9 +66,7 @@ def prepare(h, settings, root, journal):
         source = bundle / "plan.json"
     else:
         bundle, source = root / "bundle", settings["plan"]
-    frozen = parse(freeze(root, "plan.json", source, settings["plan_sha256"]))
-    check(type(frozen["version"]) is int and frozen["version"] == 1 and frozen["kind"] == "qa_plan",
-          "Unsupported QASensei plan.")
+    frozen = frozen_plan(freeze(root, "plan.json", source, settings["plan_sha256"]))
     spec = frozen["spec"]
     candidate = h["candidate"]
     target = h["source"]["base_commit"] if baseline else (candidate or {}).get("commit")
@@ -60,7 +83,7 @@ def prepare(h, settings, root, journal):
             if not native:
                 continue
             manifest = parse(journal.artifact(native["sha256"]))
-            before = parse(journal.artifact(manifest["plan_sha256"]))
+            before = frozen_plan(journal.artifact(manifest["plan_sha256"]))
             oracle = {sc["id"]: (sc, pc["fixtures"]) for sc, pc in zip(before["spec"]["checks"], before["checks"])}
             for sc, pc in zip(spec["checks"], frozen["checks"]):
                 if sc["id"] in oracle:
@@ -72,7 +95,7 @@ def prepare(h, settings, root, journal):
 def capabilities(h):
     n = h["native"]
     code, raw = invoke(n["tool"], ["capabilities", "--json"], n["root"])
-    response = parse(raw)
+    response = fields(parse(raw), ("schema", "runner_profile", "schemas", "operations"), "QA capabilities")
     check(code == 0 and response["schema"] == "sensei.qa.capabilities/1.0"
           and response["runner_profile"] == "python-json-check/1"
           and {"sensei.candidate/1.0", "sensei.qa/1.0"} <= set(response["schemas"])
@@ -81,11 +104,11 @@ def capabilities(h):
     if "schema" in response["operations"]:
         candidate_fields = {"schema", "repository", "base_commit", "commit", "tree", "diff_sha256", "dirty",
                             "untracked_sha256", "fixture_sha256", "environment_sha256"}
-        for name, fields, version in (("export", set(EXPORT_FIELDS), "sensei.qa/1.0"),
+        for name, required_fields, version in (("export", set(EXPORT_FIELDS), "sensei.qa/1.0"),
                                       ("candidate", candidate_fields, "sensei.candidate/1.0")):
             code, raw = invoke(n["tool"], ["schema", name], n["root"])
             schema = parse(raw)
-            check(code == 0 and schema["additionalProperties"] is False and set(schema["required"]) == fields
+            check(code == 0 and schema["additionalProperties"] is False and set(schema["required"]) == required_fields
                   and schema["properties"]["schema"].get("const") == version,
                   "The installed QA contract needs compatibility qualification.")
     return response["operations"]
@@ -138,6 +161,10 @@ def observe(h, journal, evidence):
     gate = parse(gate_raw)
     data = parse(raw)
     closed(data, EXPORT_FIELDS, "sensei.qa/1.0 export")
+    fields(gate, ("execution_status", "evidence_integrity", "verdict", "receipt", "manifest"), "QA gate")
+    check(gate["verdict"] in ("passed", "failed", "incomplete"), "Unrecognized native QA gate verdict.")
+    for ref in (gate["receipt"], gate["manifest"], data["native_receipt"], data["manifest"]):
+        closed(ref, ("path", "bytes", "sha256", "media_type", "producer", "created_at"), "QA artifact reference")
     candidate = validate_candidate(data["candidate"], h["source"])
     check(gate["execution_status"] == "completed" and gate["evidence_integrity"] == "passed"
           and gate["verdict"] == data["verdict"] and gate_code == {"passed": 0, "failed": 1, "incomplete": 2}.get(gate["verdict"])
@@ -155,6 +182,10 @@ def observe(h, journal, evidence):
     receipt_path, manifest_path = bundle / "receipt.json", bundle / "manifest.json"
     receipt_raw, manifest_raw = read(receipt_path), read(manifest_path)
     receipt, manifest = parse(receipt_raw), parse(manifest_raw)
+    closed(receipt, ("version", "kind", "producer", "workflow_id", "started_at", "ended_at", "candidate",
+                     "candidate_unchanged", "plan_sha256", "runner_sha256", "environment", "checks",
+                     "artifact_manifest", "counts", "verdict", "error"), "native QA receipt")
+    closed(manifest, ("version", "kind", "plan_sha256", "receipt_sha256", "artifacts"), "native QA manifest")
     native_digest = digest(receipt_raw)
     origin = Path(data["native_receipt"]["path"])
     check(origin.is_absolute() and Path(data["manifest"]["path"]) == origin.with_name("manifest.json")
@@ -172,6 +203,7 @@ def observe(h, journal, evidence):
     check(isinstance(entries, list) and 2 <= len(entries) <= 66, "Unexpected QA artifact inventory.")
     paths = {}
     for item in entries:
+        closed(item, ("path", "sha256", "size"), "QA manifest entry")
         rel = Path(item["path"])
         check(not rel.is_absolute() and (bundle / rel).resolve().is_relative_to(bundle)
               and item["path"] not in paths, "Invalid QA bundle artifact location.")
@@ -183,16 +215,24 @@ def observe(h, journal, evidence):
         paths[item["path"]] = key
     check(paths.get("receipt.json") == native_digest and paths.get("plan.json") == settings["plan_sha256"],
           "QA manifest omits required native evidence.")
-    frozen = parse(evidence.blobs[settings["plan_sha256"]])
+    frozen = frozen_plan(evidence.blobs[paths["plan.json"]])
     fixtures = {item["path"]: item["sha256"] for c in frozen["checks"] for item in c["fixtures"]}
     check(frozen["candidate"] == receipt["candidate"] and candidate["repository"] == receipt["candidate"]["repository"]
           and candidate["dirty"] is False and candidate["untracked_sha256"] == sha([])
           and candidate["fixture_sha256"] == sha(fixtures), "The exported shared candidate differs from the QA plan.")
     spec = frozen["spec"]
     checks = receipt["checks"]
-    check(len(checks) == len(spec["checks"]) == len(data["checks"]), "Incomplete QA check inventory.")
+    check(type(checks) is list and type(data["checks"]) is list
+          and len(checks) == len(spec["checks"]) == len(data["checks"]), "Incomplete QA check inventory.")
     outcomes = {}
     for rc, sc, exported in zip(checks, spec["checks"], data["checks"]):
+        closed(rc, ("check_spec_sha256", "id", "required", "argv", "cwd", "started_at", "ended_at", "elapsed_seconds",
+                    "exit_code", "timeout", "output_capped", "expected", "observed", "effects", "reported_status",
+                    "status", "reason", "stdout", "stderr"), "native QA check receipt")
+        check(type(rc["effects"]) is list and type(rc["observed"]) is dict and type(rc["timeout"]) is bool
+              and type(rc["output_capped"]) is bool, "Invalid native QA check observations.")
+        for stream in ("stdout", "stderr"):
+            closed(rc[stream], ("path", "sha256", "size"), "native QA check stream")
         status = rc["status"]
         check(rc["id"] == sc["id"] and rc["required"] is sc["required"] and rc["id"] not in outcomes
               and status in {"passed", "failed", "blocked", "skipped", "flaky", "not_run"}
@@ -215,8 +255,11 @@ def observe(h, journal, evidence):
     evidence.add("qa_export", raw, root / "export.stdout")
     evidence.add("qa_gate", gate_raw, root / "gate.stdout")
     evidence.add("qa_bundle_manifest", manifest_raw, manifest_path, ref=data["manifest"])
-    for kind in ("native_receipt", "check_receipts", "effect_trace", "qualification_report"):
-        evidence.add(kind, receipt_raw, receipt_path, ref=data["native_receipt"])
+    evidence.add("native_receipt", receipt_raw, receipt_path, ref=data["native_receipt"])
+    # Older approved plans request these sections of the same native document.
+    for kind in ("check_receipts", "effect_trace", "qualification_report"):
+        if kind in h["task"]["required_evidence"]:
+            evidence.add(kind, receipt_raw, receipt_path, ref=data["native_receipt"])
     criteria = {name: outcomes[name] for name in h["task"]["acceptance"]}
     # v1 check effects are free-form observations. It defines no settlement protocol.
     counted = all(isinstance(effect, dict) and set(effect) == {"kind", "count"}
