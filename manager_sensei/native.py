@@ -110,6 +110,15 @@ def adapter(role):
     if role == "qa":
         from . import qa_adapter
         return qa_adapter
+    if role == "code":
+        from . import code_adapter
+        return code_adapter
+    if role == "review":
+        from . import review_adapter
+        return review_adapter
+    if role == "manager":
+        from . import continuity
+        return continuity
     raise Refusal("unsupported_adapter", "This role has no fixed native CLI adapter.", 3)
 
 
@@ -121,7 +130,7 @@ def dispatch(journal, task_id, operation_id, revision, settings):
         private.mkdir(exist_ok=True, mode=0o700)
         check(private.is_dir() and not private.is_symlink(), "Select a private local run directory.")
         root = Path(tempfile.mkdtemp(prefix="run-", dir=private)).resolve()
-        details = impl.prepare(h, settings, root)
+        details = impl.prepare(h, settings, root, journal)
         return {"component": impl.COMPONENT, "tool": tool, "root": str(root),
                 "created_at": now(), "settings": settings, **details}
 

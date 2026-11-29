@@ -1,5 +1,7 @@
 """QASensei's public candidate/run/export interface and native v1 bundle."""
+import json
 from pathlib import Path
+import tempfile
 
 from .core import canonical, closed, ident, parse, sha, validate_candidate
 from .native import check, digest, freeze, invoke, read
@@ -10,7 +12,7 @@ EXPORT_FIELDS = ("schema", "task_id", "suite", "workflow_id", "candidate_commit"
                  "plan_sha256", "native_receipt", "manifest")
 
 
-def prepare(h, settings, root):
+def prepare(h, settings, root, journal):
     imported = "bundle" in settings
     fields = ["bundle", "export", "export_sha256"] if imported else ["plan"]
     closed(settings, fields + ["plan_sha256", "suite", "expected_verdict"], "QA dispatch")
@@ -37,7 +39,34 @@ def prepare(h, settings, root):
           and spec["candidate_commit"] == target, "The QA plan belongs to another workflow or candidate.")
     required = {c["id"] for c in spec["checks"] if c["required"] is True}
     check(set(h["task"]["acceptance"]) <= required, "Each QA criterion needs a required native check with its ID.")
+    if not baseline:
+        for previous in journal._rows().values():
+            if previous["state"] != "passed":
+                continue
+            receipt = json.loads(previous["receipt"])
+            native = next((r for r in receipt["artifacts"] if r["kind"] == "qa_bundle_manifest"), None)
+            if not native:
+                continue
+            manifest = parse(journal.artifact(native["sha256"]))
+            before = parse(journal.artifact(manifest["plan_sha256"]))
+            oracle = {sc["id"]: (sc, pc["fixtures"]) for sc, pc in zip(before["spec"]["checks"], before["checks"])}
+            for sc, pc in zip(spec["checks"], frozen["checks"]):
+                if sc["id"] in oracle:
+                    check(canonical([sc, pc["fixtures"]]) == canonical(oracle[sc["id"]]),
+                          "The previously qualified QA check or its fixtures changed.")
     return {"run_ref": str(bundle)}
+
+
+def capabilities(h):
+    n = h["native"]
+    code, raw = invoke(n["tool"], ["capabilities", "--json"], n["root"])
+    response = parse(raw)
+    check(code == 0 and response["schema"] == "sensei.qa.capabilities/1.0"
+          and response["runner_profile"] == "python-json-check/1"
+          and {"sensei.candidate/1.0", "sensei.qa/1.0"} <= set(response["schemas"])
+          and {"candidate", "run", "gate", "export"} <= set(response["operations"]),
+          "The selected QASensei CLI does not support the pinned v1 interface.")
+    return response["operations"]
 
 
 def launch(h, journal):
@@ -48,6 +77,7 @@ def launch(h, journal):
         return
     check(digest(read(root / "plan.json")) == settings["plan_sha256"], "The frozen QA plan changed.")
     candidate_file = root / "candidate.json"
+    capabilities(h)
     code, _ = invoke(n["tool"], ["candidate", "--plan", root / "plan.json", "--base-commit",
                                   h["source"]["base_commit"], "--out", candidate_file], root)
     check(code == 0, "QASensei refused the frozen plan or candidate.")
@@ -69,6 +99,15 @@ def observe(h, journal, evidence):
     if "bundle" in settings:
         raw = read(root / "export.json")
         check(digest(raw) == settings["export_sha256"], "The retained native export changed.")
+        if "verify-export" in capabilities(h):
+            expected = h["candidate"] if "candidate" in h["task"]["inputs"] else parse(raw)["candidate"]
+            with tempfile.TemporaryDirectory(dir=root) as scratch:
+                target = Path(scratch) / "expected.json"
+                target.write_bytes(canonical(expected))
+                code, verified = invoke(n["tool"], ["verify-export", "--bundle", bundle, "--export", root / "export.json",
+                    "--export-sha256", settings["export_sha256"], "--plan-sha256", settings["plan_sha256"],
+                    "--candidate", target, "--suite", settings["suite"], "--task-id", h["task_id"]], root)
+            check(code == 0 and verified == raw, "QASensei could not reproduce the pinned native export bytes.")
     else:
         code, raw = invoke(n["tool"], ["export", "--bundle", bundle, "--candidate", candidate_file,
                                        "--task-id", h["task_id"], "--suite", settings["suite"]], root)
@@ -86,7 +125,8 @@ def observe(h, journal, evidence):
           and data["workflow_id"] == h["workflow_id"] and data["task_id"] == h["task_id"]
           and data["suite"] == settings["suite"] and data["plan_sha256"] == settings["plan_sha256"]
           and ("bundle" in settings or candidate == parse(read(candidate_file))) and data["candidate_commit"] == candidate["commit"]
-          and data["environment_ref"] == candidate["environment_sha256"], "QA export identity mismatch.")
+          and data["environment_ref"] == candidate["environment_sha256"]
+          and (candidate["commit"] != candidate["base_commit"] or candidate["diff_sha256"] == digest(b"")), "QA export identity mismatch.")
     target = h["candidate"]
     check(candidate == target if "candidate" in h["task"]["inputs"] else candidate["commit"] == h["source"]["base_commit"],
           "QA export differs from the reserved candidate.")
@@ -94,6 +134,10 @@ def observe(h, journal, evidence):
     receipt_raw, manifest_raw = read(receipt_path), read(manifest_path)
     receipt, manifest = parse(receipt_raw), parse(manifest_raw)
     native_digest = digest(receipt_raw)
+    origin = Path(data["native_receipt"]["path"])
+    check(origin.is_absolute() and Path(data["manifest"]["path"]) == origin.with_name("manifest.json")
+          and data["native_receipt"]["created_at"] == data["manifest"]["created_at"] == receipt["ended_at"],
+          "Native ArtifactRef provenance conflicts with its receipt.")
     check(receipt["version"] == 1 and receipt["kind"] == "qa_report" and receipt["producer"] == "qasensei"
           and receipt["plan_sha256"] == settings["plan_sha256"] and receipt["workflow_id"] == h["workflow_id"]
           and receipt["candidate"]["commit"] == candidate["commit"] and receipt["candidate"]["tree"] == candidate["tree"]
@@ -170,8 +214,9 @@ def observe(h, journal, evidence):
             c["status"] == "passed" or c["id"] in witnessed for c in checks if c["required"])
         criteria = dict.fromkeys(criteria, "passed" if passed else "failed")
     else:
-        passed = verdict == "passed" and all(c["status"] == "passed" and c["exit_code"] == 0
+        passed = verdict == "passed"
+        check(not passed or all(c["status"] == "passed" and c["exit_code"] == 0
                  and c["reported_status"] == "passed" and canonical(c["observed"]) == canonical(c["expected"])
-                 for c in checks if c["required"])
+                 for c in checks if c["required"]), "QA pass conflicts with a required check.")
     return evidence.receipt("passed" if passed else "failed", f"Native QA verdict {verdict}.",
                             candidate=candidate, criteria=criteria)

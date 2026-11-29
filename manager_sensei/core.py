@@ -233,9 +233,8 @@ class Journal:
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.execute("PRAGMA synchronous=FULL")
-        require(self.db.execute("PRAGMA user_version").fetchone()[0] == 0,
-                "unsupported_journal", "Unsupported journal version. Use its originating Manager release.", 3)
-        if create:
+        self.db.create_function("manager_native_v1", 0, lambda: 1)
+        if self._workflow_table() == "workflow" and create:
             self.db.executescript('''
                 CREATE TABLE IF NOT EXISTS workflow (id INTEGER PRIMARY KEY CHECK(id=1), plan TEXT NOT NULL, revision INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS task (id TEXT PRIMARY KEY, state TEXT NOT NULL, attempts INTEGER NOT NULL, active_operation TEXT, receipt TEXT);
@@ -248,8 +247,13 @@ class Journal:
 
     def close(self): self.db.close()
 
+    def _workflow_table(self):
+        version = self.db.execute("PRAGMA user_version").fetchone()[0]
+        require(version in (0, 1), "unsupported_journal", "Unsupported journal version. Use its originating Manager release.", 3)
+        return "native_workflow" if version == 1 else "workflow"
+
     def _workflow(self):
-        row = self.db.execute("SELECT * FROM workflow WHERE id=1").fetchone()
+        row = self.db.execute(f"SELECT * FROM {self._workflow_table()} WHERE id=1").fetchone()
         require(row is not None, "workflow_missing", "Initialize a workflow first.")
         return json.loads(row["plan"]), row["revision"]
 
@@ -263,12 +267,12 @@ class Journal:
                 require(old["payload_digest"] == sha(payload), "operation_conflict", "Operation ID was already used with a different payload.", 3)
                 result = json.loads(old["result"])
             else:
-                row = self.db.execute("SELECT revision FROM workflow WHERE id=1").fetchone()
+                row = self.db.execute(f"SELECT revision FROM {self._workflow_table()} WHERE id=1").fetchone()
                 revision = row["revision"] if row else 0
                 require(revision == expected_revision, "revision_conflict", "Refresh status before changing this workflow.", 3)
                 result = action()
                 revision += 1
-                self.db.execute("UPDATE workflow SET revision=? WHERE id=1", (revision,))
+                self.db.execute(f"UPDATE {self._workflow_table()} SET revision=? WHERE id=1", (revision,))
                 result["revision"] = revision
                 self.db.execute("INSERT INTO operation VALUES(?,?,?)", (operation_id, sha(payload), canonical(result).decode()))
                 self.db.execute("INSERT INTO event(operation_id,kind,timestamp,payload) VALUES(?,?,?,?)",
@@ -279,15 +283,27 @@ class Journal:
             self.db.execute("ROLLBACK")
             raise
 
-    def init(self, plan, operation_id, expected_revision=0):
+    def init(self, plan, operation_id, expected_revision=0, *, native=False):
         validate(plan)
+        if native:
+            profiles = {"qa": {"cli:qa-sensei"}, "code": {"cli:taskalong"},
+                        "review": {"cli:review-sensei:fixture", "cli:review-sensei:local-ollama"},
+                        "manager": {"cli:manager-sensei"}}
+            require(all(plan["routes"][role]["profile_ref"] in allowed for role, allowed in profiles.items()),
+                    "unsupported_adapter", "Native journals require an explicit fixed CLI route for every role.", 3)
         def action():
-            require(self.db.execute("SELECT 1 FROM workflow").fetchone() is None, "workflow_exists", "Workflow already exists.", 3)
-            self.db.execute("INSERT INTO workflow VALUES(1,?,0)", (canonical(plan).decode(),))
+            require(self.db.execute(f"SELECT 1 FROM {self._workflow_table()}").fetchone() is None, "workflow_exists", "Workflow already exists.", 3)
+            if native:
+                # Opt in only on an empty journal, atomically with the original plan.
+                # The compatibility view refuses workflow reads/writes by pre-v1 clients.
+                self.db.execute("ALTER TABLE workflow RENAME TO native_workflow")
+                self.db.execute("CREATE VIEW workflow AS SELECT * FROM native_workflow WHERE manager_native_v1()=1")
+                self.db.execute("PRAGMA user_version=1")
+            self.db.execute(f"INSERT INTO {self._workflow_table()} VALUES(1,?,0)", (canonical(plan).decode(),))
             for task in plan["tasks"]:
                 self.db.execute("INSERT INTO task VALUES(?, 'proposed', 0, NULL, NULL)", (task["task_id"],))
             return {"workflow_id": plan["workflow_id"], "behavior_digest": behavior_digest(plan)}
-        return self._mutate(operation_id, {"kind": "init", "plan": plan}, expected_revision, action)
+        return self._mutate(operation_id, {"kind": "native_init.v1" if native else "init", "plan": plan}, expected_revision, action)
 
     def _rows(self):
         return {row["id"]: dict(row) for row in self.db.execute("SELECT * FROM task")}
@@ -297,7 +313,7 @@ class Journal:
             stored = self.db.execute("SELECT content FROM artifact WHERE sha256=?", (artifact["sha256"],)).fetchone()
             if stored is None or len(stored[0]) != artifact["bytes"] or hashlib.sha256(stored[0]).hexdigest() != artifact["sha256"]:
                 return False
-            if artifact["kind"] == "qa_bundle_manifest":
+            if artifact["kind"] == "qa_bundle_manifest" and self._workflow_table() == "native_workflow":
                 # The native manifest also binds plan.json, receipt.json and every check log.
                 for entry in parse(stored[0])["artifacts"]:
                     row = self.db.execute("SELECT content FROM artifact WHERE sha256=?", (entry["sha256"],)).fetchone()
@@ -347,8 +363,7 @@ class Journal:
         require(task_id in tasks, "task_missing", "Unknown task ID.")
         row, task = rows[task_id], tasks[task_id]
         require(row["state"] == "proposed", "task_not_claimable", "Task already has an outcome or unresolved handoff; reconcile its receipt.", 3)
-        profile = plan["routes"][task["role"]]["profile_ref"]
-        require(profile.startswith("cli:") == native, "route_mismatch",
+        require((self._workflow_table() == "native_workflow") == native, "route_mismatch",
                 "Use the handoff operation declared by the approved route.", 3)
         blockers = self._blockers(plan, task, rows)
         require(not blockers, "task_blocked", ", ".join(blockers), 3)
@@ -429,7 +444,7 @@ class Journal:
             require(receipt["workflow_id"] == plan["workflow_id"], "identity_mismatch", "Receipt names another workflow.", 3)
             task = next((t for t in plan["tasks"] if t["task_id"] == receipt["task_id"]), None)
             require(task is not None, "task_missing", "Unknown task.")
-            native_route = plan["routes"][task["role"]]["profile_ref"].startswith("cli:")
+            native_route = self._workflow_table() == "native_workflow"
             require(not native_route or native_blobs is not None or external_observation,
                     "native_receipt_required", "A native route requires evidence from its reserved CLI.", 3)
             if native_blobs is not None:
@@ -494,7 +509,8 @@ class Journal:
             plan, revision = self._workflow(); rows = self._rows(); tasks = []
             obligations = []
             native_roles = set()
-            native_workflow = any(r["profile_ref"].startswith("cli:") for r in plan["routes"].values())
+            native_workflow = self._workflow_table() == "native_workflow"
+            fixture = native_workflow and plan["routes"]["review"]["profile_ref"].endswith(":fixture")
             for task in plan["tasks"]:
                 row = rows[task["task_id"]]; state = row["state"]
                 blockers = self._blockers(plan, task, rows) if state == "proposed" else []
@@ -504,10 +520,13 @@ class Journal:
                 handoff = self.operation(row["active_operation"]) if row["active_operation"] else None
                 native = handoff.get("native") if handoff else None
                 if receipt:
-                    if state == "passed" and native_workflow and task["mandatory"] and task["role"] in {"code", "review", "qa"}:
+                    if state == "passed" and native_workflow and task["mandatory"]:
                         recorded = self.operation("receipt." + sha(receipt))
                         if native and recorded and recorded.get("receipt_digest") == sha(receipt):
                             native_roles.add(task["role"])
+                            if task["role"] == "code" and self._evidence_ok(receipt):
+                                status = next(a for a in receipt["artifacts"] if a["kind"] == "taskalong_status")
+                                fixture |= parse(self.artifact(status["sha256"]))["data"]["qualification"] == "synthetic"
                         else:
                             blockers.append("native_receipt_required")
                     if not self._evidence_ok(receipt): blockers.append("retained_artifact_integrity")
@@ -530,7 +549,8 @@ class Journal:
                     "handoffs_used": sum(t["attempts"] for t in tasks), "limits": plan["limits"],
                     "usage": {"status": "not_aggregated", "tokens": None, "cost": None},
                     "delivery": {"pr": "not_managed", "release": "not_managed", "live_recovery": "not_managed"},
-                    "native_evidence_complete": complete and native_roles == {"code", "review", "qa"},
+                    "native_evidence_complete": complete and {"code", "review", "qa"} <= native_roles,
+                    "proof_scope": ("deterministic_fixture" if fixture else "native_component_evidence") if native_workflow else "operator_attestations",
                     "dispatch": "fixed_native_cli" if native_workflow else "operator_driven_only"}
         finally: self.db.execute("COMMIT")
 
@@ -546,15 +566,19 @@ class Journal:
         return row[0]
 
 
-def build_plan(request):
-    """One fixed G34 graph; no dynamic planner or model invocation."""
+def build_plan(request, *, native=False):
+    """Build the fixed five tasks for a bounded bug or the legacy G34 request."""
     if request.get("schema") == "sensei.manager.plan/1.0": return validate(request)
     closed(request, ["schema", "workflow_id", "behavior", "source", "limits", "routes", "write_paths"], "request")
     require(request["schema"] == "sensei.manager.request/1.0", "unsupported_schema", "Unsupported request schema.")
-    required = {"route-qualified", "result-retained", "candidate-aligned", "no-duplicate-effects"}
-    require(type(request["behavior"]) is dict and type(request["behavior"].get("acceptance")) is dict
-            and set(request["behavior"]["acceptance"]) == required,
-            "invalid_pilot_criteria", "G34 template requires route-qualified, result-retained, candidate-aligned and no-duplicate-effects.")
+    criteria = request["behavior"].get("acceptance", {}) if isinstance(request["behavior"], dict) else {}
+    if native:
+        require(isinstance(criteria, dict) and "continuity" in criteria and len(criteria) > 1,
+                "invalid_pilot_criteria", "The native template requires product criteria and a separate continuity criterion.")
+        product = [key for key in criteria if key != "continuity"]
+    else:
+        require(isinstance(criteria, dict) and set(criteria) == {"route-qualified", "result-retained", "candidate-aligned", "no-duplicate-effects"},
+                "invalid_pilot_criteria", "G34 template requires route-qualified, result-retained, candidate-aligned and no-duplicate-effects.")
     strings(request["write_paths"], "write_paths", empty=True)
     def task(task_id, role, outcome, deps, inputs, criteria, evidence, capabilities, writes=None):
         return {"task_id": task_id, "role": role, "outcome": outcome, "dependencies": deps,
@@ -564,15 +588,29 @@ def build_plan(request):
                 "max_attempts": 1, "mandatory": True}
     plan = {"schema": "sensei.manager.plan/1.0", "workflow_id": request["workflow_id"],
             **{k: request[k] for k in ("behavior", "source", "limits", "routes")},
-            "approvals": {"behavior": None, "implementation": None}, "tasks": [
-                task("qualify", "qa", "Qualify the full baseline route or name the earlier guard.", [], ["baseline", "behavior"],
-                     ["route-qualified"], ["qualification_report", "effect_trace"], ["qualify_route"]),
-                task("implement", "code", "Produce the bounded fix through admitted TaskAlong.", ["qualify"], ["baseline", "qualification_report"],
-                     ["result-retained"], ["native_receipt", "patch", "developer_tests", "candidate_manifest"], ["propose_patch"], request["write_paths"]),
-                task("review", "review", "Independently assess the frozen candidate through ReviewSensei.", ["implement"], ["candidate", "behavior"],
-                     ["result-retained", "candidate-aligned"], ["native_receipt", "assessment"], ["review_candidate"]),
-                task("verify", "qa", "Run frozen acceptance against the same candidate.", ["implement"], ["candidate", "qualification_report", "behavior"],
-                     ["result-retained", "candidate-aligned", "no-duplicate-effects"], ["native_receipt", "check_receipts", "effect_trace"], ["verify_candidate"]),
-                task("continuity", "manager", "Prove fresh-process resume and report retained component outcomes.", ["review", "verify"], ["candidate", "component_receipts"],
-                     ["candidate-aligned", "no-duplicate-effects"], ["resume_receipt"], ["prove_continuity"])]}
+            "approvals": {"behavior": None, "implementation": None}}
+    if native:
+        plan["tasks"] = [
+            task("qualify", "qa", "Witness the baseline behavior with the independent oracle.", [], ["baseline", "behavior"],
+                 product, ["qualification_report", "effect_trace"], ["qualify_route"]),
+            task("implement", "code", "Implement the bounded correction in the admitted TaskAlong unit.", ["qualify"], ["baseline"],
+                 product, ["native_receipt", "patch", "developer_tests", "candidate_manifest"], ["propose_patch"], request["write_paths"]),
+            task("review", "review", "Independently review the complete candidate diff.", ["implement"], ["candidate", "behavior"],
+                 product, ["native_receipt", "assessment"], ["review_candidate"]),
+            task("qa", "qa", "Verify candidate behavior against the frozen oracle.", ["implement"], ["candidate", "behavior"],
+                 product, ["native_receipt", "check_receipts", "effect_trace"], ["verify_candidate"]),
+            task("continuity", "manager", "Recover the same candidate and verdicts in a fresh process.", ["review", "qa"], ["candidate"],
+                 ["continuity"], ["resume_receipt"], ["prove_continuity"])]
+    else:
+        plan["tasks"] = [
+                    task("qualify", "qa", "Qualify the full baseline route or name the earlier guard.", [], ["baseline", "behavior"],
+                         ["route-qualified"], ["qualification_report", "effect_trace"], ["qualify_route"]),
+                    task("implement", "code", "Produce the bounded fix through admitted TaskAlong.", ["qualify"], ["baseline", "qualification_report"],
+                         ["result-retained"], ["native_receipt", "patch", "developer_tests", "candidate_manifest"], ["propose_patch"], request["write_paths"]),
+                    task("review", "review", "Independently assess the frozen candidate through ReviewSensei.", ["implement"], ["candidate", "behavior"],
+                         ["result-retained", "candidate-aligned"], ["native_receipt", "assessment"], ["review_candidate"]),
+                    task("verify", "qa", "Run frozen acceptance against the same candidate.", ["implement"], ["candidate", "qualification_report", "behavior"],
+                         ["result-retained", "candidate-aligned", "no-duplicate-effects"], ["native_receipt", "check_receipts", "effect_trace"], ["verify_candidate"]),
+                    task("continuity", "manager", "Prove fresh-process resume and report retained component outcomes.", ["review", "verify"], ["candidate", "component_receipts"],
+                         ["candidate-aligned", "no-duplicate-effects"], ["resume_receipt"], ["prove_continuity"])]
     return validate(plan)
