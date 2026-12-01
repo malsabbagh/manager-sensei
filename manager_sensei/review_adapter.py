@@ -8,6 +8,8 @@ from .native import check, digest, fields, freeze, invoke, read
 
 COMPONENT = "review-sensei"
 VERSION = "0.9.0"
+CLOUD_PROFILE = "deep-verification"
+CLOUD_MODEL = "deepseek-v4.1-flash:cloud"
 
 
 def inventory(patch):
@@ -45,7 +47,8 @@ def inventory(patch):
 
 def prepare(h, settings, root, journal):
     profile = h["profile_ref"]
-    check(profile in {"cli:review-sensei:fixture", "cli:review-sensei:local-ollama"},
+    check(profile in {"cli:review-sensei:fixture", "cli:review-sensei:local-ollama",
+                      "cli:review-sensei:" + CLOUD_PROFILE},
           "Select a supported explicit ReviewSensei profile.")
     provider = profile.split(":")[-1]
     keys = ["config", "config_sha256"]
@@ -73,7 +76,11 @@ def launch(h, journal):
         f.write(patch)
     args = ["--diff", root / "input.diff", "--config", root / "config.yml", "--base-sha", c["base_commit"],
             "--head-sha", c["commit"], "--format", "json", "--exit-semantics", "review", "--no-learning-proposals",
-            "--output", root / "result.json", "--outcome", root / "outcome.json", "--provider", n["provider"]]
+            "--output", root / "result.json", "--outcome", root / "outcome.json"]
+    if n["provider"] == CLOUD_PROFILE:
+        args.extend(["--provider", "cloud-ollama", "--profile", CLOUD_PROFILE, "--model", CLOUD_MODEL])
+    else:
+        args.extend(["--provider", n["provider"]])
     if n["provider"] == "fixture":
         check(digest(read(root / "fixture.json")) == settings["fixture_sha256"], "The reserved review fixture changed.")
         args.extend(["--model", "fixture-v1", "--fixture-response", root / "fixture.json"])
@@ -101,8 +108,12 @@ def observe(h, journal, evidence):
     evidence.add("assessment", result_raw, root / "result.json")
     fields(outcome, ("schema_version", "base_sha", "head_sha", "status", "stage_summary"), "ReviewSensei outcome")
     fields(result, ("provider", "coverage", "review_status", "evidence_policy", "comments"), "ReviewSensei result")
+    expected_provider = n["provider"]
+    if expected_provider == CLOUD_PROFILE:
+        check(result.get("model") == CLOUD_MODEL, "The review model differs from the selected profile.")
+        expected_provider = "ollama"
     check(outcome["schema_version"] == "1.0" and outcome["base_sha"] == c["base_commit"]
-          and outcome["head_sha"] == c["commit"] and result["provider"] == n["provider"],
+          and outcome["head_sha"] == c["commit"] and result["provider"] == expected_provider,
           "The independent review has a conflicting provider or candidate.")
     files, hunks = inventory(journal.artifact(c["diff_sha256"]))
     coverage = fields(result["coverage"], ("schema_version", "enumeration_complete", "fully_reviewed", "enumerated_paths",

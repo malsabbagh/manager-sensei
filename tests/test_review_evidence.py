@@ -33,6 +33,14 @@ class ReviewEvidenceTests(unittest.TestCase):
 
         self.assertEqual(assess(result, outcome)["state"], "passed")
         self.assertEqual(assess(result | {"review_verdict": verdict}, outcome)["state"], "passed")
+        handoff["native"]["provider"] = "deep-verification"
+        cloud = result | {"provider": "ollama", "model": "deepseek-v4.1-flash:cloud"}
+        self.assertEqual(assess(cloud, outcome)["state"], "passed")
+        with self.assertRaisesRegex(Refusal, "review model"):
+            assess(cloud | {"model": "different"}, outcome)
+        with self.assertRaisesRegex(Refusal, "conflicting provider"):
+            assess(cloud | {"provider": "fixture"}, outcome)
+        handoff["native"]["provider"] = "fixture"
         for reason, change in (
             ("conflicting provider or candidate", lambda r, o: o.update(head_sha="e" * 40)),
             ("incomplete assessment work", lambda r, o: r.update(review_status="partial")),
