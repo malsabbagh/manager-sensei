@@ -268,7 +268,8 @@ def interview(plan):
 def validate_native_plan(plan):
     validate(plan)
     profiles = {"qa": {"cli:qa-sensei"}, "code": {"cli:taskalong"},
-                "review": {"cli:review-sensei:fixture", "cli:review-sensei:local-ollama"},
+                "review": {"cli:review-sensei:fixture", "cli:review-sensei:local-ollama",
+                           "cli:review-sensei:deep-verification"},
                 "manager": {"cli:manager-sensei"}}
     require(all(plan["routes"][role]["profile_ref"] in allowed for role, allowed in profiles.items()),
             "unsupported_adapter", "Native journals require an explicit fixed CLI route for every role.", 3)

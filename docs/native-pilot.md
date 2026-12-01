@@ -52,6 +52,18 @@ manager-sensei dispatch --db workflow.db --task-id qualify --operation-id baseli
 | `review`, `cli:review-sensei:fixture` or `cli:review-sensei:local-ollama` | Supply `config` and `config_sha256`. Only the fixture route also takes `fixture_response` and `fixture_sha256`. Manager reviews the retained binary-diff bytes using ReviewSensei 0.9.0, explicit provider, base/head, JSON output, run outcome and review exit semantics. Every path and hunk in an ordinary text modification must be reviewed. Findings awaiting disposition prevent a clean pass. |
 | `continuity`, `cli:manager-sensei` | Supply `{}`. A fresh installed `manager-sensei report` must recover the exact candidate, independent passed results, and only the continuity operation itself outstanding. Its exact stdout is retained. |
 
+For an already authorized Ollama Cloud review, select
+`cli:review-sensei:deep-verification` in the reviewed plan and supply `config`
+and `config_sha256`. The installed ReviewSensei 0.9.0 named profile selects the
+Ollama Cloud endpoint and its configured credential. Manager pins
+`deepseek-v4.1-flash:cloud` on invocation and verifies the adapter and model in
+the retained result. The operator supplies the allowance and source disclosure
+authority for that provider.
+
+A complete native review with exit 1 and active findings records a failed
+assessment on the frozen candidate. Unknown dispositions or missing coverage
+keep reconciliation open.
+
 After TaskAlong produces its immutable commit, use the designated disposable
 QA checkout at that revision. Freeze the candidate QA plan with the original
 oracle and fixtures. Write the shared manifest to the reserved `candidate`
