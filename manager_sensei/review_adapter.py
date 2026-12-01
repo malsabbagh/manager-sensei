@@ -136,9 +136,14 @@ def observe(h, journal, evidence):
           and "bounded_work_receipt" not in result and ("decision_pass" not in result or
               isinstance(result["decision_pass"], dict) and result["decision_pass"].get("status") == "complete"),
           "ReviewSensei has pending or incomplete assessment work.")
+    # A full review that rejected the candidate can have active findings.
+    # A successful exit still requires every finding to have a closed disposition.
+    dispositions = ("fixed", "outdated")
+    if capture["exit_code"] == 1:
+        dispositions += ("new", "still-present")
     check(type(result["comments"]) is list and type(result.get("finding_lifecycles", [])) is list
-          and all(isinstance(i, dict) and i.get("state") in ("fixed", "outdated")
-          for i in result.get("finding_lifecycles", [])), "ReviewSensei has open finding dispositions.")
+          and all(isinstance(i, dict) and i.get("state") in dispositions
+          for i in result.get("finding_lifecycles", [])), "ReviewSensei has open or unverified finding dispositions.")
     # This conservative pilot admits a clean result. Preserve advisory or undecided findings for disposition.
     verdict = result.get("review_verdict", {})
     if "review_verdict" in result:

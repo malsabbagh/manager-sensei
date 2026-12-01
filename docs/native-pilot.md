@@ -60,6 +60,10 @@ Ollama Cloud endpoint and its configured credential. Manager pins
 the retained result. The operator supplies the allowance and source disclosure
 authority for that provider.
 
+A complete native review with exit 1 and active findings records a failed
+assessment on the frozen candidate. Unknown dispositions or missing coverage
+keep reconciliation open.
+
 After TaskAlong produces its immutable commit, use the designated disposable
 QA checkout at that revision. Freeze the candidate QA plan with the original
 oracle and fixtures. Write the shared manifest to the reserved `candidate`
