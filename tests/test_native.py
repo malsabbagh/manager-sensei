@@ -1,0 +1,303 @@
+"""Public CLI controls for the fixed plan. Optional pins exercise the owner CLIs."""
+from contextlib import closing
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from manager_sensei import qa_adapter
+from manager_sensei.core import Journal, behavior_digest, canonical
+from manager_sensei.native import dispatch as native_dispatch, invoke
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def sha(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def save(path, data):
+    path.write_text(json.dumps(data) + "\n")
+    return str(path)
+
+
+def pilot(repository, base, *, baseline_id="qualify", verify_id="qa"):
+    def task(name, role, depends, inputs, capability, evidence):
+        writes = ["arithmetic.py"] if role == "code" else []
+        return {"task_id": name, "role": role, "outcome": capability, "dependencies": depends,
+                "inputs": inputs, "acceptance": ["continuity" if role == "manager" else "sum"],
+                "permitted_effects": ["read_source", "local_test"] + (["workspace_write"] if writes else []),
+                "write_paths": writes, "max_attempts": 1, "required_capabilities": [capability],
+                "required_evidence": evidence, "mandatory": True}
+
+    tasks = [task(baseline_id, "qa", [], ["baseline"], "qualify_route", ["qualification_report", "effect_trace"]),
+             task("implement", "code", [baseline_id], ["baseline"], "propose_patch",
+                  ["native_receipt", "patch", "developer_tests", "candidate_manifest"]),
+             task("review", "review", ["implement"], ["candidate"], "review_candidate", ["native_receipt", "assessment"]),
+             task(verify_id, "qa", ["implement"], ["candidate"], "verify_candidate", ["native_receipt", "check_receipts", "effect_trace"]),
+             task("continuity", "manager", ["review", verify_id], ["candidate"], "prove_continuity", ["resume_receipt"])]
+    profiles = {"qa": "cli:qa-sensei", "code": "cli:taskalong", "review": "cli:review-sensei:fixture",
+                "manager": "cli:manager-sensei"}
+    plan = {"schema": "sensei.manager.plan/1.0", "workflow_id": "addition-pilot",
+            "behavior": {"goal": "Add two integers.",
+                         "examples": ["Adding two and three returns five."],
+                         "acceptance": {"sum": "Observe the expected sum.", "continuity": "Resume once."},
+                         "non_goals": ["Publication and delivery."], "decision_owner": "fixture owner"},
+            "source": {"repository": repository, "base_commit": base}, "limits": {"max_handoffs": 5, "repair_limit": 0},
+            "routes": {role: {"profile_ref": profile, "available": True,
+                              "capabilities": [t["required_capabilities"][0] for t in tasks if t["role"] == role],
+                              "reason": "Local deterministic fixture."} for role, profile in profiles.items()},
+            "tasks": tasks, "approvals": {}}
+    for k in ("behavior", "implementation"):
+        plan["approvals"][k] = {"digest": behavior_digest(plan), "authority_ref": "fixture:existing"}
+    return plan
+
+
+class CLI(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.db = self.root / "journal.db"
+        self.env = os.environ.copy()
+        self.env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", PYTHONDONTWRITEBYTECODE="1")
+        if self.env.get("MANAGER_CLI"):
+            self.manager = [self.env["MANAGER_CLI"]]
+            self.env.pop("PYTHONPATH", None)
+        else:
+            self.manager = [sys.executable, "-m", "manager_sensei"]
+            self.env["PYTHONPATH"] = str(ROOT)
+
+    def call(self, cmd, *, expected=0):
+        p = subprocess.run(cmd, cwd=self.root, capture_output=True, env=self.env, timeout=60)
+        self.assertEqual(p.returncode, expected, (cmd, p.stdout, p.stderr))
+        return p.stdout
+
+    def cli(self, *args, expected=0):
+        return json.loads(self.call([*self.manager, *map(str, args), "--db", str(self.db)], expected=expected))
+
+    def init(self, plan):
+        self.cli("init", "--native", "--operation-id", "init", "--plan", save(self.root / "workflow.json", plan))
+
+    def dispatch(self, task, settings, revision=None, *, expected=0):
+        if revision is None:
+            revision = self.cli("status")["data"]["revision"]
+        return self.cli("dispatch", "--task-id", task, "--operation-id", "op-" + task,
+                        "--expected-revision", revision, "--input", save(self.root / "settings.json", settings),
+                        expected=expected)
+
+    def task(self, report, name):
+        return next(t for t in report["tasks"] if t["task_id"] == name)
+
+    def make_product(self):
+        self.repo = self.root / "product"
+        self.repo.mkdir()
+        (self.repo / ".gitignore").write_text(".qa-observations\n")
+        (self.repo / "arithmetic.py").write_text("def add(a, b):\n    return a - b\n")
+        (self.repo / "check.py").write_text("from arithmetic import add\nassert add(2, 3) == 5\n")
+        (self.repo / "check_sum.py").write_text(
+            "import json,sys\nfrom pathlib import Path\nsys.dont_write_bytecode=True\n"
+            "from arithmetic import add\nvalue=add(2,3)\n"
+            "with Path('.qa-observations').open('a') as ledger: ledger.write(str(value)+'\\n')\n"
+            "print(json.dumps({'version':1,'status':'passed','observed':{'sum':value},"
+            "'effects':[{'kind':'observation','count':1}]}))\n")
+        self.git("init", "-b", "main")
+        self.git("config", "user.name", "Fixture")
+        self.git("config", "user.email", "fixture@example.invalid")
+        self.git("add", ".")
+        self.git("commit", "-qm", "Disposable addition baseline")
+        self.base = self.git("rev-parse", "HEAD")
+
+    def git(self, *args):
+        return self.call(["git", "-C", self.repo, *args]).decode().strip()
+
+    def freeze_qa(self, tag):
+        folder = self.root / tag
+        folder.mkdir()
+        spec = {"version": 1, "workflow_id": "addition-pilot", "repository": str(self.repo),
+                "candidate_commit": self.git("rev-parse", "HEAD"), "checks": [{
+                    "id": "sum", "required": True, "argv": [sys.executable, "check_sum.py"],
+                    "expected": {"sum": 5}, "fixtures": ["check_sum.py"], "timeout_seconds": 10}]}
+        plan = folder / "plan.json"
+        self.call(["qa-sensei", "plan", "--spec", save(folder / "spec.json", spec), "--out", plan])
+        return {"plan": str(plan), "plan_sha256": sha(plan.read_bytes()), "suite": "addition",
+                "expected_verdict": "failed" if tag == "baseline" else "passed"}
+
+
+@unittest.skipUnless(shutil.which("qa-sensei"), "requires installed qa-sensei")
+class RetainedBundleTests(CLI):
+    def setUp(self):
+        super().setUp()
+        self.make_product()
+        settings = self.freeze_qa("baseline")
+        original = self.root / "baseline"
+        self.call(["qa-sensei", "candidate", "--plan", settings["plan"], "--base-commit", self.base,
+                   "--out", original / "candidate.json"])
+        self.call(["qa-sensei", "run", "--plan", settings["plan"], "--plan-sha256", settings["plan_sha256"],
+                   "--out", original / "bundle"])
+        raw = self.call(["qa-sensei", "export", "--candidate", original / "candidate.json",
+                         "--bundle", original / "bundle", "--task-id", "qa", "--suite", "addition"])
+        (original / "export.json").write_bytes(raw)
+        self.copy = self.root / "copied"
+        original.rename(self.copy)
+        self.candidate = json.loads((self.copy / "candidate.json").read_bytes())
+        self.init(pilot(str(self.repo), self.base, baseline_id="qa", verify_id="verify"))
+        self.settings = {"bundle": str(self.copy / "bundle"), "export": str(self.copy / "export.json"),
+                         "suite": "addition", "expected_verdict": "failed",
+                         "plan_sha256": settings["plan_sha256"], "export_sha256": sha(raw)}
+
+    def test_original_qa_bytes_survive_relocation_and_restart(self):
+        report = self.dispatch("qa", self.settings)["data"]
+        task = self.task(report, "qa")
+        self.assertEqual(task["state"], "passed", task)
+        self.assertEqual(task["receipt"]["candidate"], self.candidate)
+        for kind, source in [("qa_export", "export.json"), ("native_receipt", "bundle/receipt.json"),
+                             ("qa_bundle_manifest", "bundle/manifest.json")]:
+            ref = next(a for a in task["receipt"]["artifacts"] if a["kind"] == kind)
+            destination = self.root / kind
+            self.cli("export-artifact", "--sha256", ref["sha256"], "--output", destination)
+            self.assertEqual(destination.read_bytes(), (self.copy / source).read_bytes())
+        stdout_sha = sha(next((self.copy / "bundle/evidence").glob("*.stdout.log")).read_bytes())
+        shutil.rmtree(self.copy)
+        self.assertEqual(self.cli("resume")["data"], report)
+        self.assertEqual(self.dispatch("qa", self.settings, revision=0)["data"], report)
+        self.assertEqual(self.cli("gate", expected=3)["data"]["handoffs_used"], 1)
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("UPDATE artifact SET content=X'01' WHERE sha256=?",
+                       (stdout_sha,))
+        self.assertEqual(self.task(self.cli("report")["data"], "qa")["state"], "blocked")
+
+    def test_missing_evidence_and_schema_conflict(self):
+        p = self.copy / "bundle/receipt.json"
+        p.write_bytes(p.read_bytes() + b" ")
+        report = self.dispatch("qa", self.settings)["data"]
+        self.assertEqual(self.task(report, "qa")["receipt"]["effects"], "unknown")
+        self.assertEqual(report["unresolved_operations"][0]["operation_id"], "op-qa")
+        altered = self.settings | {"suite": "another"}
+        self.assertEqual(self.dispatch("qa", altered, expected=3)["error"]["code"], "operation_conflict")
+
+    def test_new_schema_rejected_before_reservation(self):
+        p = self.copy / "export.json"
+        doc = json.loads(p.read_bytes())
+        doc["schema"] = "sensei.qa/2.0"
+        save(p, doc)
+        self.settings["export_sha256"] = sha(p.read_bytes())
+        self.dispatch("qa", self.settings, expected=3)
+        self.assertEqual(self.cli("report")["data"]["handoffs_used"], 0)
+
+    def test_incomplete_frozen_plan_refused_before_reservation(self):
+        path = self.copy / "bundle/plan.json"
+        original = path.read_bytes()
+        for edit in (lambda doc: doc.pop("spec"), lambda doc: doc.pop("checks"),
+                     lambda doc: doc["checks"][0].pop("fixtures")):
+            doc = json.loads(original)
+            edit(doc)
+            save(path, doc)
+            refused = self.dispatch("qa", self.settings | {"plan_sha256": sha(path.read_bytes())}, expected=2)
+            self.assertEqual(refused["error"]["code"], "invalid_contract")
+        self.assertEqual(self.cli("status")["data"]["handoffs_used"], 0)
+
+    def test_bundle_without_verify_export_still_requires_a_complete_gate(self):
+        calls = []
+        def incomplete_gate(tool, args, cwd):
+            calls.append(args[0])
+            code, raw = invoke(tool, args, cwd)
+            gate = json.loads(raw)
+            del gate["verdict"]
+            return code, canonical(gate)
+        with closing(Journal(self.db)) as journal, patch.object(qa_adapter, "capabilities",
+                return_value=["candidate", "run", "gate", "export"]), patch.object(qa_adapter, "invoke", side_effect=incomplete_gate):
+            report = native_dispatch(journal, "qa", "observe-bundle", 1, self.settings)
+        self.assertEqual(calls, ["gate"])
+        receipt = self.task(report, "qa")["receipt"]
+        self.assertEqual((receipt["state"], receipt["effects"]), ("blocked", "unknown"))
+        self.assertIn("QA gate", receipt["reason"])
+
+
+class CompatibilityTests(CLI):
+    def setUp(self):
+        super().setUp()
+        self.plan = pilot(str(self.root), "a" * 40)
+        self.plan_path = save(self.root / "workflow.json", self.plan)
+
+    def test_legacy_journal_keeps_existing_routes_and_operations(self):
+        self.cli("init", "--plan", self.plan_path, "--operation-id", "initialize")
+        self.assertEqual(self.dispatch("qualify", {}, expected=3)["error"]["code"], "route_mismatch")
+        h = self.cli("claim", "--task-id", "qualify", "--operation-id", "existing", "--expected-revision", 1)
+        self.assertEqual(h["data"]["dispatch"], "not_performed")
+        self.assertEqual(self.cli("resume")["data"]["dispatch"], "operator_driven_only")
+        self.cli("init", "--native", "--plan", self.plan_path, "--operation-id", "upgrade",
+                 "--expected-revision", 2, expected=3)
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT attempts FROM task WHERE id='qualify'").fetchone()[0], 1)
+
+    def test_native_journal_fences_old_clients_and_manual_bypass(self):
+        self.init(self.plan)
+        old_mode = self.cli("init", "--plan", self.plan_path, "--operation-id", "legacy",
+                            "--expected-revision", 1, expected=3)
+        self.assertEqual(old_mode["error"]["code"], "route_mismatch")
+        self.cli("claim", "--task-id", "qualify", "--operation-id", "manual", "--expected-revision", 1, expected=3)
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 1)
+            with self.assertRaisesRegex(sqlite3.OperationalError, "manager_native_v1"):
+                db.execute("SELECT * FROM workflow WHERE id=1").fetchone()
+        self.assertEqual(self.cli("status")["data"]["handoffs_used"], 0)
+
+    def test_native_journal_requires_both_candidate_gates_before_continuity(self):
+        self.plan["tasks"][-1]["dependencies"] = ["review"]
+        for approval in self.plan["approvals"].values():
+            approval["digest"] = behavior_digest(self.plan)
+        result = self.cli("init", "--native", "--plan", save(self.root / "workflow.json", self.plan),
+                          "--operation-id", "incomplete-plan", expected=3)
+        self.assertEqual(result["error"]["code"], "unsupported_native_plan")
+
+    def test_unknown_version_fails_before_writes(self):
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("PRAGMA user_version=17")
+        self.assertEqual(self.cli("init", "--native", "--plan", self.plan_path, "--operation-id", "new",
+                                  expected=3)["error"]["code"], "unsupported_journal")
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 17)
+            self.assertEqual(db.execute("SELECT count(*) FROM sqlite_master").fetchone()[0], 0)
+
+
+@unittest.skipUnless(shutil.which("qa-sensei"), "requires installed qa-sensei")
+class NativeObservationTests(CLI):
+    def baseline(self, edit):
+        self.make_product()
+        script = self.repo / "check_sum.py"
+        script.write_text(edit(script.read_text()))
+        self.git("add", "check_sum.py")
+        self.git("commit", "-qm", "Freeze the baseline oracle")
+        self.base = self.git("rev-parse", "HEAD")
+        self.init(pilot(str(self.repo), self.base))
+        return self.dispatch("qualify", self.freeze_qa("baseline"))["data"]
+
+    def test_oracle_can_report_its_observed_mismatch_and_exit_one(self):
+        report = self.baseline(lambda script: script.replace("'status':'passed'", "'status':'failed'") + "raise SystemExit(1)\n")
+        self.assertEqual(self.task(report, "qualify")["state"], "passed")
+
+    def test_nonzero_exit_without_observations_cannot_qualify_the_bug(self):
+        report = self.baseline(lambda script: "raise SystemExit(1)\n")
+        self.assertEqual(self.task(report, "qualify")["state"], "failed")
+        self.assertEqual(self.task(report, "implement")["state"], "blocked")
+
+    def test_unsettled_effect_survives_resume_with_original_observations(self):
+        report = self.baseline(lambda script: script.replace("'count':1", "'disposition':'unknown'"))
+        receipt = self.task(report, "qualify")["receipt"]
+        self.assertEqual((receipt["state"], receipt["effects"]), ("blocked", "unknown"))
+        native = next(a for a in receipt["artifacts"] if a["kind"] == "native_receipt")
+        self.cli("export-artifact", "--sha256", native["sha256"], "--output", self.root / "original.json")
+        check = json.loads((self.root / "original.json").read_bytes())["checks"][0]
+        self.assertEqual(check["effects"], [{"kind": "observation", "disposition": "unknown"}])
+        self.assertEqual(self.cli("resume")["data"], report)
+        self.assertEqual(self.cli("gate", expected=3)["data"]["unresolved_operations"][0]["effects"], "unknown")
+        self.assertEqual((self.repo / ".qa-observations").read_text(), "-1\n")

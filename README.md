@@ -5,17 +5,17 @@ new name for TaskAlong; existing `taskalong` command, import and state identitie
 remain compatibility contracts until an explicit migration is qualified.
 
 
-A working, local, operator-driven CLI for one static G34 workflow. It turns a
-bounded request into actionable tasks, validates the graph, reserves handoffs,
-retains component run pointers and exact evidence bytes, and reports the next
-action after a fresh-process restart. Python 3.11+; no runtime dependencies.
+Manager coordinates one fixed five-task pilot in a local SQLite journal. A trusted
+operator supplies the plan, existing authority references and installed component
+CLIs. Native workflows reserve each handoff before launching it, bind independent
+review and QA to the complete Code candidate, and reconcile lost acknowledgements.
+The installed-CLI arithmetic control uses a synthetic TaskAlong worker and ReviewSensei
+fixture backend. Live provider qualification remains open.
 
-This is bootstrap scaffolding. Automatic CodeSensei/ReviewSensei/QASensei invocation,
-native status reconciliation, provider cost/token enforcement, dynamic repair,
-and live-provider qualification are **unsupported**. `claim` exports a handoff;
-the operator invokes the existing component and uses `record` to retain its
-receipt. `resume` reads retained state and identifies operations that need native
-reconciliation. It does not contact a component or silently retry it.
+Use `plan --native` and `init --native` for the bounded bug workflow. The
+[installed CLI guide](docs/native-pilot.md) covers inputs, proof, journal
+compatibility and recovery. The original `claim` and `record` workflow is
+available with the default `init`. Python 3.11+ is required.
 
 ## Run without installation
 
@@ -109,13 +109,10 @@ Use `record` to reconcile that same operation later. Events explicitly distingui
 `observe_external` from Manager's own `claim`; importing history never means that
 Manager drove an earlier execution.
 
-The current receipt is an **operator attestation**, not an automated parser or
-authenticator of a native QA/Review verdict. A trusted operator must map the
-actual component verdict faithfully and include accounting uncertainty in
-`obligations`; local hashes cannot prove origin or execution. This bootstrap gate
-does not independently establish that CodeSensei, ReviewSensei or QASensei ran. A real
-pilot claim requires their actual native receipts and qualified adapters or
-explicit operator verification, retained separately from fixture conformance.
+In an operator journal, a trusted operator attests to the component verdict
+and records accounting uncertainty in `obligations`. In a native journal,
+the fixed adapters derive the receipt from component evidence. The report
+marks synthetic TaskAlong or Review inputs with `proof_scope=deterministic_fixture`.
 
 `sensei.candidate/1.0` contains `repository`, `base_commit`, `commit`, `tree`,
 `diff_sha256`, `dirty`, `untracked_sha256`, `fixture_sha256` and
@@ -124,8 +121,8 @@ manifest; each component may additionally retain its own execution environment.
 Code's retained `candidate_manifest` artifact must equal this candidate object.
 Post-Code Review and QA bind the entire same object; changed dirty/untracked
 content or environment fingerprints refuse acceptance even when commit is equal.
-The invoking component owns computing and verifying those source fingerprints;
-Manager does not inspect a live mutable checkout. Freeze the source before use.
+The invoking component computes these fingerprints. The native TaskAlong
+adapter also checks the Git diff between the two frozen commits.
 
 Artifact records contain `kind`, local `path`, `sha256`, `bytes`, `media_type`,
 `producer` and `created_at`. Paths are explicit local transport details only.
@@ -136,7 +133,7 @@ after import. `export-artifact --db DB --sha256 HASH --output NEW_FILE` retrieve
 the verified retained bytes without overwriting an existing file. SHA-256 covers
 exact bytes, not parsed JSON. Native artifacts stay byte-for-byte unchanged.
 
-`status`, `resume`, and `report` return the same coherent read snapshot, including
+For operator journals, `status`, `resume` and `report` return the same coherent read snapshot, including
 criteria/evidence per task, exact candidate, unresolved operations and next
 actions. Usage remains explicitly `not_aggregated`/null; no zero-cost inference
 claim is made. Publication, release and live recovery are separate, unmanaged
@@ -164,10 +161,7 @@ the proposed cross-component `sensei.task/1.0` or `sensei.result/1.0` protocol.
 
 The database and input files are operator-trusted local state. This is not a
 multi-tenant service, distributed lease system, hostile-local-user sandbox or
-credential store. Keep it private and exclude secrets/unrelated captures. No
-credentials are read, copied or changed by Manager. Database schema versioning,
-export/import migration, artifact retention policy and authenticated component
-receipt adapters belong to the next reviewed increment.
+credential store. Keep it private and exclude secrets/unrelated captures. Native CLI invocations use the operator-selected environment. Journal format 1 is opt-in at initialization. Full archive migration, pruning and authenticated receipts remain future work.
 
 ## Validation and integration
 
@@ -190,10 +184,7 @@ qualification. See [PROGRESS.md](PROGRESS.md) for completed capabilities and
 a synthetic, intentionally unresolved example. It contains no account settings,
 provider profile or authorization.
 
-The next integration increment is fixed native CLI adapters with exact command
-and receipt contracts, one real result round trip, and a common candidate manifest
-with QA. Existing workflow databases and native operations remain authoritative.
-No existing private evidence or workflow state is distributed with this source.
+The native pilot preserves each component’s original run records. Its current scope, exact source pins and outstanding live proof are in the [installed CLI guide](docs/native-pilot.md).
 
 ## License
 

@@ -1,0 +1,64 @@
+{
+  "behavior": {
+    "acceptance": {
+      "continuity": "Recover the same candidate without repeating a native operation.",
+      "sum": "The independent check observes five for two plus three."
+    },
+    "decision_owner": "operator",
+    "examples": [
+      "Adding two and three returns five."
+    ],
+    "goal": "Return the sum of two integers.",
+    "non_goals": [
+      "No publication or delivery."
+    ]
+  },
+  "limits": {
+    "max_handoffs": null,
+    "repair_limit": null
+  },
+  "routes": {
+    "code": {
+      "available": false,
+      "capabilities": [
+        "propose_patch"
+      ],
+      "profile_ref": "cli:taskalong",
+      "reason": "Set availability from the selected installed route."
+    },
+    "manager": {
+      "available": false,
+      "capabilities": [
+        "prove_continuity"
+      ],
+      "profile_ref": "cli:manager-sensei",
+      "reason": "Set availability from the selected installed route."
+    },
+    "qa": {
+      "available": false,
+      "capabilities": [
+        "qualify_route",
+        "verify_candidate"
+      ],
+      "profile_ref": "cli:qa-sensei",
+      "reason": "Set availability from the selected installed route."
+    },
+    "review": {
+      "available": false,
+      "capabilities": [
+        "review_candidate"
+      ],
+      "profile_ref": "cli:review-sensei:fixture",
+      "reason": "Set availability from the selected installed route."
+    }
+  },
+  "schema": "sensei.manager.request/1.0",
+  "source": {
+    "base_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "repository": "/absolute/disposable/arithmetic"
+  },
+  "workflow_id": "addition-pilot",
+  "write_paths": [
+    "arithmetic.py"
+  ]
+}

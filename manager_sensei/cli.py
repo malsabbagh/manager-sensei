@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 from . import __version__
+from .review_adapter import VERSION as INDEPENDENT_REVIEW_VERSION
 from .core import (Journal, MAX_ARTIFACTS, MAX_BYTES, Refusal, behavior_digest,
                    build_plan, canonical, interview, load, require, validate)
 
@@ -16,7 +17,7 @@ class Parser(argparse.ArgumentParser):
 
 
 def parser():
-    root = Parser(prog="manager-sensei", description="Local operator-driven coordinator; automatic component dispatch is unsupported.")
+    root = Parser(prog="manager-sensei", description="Local fixed-plan coordinator with native CLI and operator handoffs.")
     root.add_argument("--version", action="version", version=__version__)
     root.add_argument("--json", action="store_true")
     sub = root.add_subparsers(dest="command", required=True)
@@ -25,13 +26,21 @@ def parser():
         return cmd
     command("capabilities")
     p = command("plan"); p.add_argument("--input", required=True)
+    p.add_argument("--native", action="store_true", help="Build the fixed native CLI pilot for a bounded bug.")
     p.add_argument("--behavior-authority-ref"); p.add_argument("--implementation-authority-ref")
     for name in ("validate", "interview"):
         p = command(name); p.add_argument("--plan", required=True)
     p = command("init"); p.add_argument("--plan", required=True); p.add_argument("--db", required=True)
     p.add_argument("--operation-id", required=True); p.add_argument("--expected-revision", type=int, default=0)
+    p.add_argument("--native", action="store_true", help="Create a new v1 fixed-CLI journal.")
     p = command("claim"); p.add_argument("--db", required=True); p.add_argument("--task-id", required=True)
     p.add_argument("--operation-id", required=True); p.add_argument("--expected-revision", type=int, required=True)
+    p = command("dispatch")
+    p.add_argument("--db", required=True)
+    p.add_argument("--task-id", required=True)
+    p.add_argument("--operation-id", required=True)
+    p.add_argument("--expected-revision", required=True, type=int)
+    p.add_argument("--input", required=True, help="Trusted adapter settings JSON for this task's fixed CLI.")
     for name in ("record", "observe"):
         p = command(name); p.add_argument("--db", required=True); p.add_argument("--receipt", required=True)
         p.add_argument("--operation-id", required=True); p.add_argument("--expected-revision", type=int, required=True)
@@ -44,22 +53,23 @@ def parser():
 
 def capabilities():
     return {"schema": "sensei.manager.capabilities/1.0", "version": __version__,
-            "operations": ["plan", "validate", "interview", "init", "claim", "record", "observe", "status", "resume", "report", "gate", "events", "export-artifact"],
+            "qualified_review_versions": {"independent": INDEPENDENT_REVIEW_VERSION, "taskalong_fixture": "0.8.8"},
+            "operations": ["plan", "validate", "interview", "init", "claim", "dispatch", "record", "observe", "status", "resume", "report", "gate", "events", "export-artifact"],
             "schemas": ["sensei.manager.plan/1.0", "sensei.manager.handoff/1.0", "sensei.manager.receipt/1.0", "sensei.candidate/1.0"],
-            "automatic_dispatch": False, "native_status_reconciliation": False,
-            "resume": "read retained state and require operator reconciliation of unresolved component operations",
+            "automatic_dispatch": True, "fixed_adapters": ["cli:qa-sensei", "cli:taskalong", "cli:review-sensei:fixture", "cli:review-sensei:local-ollama", "cli:manager-sensei"], "native_status_reconciliation": True,
+            "resume": "inspect the original native run or retained receipt for unresolved fixed-adapter handoffs",
             "budget_enforcement": {"handoff_count": "enforced", "provider_cost": "unsupported", "tokens": "unsupported", "provider_time": "unsupported"},
             "limits": {"input_bytes": MAX_BYTES, "artifact_bytes": MAX_BYTES, "artifacts_per_receipt": MAX_ARTIFACTS, "tasks": 32},
             "repairs": "new separately reviewed plan required", "criterion_spelling": "passed (legacy pass accepted without rewriting native receipts)",
-            "effects": ["local_journal_write", "explicit_artifact_import_export"],
-            "unsupported": ["provider_execution", "provider_fallback", "remote_cancel", "release", "PR_approval", "live_recovery"]}
+            "effects": ["local_journal_write", "explicit_artifact_import_export", "reserved_component_cli_dispatch"],
+            "unsupported": ["direct_provider_execution", "provider_fallback", "remote_cancel", "release", "PR_approval", "live_recovery"]}
 
 
 def execute(args):
     cmd = args.command
     if cmd == "capabilities": return capabilities(), 0
     if cmd == "plan":
-        plan = build_plan(load(args.input))
+        plan = build_plan(load(args.input), native=args.native)
         for kind in ("behavior", "implementation"):
             ref = getattr(args, kind + "_authority_ref")
             if ref: plan["approvals"][kind] = {"digest": behavior_digest(plan), "authority_ref": ref}
@@ -69,8 +79,14 @@ def execute(args):
         return interview(plan) | {"valid": True}, 0
     journal = Journal(args.db, create=cmd == "init")
     try:
-        if cmd == "init": return journal.init(load(args.plan), args.operation_id, args.expected_revision), 0
+        if cmd == "init": return journal.init(load(args.plan), args.operation_id, args.expected_revision, native=args.native), 0
         if cmd == "claim": return journal.claim(args.task_id, args.operation_id, args.expected_revision), 0
+        if cmd == "dispatch":
+            from .native import dispatch
+            return dispatch(journal, args.task_id, args.operation_id, args.expected_revision, load(args.input)), 0
+        if cmd == "resume":
+            from .native import resume
+            return resume(journal), 0
         if cmd in {"record", "observe"}:
             return journal.record(load(args.receipt), args.operation_id, args.expected_revision, external_observation=cmd == "observe"), 0
         if cmd == "events": return {"events": journal.events(args.after_seq)}, 0
