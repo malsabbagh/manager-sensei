@@ -24,22 +24,35 @@ class ReviewEvidenceTests(unittest.TestCase):
         verdict = {"schema_version": "1.0", "policy_digest": "f" * 64,
                    "unselected_blocking_defect": False, "unselected_human_decision": False,
                    "selected_comments_sha256": digest(b"[]"), "selected_admission": ""}
-        def assess(r, o):
+        def assess(r, o, exit_code=0):
             blobs = {digest(b): b for b in (patch, canonical(r), canonical(o))}
             journal = Mock()
             journal.artifact.side_effect = blobs.__getitem__
-            journal.operation.return_value = {"result": digest(canonical(r)), "outcome": digest(canonical(o)), "exit_code": 0}
+            journal.operation.return_value = {"result": digest(canonical(r)), "outcome": digest(canonical(o)), "exit_code": exit_code}
             return observe(handoff, journal, Evidence(handoff))
 
         self.assertEqual(assess(result, outcome)["state"], "passed")
         self.assertEqual(assess(result | {"review_verdict": verdict}, outcome)["state"], "passed")
+        handoff["native"]["provider"] = "deep-verification"
+        cloud = result | {"provider": "ollama", "model": "deepseek-v4.1-flash:cloud"}
+        self.assertEqual(assess(cloud, outcome)["state"], "passed")
+        with self.assertRaisesRegex(Refusal, "review model"):
+            assess(cloud | {"model": "different"}, outcome)
+        with self.assertRaisesRegex(Refusal, "conflicting provider"):
+            assess(cloud | {"provider": "fixture"}, outcome)
+        negative = cloud | {"comments": [{"blocking": True}], "finding_lifecycles": [{"state":"new"}]}
+        rejected = assess(negative, outcome, exit_code=1)
+        self.assertEqual((rejected["state"], rejected["effects"], rejected["candidate"]), ("failed", "confirmed", c))
+        with self.assertRaisesRegex(Refusal, "finding dispositions"):
+            assess(negative, outcome)
+        handoff["native"]["provider"] = "fixture"
         for reason, change in (
             ("conflicting provider or candidate", lambda r, o: o.update(head_sha="e" * 40)),
             ("incomplete assessment work", lambda r, o: r.update(review_status="partial")),
             ("cover every candidate", lambda r, o: r["coverage"].update(hunks=[])),
             ("cover every candidate", lambda r, o: r["coverage"]["files"][0].update(outcome="excluded-by-policy")),
             ("incomplete assessment work", lambda r, o: o["stage_summary"].update(second="incomplete")),
-            ("open finding dispositions", lambda r, o: r.update(finding_lifecycles=[{"state": "uncertain"}])),
+            ("finding dispositions", lambda r, o: r.update(finding_lifecycles=[{"state": "uncertain"}])),
             ("verdict requires exactly", lambda r, o: r.update(review_verdict={"unselected_blocking_defect": True})),
             ("Conflicting native review verdict", lambda r, o: r.update(review_verdict=verdict | {"selected_admission": []})),
             ("Conflicting native review verdict", lambda r, o: r.update(review_verdict=verdict | {"policy_digest": None})),
