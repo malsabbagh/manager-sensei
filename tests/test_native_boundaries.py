@@ -178,6 +178,34 @@ class JournalSettlementTests(CLI):
             self.h, first = journal.dispatch_intent("qualify", "baseline", 1, {}, reserve)
             self.assertTrue(first)
 
+    def test_qa_bundle_member_refusals_leave_the_original_operation_pending(self):
+        # Restrict the fixture to one harmless artifact inside the bundle. Exercise
+        # the real bundle reader and settlement boundary without launching a CLI.
+        bundle = self.root / "bundle"
+        logs = bundle / "logs"
+        logs.mkdir(parents=True)
+        artifact = logs / "result.txt"
+        artifact.write_bytes(b"fixture")
+        (logs / "alias.txt").symlink_to(artifact.name)
+        (bundle / "log-alias").symlink_to(logs.name, target_is_directory=True)
+        self.assertEqual(qa_adapter.bundle_bytes(bundle, "logs/result.txt"), b"fixture")
+
+        for member in ("logs/../logs/result.txt", "logs/alias.txt", "log-alias/result.txt"):
+            def observe(_handoff, _journal, _evidence):
+                qa_adapter.bundle_bytes(bundle, member)
+                self.fail("QA accepted an aliased bundle member")
+            with self.subTest(member=member), closing(Journal(self.db)) as journal, patch.object(
+                    qa_adapter, "observe", side_effect=observe) as observed:
+                self.assertEqual((bundle / member).resolve(strict=True), artifact)
+                collect(journal, self.h)
+                observed.assert_called_once()
+                report = journal.report()
+                receipt = self.task(report, "qualify")["receipt"]
+                self.assertEqual((receipt["state"], receipt["effects"], receipt["artifacts"]),
+                                 ("blocked", "unknown", []))
+                self.assertEqual([op["operation_id"] for op in report["unresolved_operations"]],
+                                 [self.h["operation_id"]])
+
     def test_concurrent_observers_cannot_replace_a_settled_native_receipt(self):
         barrier = Barrier(2)
         def observe(h, journal, evidence):
