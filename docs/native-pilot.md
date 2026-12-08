@@ -48,7 +48,7 @@ manager-sensei dispatch --db workflow.db --task-id qualify --operation-id baseli
 | --- | --- |
 | `qualify` and `qa`, `cli:qa-sensei` | Supply `plan`, exact file `plan_sha256`, `suite` and `expected_verdict`. Manager freezes the plan, probes the published interface, calls `candidate` then `run` once, and verifies `export` against `gate`. A baseline can expect `failed` only when the check ran and observed the wrong product value. Candidate QA expects `passed`. |
 | Retained QA bundle | Supply `bundle`, `export`, exact `export_sha256`, `plan_sha256`, `suite` and `expected_verdict`. Manager reads fixed files under the supplied bundle, verifies the native gate and checks the export against the retained receipt. When the native CLI advertises `verify-export`, its output must match every original byte. Historical ArtifactRef paths remain provenance on the producer host. |
-| `implement`, `cli:taskalong` | Supply `state_dir`, existing `run_id`, observed `run_revision`, the original JSON `register-repository` response in `registration` and its `registration_sha256`, `spec`, exact file `spec_sha256`, native `spec_digest` and the absolute `candidate` path. Manager binds the native repository registration, spec and scope before calling `taskalong --state-dir STATE --json start RUN --key OP --expected-revision N` once. This adapter supports one admitted TaskAlong v1 unit, zero publication, and the native v2.2 result view. The TaskAlong operator prepares the run and its existing authority. |
+| `implement`, `cli:code-sensei` | Supply `state_dir`, existing `run_id`, observed `run_revision`, the original JSON `register-repository` response in `registration` and its `registration_sha256`, `spec`, exact file `spec_sha256`, native `spec_digest` and the absolute `candidate` path. Manager binds the native repository registration, spec and scope before calling `code-sensei --state-dir STATE --json start RUN --key OP --expected-revision N` once. This adapter supports one admitted Code Sensei v1 unit, zero publication, and the native v2.2 result view. The Code Sensei operator prepares the run and its existing authority. |
 | `review`, `cli:review-sensei:fixture` or `cli:review-sensei:local-ollama` | Supply `config` and `config_sha256`. Only the fixture route also takes `fixture_response` and `fixture_sha256`. Manager reviews the retained binary-diff bytes using ReviewSensei 0.9.0, explicit provider, base/head, JSON output, run outcome and review exit semantics. Every path and hunk in an ordinary text modification must be reviewed. Findings awaiting disposition prevent a clean pass. |
 | `continuity`, `cli:manager-sensei` | Supply `{}`. A fresh installed `manager-sensei report` must recover the exact candidate, independent passed results, and only the continuity operation itself outstanding. Its exact stdout is retained. |
 
@@ -64,7 +64,7 @@ A complete native review with exit 1 and active findings records a failed
 assessment on the frozen candidate. Unknown dispositions or missing coverage
 keep reconciliation open.
 
-After TaskAlong produces its immutable commit, use the designated disposable
+After Code Sensei produces its immutable commit, use the designated disposable
 QA checkout at that revision. Freeze the candidate QA plan with the original
 oracle and fixtures. Write the shared manifest to the reserved `candidate`
 path using `qa-sensei candidate --plan PLAN --base-commit BASE --out FILE`.
@@ -74,7 +74,7 @@ The native acceptance, exact operation and developer checks must agree on
 the subject. A worker summary, provider proposal or human-authored patch
 alone leaves the implementation unverified.
 
-The fixed Code adapter accepts TaskAlong's admitted `start` lifecycle.
+The fixed Code adapter accepts Code Sensei's admitted `start` lifecycle.
 The configured `run --provider` proposal route still needs its own
 qualification for a durable operation, candidate binding and developer checks.
 
@@ -89,10 +89,10 @@ the original bytes including trailing newlines.
 ## Recovery and local storage
 
 The transaction reserving the handoff commits before the first child invocation.
-Only that writer may launch it. TaskAlong's file list may narrow the approved
+Only that writer may launch it. Code Sensei's file list may narrow the approved
 write scope. Each product criterion must reference a required developer check
 that names the same criterion. A lost response leaves the original operation
-open. On restart, Manager inspects TaskAlong with read-only status/result and
+open. On restart, Manager inspects Code Sensei with read-only status/result and
 its original start event, and QASensei with its recorded bundle. A one-shot
 Review has no native status handle. Manager commits its observed exit and
 exact result/outcome bytes together before normalizing them. A crash before
@@ -130,9 +130,9 @@ The integration uses the installed wheels from the following sources.
 | Component | Qualified source |
 | --- | --- |
 | QA native runner | `malsabbagh/qa-sensei@83d1d97878b07d700a66c823648a5f0be4040b87` |
-| TaskAlong | `malsabbagh/taskalong@7c9ac710a2c26c5c82d2cd21f7efb7f77d6de62e` |
+| Code Sensei | `malsabbagh/code-sensei@391fffcb733cbfbbb7336277367690eb5e6af08e` |
 | Independent ReviewSensei | `malsabbagh/review-sensei@6a8bece004b5c4d99da00f324239d93d75c09eab` (0.9.0) |
-| TaskAlong's own embedded fixture review | Separately installed ReviewSensei 0.8.8, `a69fb60915f9d3046fcbb1a4b8dc796f2e9e57ea` |
+| Code Sensei's own embedded fixture review | Separately installed ReviewSensei 0.8.8, `a69fb60915f9d3046fcbb1a4b8dc796f2e9e57ea` |
 
 Install the four candidate wheels in one environment and ReviewSensei 0.8.8
 in another. Set the following paths and run from the Manager source checkout.
@@ -141,7 +141,7 @@ in another. Set the following paths and run from the Manager source checkout.
 export PATH="$PILOT_VENV/bin:$PATH"
 export MANAGER_CLI="$PILOT_VENV/bin/manager-sensei"
 export MANAGER_EMBEDDED_REVIEW="$REVIEW_088_VENV/bin/review-sensei"
-export TASKALONG_FIXTURE_SOURCE="$TASKALONG_SOURCE"
+export CODE_SENSEI_FIXTURE_SOURCE="$CODE_SENSEI_SOURCE"
 python -m unittest discover -s tests -v
 ```
 

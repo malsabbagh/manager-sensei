@@ -48,7 +48,7 @@ class ContractTests(CLI):
             with self.assertRaises(Refusal):
                 code_adapter.bind_spec(changed, task)
 
-    def test_incomplete_taskalong_envelopes_are_refused(self):
+    def test_incomplete_code_sensei_envelopes_are_refused(self):
         envelope = {"kind": "command_result", "schema_version": "1.0", "ok": True, "errors": [],
                     "command": "status", "data": {}, "run_id": "native-run"}
         for key in envelope.keys() - {"run_id"}:
@@ -57,25 +57,25 @@ class ContractTests(CLI):
             with self.subTest(key=key), self.assertRaisesRegex(Refusal, "incompatible envelope"):
                 code_adapter.command_result(canonical(changed), "status")
 
-    def test_taskalong_export_requires_command_evidence_fields(self):
+    def test_code_sensei_export_requires_command_evidence_fields(self):
         run = {"qualification": "synthetic"}
         row = {"type": "command", "inputs": {"check_digest": "f" * 64}, "subject": {},
                "result": "passed", "qualification": "synthetic"}
         manifest = {"kind": "run_export", "schema_version": "1.0", "run": run, "evidence": [row]}
         self.assertEqual(code_adapter.command_evidence(manifest, run), [row])
         for missing in row:
-            with self.subTest(missing=missing), self.assertRaisesRegex(Refusal, "Incomplete TaskAlong"):
+            with self.subTest(missing=missing), self.assertRaisesRegex(Refusal, "Incomplete Code Sensei"):
                 code_adapter.command_evidence(manifest | {"evidence": [{k: v for k, v in row.items() if k != missing}]}, run)
         with self.assertRaisesRegex(Refusal, "evidence inventory"):
             code_adapter.command_evidence(manifest | {"evidence": {}}, run)
 
-    def test_failed_taskalong_attempt_has_a_failed_receipt(self):
+    def test_failed_code_sensei_attempt_has_a_failed_receipt(self):
         registration = self.root / "registration.json"
         registration.write_bytes(b'{}')
         h = {"workflow_id": "w", "task_id": "code", "operation_id": "op", "task": {"acceptance": ["sum"]},
              "native": {"settings": {"spec_digest": "s", "registration_sha256": digest(b'{}')},
                         "run_ref": "r", "registration_id": "reg", "root": str(self.root),
-                        "created_at": "fixture", "component": "taskalong"}}
+                        "created_at": "fixture", "component": "code-sensei"}}
         run = {"kind": "task_run", "schema_version": "1.0", "run_id": "r", "revision": 4, "state": "failed",
                "spec_digest": "s", "repository_registration_id": "reg", "pending_effect_ids": [],
                "active_attempt_id": None, "blockers": [], "attempts": [{"attempt_id": "a1"}]}
