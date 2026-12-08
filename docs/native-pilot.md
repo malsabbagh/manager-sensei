@@ -130,7 +130,7 @@ The integration uses the installed wheels from the following sources.
 | Component | Qualified source |
 | --- | --- |
 | QA native runner | `malsabbagh/qa-sensei@83d1d97878b07d700a66c823648a5f0be4040b87` |
-| Code Sensei | `malsabbagh/code-sensei@391fffcb733cbfbbb7336277367690eb5e6af08e` |
+| Code Sensei | `malsabbagh/code-sensei@554b7e8775f80cd7e618fcf8f3b7c68f9533cff8` |
 | Independent ReviewSensei | `malsabbagh/review-sensei@6a8bece004b5c4d99da00f324239d93d75c09eab` (0.9.0) |
 | Code Sensei's own embedded fixture review | Separately installed ReviewSensei 0.8.8, `a69fb60915f9d3046fcbb1a4b8dc796f2e9e57ea` |
 

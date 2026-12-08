@@ -42,7 +42,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: malsabbagh/code-sensei
-          ref: 391fffcb733cbfbbb7336277367690eb5e6af08e
+          ref: 554b7e8775f80cd7e618fcf8f3b7c68f9533cff8
           path: component-src/code
           persist-credentials: false
       - uses: actions/checkout@v4
