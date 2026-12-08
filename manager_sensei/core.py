@@ -387,7 +387,16 @@ class Journal:
     def _rows(self):
         return {row["id"]: dict(row) for row in self.db.execute("SELECT * FROM task")}
 
+    def _reject_retired_code_artifacts(self, receipt):
+        require(
+            not any(a["kind"].startswith("taskalong_") for a in receipt["artifacts"]),
+            "retired_artifact_kind",
+            "Retired pre-release taskalong_* native artifact kinds are unsupported; use a code-sensei native journal.",
+            3,
+        )
+
     def _code_qualification(self, receipt):
+        self._reject_retired_code_artifacts(receipt)
         refs = [a for a in receipt["artifacts"] if a["kind"] == "code_sensei_status"]
         if len(refs) != 1:
             return None
@@ -408,6 +417,8 @@ class Journal:
 
     def _evidence_ok(self, receipt, task):
         native = self._workflow_table() == "native_workflow"
+        if native:
+            self._reject_retired_code_artifacts(receipt)
         if native and receipt["state"] == "passed":
             settlement = self.operation("receipt." + sha(receipt), kind="native_receipt.v1")
             kinds = {a["kind"] for a in receipt["artifacts"]}

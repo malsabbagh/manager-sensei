@@ -14,9 +14,17 @@ from manager_sensei.core import Journal, Refusal, sha as document_sha
 from test_native import CLI, pilot, save, sha
 
 
-@unittest.skipUnless(all(os.environ.get(k) for k in ("CODE_SENSEI_FIXTURE_SOURCE",
-                  "MANAGER_EMBEDDED_REVIEW", "MANAGER_CLI")) and all(shutil.which(n) for n in
-                  ("code-sensei", "review-sensei", "qa-sensei", "manager-sensei")), "needs four pinned installed CLIs and the published Code Sensei fixture worker")
+PILOT_READY = (
+    all(os.environ.get(k) for k in ("CODE_SENSEI_FIXTURE_SOURCE", "MANAGER_EMBEDDED_REVIEW", "MANAGER_CLI"))
+    and all(shutil.which(n) for n in ("code-sensei", "review-sensei", "qa-sensei", "manager-sensei"))
+)
+if os.environ.get("MANAGER_REQUIRE_PILOT") == "1" and not PILOT_READY:
+    raise RuntimeError(
+        "MANAGER_REQUIRE_PILOT=1 requires CODE_SENSEI_FIXTURE_SOURCE, MANAGER_EMBEDDED_REVIEW, MANAGER_CLI, and all four Sensei CLIs on PATH"
+    )
+
+
+@unittest.skipUnless(PILOT_READY, "needs four pinned installed CLIs and the published Code Sensei fixture worker")
 class InstalledPilot(CLI):
     def setUp(self):
         super().setUp()

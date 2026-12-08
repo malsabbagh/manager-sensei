@@ -265,3 +265,19 @@ class JournalSettlementTests(CLI):
                     journal.record(receipt, "observation", 2, native_blobs=evidence.blobs)
                 self.assertEqual(refused.exception.code, "artifact_integrity")
                 self.assertEqual(journal.report()["revision"], 2)
+
+    def test_retired_taskalong_artifact_kinds_fail_loudly(self):
+        self.assertEqual(code_adapter.COMPONENT, "code-sensei")
+        receipt = {
+            "state": "passed",
+            "handoff_operation_id": "op",
+            "component_run_ref": "r",
+            "artifacts": [{"kind": "taskalong_status", "sha256": "0" * 64, "bytes": 0}],
+        }
+        with closing(Journal(self.db)) as journal:
+            with self.assertRaises(Refusal) as refused:
+                journal._code_qualification(receipt)
+            self.assertEqual(refused.exception.code, "retired_artifact_kind")
+            with self.assertRaises(Refusal) as evidence_refused:
+                journal._evidence_ok(receipt, {"role": "code", "required_evidence": []})
+            self.assertEqual(evidence_refused.exception.code, "retired_artifact_kind")

@@ -67,6 +67,7 @@ jobs:
           export MANAGER_CLI="$RUNNER_TEMP/pilot/bin/manager-sensei"
           export MANAGER_EMBEDDED_REVIEW="$RUNNER_TEMP/embedded/bin/review-sensei"
           export CODE_SENSEI_FIXTURE_SOURCE="$GITHUB_WORKSPACE/component-src/code"
+          export MANAGER_REQUIRE_PILOT=1
           test "$(command -v review-sensei)" = "$RUNNER_TEMP/pilot/bin/review-sensei"
           embedded_version=$("$MANAGER_EMBEDDED_REVIEW" --version)
           independent_version=$(review-sensei --version)
