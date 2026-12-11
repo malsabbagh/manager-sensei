@@ -63,6 +63,7 @@ authority for that provider.
 Before committing a fresh Review handoff, Manager checks the installed
 executable's qualified version and digest using a bounded local version probe.
 An unqualified executable does not consume an attempt or start inference.
+The launch ordering below applies to component work, not this read-only probe.
 Select the pinned ReviewSensei executable and dispatch the same operation.
 Resume still never starts a new review after a one-shot result goes missing.
 
@@ -94,9 +95,8 @@ the original bytes including trailing newlines.
 
 ## Recovery and local storage
 
-The handoff commits before any component execution that produces work or
-evidence. The local ReviewSensei version probe does neither. Only the writer
-that commits the reservation may launch component work. TaskAlong's file list may narrow the approved
+The transaction reserving the handoff commits before the first child invocation.
+Only that writer may launch it. TaskAlong's file list may narrow the approved
 write scope. Each product criterion must reference a required developer check
 that names the same criterion. A lost response leaves the original operation
 open. On restart, Manager inspects TaskAlong with read-only status/result and
