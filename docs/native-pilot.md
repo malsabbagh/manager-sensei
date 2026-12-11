@@ -60,6 +60,13 @@ Ollama Cloud endpoint and its configured credential. Manager pins
 the retained result. The operator supplies the allowance and source disclosure
 authority for that provider.
 
+Before committing a fresh Review handoff, Manager checks the installed
+executable's qualified version and digest using a bounded local version probe.
+An unqualified executable does not consume an attempt or start inference.
+The launch ordering below applies to component work, not this read-only probe.
+Select the pinned ReviewSensei executable and dispatch the same operation.
+Resume still never starts a new review after a one-shot result goes missing.
+
 A complete native review with exit 1 and active findings records a failed
 assessment on the frozen candidate. Unknown dispositions or missing coverage
 keep reconciliation open.

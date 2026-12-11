@@ -3,13 +3,15 @@ import json
 from pathlib import Path
 import re
 
-from .core import HEX, closed, parse, sha
-from .native import check, digest, fields, freeze, invoke, read
+from .core import HEX, Refusal, closed, parse, require, sha
+from .native import check, digest, fields, file_digest, freeze, invoke, read
 
 COMPONENT = "review-sensei"
 VERSION = "0.9.0"
 CLOUD_PROFILE = "deep-verification"
 CLOUD_MODEL = "deepseek-v4.1-flash:cloud"
+VERSION_TIMEOUT_SECONDS = 5
+VERSION_OUTPUT_BYTES = 256
 
 
 def inventory(patch):
@@ -45,6 +47,19 @@ def inventory(patch):
     return files, hunks
 
 
+def preflight(tool, cwd):
+    """Qualify the exact resolved binary before the one-shot reservation."""
+    message = f"Independent ReviewSensei requires a verified {VERSION} executable. No review was started."
+    try:
+        code, version = invoke(tool, ["--version"], cwd, timeout=VERSION_TIMEOUT_SECONDS,
+                               max_stdout_bytes=VERSION_OUTPUT_BYTES)
+        unchanged = file_digest(tool["path"]) == tool["sha256"]
+    except (OSError, Refusal) as exc:
+        raise Refusal("unqualified_review_cli", message, 3) from exc
+    require(code == 0 and version.strip() == VERSION.encode() and unchanged,
+            "unqualified_review_cli", message, 3)
+
+
 def prepare(h, settings, root, journal):
     profile = h["profile_ref"]
     check(profile in {"cli:review-sensei:fixture", "cli:review-sensei:local-ollama",
@@ -68,8 +83,6 @@ def prepare(h, settings, root, journal):
 def launch(h, journal):
     n = h["native"]
     root, c, settings = Path(n["root"]), h["candidate"], n["settings"]
-    version_code, version = invoke(n["tool"], ["--version"], root)
-    check(version_code == 0 and version.strip() == VERSION.encode(), "This review CLI version needs qualification.")
     check(digest(read(root / "config.yml")) == settings["config_sha256"], "The reserved review configuration changed.")
     patch = journal.artifact(c["diff_sha256"])
     with (root / "input.diff").open("xb") as f:
