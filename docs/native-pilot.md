@@ -94,8 +94,9 @@ the original bytes including trailing newlines.
 
 ## Recovery and local storage
 
-The transaction reserving the handoff commits before the first child invocation.
-Only that writer may launch it. TaskAlong's file list may narrow the approved
+The handoff commits before any component execution that produces work or
+evidence. The local ReviewSensei version probe does neither. Only the writer
+that commits the reservation may launch component work. TaskAlong's file list may narrow the approved
 write scope. Each product criterion must reference a required developer check
 that names the same criterion. A lost response leaves the original operation
 open. On restart, Manager inspects TaskAlong with read-only status/result and
