@@ -174,6 +174,94 @@ class RetainedBundleTests(CLI):
                        (stdout_sha,))
         self.assertEqual(self.task(self.cli("report")["data"], "qa")["state"], "blocked")
 
+    def test_complete_qa_bundle_can_be_rebuilt_from_journal_bytes(self):
+        source = self.copy / "bundle"
+        native_manifest = json.loads((source / "manifest.json").read_bytes())
+        original_export = (self.copy / "export.json").read_bytes()
+        candidate = self.root / "independent-candidate.json"
+        shutil.copyfile(self.copy / "candidate.json", candidate)
+        original_files = {name: (source / name).read_bytes()
+                          for name in ("COMPLETE", "manifest.json", *(r["path"] for r in native_manifest["artifacts"]))}
+        self.assertEqual((self.repo / ".qa-observations").read_text(), "-1\n")
+        shutil.rmtree(self.repo)
+        report = self.dispatch("qa", self.settings)["data"]
+        task = self.task(report, "qa")
+        self.assertEqual(task["state"], "passed", task)
+        refs = {ref["kind"]: ref for ref in task["receipt"]["artifacts"]}
+        marker = refs["qa_complete_marker"]
+        self.assertEqual(marker["sha256"], sha(original_files["COMPLETE"]))
+        shutil.rmtree(self.copy)
+        shutil.rmtree(self.db.with_name(self.db.name + ".runs"))
+        self.assertEqual(self.cli("resume")["data"], report)
+        self.assertEqual(report["handoffs_used"], 1)
+
+        rebuilt = self.root / "rebuilt"
+        rebuilt.mkdir()
+        artifact_digests = {entry["path"]: entry["sha256"] for entry in native_manifest["artifacts"]}
+        artifact_digests.update(COMPLETE=marker["sha256"])
+        artifact_digests["manifest.json"] = refs["qa_bundle_manifest"]["sha256"]
+        for path, digest in artifact_digests.items():
+            target = rebuilt / path
+            target.parent.mkdir(exist_ok=True)
+            self.cli("export-artifact", "--sha256", digest, "--output", target)
+            self.assertEqual(target.read_bytes(), original_files[path])
+        exported = self.root / "retained-export.json"
+        self.cli("export-artifact", "--sha256", refs["qa_export"]["sha256"], "--output", exported)
+        self.assertEqual(exported.read_bytes(), original_export)
+        gate = self.call(["qa-sensei", "gate", "--bundle", rebuilt], expected=1)
+        self.assertEqual(json.loads(gate)["verdict"], "failed")  # The original baseline failure.
+        capabilities = json.loads(self.call(["qa-sensei", "capabilities", "--json"]))
+        if "verify-export" in capabilities["operations"]:
+            verified = self.call(["qa-sensei", "verify-export", "--bundle", rebuilt, "--candidate", candidate,
+                                  "--export", exported, "--export-sha256", self.settings["export_sha256"],
+                                  "--plan-sha256", self.settings["plan_sha256"], "--task-id", "qa",
+                                  "--suite", "addition"])
+            self.assertEqual(verified, original_export)
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("DELETE FROM artifact WHERE sha256=?", (marker["sha256"],))
+        state = self.task(self.cli("report")["data"], "qa")
+        self.assertEqual(state["state"], "blocked")
+        self.assertIn("retained_artifact_integrity", state["blockers"])
+
+    def assert_marker_refused_before_observation(self, reason):
+        with closing(Journal(self.db)) as journal, patch.object(
+                qa_adapter, "invoke", side_effect=AssertionError("Invalid marker must not trigger CLI observation.")):
+            report = native_dispatch(journal, "qa", "observe-bundle", 1, self.settings)
+        receipt = self.task(report, "qa")["receipt"]
+        self.assertEqual((receipt["state"], receipt["effects"]), ("blocked", "unknown"))
+        self.assertIn(reason, receipt["reason"])
+        self.assertEqual(receipt["artifacts"], [])
+        self.assertEqual((self.repo / ".qa-observations").read_text(), "-1\n")
+
+    def test_missing_completion_marker_never_settles_a_native_qa_bundle(self):
+        (self.copy / "bundle" / "COMPLETE").unlink()
+        self.assert_marker_refused_before_observation("no readable completion marker")
+
+    def test_completion_marker_for_another_plan_never_settles(self):
+        path = self.copy / "bundle" / "COMPLETE"
+        save(path, json.loads(path.read_bytes()) | {"plan_sha256": "0" * 64})
+        self.assert_marker_refused_before_observation("does not commit the reserved plan")
+
+    def test_completion_marker_must_stay_byte_stable_during_native_collection(self):
+        path = self.copy / "bundle" / "COMPLETE"
+        calls = []
+
+        def alter_after_gate(tool, args, cwd):
+            calls.append(args[0])
+            code, raw = invoke(tool, args, cwd)
+            if args[0] == "gate":
+                path.write_bytes(path.read_bytes() + b"\n")
+            return code, raw
+
+        with closing(Journal(self.db)) as journal, patch.object(qa_adapter, "invoke", side_effect=alter_after_gate):
+            report = native_dispatch(journal, "qa", "observe-bundle", 1, self.settings)
+        receipt = self.task(report, "qa")["receipt"]
+        self.assertIn("gate", calls)
+        self.assertNotIn("run", calls)
+        self.assertEqual((receipt["state"], receipt["effects"]), ("blocked", "unknown"))
+        self.assertIn("completion marker changed", receipt["reason"])
+        self.assertEqual(receipt["artifacts"], [])
+
     def test_missing_evidence_and_schema_conflict(self):
         p = self.copy / "bundle/receipt.json"
         p.write_bytes(p.read_bytes() + b" ")
