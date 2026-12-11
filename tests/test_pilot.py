@@ -93,7 +93,9 @@ class InstalledPilot(CLI):
             script.write_text("#!" + sys.executable + "\nimport json,os,signal,subprocess,sys\n"
                 + f"name={name!r}\nargs=sys.argv[1:]\n"
                 + f"with open({str(self.calls)!r},'a') as f: f.write(json.dumps([name,args])+'\\n')\n"
-                + f"rc=subprocess.call([{actual!r},*args])\n"
+                + f"program={actual!r}\n"
+                + "if name=='review-sensei': program=os.environ.get('PILOT_REVIEW_EXECUTABLE', program)\n"
+                + "rc=subprocess.call([program,*args])\n"
                 + "if os.environ.get('PILOT_LOSE_ACK')==name and "
                   "(('start' in args and '--key' in args) or args[0]=='run' or '--outcome' in args):\n"
                   "    os.kill(os.getppid(),signal.SIGKILL)\nsys.exit(rc)\n")
@@ -156,6 +158,22 @@ class InstalledPilot(CLI):
         self.assertEqual(self.task(code, "implement")["state"], "passed", self.task(code, "implement"))
         review_settings = {"config": str(self.config), "config_sha256": sha(self.config.read_bytes()),
                            "fixture_response": str(self.response), "fixture_sha256": sha(self.response.read_bytes())}
+        # The real installed 0.8.8 binary is qualified for the embedded
+        # fixture only. Reject it as the independent reviewer without consuming
+        # the handoff or charging an inference call.
+        before = self.cli("report")["data"]
+        events = self.cli("events")["data"]
+        before_calls = self.calls.read_text().splitlines()
+        self.env["PILOT_REVIEW_EXECUTABLE"] = self.env["MANAGER_EMBEDDED_REVIEW"]
+        try:
+            refusal = self.dispatch("review", review_settings, expected=3)
+            self.assertEqual(refusal["error"]["code"], "unqualified_review_cli")
+        finally:
+            self.env.pop("PILOT_REVIEW_EXECUTABLE")
+        self.assertEqual(self.cli("report")["data"], before)
+        self.assertEqual(self.cli("events")["data"], events)
+        self.assertEqual([json.loads(line) for line in self.calls.read_text().splitlines()[len(before_calls):]],
+                         [["review-sensei", ["--version"]]])
         # A separate copy at this revision demonstrates the one-shot status gap.
         main_db = self.db
         self.db = self.root / "lost-review.db"
@@ -208,6 +226,7 @@ class InstalledPilot(CLI):
         self.assertEqual(sum(name == "qa-sensei" and args[0] == "run" for name, args in calls), 2)
         self.assertEqual(sum(name == "taskalong" and "start" in args for name, args in calls), 1)
         self.assertEqual(sum(name == "review-sensei" and "--outcome" in args for name, args in calls), 2)
+        self.assertEqual(sum(name == "review-sensei" and args == ["--version"] for name, args in calls), 3)
         self.assertEqual(final["unresolved_operations"], [])
         self.assertEqual(final["handoffs_used"], 5)
         self.assertEqual(final["candidate"], json.loads(Path(settings["candidate"]).read_bytes()))

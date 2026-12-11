@@ -70,7 +70,7 @@ def file_digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-async def _read_process(program, argv, cwd, timeout):
+async def _read_process(program, argv, cwd, timeout, stdout_limit):
     loop = asyncio.get_running_loop()
     output = bytearray()
     complete = loop.create_future()
@@ -80,8 +80,8 @@ async def _read_process(program, argv, cwd, timeout):
         def pipe_data_received(self, fd, data):
             if complete.done():
                 return
-            if len(output) + len(data) > MAX_BYTES:
-                complete.set_exception(Refusal("native_evidence", "Native stdout exceeded 1 MiB.", 3))
+            if len(output) + len(data) > stdout_limit:
+                complete.set_exception(Refusal("native_evidence", "Native stdout exceeded its byte limit.", 3))
             else:
                 output.extend(data)
 
@@ -116,12 +116,14 @@ async def _read_process(program, argv, cwd, timeout):
         await closed.wait()
 
 
-def invoke(tool, argv, cwd, *, timeout=120):
+def invoke(tool, argv, cwd, *, timeout=120, max_stdout_bytes=None):
     """Bound the direct CLI's output. A process error conveys no effect certainty."""
     check(file_digest(tool["path"]) == tool["sha256"], "The reserved CLI executable changed.")
     check(isinstance(argv, (tuple, list)) and all(isinstance(arg, (str, Path)) for arg in argv),
           "Native arguments must be explicit text or paths.")
-    return asyncio.run(_read_process(tool["path"], argv, cwd, timeout))
+    stdout_limit = MAX_BYTES if max_stdout_bytes is None else max_stdout_bytes
+    check(type(stdout_limit) is int and 0 < stdout_limit <= MAX_BYTES, "Invalid native stdout limit.")
+    return asyncio.run(_read_process(tool["path"], argv, cwd, timeout, stdout_limit))
 
 
 class Evidence:
@@ -178,6 +180,11 @@ def dispatch(journal, task_id, operation_id, revision, settings):
         nonlocal root
         impl = adapter(h["task"]["role"])
         tool = executable(impl.COMPONENT)
+        # This runs only for a fresh, still uncommitted reservation. The
+        # fixed adapter's compatibility probe must not start component work.
+        preflight = getattr(impl, "preflight", None)
+        if preflight is not None:
+            preflight(tool, journal.path.parent)
         private = journal.path.with_name(journal.path.name + ".runs")
         private.mkdir(exist_ok=True, mode=0o700)
         check(private.is_dir() and not private.is_symlink(), "Select a private local run directory.")
