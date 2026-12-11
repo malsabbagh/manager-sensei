@@ -134,6 +134,10 @@ The integration uses the installed wheels from the following sources.
 | Independent ReviewSensei | `malsabbagh/review-sensei@6a8bece004b5c4d99da00f324239d93d75c09eab` (0.9.0) |
 | Code Sensei's own embedded fixture review | Separately installed ReviewSensei 0.8.8, `a69fb60915f9d3046fcbb1a4b8dc796f2e9e57ea` |
 
+These pins qualify the deterministic fixtures, not the latest cross-product
+release. After the paired Code Sensei cutover lands, qualify the exact merged
+commit before changing the CI pin.
+
 Install the four candidate wheels in one environment and ReviewSensei 0.8.8
 in another. Set the following paths and run from the Manager source checkout.
 

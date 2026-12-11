@@ -266,18 +266,66 @@ class JournalSettlementTests(CLI):
                 self.assertEqual(refused.exception.code, "artifact_integrity")
                 self.assertEqual(journal.report()["revision"], 2)
 
-    def test_retired_taskalong_artifact_kinds_fail_loudly(self):
-        self.assertEqual(code_adapter.COMPONENT, "code-sensei")
-        receipt = {
-            "state": "passed",
-            "handoff_operation_id": "op",
-            "component_run_ref": "r",
-            "artifacts": [{"kind": "taskalong_status", "sha256": "0" * 64, "bytes": 0}],
-        }
+    def test_code_cutover_does_not_apply_to_non_code_evidence(self):
+        evidence = Evidence(self.h)
+        evidence.add("taskalong_status", b"extra QA fixture evidence", self.root / "audit.txt")
+        receipt = evidence.receipt("failed", "QA failed its expected check.")
         with closing(Journal(self.db)) as journal:
-            with self.assertRaises(Refusal) as refused:
-                journal._code_qualification(receipt)
-            self.assertEqual(refused.exception.code, "retired_artifact_kind")
-            with self.assertRaises(Refusal) as evidence_refused:
-                journal._evidence_ok(receipt, {"role": "code", "required_evidence": []})
-            self.assertEqual(evidence_refused.exception.code, "retired_artifact_kind")
+            journal.record(receipt, "qa-observation", 2, native_blobs=evidence.blobs)
+        reported = self.task(self.cli("report")["data"], "qualify")
+        self.assertEqual((reported["state"], reported["receipt"]), ("failed", receipt))
+
+    def _reserve_code(self, journal):
+        # Provide a baseline verdict and retain its complete two-leaf QA bundle
+        # so the normal reservation gate, not a manually reset state, runs.
+        qa = Evidence(self.h)
+        for kind in ("qualification_report", "effect_trace", "native_receipt", "qa_export", "qa_gate"):
+            qa.add(kind, kind.encode(), self.root / (kind + ".json"))
+        leaves = [
+            {"path": name, "sha256": ref["sha256"], "size": ref["bytes"]}
+            for name, ref in zip(("plan.json", "receipt.json"), qa.refs[:2])
+        ]
+        qa.add("qa_bundle_manifest", canonical({"artifacts": leaves}), self.root / "manifest.json")
+        receipt = qa.receipt("passed", "Baseline independently qualified.", criteria={"sum": "passed"})
+        journal.record(receipt, "receipt." + sha(receipt), 2, native_blobs=qa.blobs)
+        handoff, launch = journal.dispatch_intent(
+            "implement", "code", 3, {},
+            lambda _h: {"component": "code-sensei", "run_ref": "code-run", "root": str(self.root),
+                        "created_at": "fixture", "tool": {"sha256": "0" * 64}, "settings": {}},
+        )
+        self.assertTrue(launch)
+        return handoff
+
+    def test_retired_code_artifact_kinds_cannot_be_recorded(self):
+        with closing(Journal(self.db)) as journal:
+            handoff = self._reserve_code(journal)
+            for kind in ("taskalong_status", "taskalong_events", "taskalong_registration"):
+                with self.subTest(kind=kind):
+                    evidence = Evidence(handoff)
+                    evidence.add(kind, b"pre-cutover Code evidence", self.root / "status.json")
+                    with self.assertRaises(Refusal) as refused:
+                        journal.record(evidence.receipt("failed", "Code did not implement."),
+                                       "code-observation", 4, native_blobs=evidence.blobs)
+                    self.assertEqual(refused.exception.code, "retired_artifact_kind")
+        report = self.cli("report")["data"]
+        self.assertEqual(report["revision"], 4)
+        self.assertEqual(self.task(report, "implement")["state"], "running")
+
+    def test_native_code_evidence_is_required_even_when_plan_does_not_list_it(self):
+        with closing(Journal(self.db)) as journal:
+            handoff = self._reserve_code(journal)
+            for kind in ("code_sensei_status", "code_sensei_events", "code_sensei_registration"):
+                with self.subTest(missing_kind=kind):
+                    evidence = Evidence(handoff)
+                    self.assertNotIn(kind, handoff["task"]["required_evidence"])
+                    kinds = set(handoff["task"]["required_evidence"]) | {
+                        "code_sensei_status", "code_sensei_events", "code_sensei_registration",
+                    }
+                    for retained in sorted(kinds - {kind}):
+                        evidence.add(retained, retained.encode(), self.root / (retained + ".json"))
+                    with self.assertRaises(Refusal) as refused:
+                        journal.record(evidence.receipt("passed", "Implementation complete.",
+                                                       criteria={"sum": "passed"}),
+                                       "code-observation", 4, native_blobs=evidence.blobs)
+                    self.assertEqual(refused.exception.code, "missing_evidence")
+        self.assertEqual(self.cli("report")["data"]["revision"], 4)

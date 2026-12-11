@@ -109,8 +109,12 @@ Manager drove an earlier execution.
 
 In an operator journal, a trusted operator attests to the component verdict
 and records accounting uncertainty in `obligations`. In a native journal,
-the fixed adapters derive the receipt from component evidence. The report
-marks synthetic Code Sensei or Review inputs with `proof_scope=deterministic_fixture`.
+the fixed adapters derive the receipt from component evidence. A passing
+native task needs both the plan's `required_evidence` and the adapter's
+fixed role-specific receipts. Native Code settlement also requires its
+`code_sensei_status`, `code_sensei_registration`, and `code_sensei_events` records.
+The report marks synthetic Code Sensei or Review inputs with
+`proof_scope=deterministic_fixture`.
 
 `sensei.candidate/1.0` contains `repository`, `base_commit`, `commit`, `tree`,
 `diff_sha256`, `dirty`, `untracked_sha256`, `fixture_sha256` and
