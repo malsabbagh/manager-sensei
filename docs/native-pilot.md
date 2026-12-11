@@ -107,6 +107,9 @@ the gate blocked. V1 QA effects with a named kind and a concrete nonnegative
 count retain their observations. An uninterpreted trace remains unresolved.
 
 New native QA plans require the original export, gate, manifest and receipt.
+Newly collected receipts also retain the exact observed `COMPLETE` marker
+as a `qa_complete_marker` reference. The marker is verified against the
+reserved plan and is separate from the 66-entry native manifest budget.
 The v1 receipt carries the individual check rows and their effects. Older
 plans may request the labels `check_receipts`, `effect_trace` or
 `qualification_report`. Those labels refer to sections of the same original
@@ -121,6 +124,15 @@ operator workflow requires a separate database. Preserve the original journal,
 its private run directory and component stores across interruptions. Completed
 receipts, QA manifests and referenced log bytes are content-addressed in SQLite.
 Use `export-artifact --db DB --sha256 SHA --output NEW_FILE` for exact bytes.
+To reconstruct a completed QA bundle from a new journal, export the original
+manifest and completion marker as `manifest.json` and `COMPLETE`. Export every
+manifest entry under its validated relative name in the new bundle. Export the
+original QA result separately and use the independently retained candidate,
+reviewed plan digest, task, suite and export digest with `qa-sensei verify-export`.
+The producer paths in references are provenance and need not exist. A historical
+receipt without a `qa_complete_marker` can still be used by Manager as before,
+but needs its original bundle for portable verification. Do not invent a marker
+from the recorded plan digest.
 Archive migration and automated evidence pruning remain open work.
 
 ## Qualification

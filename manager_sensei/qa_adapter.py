@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import tempfile
 
-from .core import HEX, canonical, closed, ident, parse, qa_manifest_entries, sha, validate_candidate
+from .core import HEX, Refusal, canonical, closed, ident, parse, qa_manifest_entries, sha, validate_candidate
 from .native import check, digest, fields, freeze, invoke, read
 
 COMPONENT = "qa-sensei"
@@ -27,6 +27,20 @@ def bundle_bytes(bundle, relative):
             parent = os.open(part, directories, dir_fd=parent)
             stack.callback(os.close, parent)
         return read(parts[-1], dir_fd=parent)
+
+
+def completion_marker(bundle, plan_sha256):
+    """Read the original commit marker, separately from the manifest's leaves."""
+    try:
+        raw = bundle_bytes(bundle, "COMPLETE")
+    except (OSError, Refusal) as exc:
+        raise Refusal("native_evidence", "QASensei has no readable completion marker for this operation.", 3) from exc
+    marker = parse(raw)
+    closed(marker, ("version", "kind", "state", "plan_sha256"), "QA completion marker")
+    check(type(marker["version"]) is int and marker["version"] == 1
+          and marker["kind"] == "qa_run_marker" and marker["state"] == "complete"
+          and marker["plan_sha256"] == plan_sha256, "The QA completion marker does not commit the reserved plan.")
+    return raw
 
 
 def frozen_plan(raw):
@@ -157,7 +171,7 @@ def observe(h, journal, evidence):
     root, bundle = Path(n["root"]), Path(n["run_ref"])
     settings = n["settings"]
     candidate_file = root / "candidate.json"
-    check((bundle / "COMPLETE").is_file(), "QASensei has no completed bundle for this operation.")
+    marker_raw = completion_marker(bundle, settings["plan_sha256"])
     if "bundle" in settings:
         raw = read(root / "export.json")
         check(digest(raw) == settings["export_sha256"], "The retained native export changed.")
@@ -265,9 +279,12 @@ def observe(h, journal, evidence):
     verdict = data["verdict"]
     check(canonical(data["coverage"]) == canonical(expected_coverage) and verdict == receipt["verdict"]
           and verdict in {"passed", "failed", "incomplete"}, "QA verdict or coverage conflict.")
+    check(completion_marker(bundle, settings["plan_sha256"]) == marker_raw,
+          "The QA completion marker changed while collecting evidence.")
     evidence.add("qa_export", raw, root / "export.stdout")
     evidence.add("qa_gate", gate_raw, root / "gate.stdout")
     evidence.add("qa_bundle_manifest", manifest_raw, manifest_path, ref=data["manifest"])
+    evidence.add("qa_complete_marker", marker_raw, bundle / "COMPLETE")
     evidence.blobs.update(transitive)
     evidence.add("native_receipt", receipt_raw, receipt_path, ref=data["native_receipt"])
     # Older approved plans request these sections of the same native document.
