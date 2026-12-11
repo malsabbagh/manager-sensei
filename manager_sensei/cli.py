@@ -46,6 +46,9 @@ def parser():
         p.add_argument("--operation-id", required=True); p.add_argument("--expected-revision", type=int, required=True)
     for name in ("status", "resume", "report", "gate", "events", "export-artifact"):
         p = command(name); p.add_argument("--db", required=True)
+        if name == "gate":
+            p.add_argument("--require-current", action="store_true",
+                           help="Also verify the exact frozen candidate against its current checkout.")
         if name == "events": p.add_argument("--after-seq", type=int, default=0)
         if name == "export-artifact": p.add_argument("--sha256", required=True); p.add_argument("--output", required=True)
     return root
@@ -94,6 +97,9 @@ def execute(args):
             content = journal.artifact(args.sha256)
             with Path(args.output).open("xb") as stream: stream.write(content)
             return {"sha256": args.sha256, "bytes": len(content), "output": args.output}, 0
+        if cmd == "gate" and args.require_current:
+            from .current_gate import current_gate
+            return current_gate(journal)
         report = journal.report()
         return report, 3 if cmd == "gate" and not report["complete"] else 0
     finally: journal.close()

@@ -45,6 +45,18 @@ means protocol retrieval/mutation succeeded, including reports of failed tasks;
 `gate` is the explicit CI mapping: exit 3 until every mandatory declared task is
 passed, retained evidence is intact, and no operation/effect obligation remains.
 
+Use `manager-sensei gate --db workflow.sqlite3 --require-current` when the
+caller also needs the original candidate checkout to match the retained
+evidence now. The opt-in result adds `current_candidate`; it exits 0 only
+when the complete native candidate is verified in place. Missing source,
+source edits, untracked files, an unavailable retained QA executable or plan,
+and a journal change during the check cannot return current-ready. It runs
+only local QA candidate inspection, not QA checks or provider work. Plain
+`gate` and `report` keep their historical semantics, and `resume` still
+reconciles only the original handoffs. Use a complete local checkout:
+partial/promisor Git configuration is refused, not used to fetch missing
+objects.
+
 ## Public commands and contracts
 
 `plan --input request.json` emits a fixed dependency graph:

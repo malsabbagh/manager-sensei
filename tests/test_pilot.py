@@ -233,3 +233,61 @@ class InstalledPilot(CLI):
         self.assertEqual(self.task(damaged, "qa")["state"], "blocked")
         self.assertFalse(damaged["native_evidence_complete"])
         self.db = main_db
+
+        # Historical proof remains replayable even if the producer files go
+        # away. Current readiness uses the retained plan and live source.
+        Path(qa["plan"]).unlink()
+        events = self.cli("events")["data"]
+        database = self.db.read_bytes()
+        before_calls = len(self.calls.read_text().splitlines())
+        current = self.cli("gate", "--require-current")["data"]
+        self.assertEqual(current.pop("current_candidate"), {"status": "verified", "reason": None})
+        self.assertEqual(current, final)
+        self.assertEqual(self.cli("gate", "--require-current")["data"]["current_candidate"]["status"], "verified")
+
+        tracked = self.repo / "arithmetic.py"
+        original = tracked.read_bytes()
+        try:
+            tracked.write_bytes(original + b"# edit after the workflow settled\n")
+            drift = self.cli("gate", "--require-current", expected=3)["data"]
+            self.assertEqual(drift["current_candidate"]["reason"], "qa_candidate_refused")
+            self.assertTrue(drift["complete"], "The completed historical result is still readable.")
+        finally:
+            tracked.write_bytes(original)
+        untracked = self.repo / "new-file"
+        try:
+            untracked.write_text("Untracked source.\n")
+            extra = self.cli("gate", "--require-current", expected=3)["data"]
+            self.assertEqual(extra["current_candidate"]["reason"], "qa_candidate_refused")
+        finally:
+            untracked.unlink()
+        # A current check must not hydrate an incomplete Git clone.
+        self.git("config", "--local", "remote.fixture.promisor", "true")
+        try:
+            partial = self.cli("gate", "--require-current", expected=3)["data"]
+            self.assertEqual(partial["current_candidate"]["reason"], "unsupported_git_storage")
+        finally:
+            self.git("config", "--local", "--unset", "remote.fixture.promisor")
+        moved = self.root / "moved-product"
+        self.repo.rename(moved)
+        try:
+            unavailable = self.cli("gate", "--require-current", expected=3)["data"]
+            self.assertEqual(unavailable["current_candidate"]["reason"], "checkout_unavailable")
+            self.assertEqual(self.cli("gate")["data"], final)
+            self.assertEqual(self.cli("resume")["data"], final)
+        finally:
+            moved.rename(self.repo)
+        reviewer = self.root / "instrumented" / "qa-sensei"
+        unavailable_reviewer = reviewer.with_suffix(".removed")
+        reviewer.rename(unavailable_reviewer)
+        try:
+            unavailable = self.cli("gate", "--require-current", expected=3)["data"]
+            self.assertEqual(unavailable["current_candidate"]["reason"], "qa_probe_unavailable")
+        finally:
+            unavailable_reviewer.rename(reviewer)
+        self.assertEqual(self.cli("events")["data"], events)
+        self.assertEqual(self.db.read_bytes(), database)
+        added = [json.loads(line) for line in self.calls.read_text().splitlines()[before_calls:]]
+        self.assertEqual([args[0] for name, args in added if name == "qa-sensei"],
+                         ["capabilities", "candidate"] * 4)
+        self.assertTrue(all(name == "qa-sensei" for name, _ in added))
