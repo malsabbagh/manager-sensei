@@ -123,6 +123,24 @@ receipts, QA manifests and referenced log bytes are content-addressed in SQLite.
 Use `export-artifact --db DB --sha256 SHA --output NEW_FILE` for exact bytes.
 Archive migration and automated evidence pruning remain open work.
 
+### TaskAlong native pilot cutover
+
+This pre-release cutover changes the fixed Code route from the TaskAlong CLI
+to the Code Sensei CLI. Old native plans (`cli:taskalong`) and native Code
+receipts (`taskalong_status`, `taskalong_registration`, `taskalong_events`)
+are not rewritten, aliased, or accepted as Code Sensei evidence. The previous
+capabilities label `taskalong_fixture` is now `code_sensei_fixture`. This
+does not change the original manual journal or unrelated QA and Review evidence.
+
+Before upgrading, use the exact originating Manager and TaskAlong versions
+to inspect and reconcile any in-flight operations. Preserve the journal,
+its private run directory and component state together. If an effect remains
+unknown, keep the original operation open and do not redispatch or reset it.
+The new runtime refuses these native plans with `retired_native_code_route`.
+Once the old work is settled, archive it in place. Start new work in a separate
+native journal with an independently authorized `cli:code-sensei` plan.
+There is no in-place migration or carry-forward of approvals.
+
 ## Qualification
 
 The integration uses the installed wheels from the following sources.

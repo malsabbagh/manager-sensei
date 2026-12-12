@@ -266,8 +266,17 @@ def interview(plan):
             "unavailable_routes": [role for role, route in plan["routes"].items() if not route["available"]]}
 
 
+def _require_current_native_code_route(plan):
+    require(plan["routes"]["code"]["profile_ref"] != "cli:taskalong",
+            "retired_native_code_route",
+            "This TaskAlong native plan cannot use the Code Sensei runtime. Preserve the journal and run data; "
+            "reconcile in-flight operations with the exact original Manager and TaskAlong versions. Do not redispatch.",
+            3)
+
+
 def validate_native_plan(plan):
     validate(plan)
+    _require_current_native_code_route(plan)
     profiles = {"qa": {"cli:qa-sensei"}, "code": {"cli:code-sensei"},
                 "review": {"cli:review-sensei:fixture", "cli:review-sensei:local-ollama",
                            "cli:review-sensei:deep-verification"},
@@ -344,11 +353,16 @@ class Journal:
     def _mutate_locked(self, operation_id, payload, expected_revision, action):
         ident(operation_id, "operation ID")
         require(type(expected_revision) is int and expected_revision >= 0, "invalid_revision", "Revision must be nonnegative.")
+        table = self._workflow_table()
+        row = self.db.execute(f"SELECT plan,revision FROM {table} WHERE id=1").fetchone()
+        if table == "native_workflow" and row is not None:
+            # Refuse before replay, reservation, or artifact writes. The original
+            # runtime still owns any unresolved work against this legacy plan.
+            _require_current_native_code_route(json.loads(row["plan"]))
         old = self.db.execute("SELECT * FROM operation WHERE id=?", (operation_id,)).fetchone()
         if old:
             require(old["payload_digest"] == sha(payload), "operation_conflict", "Operation ID was already used with a different payload.", 3)
             return json.loads(old["result"])
-        row = self.db.execute(f"SELECT revision FROM {self._workflow_table()} WHERE id=1").fetchone()
         revision = row["revision"] if row else 0
         require(revision == expected_revision, "revision_conflict", "Refresh status before changing this workflow.", 3)
         result = action()

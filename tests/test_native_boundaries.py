@@ -8,10 +8,10 @@ from threading import Barrier, current_thread
 from unittest.mock import Mock, patch
 
 from manager_sensei import code_adapter, continuity, qa_adapter
-from manager_sensei.core import Journal, Refusal, canonical, sha, validate_native_plan
+from manager_sensei.core import Journal, Refusal, behavior_digest, canonical, sha, validate, validate_native_plan
 from manager_sensei.native import Evidence, collect, digest, file_digest, invoke, read
 from manager_sensei.review_adapter import inventory
-from test_native import CLI, pilot
+from test_native import CLI, pilot, save
 
 
 class ContractTests(CLI):
@@ -31,6 +31,56 @@ class ContractTests(CLI):
             with self.subTest(expected=expected), self.assertRaises(Refusal) as refused:
                 validate_native_plan(plan)
             self.assertEqual(refused.exception.code, expected)
+
+    def _retired_plan(self):
+        plan = pilot(str(self.root), "a" * 40)
+        plan["routes"]["code"]["profile_ref"] = "cli:taskalong"
+        for approval in plan["approvals"].values():
+            approval["digest"] = behavior_digest(plan)
+        return plan
+
+    def test_in_flight_retired_native_code_route_refuses_before_resume_or_mutation(self):
+        plan = self._retired_plan()
+        # Seed a historical native journal through the same transaction and
+        # reservation code, before the Code Sensei-only route check existed.
+        with (closing(Journal(self.db, create=True)) as journal,
+              patch("manager_sensei.core.validate_native_plan", side_effect=validate),
+              patch("manager_sensei.core._require_current_native_code_route")):
+            journal.init(plan, "init", native=True)
+            journal.dispatch_intent("qualify", "prior-qa", 1, {}, lambda _h: {
+                "component": "qa-sensei", "run_ref": "prior-run", "settings": {},
+            })
+        before = self.db.read_bytes()
+        settings = save(self.root / "settings.json", {})
+        for cmd in ("status", "report", "resume", "gate"):
+            with self.subTest(cmd=cmd):
+                refused = self.cli(cmd, expected=3)
+                self.assertEqual(refused["error"]["code"], "retired_native_code_route")
+                self.assertIn("exact original Manager and TaskAlong versions", refused["error"]["message"])
+        for op in ("prior-qa", "another-qa"):
+            with self.subTest(op=op):
+                refused = self.cli("dispatch", "--task-id", "qualify", "--operation-id", op,
+                                   "--expected-revision", 2, "--input", settings, expected=3)
+                self.assertEqual(refused["error"]["code"], "retired_native_code_route")
+        self.assertEqual(self.db.read_bytes(), before)
+        self.assertFalse(self.db.with_name(self.db.name + ".runs").exists())
+        self.assertEqual([e["kind"] for e in self.cli("events")["data"]["events"]],
+                         ["native_init.v1", "dispatch.v1"])
+
+    def test_native_retirement_refuses_old_plan_but_keeps_manual_history_and_new_journal(self):
+        plan = save(self.root / "legacy.json", self._retired_plan())
+        refused = self.cli("init", "--native", "--operation-id", "init", "--plan", plan, expected=3)
+        self.assertEqual(refused["error"]["code"], "retired_native_code_route")
+        self.cli("init", "--operation-id", "init", "--plan", plan)
+        manual = self.cli("claim", "--task-id", "qualify", "--operation-id", "baseline",
+                          "--expected-revision", 1)["data"]
+        self.assertEqual(manual["dispatch"], "not_performed")
+        self.assertEqual(self.cli("status")["data"]["proof_scope"], "operator_attestations")
+
+        self.db = self.root / "fresh.db"
+        self.init(pilot(str(self.root), "a" * 40))
+        report = self.cli("status")["data"]
+        self.assertEqual((report["dispatch"], report["revision"]), ("fixed_native_cli", 1))
 
     def test_native_code_scope_and_check_links(self):
         task = {"write_paths": ["pkg"], "acceptance": ["sum"]}
