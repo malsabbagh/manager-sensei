@@ -136,7 +136,13 @@ Before upgrading, use the exact originating Manager and TaskAlong versions
 to inspect and reconcile any in-flight operations. Preserve the journal,
 its private run directory and component state together. If an effect remains
 unknown, keep the original operation open and do not redispatch or reset it.
-The new runtime refuses these native plans with `retired_native_code_route`.
+The new runtime refuses normal status, report, resume, gate and mutations on
+these native plans with `retired_native_code_route`. Its archive commands
+remain available: `manager-sensei events --db DB` reads the event log, and
+`manager-sensei export-artifact --db DB --sha256 SHA --output NEW_FILE` copies
+a retained artifact by its digest. Neither command changes the journal,
+contacts a component or establishes gate or dispatch eligibility. Use the
+exact original Manager and TaskAlong versions for status and reconciliation.
 Once the old work is settled, archive it in place. Start new work in a separate
 native journal with an independently authorized `cli:code-sensei` plan.
 There is no in-place migration or carry-forward of approvals.

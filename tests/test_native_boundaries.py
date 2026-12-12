@@ -47,25 +47,40 @@ class ContractTests(CLI):
               patch("manager_sensei.core.validate_native_plan", side_effect=validate),
               patch("manager_sensei.core._require_current_native_code_route")):
             journal.init(plan, "init", native=True)
-            journal.dispatch_intent("qualify", "prior-qa", 1, {}, lambda _h: {
-                "component": "qa-sensei", "run_ref": "prior-run", "settings": {},
+            handoff, _ = journal.dispatch_intent("qualify", "prior-qa", 1, {}, lambda _h: {
+                "component": "qa-sensei", "run_ref": "prior-run", "settings": {}, "created_at": "fixture",
             })
+            evidence = Evidence(handoff)
+            retained = b"original QA observation\n"
+            evidence.add("qa_export", retained, self.root / "prior-qa.json")
+            journal.record(evidence.receipt("blocked", "Original run needs reconciliation.", effects="unknown"),
+                           "prior-observation", 2, native_blobs=evidence.blobs)
         before = self.db.read_bytes()
+        archive = self.cli("events")["data"]
+        self.assertEqual(set(archive), {"events"})
+        self.assertEqual([(e["operation_id"], e["kind"]) for e in archive["events"]],
+                         [("init", "native_init.v1"), ("prior-qa", "dispatch.v1"),
+                          ("prior-observation", "native_receipt.v1")])
+        output = self.root / "exported-observation.json"
+        exported = self.cli("export-artifact", "--sha256", digest(retained), "--output", output)["data"]
+        self.assertEqual(exported, {"sha256": digest(retained), "bytes": len(retained), "output": str(output)})
+        self.assertEqual(output.read_bytes(), retained)
         settings = save(self.root / "settings.json", {})
         for cmd in ("status", "report", "resume", "gate"):
             with self.subTest(cmd=cmd):
                 refused = self.cli(cmd, expected=3)
                 self.assertEqual(refused["error"]["code"], "retired_native_code_route")
+                self.assertNotIn("data", refused)
+                self.assertIn("events or export-artifact", refused["error"]["message"])
                 self.assertIn("exact original Manager and TaskAlong versions", refused["error"]["message"])
         for op in ("prior-qa", "another-qa"):
             with self.subTest(op=op):
                 refused = self.cli("dispatch", "--task-id", "qualify", "--operation-id", op,
-                                   "--expected-revision", 2, "--input", settings, expected=3)
+                                   "--expected-revision", 3, "--input", settings, expected=3)
                 self.assertEqual(refused["error"]["code"], "retired_native_code_route")
+        self.assertEqual(self.cli("events")["data"], archive)
         self.assertEqual(self.db.read_bytes(), before)
         self.assertFalse(self.db.with_name(self.db.name + ".runs").exists())
-        self.assertEqual([e["kind"] for e in self.cli("events")["data"]["events"]],
-                         ["native_init.v1", "dispatch.v1"])
 
     def test_native_retirement_refuses_old_plan_but_keeps_manual_history_and_new_journal(self):
         plan = save(self.root / "legacy.json", self._retired_plan())

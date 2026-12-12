@@ -269,8 +269,9 @@ def interview(plan):
 def _require_current_native_code_route(plan):
     require(plan["routes"]["code"]["profile_ref"] != "cli:taskalong",
             "retired_native_code_route",
-            "This TaskAlong native plan cannot use the Code Sensei runtime. Preserve the journal and run data; "
-            "reconcile in-flight operations with the exact original Manager and TaskAlong versions. Do not redispatch.",
+            "This TaskAlong native plan cannot use the Code Sensei runtime. Preserve the journal and run data. "
+            "Use events or export-artifact to inspect retained history without changing the journal. "
+            "Use the exact original Manager and TaskAlong versions for status and reconciliation. Do not redispatch.",
             3)
 
 
