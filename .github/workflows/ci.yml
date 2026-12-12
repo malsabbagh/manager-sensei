@@ -41,8 +41,8 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          repository: malsabbagh/taskalong
-          ref: 7c9ac710a2c26c5c82d2cd21f7efb7f77d6de62e
+          repository: malsabbagh/code-sensei
+          ref: 554b7e8775f80cd7e618fcf8f3b7c68f9533cff8
           path: component-src/code
           persist-credentials: false
       - uses: actions/checkout@v4
@@ -66,7 +66,8 @@ jobs:
           export PATH="$RUNNER_TEMP/pilot/bin:$PATH"
           export MANAGER_CLI="$RUNNER_TEMP/pilot/bin/manager-sensei"
           export MANAGER_EMBEDDED_REVIEW="$RUNNER_TEMP/embedded/bin/review-sensei"
-          export TASKALONG_FIXTURE_SOURCE="$GITHUB_WORKSPACE/component-src/code"
+          export CODE_SENSEI_FIXTURE_SOURCE="$GITHUB_WORKSPACE/component-src/code"
+          export MANAGER_REQUIRE_PILOT=1
           test "$(command -v review-sensei)" = "$RUNNER_TEMP/pilot/bin/review-sensei"
           embedded_version=$("$MANAGER_EMBEDDED_REVIEW" --version)
           independent_version=$(review-sensei --version)

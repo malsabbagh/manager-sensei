@@ -21,11 +21,12 @@ STATES = {"proposed", "awaiting_approval", "ready", "running", "blocked",
 CAPABILITIES = {"qualify_route", "propose_patch", "review_candidate", "verify_candidate", "prove_continuity"}
 NATIVE_EVIDENCE = {
     "qa": {"native_receipt", "qa_export", "qa_gate", "qa_bundle_manifest"},
-    "code": {"native_receipt", "candidate_manifest", "patch", "developer_tests", "taskalong_status",
-             "taskalong_registration", "taskalong_events"},
+    "code": {"native_receipt", "candidate_manifest", "patch", "developer_tests", "code_sensei_status",
+             "code_sensei_registration", "code_sensei_events"},
     "review": {"native_receipt", "assessment"},
     "manager": {"resume_receipt"},
 }
+RETIRED_CODE_EVIDENCE = frozenset({"taskalong_status", "taskalong_registration", "taskalong_events"})
 EFFECTS = {"read_source", "workspace_write", "local_test"}
 HEX = re.compile(r"[0-9a-f]{64}\Z")
 COMMIT = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
@@ -265,9 +266,19 @@ def interview(plan):
             "unavailable_routes": [role for role, route in plan["routes"].items() if not route["available"]]}
 
 
+def _require_current_native_code_route(plan):
+    require(plan["routes"]["code"]["profile_ref"] != "cli:taskalong",
+            "retired_native_code_route",
+            "This TaskAlong native plan cannot use the Code Sensei runtime. Preserve the journal and run data. "
+            "Use events or export-artifact to inspect retained history without changing the journal. "
+            "Use the exact original Manager and TaskAlong versions for status and reconciliation. Do not redispatch.",
+            3)
+
+
 def validate_native_plan(plan):
     validate(plan)
-    profiles = {"qa": {"cli:qa-sensei"}, "code": {"cli:taskalong"},
+    _require_current_native_code_route(plan)
+    profiles = {"qa": {"cli:qa-sensei"}, "code": {"cli:code-sensei"},
                 "review": {"cli:review-sensei:fixture", "cli:review-sensei:local-ollama",
                            "cli:review-sensei:deep-verification"},
                 "manager": {"cli:manager-sensei"}}
@@ -343,11 +354,16 @@ class Journal:
     def _mutate_locked(self, operation_id, payload, expected_revision, action):
         ident(operation_id, "operation ID")
         require(type(expected_revision) is int and expected_revision >= 0, "invalid_revision", "Revision must be nonnegative.")
+        table = self._workflow_table()
+        row = self.db.execute(f"SELECT plan,revision FROM {table} WHERE id=1").fetchone()
+        if table == "native_workflow" and row is not None:
+            # Refuse before replay, reservation, or artifact writes. The original
+            # runtime still owns any unresolved work against this legacy plan.
+            _require_current_native_code_route(json.loads(row["plan"]))
         old = self.db.execute("SELECT * FROM operation WHERE id=?", (operation_id,)).fetchone()
         if old:
             require(old["payload_digest"] == sha(payload), "operation_conflict", "Operation ID was already used with a different payload.", 3)
             return json.loads(old["result"])
-        row = self.db.execute(f"SELECT revision FROM {self._workflow_table()} WHERE id=1").fetchone()
         revision = row["revision"] if row else 0
         require(revision == expected_revision, "revision_conflict", "Refresh status before changing this workflow.", 3)
         result = action()
@@ -387,8 +403,16 @@ class Journal:
     def _rows(self):
         return {row["id"]: dict(row) for row in self.db.execute("SELECT * FROM task")}
 
+    def _reject_retired_code_artifacts(self, receipt):
+        require(
+            not any(a["kind"] in RETIRED_CODE_EVIDENCE for a in receipt["artifacts"]),
+            "retired_artifact_kind",
+            "Retired pre-release Code artifact kinds are unsupported; use a code-sensei native journal.",
+            3,
+        )
+
     def _code_qualification(self, receipt):
-        refs = [a for a in receipt["artifacts"] if a["kind"] == "taskalong_status"]
+        refs = [a for a in receipt["artifacts"] if a["kind"] == "code_sensei_status"]
         if len(refs) != 1:
             return None
         try:
@@ -408,6 +432,8 @@ class Journal:
 
     def _evidence_ok(self, receipt, task):
         native = self._workflow_table() == "native_workflow"
+        if native and task["role"] == "code":
+            self._reject_retired_code_artifacts(receipt)
         if native and receipt["state"] == "passed":
             settlement = self.operation("receipt." + sha(receipt), kind="native_receipt.v1")
             kinds = {a["kind"] for a in receipt["artifacts"]}
@@ -606,6 +632,8 @@ class Journal:
             else:
                 require(row["active_operation"] == receipt["handoff_operation_id"] and row["state"] in {"running", "blocked", "needs_decision", "cancelled"},
                         "handoff_mismatch", "Receipt must reconcile this task's original handoff.", 3)
+            if native_route and task["role"] == "code":
+                self._reject_retired_code_artifacts(receipt)
             criteria = receipt["criteria"]
             require(set(criteria) == set(task["acceptance"]), "coverage_mismatch", "Receipt must account for every declared criterion.", 3)
             require(all(v in {"passed", "failed", "pass", "fail", "blocked", "not_run", "skipped", "flaky"} for v in criteria.values()),
@@ -767,7 +795,7 @@ def build_plan(request, *, native=False):
         plan["tasks"] = [
             task("qualify", "qa", "Witness the baseline behavior with the independent oracle.", [], ["baseline", "behavior"],
                  product, ["native_receipt", "qa_gate", "qa_export", "qa_bundle_manifest"], ["qualify_route"]),
-            task("implement", "code", "Implement the bounded correction in the admitted TaskAlong unit.", ["qualify"], ["baseline"],
+            task("implement", "code", "Implement the bounded correction in the admitted Code Sensei unit.", ["qualify"], ["baseline"],
                  product, ["native_receipt", "patch", "developer_tests", "candidate_manifest"], ["propose_patch"], request["write_paths"]),
             task("review", "review", "Independently review the complete candidate diff.", ["implement"], ["candidate", "behavior"],
                  product, ["native_receipt", "assessment"], ["review_candidate"]),
@@ -779,7 +807,7 @@ def build_plan(request, *, native=False):
         plan["tasks"] = [
                     task("qualify", "qa", "Qualify the full baseline route or name the earlier guard.", [], ["baseline", "behavior"],
                          ["route-qualified"], ["qualification_report", "effect_trace"], ["qualify_route"]),
-                    task("implement", "code", "Produce the bounded fix through admitted TaskAlong.", ["qualify"], ["baseline", "qualification_report"],
+                    task("implement", "code", "Produce the bounded fix through admitted Code Sensei.", ["qualify"], ["baseline", "qualification_report"],
                          ["result-retained"], ["native_receipt", "patch", "developer_tests", "candidate_manifest"], ["propose_patch"], request["write_paths"]),
                     task("review", "review", "Independently assess the frozen candidate through ReviewSensei.", ["implement"], ["candidate", "behavior"],
                          ["result-retained", "candidate-aligned"], ["native_receipt", "assessment"], ["review_candidate"]),

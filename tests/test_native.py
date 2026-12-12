@@ -43,7 +43,7 @@ def pilot(repository, base, *, baseline_id="qualify", verify_id="qa"):
              task("review", "review", ["implement"], ["candidate"], "review_candidate", ["native_receipt", "assessment"]),
              task(verify_id, "qa", ["implement"], ["candidate"], "verify_candidate", ["native_receipt", "check_receipts", "effect_trace"]),
              task("continuity", "manager", ["review", verify_id], ["candidate"], "prove_continuity", ["resume_receipt"])]
-    profiles = {"qa": "cli:qa-sensei", "code": "cli:taskalong", "review": "cli:review-sensei:fixture",
+    profiles = {"qa": "cli:qa-sensei", "code": "cli:code-sensei", "review": "cli:review-sensei:fixture",
                 "manager": "cli:manager-sensei"}
     plan = {"schema": "sensei.manager.plan/1.0", "workflow_id": "addition-pilot",
             "behavior": {"goal": "Add two integers.",

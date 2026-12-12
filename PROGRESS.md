@@ -13,16 +13,16 @@ November 29, 2026. The native pilot and the original operator workflow are alpha
 
 ## Native CLI qualification
 
-On macOS with Python 3.14.6 the installed Manager, TaskAlong, ReviewSensei and
+On macOS with Python 3.14.6 the installed Manager, Code Sensei, ReviewSensei and
 QASensei exercised a bounded arithmetic regression. The required QA check
-records the observed sum. The published synthetic TaskAlong worker corrects
+records the observed sum. The published synthetic Code Sensei worker corrects
 the generated function, and the separate ReviewSensei fixture reviews its
 entire diff. Manager retains all five receipts and reports the exact common
 candidate with `proof_scope=deterministic_fixture`.
 All 32 controls passed with the installed Manager wheel and the public component
 pins. The source distribution, wheel integrity and fresh CLI smoke check passed.
 
-The installed entry-point control killed Manager after TaskAlong start and after
+The installed entry-point control killed Manager after Code Sensei start and after
 QA execution. Native events showed one implementation attempt. The QA ledger
 contained one candidate observation after repeated resume. A captured review exit
 and both documents remained usable after removing the review output directory.
@@ -47,7 +47,7 @@ The workflow reruns on every push. No package-registry release is claimed.
 The provider-driven four-tool pilot, native App approval, provider accounting,
 authenticated cross-host receipts and a general retention/migration policy remain
 open. The integration control uses local synthetic component state. Manager
-supports the fixed TaskAlong lifecycle and the listed Review and QA profiles.
+supports the fixed Code Sensei lifecycle and the listed Review and QA profiles.
 Delivery, repair and provider budgets remain component or operator decisions.
 
 ## Recording future progress

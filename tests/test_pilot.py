@@ -14,9 +14,17 @@ from manager_sensei.core import Journal, Refusal, sha as document_sha
 from test_native import CLI, pilot, save, sha
 
 
-@unittest.skipUnless(all(os.environ.get(k) for k in ("TASKALONG_FIXTURE_SOURCE",
-                  "MANAGER_EMBEDDED_REVIEW", "MANAGER_CLI")) and all(shutil.which(n) for n in
-                  ("taskalong", "review-sensei", "qa-sensei", "manager-sensei")), "needs four pinned installed CLIs and the published TaskAlong fixture worker")
+PILOT_READY = (
+    all(os.environ.get(k) for k in ("CODE_SENSEI_FIXTURE_SOURCE", "MANAGER_EMBEDDED_REVIEW", "MANAGER_CLI"))
+    and all(shutil.which(n) for n in ("code-sensei", "review-sensei", "qa-sensei", "manager-sensei"))
+)
+if os.environ.get("MANAGER_REQUIRE_PILOT") == "1" and not PILOT_READY:
+    raise RuntimeError(
+        "MANAGER_REQUIRE_PILOT=1 requires CODE_SENSEI_FIXTURE_SOURCE, MANAGER_EMBEDDED_REVIEW, MANAGER_CLI, and all four Sensei CLIs on PATH"
+    )
+
+
+@unittest.skipUnless(PILOT_READY, "needs four pinned installed CLIs and the published Code Sensei fixture worker")
 class InstalledPilot(CLI):
     def setUp(self):
         super().setUp()
@@ -28,12 +36,12 @@ class InstalledPilot(CLI):
             self.db = self.root / "journal.db"
 
     def ta(self, *args):
-        return json.loads(self.call(["taskalong", "--state-dir", self.root / "state", "--json", *map(str, args)]))["data"]
+        return json.loads(self.call(["code-sensei", "--state-dir", self.root / "state", "--json", *map(str, args)]))["data"]
 
     def fixture_run(self):
-        # Same disposable synthetic worker protocol and admission as TaskAlong's
+        # Same disposable synthetic worker protocol and admission as Code Sensei's
         # installed walkthrough. It can correct one generated arithmetic function.
-        published = Path(os.environ["TASKALONG_FIXTURE_SOURCE"]) / "tests/fixtures/fake_codex.py"
+        published = Path(os.environ["CODE_SENSEI_FIXTURE_SOURCE"]) / "tests/fixtures/fake_codex.py"
         worker = self.root / "worker"
         worker_text = published.read_text().replace("#!/usr/bin/env python3", "#!" + sys.executable, 1)
         worker.write_text(worker_text)
@@ -42,7 +50,7 @@ class InstalledPilot(CLI):
         runner.write_text("#!" + sys.executable + "\nimport os,sys\na=sys.argv[sys.argv.index('--')+1:]\nos.execv(a[0],a)\n")
         runner.chmod(0o700)
         registration = self.root / "registration.json"
-        registration.write_bytes(self.call(["taskalong", "--state-dir", self.root / "state", "--json",
+        registration.write_bytes(self.call(["code-sensei", "--state-dir", self.root / "state", "--json",
             "register-repository", self.repo, "--workspace-root", self.root / "worktrees"]))
         reg = json.loads(registration.read_bytes())["data"]
         fixture = {"profile_id": "addition-test-only", "qualification": "synthetic", "adapter": "codex-cli",
@@ -87,7 +95,7 @@ class InstalledPilot(CLI):
         folder = self.root / "instrumented"
         folder.mkdir()
         self.calls = self.root / "calls.jsonl"
-        for name in ("taskalong", "qa-sensei", "review-sensei"):
+        for name in ("code-sensei", "qa-sensei", "review-sensei"):
             actual = shutil.which(name)
             script = folder / name
             script.write_text("#!" + sys.executable + "\nimport json,os,signal,subprocess,sys\n"
@@ -128,7 +136,7 @@ class InstalledPilot(CLI):
         first = self.dispatch("qualify", self.freeze_qa("baseline"))["data"]
         self.assertEqual(self.task(first, "qualify")["state"], "passed", self.task(first, "qualify"))
         self.assertEqual((self.repo / ".qa-observations").read_text(), "-1\n")
-        # TaskAlong registration also checks ignored files. Preserve this disposable
+        # Code Sensei registration also checks ignored files. Preserve this disposable
         # baseline observation outside its source before admitting the implementation.
         (self.repo / ".qa-observations").rename(self.root / "baseline-observations")
         settings = self.fixture_run()
@@ -138,7 +146,7 @@ class InstalledPilot(CLI):
         self.dispatch("implement", settings | {"registration": str(wrong_file),
                       "registration_sha256": sha(wrong_file.read_bytes())}, expected=3)
         self.assertEqual(self.cli("status")["data"]["handoffs_used"], 1)
-        self.interrupted("implement", settings, "taskalong")
+        self.interrupted("implement", settings, "code-sensei")
         deadline = time.monotonic() + 45
         while True:
             native = self.ta("status", settings["run_id"])
@@ -146,7 +154,7 @@ class InstalledPilot(CLI):
                 break
             time.sleep(.1)
         self.assertEqual(native["state"], "accepted", native["blockers"])
-        # TaskAlong owns its worktree. Freeze a disposable checkout of its exact
+        # Code Sensei owns its worktree. Freeze a disposable checkout of its exact
         # committed candidate and let the public QA CLI supply the shared manifest.
         self.git("checkout", "--detach", native["candidate"]["commit"])
         qa = self.freeze_qa("candidate")
@@ -206,7 +214,7 @@ class InstalledPilot(CLI):
         self.assertEqual(final["proof_scope"], "deterministic_fixture")
         calls = [json.loads(line) for line in self.calls.read_text().splitlines()]
         self.assertEqual(sum(name == "qa-sensei" and args[0] == "run" for name, args in calls), 2)
-        self.assertEqual(sum(name == "taskalong" and "start" in args for name, args in calls), 1)
+        self.assertEqual(sum(name == "code-sensei" and "start" in args for name, args in calls), 1)
         self.assertEqual(sum(name == "review-sensei" and "--outcome" in args for name, args in calls), 2)
         self.assertEqual(final["unresolved_operations"], [])
         self.assertEqual(final["handoffs_used"], 5)
