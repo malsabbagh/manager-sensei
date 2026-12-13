@@ -2,12 +2,14 @@
 import copy
 from pathlib import Path, PurePosixPath
 import tempfile
+import shutil
+import subprocess
 import unittest
 from unittest.mock import Mock, patch
 
 from manager_sensei.core import MUSE_CODE_CRITERION, MUSE_CODE_PROFILE, Journal, Refusal, build_plan, canonical, validate_native_plan
-from manager_sensei.native import digest
-from manager_sensei.muse_adapter import GIT_BINDING, admitted_checkout, bound_result, git_binding, scoped_paths, state_identity
+from manager_sensei.native import digest, executable
+from manager_sensei.muse_adapter import GIT_BINDING, admitted_checkout, bound_result, git_binding, observe_git, scoped_paths, state_identity
 from test_native import pilot
 
 
@@ -135,6 +137,38 @@ class MuseAdapterTests(unittest.TestCase):
         for task in tasks[:-1]:
             self.assertIn(MUSE_CODE_CRITERION, task["acceptance"])
 
+
+    @unittest.skipUnless(shutil.which("git"), "requires Git")
+    def test_git_observation_matches_frozen_commit_not_provider_patch(self):
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp).resolve()
+            def git(*args):
+                return subprocess.check_output(["git", "-C", repo, *args], stderr=subprocess.PIPE)
+            git("init", "-q")
+            git("config", "user.email", "fixture@example.invalid")
+            git("config", "user.name", "Fixture")
+            git("config", "commit.gpgsign", "false")
+            (repo / "a.py").write_text("print(1)\n")
+            git("add", "a.py")
+            git("commit", "-qm", "Baseline")
+            base = git("rev-parse", "HEAD").decode().strip()
+            (repo / "a.py").write_text("print(2)\n")
+            git("commit", "-qam", "Candidate")
+            head = git("rev-parse", "HEAD").decode().strip()
+            tree = git("rev-parse", "HEAD^{tree}").decode().strip()
+            binary_diff = git("diff", "--no-ext-diff", "--no-textconv", "--binary", base, head, "--")
+            provider_patch = b"*** Update File: a.py\n-print(1)\n+print(2)\n"
+            source = {"repository": str(repo), "base_commit": base}
+            handoff = {"source": source, "native": {"git": executable("git")},
+                       "task": {"write_paths": ["a.py"]}}
+            candidate = {**source, "commit": head, "tree": tree, "diff_sha256": digest(binary_diff)}
+            observed, identity = observe_git(handoff, candidate, repo)
+            self.assertEqual(observed, binary_diff)
+            self.assertEqual(identity, {"repository": str(repo), "base": base, "head": head, "tree": tree})
+            with self.assertRaisesRegex(Refusal, "differs from the frozen"):
+                observe_git(handoff, candidate | {"diff_sha256": digest(provider_patch)}, repo)
+            with self.assertRaisesRegex(Refusal, "tree differs"):
+                observe_git(handoff, candidate | {"tree": "0" * 40}, repo)
 
     def test_current_gate_checks_the_checkout_against_exact_retained_diff(self):
         from manager_sensei.current_gate import verify_current_muse

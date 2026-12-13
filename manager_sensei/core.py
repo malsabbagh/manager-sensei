@@ -32,10 +32,8 @@ MUSE_CODE_EVIDENCE = frozenset({"native_receipt", "candidate_manifest", "patch"}
 
 
 def native_required_evidence(role, profile):
-    if role == "code":
-        if profile == MUSE_CODE_PROFILE:
-            return MUSE_CODE_EVIDENCE
-        require(profile == "cli:code-sensei", "unsupported_adapter", "Unknown native Code receipt route.", 3)
+    if role == "code" and profile == MUSE_CODE_PROFILE:
+        return MUSE_CODE_EVIDENCE
     return NATIVE_EVIDENCE[role]
 
 
@@ -717,6 +715,8 @@ class Journal:
                 kinds = {a["kind"] for a in receipt["artifacts"]}
                 required = set(task["required_evidence"])
                 if native_route:
+                    require(task["role"] != "code" or profile in ("cli:code-sensei", MUSE_CODE_PROFILE),
+                            "unsupported_adapter", "Unknown native Code receipt route.", 3)
                     required.update(native_required_evidence(task["role"], profile))
                     if task["role"] == "code" and profile == MUSE_CODE_PROFILE:
                         from .muse_adapter import GIT_BINDING
@@ -758,6 +758,16 @@ class Journal:
                     require(manifest == candidate, "candidate_artifact_mismatch", "Retained candidate manifest differs from the receipt identity.", 3)
                 if native_blobs is None:
                     self._store_blob(artifact["sha256"], content)
+            if (native_blobs is not None and receipt["state"] == "passed"
+                    and task["role"] == "code" and profile == MUSE_CODE_PROFILE):
+                from .current_gate import verify_current_muse
+                require(self._code_qualification(receipt) is not None, "invalid_muse_evidence",
+                        "The Muse receipt does not match the reserved evidence.", 3)
+                patch_ref = next(a["sha256"] for a in receipt["artifacts"] if a["kind"] == "patch")
+                try:
+                    verify_current_muse((op, self.artifact(patch_ref)), candidate)
+                except (OSError, ValueError, TypeError, KeyError) as exc:
+                    raise Refusal("invalid_muse_evidence", "Could not verify the admitted checkout at settlement.", 3) from exc
             self.db.execute("UPDATE task SET state=?, receipt=? WHERE id=?", (receipt["state"], canonical(receipt).decode(), receipt["task_id"]))
             return {"task_id": receipt["task_id"], "state": receipt["state"], "receipt_digest": sha(receipt)}
         kind = "native_receipt.v1" if native_blobs is not None else ("observe_external" if external_observation else "record")
