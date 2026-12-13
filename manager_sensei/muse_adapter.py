@@ -82,32 +82,16 @@ def launch(h, journal):
     """No provider work: the retained proposal already exists."""
 
 
-def observe(h, journal, evidence):
+def observe_git(h, candidate, root):
+    """Re-derive local Git evidence without invoking Code or any model."""
     n = h["native"]
-    settings, root = n["settings"], Path(n["root"])
-    path = root / "candidate.json"
-    manifest = read(path)
-    check(digest(manifest) == settings["candidate_sha256"], "The frozen Muse candidate manifest changed.")
-    candidate = validate_candidate(parse(manifest), h["source"])
     repo = admitted_checkout(h["source"], candidate)
-    # A pre-hardening journal may omit this redundant field; rederive from the original plan.
     checkout_binding = directory_identity(repo, label="checkout")
     check(n.get("repository", str(repo)) == str(repo)
-          and n.get("checkout_identity", checkout_binding) == checkout_binding, "The reserved Muse checkout changed.")
-    state = Path(settings["state_dir"])
-    checked_state = state_identity(state)
-    # The state store can hold multiple runs. The Code receipt must separately
-    # bind the run ID to that store's original terminal event and proposal.
-    check(n.get("state_identity", checked_state) == checked_state, "The reserved Muse state directory changed.")
-    args = ["--state-dir", state, "candidate-receipt", "--repository", repo,
-            "--candidate", path, "--run-id", n["run_ref"], "--json"]
-    code, raw = invoke(n["tool"], args, root)
-    check(code == 0 and state_identity(state) == checked_state,
-          "Code Sensei could not verify the saved Muse proposal in the reserved state directory.")
-    msg = command_result(raw, "candidate-receipt")
-    check(bound_result(msg, n["run_ref"], candidate), "The Muse receipt did not bind this candidate and run.")
+          and n.get("checkout_identity", checkout_binding) == checkout_binding,
+          "The reserved Muse checkout changed.")
     git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    git_env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_NO_REPLACE_OBJECTS="1")
+    git_env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0")
     def git_call(*args):
         return invoke(n["git"], ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
                                 "-C", repo, *args], root, env=git_env)
@@ -137,8 +121,37 @@ def observe(h, journal, evidence):
           and directory_identity(repo, label="checkout") == checkout_binding
           and directory_identity(git_path, label="Git metadata") == metadata_identity,
           "The admitted checkout or Git metadata changed during verification.")
-    binding = git_binding(n["run_ref"], os.fsdecode(checkout[:-1]), ancestor[:-1].decode("ascii"),
-                          head[:-1].decode("ascii"), tree[:-1].decode("ascii"), digest(patch),
+    return patch, {"repository": os.fsdecode(checkout[:-1]), "base": ancestor[:-1].decode("ascii"),
+                   "head": head[:-1].decode("ascii"), "tree": tree[:-1].decode("ascii")}
+
+
+def observe(h, journal, evidence):
+    n = h["native"]
+    settings, root = n["settings"], Path(n["root"])
+    path = root / "candidate.json"
+    manifest = read(path)
+    check(digest(manifest) == settings["candidate_sha256"], "The frozen Muse candidate manifest changed.")
+    candidate = validate_candidate(parse(manifest), h["source"])
+    repo = admitted_checkout(h["source"], candidate)
+    # A pre-hardening journal may omit this redundant field; rederive from the original plan.
+    checkout_binding = directory_identity(repo, label="checkout")
+    check(n.get("repository", str(repo)) == str(repo)
+          and n.get("checkout_identity", checkout_binding) == checkout_binding, "The reserved Muse checkout changed.")
+    state = Path(settings["state_dir"])
+    checked_state = state_identity(state)
+    # The state store can hold multiple runs. The Code receipt must separately
+    # bind the run ID to that store's original terminal event and proposal.
+    check(n.get("state_identity", checked_state) == checked_state, "The reserved Muse state directory changed.")
+    args = ["--state-dir", state, "candidate-receipt", "--repository", repo,
+            "--candidate", path, "--run-id", n["run_ref"], "--json"]
+    code, raw = invoke(n["tool"], args, root)
+    check(code == 0 and state_identity(state) == checked_state,
+          "Code Sensei could not verify the saved Muse proposal in the reserved state directory.")
+    msg = command_result(raw, "candidate-receipt")
+    check(bound_result(msg, n["run_ref"], candidate), "The Muse receipt did not bind this candidate and run.")
+    patch, observed = observe_git(h, candidate, root)
+    binding = git_binding(n["run_ref"], observed["repository"], observed["base"],
+                          observed["head"], observed["tree"], digest(patch),
                           digest(manifest), digest(raw), n["git"]["sha256"])
     evidence.add("muse_git_binding", canonical(binding), root / "git-binding.json")
     evidence.add("native_receipt", raw, root / "code.stdout")

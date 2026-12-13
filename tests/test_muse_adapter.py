@@ -3,7 +3,7 @@ import copy
 from pathlib import Path, PurePosixPath
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from manager_sensei.core import MUSE_CODE_CRITERION, MUSE_CODE_PROFILE, Journal, Refusal, build_plan, canonical, validate_native_plan
 from manager_sensei.native import digest
@@ -134,3 +134,15 @@ class MuseAdapterTests(unittest.TestCase):
         tasks = build_plan(request, native=True)["tasks"]
         for task in tasks[:-1]:
             self.assertIn(MUSE_CODE_CRITERION, task["acceptance"])
+
+
+    def test_current_gate_checks_the_checkout_against_exact_retained_diff(self):
+        from manager_sensei.current_gate import verify_current_muse
+        h, candidate, diff = {"source": {}}, {"commit": "a" * 40}, b"admitted diff"
+        with patch("manager_sensei.muse_adapter.observe_git", return_value=(diff, {})) as git:
+            verify_current_muse((h, diff), candidate)
+            git.assert_called_once()
+            self.assertEqual(git.call_args.args[:2], (h, candidate))
+        with patch("manager_sensei.muse_adapter.observe_git", return_value=(b"replacement diff", {})):
+            with self.assertRaisesRegex(Refusal, "differs from the stored"):
+                verify_current_muse((h, diff), candidate)

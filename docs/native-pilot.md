@@ -269,8 +269,9 @@ New Muse reservations retain a Git observation alongside the Code receipt. It
 binds the resolved admitted checkout, observed base ancestry, HEAD and tree,
 frozen manifest digest, native Code receipt digest, and exact Git binary diff.
 Journal replay rechecks that binding against the original reservation and
-artifact bytes without invoking Git; `gate --require-current` verifies the
-checkout again. Already-settled historical reservations retain their original proof, without
+artifact bytes without invoking Git; `gate --require-current` re-derives the
+binary diff from the admitted checkout and compares it byte for byte, in
+addition to the QA freshness probe. Already-settled historical reservations retain their original proof, without
 claiming a Git observation that was never stored. An unfinished historical Muse
 reservation cannot settle under the new contract: preserve its evidence and
 verify the existing proposal in a new workflow, without redispatching Muse.
