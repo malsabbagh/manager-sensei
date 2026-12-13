@@ -441,7 +441,7 @@ class Journal:
         intent = self.operation(receipt["handoff_operation_id"], kind="dispatch.v1")
         if intent and intent.get("profile_ref") == MUSE_CODE_PROFILE:
             from .code_adapter import command_result
-            from .muse_adapter import bound_result, PROOF
+            from .muse_adapter import GIT_BINDING, PROOF, bound_result, git_binding
             refs = {kind: [a for a in receipt["artifacts"] if a["kind"] == kind] for kind in MUSE_CODE_EVIDENCE}
             candidate = receipt["candidate"]
             if (any(len(items) != 1 for items in refs.values()) or not isinstance(candidate, dict)
@@ -459,13 +459,28 @@ class Journal:
             if (manifest_sha != intent["native"]["settings"].get("candidate_sha256")
                     or patch_sha != candidate.get("diff_sha256")):
                 return None
+            native = intent["native"]
+            receipt_sha = refs["native_receipt"][0]["sha256"]
+            bindings = [a for a in receipt["artifacts"] if a["kind"] == "muse_git_binding"]
             try:
-                msg = command_result(self.artifact(refs["native_receipt"][0]["sha256"]), "candidate-receipt")
+                msg = command_result(self.artifact(receipt_sha), "candidate-receipt")
                 if parse(self.artifact(manifest_sha)) != candidate or not self.artifact(patch_sha):
                     return None
-            except Refusal:
+                # New reservations require the original observed Git binding.
+                # Historical pre-contract settlements remain readable without
+                # asserting a Git observation they did not persist.
+                if native.get("git_binding_contract") is not None or bindings:
+                    if (native.get("git_binding_contract", GIT_BINDING) != GIT_BINDING
+                            or len(bindings) != 1 or native.get("repository") != intent["source"]["repository"]):
+                        return None
+                    expected = git_binding(native["run_ref"], intent["source"]["repository"], candidate["base_commit"],
+                                           candidate["commit"], candidate["tree"], patch_sha, manifest_sha,
+                                           receipt_sha, native["git"]["sha256"])
+                    if self.artifact(bindings[0]["sha256"]) != canonical(expected):
+                        return None
+            except (Refusal, KeyError, TypeError):
                 return None
-            return PROOF if bound_result(msg, intent["native"]["run_ref"], candidate) else None
+            return PROOF if bound_result(msg, native["run_ref"], candidate) else None
         refs = [a for a in receipt["artifacts"] if a["kind"] == "code_sensei_status"]
         if len(refs) != 1:
             return None

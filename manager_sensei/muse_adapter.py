@@ -3,11 +3,18 @@ import os
 from pathlib import Path
 
 from .code_adapter import command_result
-from .core import HEX, MUSE_CODE_CRITERION, Refusal, closed, ident, parse, path_scope, sha, validate_candidate
+from .core import HEX, MUSE_CODE_CRITERION, Refusal, canonical, closed, ident, parse, path_scope, sha, validate_candidate
 from .native import check, digest, executable, freeze, invoke, read
 
 COMPONENT = "code-sensei"
 PROOF = "experimental_proposal"
+GIT_BINDING = "sensei.manager.muse-git-binding/1.0"
+
+
+def git_binding(run_id, repository, base, head, tree, diff_sha, manifest_sha, receipt_sha, git_sha):
+    return {"schema": GIT_BINDING, "run_id": run_id, "repository": repository,
+            "merge_base": base, "head": head, "tree": tree, "diff_sha256": diff_sha,
+            "manifest_sha256": manifest_sha, "code_receipt_sha256": receipt_sha, "git_sha256": git_sha}
 
 
 def bound_result(message, run_id, candidate):
@@ -67,7 +74,8 @@ def prepare(h, settings, root, journal):
           and h["task"]["acceptance"] == [MUSE_CODE_CRITERION], "Select one clean Muse proposal candidate.")
     repo = admitted_checkout(h["source"], candidate)
     return {"run_ref": settings["run_id"], "git": executable("git"), "repository": str(repo),
-            "state_identity": state_binding, "checkout_identity": directory_identity(repo, label="checkout")}
+            "state_identity": state_binding, "checkout_identity": directory_identity(repo, label="checkout"),
+            "git_binding_contract": GIT_BINDING}
 
 
 def launch(h, journal):
@@ -108,7 +116,7 @@ def observe(h, journal, evidence):
     code, git_root = git_call("rev-parse", "--absolute-git-dir")
     check(code == 0 and git_root.endswith(b"\n"), "Git did not report its object store.")
     git_path = Path(os.fsdecode(git_root[:-1])).resolve(strict=True)
-    git_binding = directory_identity(git_path, label="Git metadata")
+    metadata_identity = directory_identity(git_path, label="Git metadata")
     code, head = git_call("rev-parse", "--verify", "HEAD")
     check(code == 0 and head == candidate["commit"].encode() + b"\n", "The admitted checkout no longer contains the frozen HEAD.")
     code, tree = git_call("rev-parse", "--verify", candidate["commit"] + "^{tree}")
@@ -127,8 +135,12 @@ def observe(h, journal, evidence):
     code, git_root_after = git_call("rev-parse", "--absolute-git-dir")
     check(code == 0 and git_root_after == git_root
           and directory_identity(repo, label="checkout") == checkout_binding
-          and directory_identity(git_path, label="Git metadata") == git_binding,
+          and directory_identity(git_path, label="Git metadata") == metadata_identity,
           "The admitted checkout or Git metadata changed during verification.")
+    binding = git_binding(n["run_ref"], os.fsdecode(checkout[:-1]), ancestor[:-1].decode("ascii"),
+                          head[:-1].decode("ascii"), tree[:-1].decode("ascii"), digest(patch),
+                          digest(manifest), digest(raw), n["git"]["sha256"])
+    evidence.add("muse_git_binding", canonical(binding), root / "git-binding.json")
     evidence.add("native_receipt", raw, root / "code.stdout")
     evidence.add("candidate_manifest", manifest, path)
     evidence.add("patch", patch, root / "candidate.patch", media_type="text/x-diff")

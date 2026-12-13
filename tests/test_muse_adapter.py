@@ -7,7 +7,7 @@ from unittest.mock import Mock
 
 from manager_sensei.core import MUSE_CODE_CRITERION, MUSE_CODE_PROFILE, Journal, Refusal, build_plan, canonical, validate_native_plan
 from manager_sensei.native import digest
-from manager_sensei.muse_adapter import admitted_checkout, bound_result, scoped_paths, state_identity
+from manager_sensei.muse_adapter import GIT_BINDING, admitted_checkout, bound_result, git_binding, scoped_paths, state_identity
 from test_native import pilot
 
 
@@ -97,6 +97,22 @@ class MuseAdapterTests(unittest.TestCase):
             amended = copy.deepcopy(receipt)
             amended["artifacts"][i]["sha256"] = digest(b"replacement")
             self.assertIsNone(Journal._code_qualification(j, amended))
+        n = j.operation.return_value["native"]
+        n.update(git_binding_contract=GIT_BINDING, repository=source["repository"], git={"sha256": "d" * 64})
+        self.assertIsNone(Journal._code_qualification(j, receipt))
+        binding = git_binding("one", source["repository"], source["base_commit"], candidate["commit"],
+                              candidate["tree"], digest(patch), digest(manifest), digest(message), n["git"]["sha256"])
+        original = canonical(binding)
+        blobs[digest(original)] = original
+        receipt["artifacts"].append({"kind": "muse_git_binding", "sha256": digest(original)})
+        self.assertEqual(Journal._code_qualification(j, receipt), "experimental_proposal")
+        for field, bad in (("repository", "/elsewhere"), ("merge_base", "0" * 40), ("tree", "1" * 40),
+                           ("diff_sha256", "2" * 64), ("code_receipt_sha256", "3" * 64)):
+            forged = canonical(binding | {field: bad})
+            blobs[digest(forged)] = forged
+            amended = copy.deepcopy(receipt)
+            amended["artifacts"][-1]["sha256"] = digest(forged)
+            self.assertIsNone(Journal._code_qualification(j, amended), field)
 
 
     def test_directory_replacement_changes_pinned_state_identity(self):

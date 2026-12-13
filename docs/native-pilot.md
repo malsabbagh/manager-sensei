@@ -264,3 +264,11 @@ advisories. The pinned Review verdict and matched active finding identities must
 support that classification. Blocking, uncertain, unmatched, or human-decision
 findings still hold or fail the gate. Resume can recheck the original capture;
 it does not issue another review request.
+
+New Muse reservations retain a Git observation alongside the Code receipt. It
+binds the resolved admitted checkout, observed base ancestry, HEAD and tree,
+frozen manifest digest, native Code receipt digest, and exact Git binary diff.
+Journal replay rechecks that binding against the original reservation and
+artifact bytes without invoking Git; `gate --require-current` verifies the
+checkout again. Historical reservations that predate this observation retain
+their original proof rather than claiming an observation that was not stored.
