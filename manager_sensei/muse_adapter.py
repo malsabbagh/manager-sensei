@@ -44,11 +44,15 @@ def scoped_paths(names, scopes):
           "Muse candidate changes paths outside the approved scope.")
 
 
-def state_identity(path):
+def directory_identity(path, *, label):
     check(path.is_absolute() and path.is_dir() and path.resolve(strict=True) == path,
-          "Select the canonical private Muse state directory.")
+          f"Select a canonical {label} directory.")
     stat = path.stat()
     return [stat.st_dev, stat.st_ino]
+
+
+def state_identity(path):
+    return directory_identity(path, label="private Muse state")
 
 
 def prepare(h, settings, root, journal):
@@ -63,7 +67,7 @@ def prepare(h, settings, root, journal):
           and h["task"]["acceptance"] == [MUSE_CODE_CRITERION], "Select one clean Muse proposal candidate.")
     repo = admitted_checkout(h["source"], candidate)
     return {"run_ref": settings["run_id"], "git": executable("git"), "repository": str(repo),
-            "state_identity": state_binding}
+            "state_identity": state_binding, "checkout_identity": directory_identity(repo, label="checkout")}
 
 
 def launch(h, journal):
@@ -79,7 +83,9 @@ def observe(h, journal, evidence):
     candidate = validate_candidate(parse(manifest), h["source"])
     repo = admitted_checkout(h["source"], candidate)
     # A pre-hardening journal may omit this redundant field; rederive from the original plan.
-    check(n.get("repository", str(repo)) == str(repo), "The reserved Muse checkout changed.")
+    checkout_binding = directory_identity(repo, label="checkout")
+    check(n.get("repository", str(repo)) == str(repo)
+          and n.get("checkout_identity", checkout_binding) == checkout_binding, "The reserved Muse checkout changed.")
     state = Path(settings["state_dir"])
     checked_state = state_identity(state)
     # The state store can hold multiple runs. The Code receipt must separately
@@ -99,6 +105,12 @@ def observe(h, journal, evidence):
                                 "-C", repo, *args], root, env=git_env)
     code, checkout = git_call("rev-parse", "--show-toplevel")
     check(code == 0 and checkout == os.fsencode(repo) + b"\n", "Git did not select the admitted checkout.")
+    code, git_root = git_call("rev-parse", "--absolute-git-dir")
+    check(code == 0 and git_root.endswith(b"\n"), "Git did not report its object store.")
+    git_path = Path(os.fsdecode(git_root[:-1])).resolve(strict=True)
+    git_binding = directory_identity(git_path, label="Git metadata")
+    code, head = git_call("rev-parse", "--verify", "HEAD")
+    check(code == 0 and head == candidate["commit"].encode() + b"\n", "The admitted checkout no longer contains the frozen HEAD.")
     code, tree = git_call("rev-parse", "--verify", candidate["commit"] + "^{tree}")
     check(code == 0 and tree == candidate["tree"].encode() + b"\n", "Git tree differs from the frozen candidate.")
     code, ancestor = git_call("merge-base", candidate["base_commit"], candidate["commit"])
@@ -112,6 +124,11 @@ def observe(h, journal, evidence):
     code, patch = git_call(*diff, "--binary", *revisions)
     check(code == 0 and patch and digest(patch) == candidate["diff_sha256"],
           "Git patch differs from the frozen Muse candidate.")
+    code, git_root_after = git_call("rev-parse", "--absolute-git-dir")
+    check(code == 0 and git_root_after == git_root
+          and directory_identity(repo, label="checkout") == checkout_binding
+          and directory_identity(git_path, label="Git metadata") == git_binding,
+          "The admitted checkout or Git metadata changed during verification.")
     evidence.add("native_receipt", raw, root / "code.stdout")
     evidence.add("candidate_manifest", manifest, path)
     evidence.add("patch", patch, root / "candidate.patch", media_type="text/x-diff")

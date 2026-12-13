@@ -173,7 +173,7 @@ def observe(h, journal, evidence):
                  "defect_kind": " ".join(comment.get("defect_kind", "").lower().split()) or "unknown",
                  "evidence": ""}
         advisory_ids.add(digest(json.dumps(parts, sort_keys=True, separators=(",", ":")).encode()))
-    if active and capture["exit_code"] != 1:
+    if (active or explicit_advisories) and capture["exit_code"] != 1:
         check(bool(comments) and explicit_advisories,
               "ReviewSensei has open or unverified finding dispositions without matching advisories.")
         ids = [i.get("fingerprint") for i in active]

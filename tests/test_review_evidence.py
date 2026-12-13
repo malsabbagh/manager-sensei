@@ -53,6 +53,10 @@ class ReviewEvidenceTests(unittest.TestCase):
             assess(advisory | {"finding_lifecycles": [{"state": "new", "fingerprint": "0" * 64}]}, outcome)
         with self.assertRaisesRegex(Refusal, "finding dispositions"):
             assess(advisory | {"comments": []}, outcome)
+        with self.assertRaisesRegex(Refusal, "finding dispositions"):
+            assess(advisory | {"finding_lifecycles": []}, outcome)
+        selection = verdict | {"selected_comments_sha256": digest(canonical([note])), "selected_admission": "A"}
+        self.assertEqual(assess(advisory | {"review_verdict": selection}, outcome)["state"], "passed")
         selection = verdict | {"selected_comments_sha256": digest(canonical([note]))}
         with self.assertRaisesRegex(Refusal, "Conflicting native review verdict"):
             assess(advisory | {"review_verdict": selection}, outcome)
