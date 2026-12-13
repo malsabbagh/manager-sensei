@@ -1,6 +1,6 @@
 # Progress
 
-November 29, 2026. The native pilot and the original operator workflow are alpha source capabilities.
+December 13, 2026. The native pilot and the original operator workflow are alpha source capabilities.
 
 ## Implemented
 
@@ -19,8 +19,13 @@ records the observed sum. The published synthetic Code Sensei worker corrects
 the generated function, and the separate ReviewSensei fixture reviews its
 entire diff. Manager retains all five receipts and reports the exact common
 candidate with `proof_scope=deterministic_fixture`.
-All 32 controls passed with the installed Manager wheel and the public component
-pins. The source distribution, wheel integrity and fresh CLI smoke check passed.
+
+On December 13, 2026, all 57 controls passed locally with the installed
+Manager wheel and the merged [Code Sensei cutover](https://github.com/malsabbagh/code-sensei/commit/184be3c5570a197015482951bee1c5c954fd3080).
+The required pilot ran without skips. It verified the Code route, producer,
+registration digest and retained evidence. Separate controls covered retired
+native journals, manual attestations and independent QA evidence.
+The source distribution, wheel integrity and fresh CLI smoke check passed.
 
 The installed entry-point control killed Manager after Code Sensei start and after
 QA execution. Native events showed one implementation attempt. The QA ledger

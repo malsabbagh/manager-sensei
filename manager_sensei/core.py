@@ -275,6 +275,19 @@ def _require_current_native_code_route(plan):
             3)
 
 
+def _require_current_code_artifacts(artifacts, role, *, native):
+    # Both incoming and stored receipts pass validate_receipt before this check.
+    # Only the native Code adapter owns these labels.
+    if native and role == "code":
+        require(
+            not any(a["kind"] in RETIRED_CODE_EVIDENCE for a in artifacts),
+            "retired_artifact_kind",
+            "Retired pre-release Code artifact kinds are unsupported. Preserve the original journal "
+            "and use its originating Manager and TaskAlong versions for reconciliation.",
+            3,
+        )
+
+
 def validate_native_plan(plan):
     validate(plan)
     _require_current_native_code_route(plan)
@@ -403,14 +416,6 @@ class Journal:
     def _rows(self):
         return {row["id"]: dict(row) for row in self.db.execute("SELECT * FROM task")}
 
-    def _reject_retired_code_artifacts(self, receipt):
-        require(
-            not any(a["kind"] in RETIRED_CODE_EVIDENCE for a in receipt["artifacts"]),
-            "retired_artifact_kind",
-            "Retired pre-release Code artifact kinds are unsupported; use a code-sensei native journal.",
-            3,
-        )
-
     def _code_qualification(self, receipt):
         refs = [a for a in receipt["artifacts"] if a["kind"] == "code_sensei_status"]
         if len(refs) != 1:
@@ -432,8 +437,7 @@ class Journal:
 
     def _evidence_ok(self, receipt, task):
         native = self._workflow_table() == "native_workflow"
-        if native and task["role"] == "code":
-            self._reject_retired_code_artifacts(receipt)
+        _require_current_code_artifacts(receipt["artifacts"], task["role"], native=native)
         if native and receipt["state"] == "passed":
             settlement = self.operation("receipt." + sha(receipt), kind="native_receipt.v1")
             kinds = {a["kind"] for a in receipt["artifacts"]}
@@ -632,8 +636,7 @@ class Journal:
             else:
                 require(row["active_operation"] == receipt["handoff_operation_id"] and row["state"] in {"running", "blocked", "needs_decision", "cancelled"},
                         "handoff_mismatch", "Receipt must reconcile this task's original handoff.", 3)
-            if native_route and task["role"] == "code":
-                self._reject_retired_code_artifacts(receipt)
+            _require_current_code_artifacts(receipt["artifacts"], task["role"], native=native_route)
             criteria = receipt["criteria"]
             require(set(criteria) == set(task["acceptance"]), "coverage_mismatch", "Receipt must account for every declared criterion.", 3)
             require(all(v in {"passed", "failed", "pass", "fail", "blocked", "not_run", "skipped", "flaky"} for v in criteria.values()),

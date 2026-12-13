@@ -66,6 +66,9 @@ class ContractTests(CLI):
         self.assertEqual(exported, {"sha256": digest(retained), "bytes": len(retained), "output": str(output)})
         self.assertEqual(output.read_bytes(), retained)
         settings = save(self.root / "settings.json", {})
+        replay = self.cli("init", "--native", "--operation-id", "init",
+                          "--plan", save(self.root / "original.json", plan), expected=3)
+        self.assertEqual(replay["error"]["code"], "retired_native_code_route")
         for cmd in ("status", "report", "resume", "gate"):
             with self.subTest(cmd=cmd):
                 refused = self.cli(cmd, expected=3)
@@ -361,6 +364,28 @@ class JournalSettlementTests(CLI):
         self.assertTrue(launch)
         return handoff
 
+    def test_malformed_native_code_artifacts_are_refused_on_write_and_read(self):
+        with closing(Journal(self.db)) as journal:
+            handoff = self._reserve_code(journal)
+            receipt = Evidence(handoff).receipt("failed", "No implementation.")
+            del receipt["artifacts"]
+            for fields, expected in (({}, "invalid_contract"), ({"artifacts": None}, "invalid_receipt"),
+                                     ({"artifacts": [None]}, "invalid_contract"),
+                                     ({"artifacts": [{}]}, "invalid_contract")):
+                malformed = receipt | fields
+                with self.subTest(fields=fields):
+                    with self.assertRaises(Refusal) as refused:
+                        journal.record(malformed, "code-observation", 4, native_blobs={})
+                    self.assertEqual(refused.exception.code, expected)
+                    self.assertIsNone(journal.operation("code-observation"))
+                    journal.db.execute("UPDATE task SET receipt=? WHERE id='implement'",
+                                       (canonical(malformed).decode(),))
+                    with self.assertRaises(Refusal) as refused:
+                        journal.report()
+                    self.assertEqual(refused.exception.code, expected)
+                    journal.db.execute("UPDATE task SET receipt=NULL WHERE id='implement'")
+            self.assertEqual(journal.report()["revision"], 4)
+
     def test_retired_code_artifact_kinds_cannot_be_recorded(self):
         with closing(Journal(self.db)) as journal:
             handoff = self._reserve_code(journal)
@@ -375,6 +400,16 @@ class JournalSettlementTests(CLI):
         report = self.cli("report")["data"]
         self.assertEqual(report["revision"], 4)
         self.assertEqual(self.task(report, "implement")["state"], "running")
+
+    def test_retired_code_artifact_in_retained_native_receipt_refuses_gate(self):
+        with closing(Journal(self.db)) as journal:
+            evidence = Evidence(self._reserve_code(journal))
+            evidence.add("taskalong_status", b"legacy status", self.root / "status.json")
+            receipt = evidence.receipt("failed", "Old implementation.")
+            journal.db.execute("UPDATE task SET receipt=? WHERE id='implement'", (canonical(receipt).decode(),))
+        before = self.db.read_bytes()
+        self.assertEqual(self.cli("gate", expected=3)["error"]["code"], "retired_artifact_kind")
+        self.assertEqual(self.db.read_bytes(), before)
 
     def test_native_code_evidence_is_required_even_when_plan_does_not_list_it(self):
         with closing(Journal(self.db)) as journal:

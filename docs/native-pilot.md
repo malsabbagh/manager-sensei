@@ -129,15 +129,21 @@ This pre-release cutover changes the fixed Code route from the TaskAlong CLI
 to the Code Sensei CLI. Old native plans (`cli:taskalong`) and native Code
 receipts (`taskalong_status`, `taskalong_registration`, `taskalong_events`)
 are not rewritten, aliased, or accepted as Code Sensei evidence. The previous
-capabilities label `taskalong_fixture` is now `code_sensei_fixture`. This
-does not change the original manual journal or unrelated QA and Review evidence.
+capabilities label `qualified_review_versions.taskalong_fixture` is now
+`qualified_review_versions.code_sensei_fixture`. Consumers of `fixed_adapters`
+must select `cli:code-sensei`. This applies only to the native Code adapter.
+Manual journals retain operator attestations, including their original labels.
+Those labels cannot confer native acceptance. Independent QA and Review
+receipts continue to use their own evidence requirements.
 
 Before upgrading, use the exact originating Manager and TaskAlong versions
 to inspect and reconcile any in-flight operations. Preserve the journal,
 its private run directory and component state together. If an effect remains
 unknown, keep the original operation open and do not redispatch or reset it.
-The new runtime refuses normal status, report, resume, gate and mutations on
-these native plans with `retired_native_code_route`. Its archive commands
+The new runtime refuses status, report, resume, gate and mutations on these
+native plans with `retired_native_code_route`. This includes retries of
+recorded operation IDs. Only the originating runtime can interpret the old
+handoff and its reconciliation instructions. Two archive commands
 remain available: `manager-sensei events --db DB` reads the event log, and
 `manager-sensei export-artifact --db DB --sha256 SHA --output NEW_FILE` copies
 a retained artifact by its digest. Neither command changes the journal,
@@ -154,24 +160,32 @@ The integration uses the installed wheels from the following sources.
 | Component | Qualified source |
 | --- | --- |
 | QA native runner | `malsabbagh/qa-sensei@83d1d97878b07d700a66c823648a5f0be4040b87` |
-| Code Sensei | `malsabbagh/code-sensei@554b7e8775f80cd7e618fcf8f3b7c68f9533cff8` |
+| Code Sensei | `malsabbagh/code-sensei@184be3c5570a197015482951bee1c5c954fd3080` ([merged cutover](https://github.com/malsabbagh/code-sensei/pull/80)) |
 | Independent ReviewSensei | `malsabbagh/review-sensei@6a8bece004b5c4d99da00f324239d93d75c09eab` (0.9.0) |
 | Code Sensei's own embedded fixture review | Separately installed ReviewSensei 0.8.8, `a69fb60915f9d3046fcbb1a4b8dc796f2e9e57ea` |
 
-These pins qualify the deterministic fixtures, not the latest cross-product
-release. After the paired Code Sensei cutover lands, qualify the exact merged
-commit before changing the CI pin.
+These pins qualify the deterministic fixtures only. Manager labels the
+retained Code status, registration and event bytes when it records the
+native receipt. The installed pilot verifies the labels and producer,
+the registration against the selected repository and the accepted outcome.
 
-Install the four candidate wheels in one environment and ReviewSensei 0.8.8
-in another. Set the following paths and run from the Manager source checkout.
+Set `PILOT_VENV` to the absolute path of the environment containing the
+Manager, Code, QA and independent ReviewSensei wheels. Set `REVIEW_088_VENV`
+to a separate environment with ReviewSensei 0.8.8. Set `CODE_SENSEI_SOURCE`
+to the root of the pinned Code checkout containing `tests/fixtures/fake_codex.py`.
+Run from the Manager source checkout with all three paths defined.
 
 ```sh
 export PATH="$PILOT_VENV/bin:$PATH"
 export MANAGER_CLI="$PILOT_VENV/bin/manager-sensei"
 export MANAGER_EMBEDDED_REVIEW="$REVIEW_088_VENV/bin/review-sensei"
 export CODE_SENSEI_FIXTURE_SOURCE="$CODE_SENSEI_SOURCE"
+export MANAGER_REQUIRE_PILOT=1
 python -m unittest discover -s tests -v
 ```
+
+With `MANAGER_REQUIRE_PILOT=1`, missing prerequisites fail the pilot.
+Ordinary source-only discovery skips it when the installed CLIs are absent.
 
 Set `MANAGER_PILOT_OUT` to a new private absolute directory to preserve the
 disposable candidate, native evidence, command counts, final SQLite journal

@@ -104,6 +104,21 @@ class ManagerTests(unittest.TestCase):
     def pass_task(self, task):
         self.claim(task); return self.record(self.receipt(task))
 
+    def test_manual_code_labels_remain_operator_attestations(self):
+        self.pass_task("qualify")
+        self.claim("implement")
+        receipt = self.receipt("implement")
+        receipt["artifacts"].append(receipt["artifacts"][0] | {"kind": "taskalong_status"})
+        self.record(receipt)
+        for task in ("review", "verify", "continuity"):
+            self.pass_task(task)
+        report = self.cli("gate", "--db", str(self.db))["data"]
+        self.assertTrue(report["complete"])
+        self.assertEqual(report["proof_scope"], "operator_attestations")
+        self.assertFalse(report["native_evidence_complete"])
+        code = next(t for t in report["tasks"] if t["role"] == "code")
+        self.assertEqual(code["receipt"], receipt)
+
     def test_fresh_process_workflow_gate_and_retained_events(self):
         self.cli("gate", "--db", str(self.db), expected=3)
         for task in ("qualify", "implement", "review", "verify", "continuity"):
