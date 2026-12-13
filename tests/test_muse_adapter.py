@@ -108,3 +108,13 @@ class MuseAdapterTests(unittest.TestCase):
             state.rename(root / "prior")
             state.mkdir()
             self.assertNotEqual(state_identity(state), original)
+
+
+    def test_normal_route_does_not_lose_a_product_criterion_named_provenance(self):
+        original = pilot("/tmp/proposal-pilot", "a" * 40)
+        original["behavior"]["acceptance"][MUSE_CODE_CRITERION] = "A product criterion, not a Muse handoff."
+        request = {k: original[k] for k in ("workflow_id", "behavior", "source", "routes", "limits")}
+        request.update(schema="sensei.manager.request/1.0", write_paths=["arithmetic.py"])
+        tasks = build_plan(request, native=True)["tasks"]
+        for task in tasks[:-1]:
+            self.assertIn(MUSE_CODE_CRITERION, task["acceptance"])

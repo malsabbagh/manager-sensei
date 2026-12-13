@@ -329,8 +329,9 @@ def validate_native_plan(plan):
                 and MUSE_CODE_CRITERION in plan["behavior"]["acceptance"],
                 "unsupported_native_plan", "The Muse route verifies implementation provenance only.", 3)
     product = set(by_stage["verify_candidate"]["acceptance"])
-    require(MUSE_CODE_CRITERION not in product, "unsupported_native_plan",
-            "Implementation provenance is not a QA or Review criterion.", 3)
+    if plan["routes"]["code"]["profile_ref"] == MUSE_CODE_PROFILE:
+        require(MUSE_CODE_CRITERION not in product, "unsupported_native_plan",
+                "The Muse implementation criterion is not a QA or Review criterion.", 3)
     require("continuity" not in product and set(by_stage["qualify_route"]["acceptance"]) == product
             and set(by_stage["review_candidate"]["acceptance"]) == product
             and by_stage["prove_continuity"]["acceptance"] == ["continuity"],
@@ -833,7 +834,10 @@ def build_plan(request, *, native=False):
     if native:
         require(isinstance(criteria, dict) and "continuity" in criteria and len(criteria) > 1,
                 "invalid_pilot_criteria", "The native template requires product criteria and a separate continuity criterion.")
-        product = [key for key in criteria if key not in {"continuity", MUSE_CODE_CRITERION}]
+        muse_proof = request["routes"]["code"]["profile_ref"] == MUSE_CODE_PROFILE
+        excluded = {"continuity", MUSE_CODE_CRITERION} if muse_proof else {"continuity"}
+        product = [key for key in criteria if key not in excluded]
+        require(product, "invalid_pilot_criteria", "At least one product behavior criterion is required.")
     else:
         require(isinstance(criteria, dict) and set(criteria) == {"route-qualified", "result-retained", "candidate-aligned", "no-duplicate-effects"},
                 "invalid_pilot_criteria", "G34 template requires route-qualified, result-retained, candidate-aligned and no-duplicate-effects.")
@@ -848,7 +852,6 @@ def build_plan(request, *, native=False):
             **{k: request[k] for k in ("behavior", "source", "limits", "routes")},
             "approvals": {"behavior": None, "implementation": None}}
     if native:
-        muse_proof = request["routes"]["code"]["profile_ref"] == MUSE_CODE_PROFILE
         plan["tasks"] = [
             task("qualify", "qa", "Witness the baseline behavior with the independent oracle.", [], ["baseline", "behavior"],
                  product, ["native_receipt", "qa_gate", "qa_export", "qa_bundle_manifest"], ["qualify_route"]),

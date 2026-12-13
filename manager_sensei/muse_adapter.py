@@ -1,4 +1,5 @@
 """Bind a previously completed Muse proposal; this adapter never dispatches inference."""
+import os
 from pathlib import Path
 
 from .code_adapter import command_result
@@ -91,14 +92,24 @@ def observe(h, journal, evidence):
           "Code Sensei could not verify the saved Muse proposal in the reserved state directory.")
     msg = command_result(raw, "candidate-receipt")
     check(bound_result(msg, n["run_ref"], candidate), "The Muse receipt did not bind this candidate and run.")
-    repo_args = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
-                 "-C", repo, "diff", "--no-ext-diff", "--no-textconv"]
+    git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    git_env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_NO_REPLACE_OBJECTS="1")
+    def git_call(*args):
+        return invoke(n["git"], ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+                                "-C", repo, *args], root, env=git_env)
+    code, checkout = git_call("rev-parse", "--show-toplevel")
+    check(code == 0 and checkout == os.fsencode(repo) + b"\n", "Git did not select the admitted checkout.")
+    code, tree = git_call("rev-parse", "--verify", candidate["commit"] + "^{tree}")
+    check(code == 0 and tree == candidate["tree"].encode() + b"\n", "Git tree differs from the frozen candidate.")
+    code, ancestor = git_call("merge-base", candidate["base_commit"], candidate["commit"])
+    check(code == 0 and ancestor == candidate["base_commit"].encode() + b"\n", "Candidate does not descend from the admitted base.")
     revisions = [candidate["base_commit"], candidate["commit"], "--"]
-    code, names = invoke(n["git"], [*repo_args, "--name-only", "--no-renames", "-z", *revisions], root)
+    diff = ["diff", "--no-ext-diff", "--no-textconv"]
+    code, names = git_call(*diff, "--name-only", "--no-renames", "-z", *revisions)
     scope = [path_scope(p) for p in h["task"]["write_paths"]]
     check(code == 0, "Git could not verify the candidate objects in the admitted checkout.")
     scoped_paths(names, scope)
-    code, patch = invoke(n["git"], [*repo_args, "--binary", *revisions], root)
+    code, patch = git_call(*diff, "--binary", *revisions)
     check(code == 0 and patch and digest(patch) == candidate["diff_sha256"],
           "Git patch differs from the frozen Muse candidate.")
     evidence.add("native_receipt", raw, root / "code.stdout")

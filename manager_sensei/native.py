@@ -70,7 +70,7 @@ def file_digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-async def _read_process(program, argv, cwd, timeout, stdout_limit):
+async def _read_process(program, argv, cwd, timeout, stdout_limit, env):
     loop = asyncio.get_running_loop()
     output = bytearray()
     complete = loop.create_future()
@@ -94,7 +94,7 @@ async def _read_process(program, argv, cwd, timeout, stdout_limit):
             closed.set()
 
     grouped = os.name == "posix"
-    transport, _ = await loop.subprocess_exec(Output, program, *argv, cwd=cwd, stdin=subprocess.DEVNULL,
+    transport, _ = await loop.subprocess_exec(Output, program, *argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=grouped)
     try:
         await asyncio.wait_for(complete, timeout)
@@ -116,14 +116,14 @@ async def _read_process(program, argv, cwd, timeout, stdout_limit):
         await closed.wait()
 
 
-def invoke(tool, argv, cwd, *, timeout=120, max_stdout_bytes=None):
+def invoke(tool, argv, cwd, *, timeout=120, max_stdout_bytes=None, env=None):
     """Bound the direct CLI's output. A process error conveys no effect certainty."""
     check(file_digest(tool["path"]) == tool["sha256"], "The reserved CLI executable changed.")
     check(isinstance(argv, (tuple, list)) and all(isinstance(arg, (str, Path)) for arg in argv),
           "Native arguments must be explicit text or paths.")
     stdout_limit = MAX_BYTES if max_stdout_bytes is None else max_stdout_bytes
     check(type(stdout_limit) is int and 0 < stdout_limit <= MAX_BYTES, "Invalid native stdout limit.")
-    return asyncio.run(_read_process(tool["path"], argv, cwd, timeout, stdout_limit))
+    return asyncio.run(_read_process(tool["path"], argv, cwd, timeout, stdout_limit, env))
 
 
 class Evidence:
