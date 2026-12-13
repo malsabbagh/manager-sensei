@@ -53,10 +53,10 @@ def parser():
 
 def capabilities():
     return {"schema": "sensei.manager.capabilities/1.0", "version": __version__,
-            "qualified_review_versions": {"independent": INDEPENDENT_REVIEW_VERSION, "taskalong_fixture": "0.8.8"},
+            "qualified_review_versions": {"independent": INDEPENDENT_REVIEW_VERSION, "code_sensei_fixture": "0.8.8"},
             "operations": ["plan", "validate", "interview", "init", "claim", "dispatch", "record", "observe", "status", "resume", "report", "gate", "events", "export-artifact"],
             "schemas": ["sensei.manager.plan/1.0", "sensei.manager.handoff/1.0", "sensei.manager.receipt/1.0", "sensei.candidate/1.0"],
-            "automatic_dispatch": True, "fixed_adapters": ["cli:qa-sensei", "cli:taskalong", "cli:review-sensei:fixture", "cli:review-sensei:local-ollama", "cli:review-sensei:deep-verification", "cli:manager-sensei"], "native_status_reconciliation": True,
+            "automatic_dispatch": True, "fixed_adapters": ["cli:qa-sensei", "cli:code-sensei", "cli:review-sensei:fixture", "cli:review-sensei:local-ollama", "cli:review-sensei:deep-verification", "cli:manager-sensei"], "native_status_reconciliation": True,
             "resume": "inspect the original native run or retained receipt for unresolved fixed-adapter handoffs",
             "budget_enforcement": {"handoff_count": "enforced", "provider_cost": "unsupported", "tokens": "unsupported", "provider_time": "unsupported"},
             "limits": {"input_bytes": MAX_BYTES, "artifact_bytes": MAX_BYTES, "artifacts_per_receipt": MAX_ARTIFACTS, "tasks": 32},

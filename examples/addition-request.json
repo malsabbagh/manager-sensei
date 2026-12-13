@@ -23,8 +23,8 @@
       "capabilities": [
         "propose_patch"
       ],
-      "profile_ref": "cli:taskalong",
-      "reason": "Set availability from the selected installed route."
+      "profile_ref": "cli:code-sensei",
+      "reason": "Verify the installed code-sensei CLI before enabling this route."
     },
     "manager": {
       "available": false,

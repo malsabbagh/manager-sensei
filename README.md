@@ -1,15 +1,13 @@
 # ManagerSensei bootstrap
 Part of the four-CLI Sensei family: CodeSensei implements, ReviewSensei reviews,
-ManagerSensei coordinates, and QASensei independently verifies. CodeSensei is the
-new name for TaskAlong; existing `taskalong` command, import and state identities
-remain compatibility contracts until an explicit migration is qualified.
+ManagerSensei coordinates, and QASensei independently verifies. Code Sensei (`code-sensei`) is the implementation CLI for bounded coding tasks.
 
 
 Manager coordinates one fixed five-task pilot in a local SQLite journal. A trusted
 operator supplies the plan, existing authority references and installed component
 CLIs. Native workflows reserve each handoff before launching it, bind independent
 review and QA to the complete Code candidate, and reconcile lost acknowledgements.
-The installed-CLI arithmetic control uses a synthetic TaskAlong worker and ReviewSensei
+The installed-CLI arithmetic control uses a synthetic Code Sensei worker and ReviewSensei
 fixture backend. Live provider qualification remains open.
 
 Use `plan --native` and `init --native` for the bounded bug workflow. The
@@ -50,7 +48,7 @@ passed, retained evidence is intact, and no operation/effect obligation remains.
 `plan --input request.json` emits a fixed dependency graph:
 
 ```text
-qualify (QA) -> implement (TaskAlong) -> review (ReviewSensei) --+
+qualify (QA) -> implement (Code Sensei) -> review (ReviewSensei) --+
                                     -> verify (QA) ----------+-> continuity (Manager)
 ```
 
@@ -111,8 +109,12 @@ Manager drove an earlier execution.
 
 In an operator journal, a trusted operator attests to the component verdict
 and records accounting uncertainty in `obligations`. In a native journal,
-the fixed adapters derive the receipt from component evidence. The report
-marks synthetic TaskAlong or Review inputs with `proof_scope=deterministic_fixture`.
+the fixed adapters derive the receipt from component evidence. A passing
+native task needs both the plan's `required_evidence` and the adapter's
+fixed role-specific receipts. Native Code settlement also requires its
+`code_sensei_status`, `code_sensei_registration`, and `code_sensei_events` records.
+The report marks synthetic Code Sensei or Review inputs with
+`proof_scope=deterministic_fixture`.
 
 `sensei.candidate/1.0` contains `repository`, `base_commit`, `commit`, `tree`,
 `diff_sha256`, `dirty`, `untracked_sha256`, `fixture_sha256` and
@@ -121,7 +123,7 @@ manifest; each component may additionally retain its own execution environment.
 Code's retained `candidate_manifest` artifact must equal this candidate object.
 Post-Code Review and QA bind the entire same object; changed dirty/untracked
 content or environment fingerprints refuse acceptance even when commit is equal.
-The invoking component computes these fingerprints. The native TaskAlong
+The invoking component computes these fingerprints. The native Code Sensei
 adapter also checks the Git diff between the two frozen commits.
 
 Artifact records contain `kind`, local `path`, `sha256`, `bytes`, `media_type`,
@@ -143,12 +145,14 @@ statuses. `events --after-seq N` exports committed sequenced events.
 
 One SQLite transaction commits the task, operation receipt, reserved handoff,
 event and imported artifacts. SQLite serializes writers; every mutation has an
-expected revision. An identical operation/payload returns its stored result even
-after restart or removal of original artifact files. Reusing its ID with a
-changed payload refuses. Events have append-only database triggers. A crash or
-lost CLI response is reconciled by replaying that same local operation ID; this
-does **not** guarantee exactly-once external effects. Original provider/component
-state is untouched and remains authoritative.
+expected revision. The operation ledger returns the stored result for an
+identical ID and payload even after restart or removal of original artifact
+files. Reusing an ID with a changed payload fails. Events have append-only
+database triggers. Replay can recover a lost local response. External effects
+still require reconciliation with the original component. Commands that need
+a current report, including `dispatch`, require a supported native plan.
+See [retired native journals](docs/native-pilot.md#retired-native-journals)
+for read-only recovery and upgrade instructions.
 
 Limits: 1 MiB per request and artifact, 16 artifacts per receipt, 32 tasks per
 workflow. JSON rejects duplicate keys and nonfinite numbers. Canonical digests
