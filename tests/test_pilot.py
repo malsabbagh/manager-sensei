@@ -88,6 +88,11 @@ class InstalledPilot(CLI):
                 "spec_digest": run["spec_digest"], "run_id": run["run_id"], "run_revision": run["revision"],
                 "candidate": str(self.root / "shared.json")}
 
+    def read_qa_export(self, report, task_id, candidate_path):
+        bundle = self.task(report, task_id)["receipt"]["component_run_ref"]
+        return self.call(["qa-sensei", "export", "--bundle", bundle, "--candidate", candidate_path,
+                          "--task-id", task_id, "--suite", "addition"])
+
     def instrument(self):
         # Kill only this test's Manager process after the real child CLI returns.
         # The production adapter has no crash switch or arbitrary command option.
@@ -136,8 +141,14 @@ class InstalledPilot(CLI):
         self.assertEqual(plan["routes"]["code"]["profile_ref"], "cli:code-sensei")
         self.init(plan)
         self.instrument()
-        first = self.dispatch("qualify", self.freeze_qa("baseline"))["data"]
+        baseline = self.freeze_qa("baseline")
+        baseline_path = self.root / "baseline-candidate.json"
+        self.call(["qa-sensei", "candidate", "--plan", baseline["plan"], "--base-commit", self.base,
+                   "--out", baseline_path])
+        baseline_candidate = json.loads(baseline_path.read_bytes())
+        first = self.dispatch("qualify", baseline)["data"]
         self.assertEqual(self.task(first, "qualify")["state"], "passed", self.task(first, "qualify"))
+        baseline_export = self.read_qa_export(first, "qualify", baseline_path)
         self.assertEqual((self.repo / ".qa-observations").read_text(), "-1\n")
         # Code Sensei registration also checks ignored files. Preserve this disposable
         # baseline observation outside its source before admitting the implementation.
@@ -236,6 +247,7 @@ class InstalledPilot(CLI):
         before_resume = ledger.read_bytes()
         self.assertEqual(before_resume, b"5\n")
         verified = self.cli("resume")["data"]
+        candidate_export = self.read_qa_export(verified, "qa", settings["candidate"])
         self.assertEqual(ledger.read_bytes(), before_resume)
         self.assertEqual(self.task(verified, "qa")["state"], "passed", self.task(verified, "qa"))
         self.dispatch("continuity", {})
@@ -330,3 +342,26 @@ class InstalledPilot(CLI):
         self.assertEqual([args[0] for name, args in added if name == "qa-sensei"],
                          ["capabilities", "candidate"] * 4)
         self.assertTrue(all(name == "qa-sensei" for name, _ in added))
+
+        # Q2 replays both sides of the same workflow. Hide the entire run
+        # directory and checkout, including the producer's original bundles.
+        runs = self.db.with_name(self.db.name + ".runs")
+        archived = self.root / "moved-runs"
+        before_replay = len(self.calls.read_text().splitlines())
+        self.repo.rename(moved)
+        try:
+            runs.rename(archived)
+            try:
+                self.assert_journal_qa("qualify", baseline, baseline_candidate, baseline_export, entry_count=4)
+                self.assert_journal_qa("qa", qa, final["candidate"], candidate_export, entry_count=4)
+                self.assertEqual(self.cli("resume")["data"], final)
+            finally:
+                archived.rename(runs)
+        finally:
+            moved.rename(self.repo)
+        replay = [json.loads(line) for line in self.calls.read_text().splitlines()[before_replay:]]
+        self.assertEqual([(name, args[0]) for name, args in replay],
+                         [("qa-sensei", op) for op in ("capabilities", "verify-export", "gate")] * 2)
+        self.assertEqual(ledger.read_bytes(), before_resume)
+        self.assertEqual(self.cli("events")["data"], events)
+        self.assertEqual(self.db.read_bytes(), database)

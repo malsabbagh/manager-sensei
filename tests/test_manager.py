@@ -104,6 +104,20 @@ class ManagerTests(unittest.TestCase):
     def pass_task(self, task):
         self.claim(task); return self.record(self.receipt(task))
 
+    def test_operator_receipt_limit_is_separate_from_native_qa_index(self):
+        self.claim("qualify")
+        receipt = self.receipt("qualify")
+        refs = receipt["artifacts"]
+        for i in range(len(refs), 16):
+            refs.append(refs[0] | {"kind": f"operator-copy-{i}"})
+        too_many = receipt | {"artifacts": [*refs, refs[0] | {"kind": "extra"}]}
+        self.assertEqual(self.record(too_many, expected=2)["error"]["code"], "invalid_receipt")
+        self.record(receipt)
+        report = self.report()
+        self.assertEqual(report["proof_scope"], "operator_attestations")
+        self.assertFalse(report["native_evidence_complete"])
+        self.assertEqual(len(next(t for t in report["tasks"] if t["task_id"] == "qualify")["receipt"]["artifacts"]), 16)
+
     def test_manual_code_labels_remain_operator_attestations(self):
         self.pass_task("qualify")
         self.claim("implement")
