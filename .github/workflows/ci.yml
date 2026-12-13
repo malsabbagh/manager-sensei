@@ -36,7 +36,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: malsabbagh/qa-sensei
-          ref: 83d1d97878b07d700a66c823648a5f0be4040b87
+          ref: 7b80bac58a185ccda9ac90298a3d9cee6beb1454
           path: component-src/qa
           persist-credentials: false
       - uses: actions/checkout@v4
@@ -62,7 +62,12 @@ jobs:
           python -m venv "$RUNNER_TEMP/pilot"
           python -m venv "$RUNNER_TEMP/embedded"
           "$RUNNER_TEMP/embedded/bin/python" -m pip install ./component-src/embedded-review
-          "$RUNNER_TEMP/pilot/bin/python" -m pip install . ./component-src/code ./component-src/review ./component-src/qa
+          pair="$RUNNER_TEMP/qa-manager-wheels"
+          "$RUNNER_TEMP/pilot/bin/python" -m pip wheel --no-deps --wheel-dir "$pair" . ./component-src/qa
+          git rev-parse HEAD
+          git -C component-src/qa rev-parse HEAD
+          sha256sum "$pair"/*.whl
+          "$RUNNER_TEMP/pilot/bin/python" -m pip install "$pair"/*.whl ./component-src/code ./component-src/review
           export PATH="$RUNNER_TEMP/pilot/bin:$PATH"
           export MANAGER_CLI="$RUNNER_TEMP/pilot/bin/manager-sensei"
           export MANAGER_EMBEDDED_REVIEW="$RUNNER_TEMP/embedded/bin/review-sensei"
@@ -74,4 +79,16 @@ jobs:
           echo "Embedded ReviewSensei $embedded_version, independent ReviewSensei $independent_version"
           test "$embedded_version" = '0.8.8'
           test "$independent_version" = '0.9.0'
-          python -m unittest discover -s tests -v
+          python -VV
+          uname -srm
+          python -m pip check
+          qa-sensei capabilities --json
+          manager-sensei capabilities --json
+          python -I - <<'PY'
+          import unittest
+
+          suite = unittest.defaultTestLoader.discover("tests")
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if not result.testsRun or result.skipped or not result.wasSuccessful():
+              raise SystemExit("The installed pilot requires a complete run without skips")
+          PY

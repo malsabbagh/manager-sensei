@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import patch
 
 from manager_sensei import qa_adapter
-from manager_sensei.core import Journal, behavior_digest, canonical
+from manager_sensei.core import Journal, Refusal, behavior_digest, canonical, qa_manifest_entries
 from manager_sensei.native import dispatch as native_dispatch, invoke
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -96,6 +96,48 @@ class CLI(unittest.TestCase):
     def task(self, report, name):
         return next(t for t in report["tasks"] if t["task_id"] == name)
 
+    def assert_journal_qa(self, task_id, settings, candidate, original_export, *, entry_count):
+        """Rebuild from public journal reads. Original files are unavailable."""
+        self.assertFalse(self.repo.exists())
+        task = self.task(self.cli("report")["data"], task_id)
+        self.assertEqual(task["state"], "passed", task)
+        receipt = task["receipt"]
+        self.assertFalse(Path(receipt["component_run_ref"]).exists())
+        self.assertEqual(receipt["candidate"], candidate)
+        refs = {a["kind"]: a for a in receipt["artifacts"]}
+        parent = self.root / ("restored-" + task_id)
+        bundle = parent / "bundle"
+        (bundle / "evidence").mkdir(parents=True)
+
+        def restore(ref, target):
+            self.cli("export-artifact", "--sha256", ref["sha256"], "--output", target)
+            raw = target.read_bytes()
+            self.assertEqual(sha(raw), ref["sha256"])
+            return raw
+
+        manifest = json.loads(restore(refs["qa_bundle_manifest"], bundle / "manifest.json"))
+        self.assertEqual(manifest["plan_sha256"], settings["plan_sha256"])
+        self.assertEqual(len(manifest["artifacts"]), entry_count)
+        restore(refs["qa_complete_marker"], bundle / "COMPLETE")
+        for entry in manifest["artifacts"]:
+            self.assertRegex(entry["path"], r"\A(?:plan\.json|receipt\.json|evidence/[0-9a-f]{64}\.(?:stdout|stderr)\.log)\Z")
+            raw = restore(entry, bundle / entry["path"])
+            self.assertEqual(len(raw), entry["size"])
+        exported = parent / "export.json"
+        self.assertEqual(restore(refs["qa_export"], exported), original_export)
+        capabilities = json.loads(self.call(["qa-sensei", "capabilities", "--json"]))
+        self.assertIn("verify-export", capabilities["operations"], "Installed Q2 requires native export verification")
+        expected = save(parent / "candidate.json", candidate)
+        verified = self.call(["qa-sensei", "verify-export", "--bundle", bundle, "--candidate", expected,
+                              "--export", exported, "--export-sha256", sha(original_export),
+                              "--plan-sha256", settings["plan_sha256"], "--task-id", task_id,
+                              "--suite", settings["suite"]])
+        self.assertEqual(verified, original_export)
+        verdict = settings["expected_verdict"]
+        gate = self.call(["qa-sensei", "gate", "--bundle", bundle], expected={"failed": 1, "passed": 0}[verdict])
+        self.assertEqual(json.loads(gate)["verdict"], verdict)
+        return bundle
+
     def make_product(self):
         self.repo = self.root / "product"
         self.repo.mkdir()
@@ -176,12 +218,8 @@ class RetainedBundleTests(CLI):
 
     def test_complete_qa_bundle_can_be_rebuilt_from_journal_bytes(self):
         source = self.copy / "bundle"
-        native_manifest = json.loads((source / "manifest.json").read_bytes())
         original_export = (self.copy / "export.json").read_bytes()
-        candidate = self.root / "independent-candidate.json"
-        shutil.copyfile(self.copy / "candidate.json", candidate)
-        original_files = {name: (source / name).read_bytes()
-                          for name in ("COMPLETE", "manifest.json", *(r["path"] for r in native_manifest["artifacts"]))}
+        original_files = {p.relative_to(source): p.read_bytes() for p in source.rglob("*") if p.is_file()}
         self.assertEqual((self.repo / ".qa-observations").read_text(), "-1\n")
         shutil.rmtree(self.repo)
         report = self.dispatch("qa", self.settings)["data"]
@@ -189,34 +227,14 @@ class RetainedBundleTests(CLI):
         self.assertEqual(task["state"], "passed", task)
         refs = {ref["kind"]: ref for ref in task["receipt"]["artifacts"]}
         marker = refs["qa_complete_marker"]
-        self.assertEqual(marker["sha256"], sha(original_files["COMPLETE"]))
+        self.assertEqual(marker["sha256"], sha(original_files[Path("COMPLETE")]))
         shutil.rmtree(self.copy)
         shutil.rmtree(self.db.with_name(self.db.name + ".runs"))
         self.assertEqual(self.cli("resume")["data"], report)
         self.assertEqual(report["handoffs_used"], 1)
-
-        rebuilt = self.root / "rebuilt"
-        rebuilt.mkdir()
-        artifact_digests = {entry["path"]: entry["sha256"] for entry in native_manifest["artifacts"]}
-        artifact_digests.update(COMPLETE=marker["sha256"])
-        artifact_digests["manifest.json"] = refs["qa_bundle_manifest"]["sha256"]
-        for path, digest in artifact_digests.items():
-            target = rebuilt / path
-            target.parent.mkdir(exist_ok=True)
-            self.cli("export-artifact", "--sha256", digest, "--output", target)
-            self.assertEqual(target.read_bytes(), original_files[path])
-        exported = self.root / "retained-export.json"
-        self.cli("export-artifact", "--sha256", refs["qa_export"]["sha256"], "--output", exported)
-        self.assertEqual(exported.read_bytes(), original_export)
-        gate = self.call(["qa-sensei", "gate", "--bundle", rebuilt], expected=1)
-        self.assertEqual(json.loads(gate)["verdict"], "failed")  # The original baseline failure.
-        capabilities = json.loads(self.call(["qa-sensei", "capabilities", "--json"]))
-        if "verify-export" in capabilities["operations"]:
-            verified = self.call(["qa-sensei", "verify-export", "--bundle", rebuilt, "--candidate", candidate,
-                                  "--export", exported, "--export-sha256", self.settings["export_sha256"],
-                                  "--plan-sha256", self.settings["plan_sha256"], "--task-id", "qa",
-                                  "--suite", "addition"])
-            self.assertEqual(verified, original_export)
+        rebuilt = self.assert_journal_qa("qa", self.settings, self.candidate, original_export, entry_count=4)
+        self.assertEqual({p.relative_to(rebuilt): p.read_bytes() for p in rebuilt.rglob("*") if p.is_file()},
+                         original_files)
         with closing(sqlite3.connect(self.db)) as db, db:
             db.execute("DELETE FROM artifact WHERE sha256=?", (marker["sha256"],))
         state = self.task(self.cli("report")["data"], "qa")
@@ -307,6 +325,68 @@ class RetainedBundleTests(CLI):
         receipt = self.task(report, "qa")["receipt"]
         self.assertEqual((receipt["state"], receipt["effects"]), ("blocked", "unknown"))
         self.assertIn("QA gate", receipt["reason"])
+
+
+class QAIndexLimits(unittest.TestCase):
+    def test_manifest_limits_fail_without_truncation(self):
+        entries = [{"path": f"entry-{i}", "sha256": sha(str(i).encode()), "size": 1 << 20}
+                   for i in range(66)]
+        self.assertEqual(qa_manifest_entries({"artifacts": entries}), entries)
+        for name, invalid in (
+            ("67 entries", entries + [entries[-1] | {"path": "extra"}]),
+            ("oversized leaf", entries[:-1] + [entries[-1] | {"size": (1 << 20) + 1}]),
+        ):
+            with self.subTest(name=name), self.assertRaises(Refusal) as refused:
+                qa_manifest_entries({"artifacts": invalid})
+            self.assertEqual(refused.exception.code, "artifact_integrity")
+
+
+@unittest.skipUnless(shutil.which("qa-sensei"), "requires installed qa-sensei")
+class FullQAIndex(CLI):
+    def test_maximum_qa_index_survives_journal_only_replay(self):
+        self.make_product()
+        # Keep all 64 streams distinct so content deduplication cannot hide a
+        # missing entry or turn this into another small-bundle test.
+        (self.repo / "check_many.py").write_text(
+            "import json, sys\nfrom arithmetic import add\n"
+            "i = int(sys.argv[1])\n"
+            "with open('.qa-observations', 'a') as ledger: print(i, file=ledger)\n"
+            "print(json.dumps({'version': 1, 'status': 'passed', 'effects': [], "
+            "'observed': {'sum': add(2, 3), 'index': i}}))\n"
+            "print(i, file=sys.stderr)\n")
+        self.git("add", "check_many.py")
+        self.git("commit", "-qm", "Distinct QA streams")
+        self.base = self.git("rev-parse", "HEAD")
+        self.init(pilot(str(self.repo), self.base))
+        checks = [{"id": f"sum-{i}" if i else "sum", "required": True, "fixtures": ["check_many.py"],
+                   "argv": [sys.executable, "check_many.py", str(i)], "timeout_seconds": 10,
+                   "expected": {"sum": 5, "index": i}} for i in range(32)]
+        spec = {"version": 1, "workflow_id": "addition-pilot", "repository": str(self.repo),
+                "candidate_commit": self.base, "checks": checks}
+        plan = self.root / "plan.json"
+        self.call(["qa-sensei", "plan", "--spec", save(self.root / "spec.json", spec), "--out", plan])
+        candidate = self.root / "candidate.json"
+        self.call(["qa-sensei", "candidate", "--plan", plan, "--base-commit", self.base, "--out", candidate])
+        settings = {"plan": str(plan), "plan_sha256": sha(plan.read_bytes()),
+                    "suite": "addition", "expected_verdict": "failed"}
+        report = self.dispatch("qualify", settings)["data"]
+        task = self.task(report, "qualify")
+        self.assertEqual(task["state"], "passed", task)
+        source = Path(task["receipt"]["component_run_ref"])
+        export = self.call(["qa-sensei", "export", "--bundle", source, "--candidate", candidate,
+                            "--task-id", "qualify", "--suite", "addition"])
+        expected = json.loads(candidate.read_bytes())
+        marker = (source / "COMPLETE").read_bytes()
+        observations = (self.repo / ".qa-observations").read_text().splitlines()
+        self.assertEqual(observations, list(map(str, range(32))))
+        shutil.rmtree(self.repo)
+        shutil.rmtree(self.db.with_name(self.db.name + ".runs"))
+        plan.unlink()
+        candidate.unlink()
+        rebuilt = self.assert_journal_qa("qualify", settings, expected, export, entry_count=66)
+        self.assertEqual((rebuilt / "COMPLETE").read_bytes(), marker)
+        self.assertEqual(self.cli("resume")["data"], report)
+        self.assertEqual(report["handoffs_used"], 1)
 
 
 class CompatibilityTests(CLI):

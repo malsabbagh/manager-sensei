@@ -191,10 +191,23 @@ The integration uses the installed wheels from the following sources.
 
 | Component | Qualified source |
 | --- | --- |
-| QA native runner | `malsabbagh/qa-sensei@83d1d97878b07d700a66c823648a5f0be4040b87` |
+| QA native runner | `malsabbagh/qa-sensei@7b80bac58a185ccda9ac90298a3d9cee6beb1454` |
 | Code Sensei | `malsabbagh/code-sensei@184be3c5570a197015482951bee1c5c954fd3080` ([merged cutover](https://github.com/malsabbagh/code-sensei/pull/80)) |
 | Independent ReviewSensei | `malsabbagh/review-sensei@6a8bece004b5c4d99da00f324239d93d75c09eab` (0.9.0) |
 | Code Sensei's own embedded fixture review | Separately installed ReviewSensei 0.8.8, `a69fb60915f9d3046fcbb1a4b8dc796f2e9e57ea` |
+
+The native pilot job records both Manager and QA revisions, the SHA-256 of
+each wheel it installs, the interpreter, platform and both capability reports.
+It fails on a skipped test or an inconsistent installation. Use the hashes
+from the same run when comparing results across builds.
+
+The installed qualification requires `qa-sensei verify-export` for both the
+failed baseline and the passing candidate. The control moves the checkout
+and original run directory away, exports the manifest and its indexed
+entries from the journal, restores the original completion marker and
+compares the exact export bytes and gate verdict. A separate 32-check case
+exercises all 66 entries. Older journals keep their existing read behavior.
+The 16 top-level operator artifact slots are separate from native retention.
 
 These pins qualify the deterministic fixtures only. Manager labels the
 retained Code status, registration and event bytes when it records the
