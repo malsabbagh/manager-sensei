@@ -28,11 +28,15 @@ NATIVE_EVIDENCE = {
 }
 MUSE_CODE_PROFILE = "cli:code-sensei:muse-receipt"
 MUSE_CODE_CRITERION = "implementation_provenance"
-MUSE_CODE_EVIDENCE = {"native_receipt", "candidate_manifest", "patch"}
+MUSE_CODE_EVIDENCE = frozenset({"native_receipt", "candidate_manifest", "patch"})
 
 
 def native_required_evidence(role, profile):
-    return MUSE_CODE_EVIDENCE if role == "code" and profile == MUSE_CODE_PROFILE else NATIVE_EVIDENCE[role]
+    if role == "code":
+        if profile == MUSE_CODE_PROFILE:
+            return MUSE_CODE_EVIDENCE
+        require(profile == "cli:code-sensei", "unsupported_adapter", "Unknown native Code receipt route.", 3)
+    return NATIVE_EVIDENCE[role]
 
 
 RETIRED_CODE_EVIDENCE = frozenset({"taskalong_status", "taskalong_registration", "taskalong_events"})
@@ -437,14 +441,26 @@ class Journal:
         if intent and intent.get("profile_ref") == MUSE_CODE_PROFILE:
             from .code_adapter import command_result
             from .muse_adapter import bound_result, PROOF
-            refs = [a for a in receipt["artifacts"] if a["kind"] == "native_receipt"]
-            if len(refs) != 1 or receipt["component_run_ref"] != intent["native"]["run_ref"]:
+            refs = {kind: [a for a in receipt["artifacts"] if a["kind"] == kind] for kind in MUSE_CODE_EVIDENCE}
+            candidate = receipt["candidate"]
+            if (any(len(items) != 1 for items in refs.values()) or not isinstance(candidate, dict)
+                    or receipt["component_run_ref"] != intent["native"]["run_ref"]):
+                return None
+            manifest_sha = refs["candidate_manifest"][0]["sha256"]
+            patch_sha = refs["patch"][0]["sha256"]
+            # The model's proposal patch and Git's binary diff differ in format.
+            # Bind Git bytes and the original frozen manifest separately from the
+            # proposal digest already verified by Code's candidate-receipt CLI.
+            if (manifest_sha != intent["native"]["settings"].get("candidate_sha256")
+                    or patch_sha != candidate.get("diff_sha256")):
                 return None
             try:
-                msg = command_result(self.artifact(refs[0]["sha256"]), "candidate-receipt")
+                msg = command_result(self.artifact(refs["native_receipt"][0]["sha256"]), "candidate-receipt")
+                if parse(self.artifact(manifest_sha)) != candidate or not self.artifact(patch_sha):
+                    return None
             except Refusal:
                 return None
-            return PROOF if bound_result(msg, intent["native"]["run_ref"], receipt["candidate"]) else None
+            return PROOF if bound_result(msg, intent["native"]["run_ref"], candidate) else None
         refs = [a for a in receipt["artifacts"] if a["kind"] == "code_sensei_status"]
         if len(refs) != 1:
             return None
@@ -471,7 +487,7 @@ class Journal:
             kinds = {a["kind"] for a in receipt["artifacts"]}
             intent = self.operation(receipt["handoff_operation_id"], kind="dispatch.v1")
             profile = intent.get("profile_ref") if intent else None
-            if (not settlement or settlement.get("receipt_digest") != sha(receipt)
+            if (not intent or not settlement or settlement.get("receipt_digest") != sha(receipt)
                     or not (set(task["required_evidence"]) | native_required_evidence(task["role"], profile)) <= kinds
                     or task["role"] == "code" and self._code_qualification(receipt) is None):
                 return False

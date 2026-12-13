@@ -178,22 +178,23 @@ def observe(h, journal, evidence):
               "ReviewSensei has open or unverified finding dispositions without matching advisories.")
         check(all(type(i.get("fingerprint")) is str and i["fingerprint"] in advisory_ids for i in active),
               "ReviewSensei has open or unverified finding dispositions.")
-    verdict = result.get("review_verdict", {})
+    needs_native_decision = False
     if "review_verdict" in result:
+        verdict = result["review_verdict"]
         closed(verdict, ["schema_version", "policy_digest", "unselected_blocking_defect", "unselected_human_decision",
                          "selected_comments_sha256", "selected_admission"], "ReviewSensei verdict")
         selection = json.dumps(result["comments"], ensure_ascii=True, allow_nan=False,
                                sort_keys=True, separators=(",", ":")).encode()
+        admission = verdict["selected_admission"]
+        check(type(admission) is str and len(admission) == len(comments)
+              and all(char in "ABH" for char in admission), "Conflicting native review verdict selection.")
         check(verdict["schema_version"] == "1.0" and isinstance(verdict["policy_digest"], str)
-              and HEX.fullmatch(verdict["policy_digest"]) and type(verdict["selected_admission"]) is str
+              and HEX.fullmatch(verdict["policy_digest"])
               and type(verdict["unselected_blocking_defect"]) is bool and type(verdict["unselected_human_decision"]) is bool
-              and verdict["selected_comments_sha256"] == digest(selection)
-              and len(verdict["selected_admission"]) == len(result["comments"])
-              and all(char in "ABH" for char in verdict["selected_admission"]), "Conflicting native review verdict.")
-    admission = verdict.get("selected_admission", "")
-    undecided = bool(comments and not explicit_advisories or verdict.get("unselected_blocking_defect")
-                     or verdict.get("unselected_human_decision")
-                     or any(mark != "A" for mark in admission))
+              and verdict["selected_comments_sha256"] == digest(selection), "Conflicting native review verdict.")
+        needs_native_decision = (verdict["unselected_blocking_defect"] or verdict["unselected_human_decision"]
+                                 or admission != "A" * len(comments))
+    undecided = bool(comments and not explicit_advisories or needs_native_decision)
     state = "failed" if capture["exit_code"] == 1 else "passed"
     check(capture["exit_code"] in (0, 1) and (not undecided or state == "failed"),
           "The independent review requires a decision or has conflicting findings.")

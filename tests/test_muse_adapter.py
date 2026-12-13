@@ -3,8 +3,10 @@ import copy
 from pathlib import Path, PurePosixPath
 import tempfile
 import unittest
+from unittest.mock import Mock
 
-from manager_sensei.core import MUSE_CODE_CRITERION, MUSE_CODE_PROFILE, Refusal, build_plan, validate_native_plan
+from manager_sensei.core import MUSE_CODE_CRITERION, MUSE_CODE_PROFILE, Journal, Refusal, build_plan, canonical, validate_native_plan
+from manager_sensei.native import digest
 from manager_sensei.muse_adapter import admitted_checkout, bound_result, scoped_paths
 from test_native import pilot
 
@@ -66,3 +68,29 @@ class MuseAdapterTests(unittest.TestCase):
             scoped_paths(b"not-utf8-\xff.py\0", scopes)
         with self.assertRaisesRegex(Refusal, "outside the approved scope"):
             scoped_paths(b"other.py\0", scopes)
+
+
+    def test_replay_binds_both_git_bytes_and_original_manifest(self):
+        patch = b"candidate git diff"
+        candidate = {"commit": "a" * 40, "diff_sha256": digest(patch)}
+        manifest = canonical(candidate)
+        data = {"candidate": candidate, "state": "candidate_observed", "run_id": "one",
+                "reason_codes": [], "independently_accepted": False, "native_app_approval": "not_observed",
+                "implementation": {"run_id": "one", "provider": "muse", "qualification": "experimental_proposal",
+                    "binding": "base_snapshot_and_exact_postimages", "controller_submissions": 1,
+                    **dict.fromkeys(("request_digest", "proposal_digest", "patch_sha256"), "b" * 64)}}
+        message = canonical({"kind": "command_result", "schema_version": "1.0", "ok": True,
+                             "command": "candidate-receipt", "errors": [], "data": data})
+        j = Mock()
+        j.operation.return_value = {"profile_ref": MUSE_CODE_PROFILE,
+                                     "native": {"run_ref": "one", "settings": {"candidate_sha256": digest(manifest)}}}
+        blobs = {digest(b): b for b in (patch, manifest, message)}
+        j.artifact.side_effect = blobs.__getitem__
+        receipt = {"candidate": candidate, "handoff_operation_id": "op", "component_run_ref": "one",
+            "artifacts": [{"kind": k, "sha256": digest(b)} for k,b in
+                        (("patch",patch),("candidate_manifest",manifest),("native_receipt",message))]}
+        self.assertEqual(Journal._code_qualification(j, receipt), "experimental_proposal")
+        for i in (0, 1):
+            amended = copy.deepcopy(receipt)
+            amended["artifacts"][i]["sha256"] = digest(b"replacement")
+            self.assertIsNone(Journal._code_qualification(j, amended))
