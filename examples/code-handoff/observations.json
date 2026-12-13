@@ -1,0 +1,65 @@
+{
+  "binding": {
+    "command_id": "proposal-1",
+    "component_run_ref": "2af97bd9-2852-42cc-bc8b-ae68191f0efa",
+    "handoff_operation_id": "op-implement",
+    "task_id": "implement",
+    "task_revision": 1,
+    "workflow_id": "addition-pilot"
+  },
+  "candidate_sha256": "53b2c6a9b83abae3f5a9850669d6119a8bb9e86584b32d67f2f8547769613977",
+  "code_gate": {
+    "candidate_sha256": "53b2c6a9b83abae3f5a9850669d6119a8bb9e86584b32d67f2f8547769613977",
+    "component_run_ref": "2af97bd9-2852-42cc-bc8b-ae68191f0efa",
+    "developer_checks_sha256": "e36c6ce9d473f7fe03141bdb444a1109d3213cb572a60e9e4f456ff76a2ed650",
+    "independently_accepted": true,
+    "review_sha256": "2d43306012e63ddd24b9fb33190ab40fcda8dfb40e65993947d216ab03614e43",
+    "state": "accepted"
+  },
+  "developer_checks": [
+    {
+      "candidate_sha256": "53b2c6a9b83abae3f5a9850669d6119a8bb9e86584b32d67f2f8547769613977",
+      "exit_code": 0,
+      "id": "unit-sum",
+      "outcome": "passed"
+    }
+  ],
+  "proposal": "diff --git a/arithmetic.py b/arithmetic.py\nindex 12ee743..4693ad3 100644\n--- a/arithmetic.py\n+++ b/arithmetic.py\n@@ -1,2 +1,2 @@\n def add(a, b):\n-    return a - b\n+    return a + b\n",
+  "qa": {
+    "candidate_sha256": "53b2c6a9b83abae3f5a9850669d6119a8bb9e86584b32d67f2f8547769613977",
+    "criterion": "sum",
+    "effects": "confirmed",
+    "exit_code": 0,
+    "role": "qa",
+    "verdict": "passed"
+  },
+  "review": {
+    "candidate_sha256": "53b2c6a9b83abae3f5a9850669d6119a8bb9e86584b32d67f2f8547769613977",
+    "component_run_ref": "2af97bd9-2852-42cc-bc8b-ae68191f0efa",
+    "coverage": "complete",
+    "criterion": "sum",
+    "effects": "confirmed",
+    "invoker": "manager",
+    "request_id": "review-1",
+    "role": "review",
+    "verdict": "passed"
+  },
+  "review_request_id": "review-1",
+  "task": {
+    "check_ids": [
+      "unit-sum"
+    ],
+    "criterion": "sum",
+    "intent": "implement",
+    "native_capability": "propose_patch",
+    "publication": null,
+    "role": "code",
+    "source": {
+      "base_commit": "be961e42eabbae2202ef244d94e976e9d3408938",
+      "repository": "/fixture/addition"
+    },
+    "write_paths": [
+      "arithmetic.py"
+    ]
+  }
+}
