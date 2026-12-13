@@ -20,7 +20,7 @@ the generated function, and the separate ReviewSensei fixture reviews its
 entire diff. Manager retains all five receipts and reports the exact common
 candidate with `proof_scope=deterministic_fixture`.
 
-On December 13, 2026, all 57 controls passed locally with the installed
+On December 13, 2026, all 58 controls passed locally with the installed
 Manager wheel and the merged [Code Sensei cutover](https://github.com/malsabbagh/code-sensei/commit/184be3c5570a197015482951bee1c5c954fd3080).
 The required pilot ran without skips. It verified the Code route, producer,
 registration digest and retained evidence. Separate controls covered retired

@@ -53,9 +53,25 @@ class ContractTests(CLI):
             evidence = Evidence(handoff)
             retained = b"original QA observation\n"
             evidence.add("qa_export", retained, self.root / "prior-qa.json")
-            journal.record(evidence.receipt("blocked", "Original run needs reconciliation.", effects="unknown"),
-                           "prior-observation", 2, native_blobs=evidence.blobs)
+            receipt = evidence.receipt("blocked", "Original run needs reconciliation.", effects="unknown")
+            recorded = journal.record(receipt, "prior-observation", 2, native_blobs=evidence.blobs)
         before = self.db.read_bytes()
+        # The operation ledger can acknowledge the exact original payload
+        # without preparing a component or interpreting the old plan.
+        with closing(Journal(self.db)) as journal:
+            prepare = Mock(side_effect=AssertionError("replay must never prepare a component"))
+            replay, launch = journal.dispatch_intent("qualify", "prior-qa", 1, {}, prepare)
+            self.assertEqual(replay, handoff)
+            self.assertFalse(launch)
+            self.assertEqual(journal.record(receipt, "prior-observation", 2, native_blobs={}), recorded)
+            with self.assertRaises(Refusal) as conflict:
+                journal.dispatch_intent("qualify", "prior-qa", 1, {"changed": True}, prepare)
+            self.assertEqual(conflict.exception.code, "operation_conflict")
+            with self.assertRaises(Refusal) as retired:
+                journal.dispatch_intent("qualify", "new-qa", 3, {}, prepare)
+            self.assertEqual(retired.exception.code, "retired_native_code_route")
+            prepare.assert_not_called()
+        self.assertEqual(self.db.read_bytes(), before)
         archive = self.cli("events")["data"]
         self.assertEqual(set(archive), {"events"})
         self.assertEqual([(e["operation_id"], e["kind"]) for e in archive["events"]],
@@ -66,9 +82,9 @@ class ContractTests(CLI):
         self.assertEqual(exported, {"sha256": digest(retained), "bytes": len(retained), "output": str(output)})
         self.assertEqual(output.read_bytes(), retained)
         settings = save(self.root / "settings.json", {})
-        replay = self.cli("init", "--native", "--operation-id", "init",
+        reinit = self.cli("init", "--native", "--operation-id", "init",
                           "--plan", save(self.root / "original.json", plan), expected=3)
-        self.assertEqual(replay["error"]["code"], "retired_native_code_route")
+        self.assertEqual(reinit["error"]["code"], "retired_native_code_route")
         for cmd in ("status", "report", "resume", "gate"):
             with self.subTest(cmd=cmd):
                 refused = self.cli(cmd, expected=3)
@@ -84,6 +100,26 @@ class ContractTests(CLI):
         self.assertEqual(self.cli("events")["data"], archive)
         self.assertEqual(self.db.read_bytes(), before)
         self.assertFalse(self.db.with_name(self.db.name + ".runs").exists())
+
+    def test_retired_native_journal_replays_only_the_original_observation(self):
+        plan = self._retired_plan()
+        receipt = {"schema": "sensei.manager.receipt/1.0", "workflow_id": plan["workflow_id"],
+                   "task_id": "qualify", "handoff_operation_id": "prior-qa", "component_run_ref": "prior-run",
+                   "state": "blocked", "candidate": None, "effects": "unknown", "obligations": ["reconcile"],
+                   "criteria": {"sum": "not_run"}, "artifacts": [], "reason": "Lost the original response."}
+        with (closing(Journal(self.db, create=True)) as journal,
+              patch("manager_sensei.core.validate_native_plan", side_effect=validate),
+              patch("manager_sensei.core._require_current_native_code_route")):
+            journal.init(plan, "init", native=True)
+            recorded = journal.record(receipt, "observe", 1, external_observation=True)
+        before = self.db.read_bytes()
+        path = save(self.root / "observation.json", receipt)
+        args = ("observe", "--receipt", path, "--expected-revision", 1, "--operation-id")
+        self.assertEqual(self.cli(*args, "observe")["data"], recorded)
+        self.assertEqual(self.cli(*args, "new", expected=3)["error"]["code"], "retired_native_code_route")
+        save(self.root / "observation.json", receipt | {"reason": "Different payload."})
+        self.assertEqual(self.cli(*args, "observe", expected=3)["error"]["code"], "operation_conflict")
+        self.assertEqual(self.db.read_bytes(), before)
 
     def test_native_retirement_refuses_old_plan_but_keeps_manual_history_and_new_journal(self):
         plan = save(self.root / "legacy.json", self._retired_plan())
@@ -401,14 +437,16 @@ class JournalSettlementTests(CLI):
         self.assertEqual(report["revision"], 4)
         self.assertEqual(self.task(report, "implement")["state"], "running")
 
-    def test_retired_code_artifact_in_retained_native_receipt_refuses_gate(self):
+    def test_retired_code_artifact_in_retained_native_receipt_refuses_reads(self):
         with closing(Journal(self.db)) as journal:
             evidence = Evidence(self._reserve_code(journal))
             evidence.add("taskalong_status", b"legacy status", self.root / "status.json")
             receipt = evidence.receipt("failed", "Old implementation.")
             journal.db.execute("UPDATE task SET receipt=? WHERE id='implement'", (canonical(receipt).decode(),))
         before = self.db.read_bytes()
-        self.assertEqual(self.cli("gate", expected=3)["error"]["code"], "retired_artifact_kind")
+        for cmd in ("status", "report", "gate"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.cli(cmd, expected=3)["error"]["code"], "retired_artifact_kind")
         self.assertEqual(self.db.read_bytes(), before)
 
     def test_native_code_evidence_is_required_even_when_plan_does_not_list_it(self):

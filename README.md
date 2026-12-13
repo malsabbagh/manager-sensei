@@ -145,12 +145,14 @@ statuses. `events --after-seq N` exports committed sequenced events.
 
 One SQLite transaction commits the task, operation receipt, reserved handoff,
 event and imported artifacts. SQLite serializes writers; every mutation has an
-expected revision. An identical operation/payload returns its stored result even
-after restart or removal of original artifact files. Reusing its ID with a
-changed payload refuses. Events have append-only database triggers. A crash or
-lost CLI response is reconciled by replaying that same local operation ID; this
-does **not** guarantee exactly-once external effects. Original provider/component
-state is untouched and remains authoritative.
+expected revision. The operation ledger returns the stored result for an
+identical ID and payload even after restart or removal of original artifact
+files. Reusing an ID with a changed payload fails. Events have append-only
+database triggers. Replay can recover a lost local response. External effects
+still require reconciliation with the original component. Commands that need
+a current report, including `dispatch`, require a supported native plan.
+See [retired native journals](docs/native-pilot.md#retired-native-journals)
+for read-only recovery and upgrade instructions.
 
 Limits: 1 MiB per request and artifact, 16 artifacts per receipt, 32 tasks per
 workflow. JSON rejects duplicate keys and nonfinite numbers. Canonical digests

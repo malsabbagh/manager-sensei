@@ -8,6 +8,8 @@ outside the product checkout. Install the tools into a trusted environment and
 put its absolute bin directory on `PATH`. Manager resolves fixed executable
 names, retains the path and file digest, and checks the digest on invocation.
 The installed distributions and operator are trusted. Keep native captures private.
+For older journals, read [Retired native journals](#retired-native-journals)
+before using the workflow or recovery commands.
 
 ## Create the workflow
 
@@ -32,9 +34,10 @@ manager-sensei init --native --plan plan.json --db workflow.db --operation-id in
 manager-sensei status --db workflow.db
 ```
 
-Each `dispatch` takes a closed settings object. Use absolute paths. A repeated
-operation ID and identical settings return current retained state, including
-the existing native handle. A changed payload conflicts. The task command
+Each `dispatch` takes a closed settings object. Use absolute paths. On a
+supported plan, a repeated operation ID and identical settings return current
+retained state, including the existing native handle. A changed payload
+conflicts. The task command
 can complete successfully while the workflow reports a blocker. Use `gate`
 for the acceptance exit code.
 
@@ -123,7 +126,7 @@ receipts, QA manifests and referenced log bytes are content-addressed in SQLite.
 Use `export-artifact --db DB --sha256 SHA --output NEW_FILE` for exact bytes.
 Archive migration and automated evidence pruning remain open work.
 
-### TaskAlong native pilot cutover
+### Retired native journals
 
 This pre-release cutover changes the fixed Code route from the TaskAlong CLI
 to the Code Sensei CLI. Old native plans (`cli:taskalong`) and native Code
@@ -131,7 +134,8 @@ receipts (`taskalong_status`, `taskalong_registration`, `taskalong_events`)
 are not rewritten, aliased, or accepted as Code Sensei evidence. The previous
 capabilities label `qualified_review_versions.taskalong_fixture` is now
 `qualified_review_versions.code_sensei_fixture`. Consumers of `fixed_adapters`
-must select `cli:code-sensei`. This applies only to the native Code adapter.
+must select `cli:code-sensei`. Only native Code receipts are checked for
+the three retired artifact kinds.
 Manual journals retain operator attestations, including their original labels.
 Those labels cannot confer native acceptance. Independent QA and Review
 receipts continue to use their own evidence requirements.
@@ -140,11 +144,20 @@ Before upgrading, use the exact originating Manager and TaskAlong versions
 to inspect and reconcile any in-flight operations. Preserve the journal,
 its private run directory and component state together. If an effect remains
 unknown, keep the original operation open and do not redispatch or reset it.
-The new runtime refuses status, report, resume, gate and mutations on these
-native plans with `retired_native_code_route`. This includes retries of
-recorded operation IDs. Only the originating runtime can interpret the old
-handoff and its reconciliation instructions. Two archive commands
-remain available: `manager-sensei events --db DB` reads the event log, and
+
+The journal can return a saved operation result when both the operation ID
+and payload match. For example, repeating an `observe` command can recover a
+lost acknowledgement. A different payload returns `operation_conflict`. Reading
+the saved result never reserves work, starts a process or advances the
+revision. It cannot establish current acceptance.
+
+The new runtime refuses initialization with the old profile, new mutations,
+status, report, resume and gate with `retired_native_code_route`. A repeated
+`dispatch` also needs a current report, so the CLI still returns that refusal
+without launching a component.
+
+Two archive commands remain available. `manager-sensei events --db DB` reads
+the event log, and
 `manager-sensei export-artifact --db DB --sha256 SHA --output NEW_FILE` copies
 a retained artifact by its digest. Neither command changes the journal,
 contacts a component or establishes gate or dispatch eligibility. Use the

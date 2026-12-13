@@ -368,15 +368,16 @@ class Journal:
         ident(operation_id, "operation ID")
         require(type(expected_revision) is int and expected_revision >= 0, "invalid_revision", "Revision must be nonnegative.")
         table = self._workflow_table()
-        row = self.db.execute(f"SELECT plan,revision FROM {table} WHERE id=1").fetchone()
-        if table == "native_workflow" and row is not None:
-            # Refuse before replay, reservation, or artifact writes. The original
-            # runtime still owns any unresolved work against this legacy plan.
-            _require_current_native_code_route(json.loads(row["plan"]))
+        # An exact retry reads only the committed result. It never runs action(),
+        # so a replayed dispatch intent cannot grant another launch.
         old = self.db.execute("SELECT * FROM operation WHERE id=?", (operation_id,)).fetchone()
         if old:
             require(old["payload_digest"] == sha(payload), "operation_conflict", "Operation ID was already used with a different payload.", 3)
             return json.loads(old["result"])
+        row = self.db.execute(f"SELECT plan,revision FROM {table} WHERE id=1").fetchone()
+        if table == "native_workflow" and row is not None:
+            # The originating runtime owns every new operation on a retired plan.
+            _require_current_native_code_route(json.loads(row["plan"]))
         revision = row["revision"] if row else 0
         require(revision == expected_revision, "revision_conflict", "Refresh status before changing this workflow.", 3)
         result = action()
