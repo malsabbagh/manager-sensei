@@ -197,6 +197,9 @@ def observe(h, journal, evidence):
                                  or admission != "A" * len(comments))
     undecided = bool(comments and not explicit_advisories or needs_native_decision)
     state = "failed" if capture["exit_code"] == 1 else "passed"
+    if state == "failed":
+        check(needs_native_decision or any(isinstance(c, dict) and c.get("blocking") is True for c in comments),
+              "ReviewSensei exited with a failure but supplied no blocking decision.")
     check(capture["exit_code"] in (0, 1) and (not undecided or state == "failed"),
           "The independent review requires a decision or has conflicting findings.")
     advisory = f" Retained {len(comments)} non-blocking advisory note(s)." if state == "passed" and explicit_advisories else ""

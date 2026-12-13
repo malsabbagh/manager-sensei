@@ -507,6 +507,8 @@ class Journal:
             kinds = {a["kind"] for a in receipt["artifacts"]}
             intent = self.operation(receipt["handoff_operation_id"], kind="dispatch.v1")
             profile = intent.get("profile_ref") if intent else None
+            if task["role"] == "code" and profile not in ("cli:code-sensei", MUSE_CODE_PROFILE):
+                return False
             if (not intent or not settlement or settlement.get("receipt_digest") != sha(receipt)
                     or not (set(task["required_evidence"]) | native_required_evidence(task["role"], profile)) <= kinds
                     or task["role"] == "code" and self._code_qualification(receipt) is None):
@@ -716,6 +718,12 @@ class Journal:
                 required = set(task["required_evidence"])
                 if native_route:
                     required.update(native_required_evidence(task["role"], profile))
+                    if task["role"] == "code" and profile == MUSE_CODE_PROFILE:
+                        from .muse_adapter import GIT_BINDING
+                        require(op["native"].get("git_binding_contract") == GIT_BINDING,
+                                "obsolete_muse_reservation",
+                                "The Muse handoff predates the Git evidence contract; preserve it and start a new verification plan.", 3)
+                        required.add("muse_git_binding")
                 require(required <= kinds, "missing_evidence", "Passed task is missing required evidence.", 3)
                 if task["role"] == "code": require(candidate is not None, "candidate_required", "Code must name an immutable candidate.", 3)
                 if "candidate" in task["inputs"]:

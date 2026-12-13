@@ -43,6 +43,9 @@ class ReviewEvidenceTests(unittest.TestCase):
         negative = cloud | {"comments": [{"blocking": True}], "finding_lifecycles": [{"state":"new"}]}
         rejected = assess(negative, outcome, exit_code=1)
         self.assertEqual((rejected["state"], rejected["effects"], rejected["candidate"]), ("failed", "confirmed", c))
+        with self.assertRaisesRegex(Refusal, "supplied no blocking decision"):
+            assess(cloud, outcome, exit_code=1)
+
         with self.assertRaisesRegex(Refusal, "finding dispositions"):
             assess(negative, outcome)
         note = {"path": "a.py", "line": 1, "body": "Consider more tests.", "severity": "low", "blocking": False}
