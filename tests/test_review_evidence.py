@@ -51,9 +51,14 @@ class ReviewEvidenceTests(unittest.TestCase):
         self.assertEqual(assess(advisory, outcome)["state"], "passed")
         with self.assertRaisesRegex(Refusal, "finding dispositions"):
             assess(advisory | {"finding_lifecycles": [{"state": "new", "fingerprint": "0" * 64}]}, outcome)
-        with self.assertRaisesRegex(Refusal, "requires a decision"):
-            assess(advisory | {"review_verdict": verdict | {"selected_admission": "H",
-                "selected_comments_sha256": digest(canonical([note]))}}, outcome)
+        with self.assertRaisesRegex(Refusal, "finding dispositions"):
+            assess(advisory | {"comments": []}, outcome)
+        selection = verdict | {"selected_comments_sha256": digest(canonical([note]))}
+        with self.assertRaisesRegex(Refusal, "Conflicting native review verdict"):
+            assess(advisory | {"review_verdict": selection}, outcome)
+        for mark in ("H", "B"):
+            with self.subTest(admission=mark), self.assertRaisesRegex(Refusal, "requires a decision"):
+                assess(advisory | {"review_verdict": selection | {"selected_admission": mark}}, outcome)
         handoff["native"]["provider"] = "fixture"
         for reason, change in (
             ("conflicting provider or candidate", lambda r, o: o.update(head_sha="e" * 40)),

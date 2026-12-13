@@ -1,9 +1,11 @@
 """Keep experimental proposal provenance separate from product acceptance."""
 import copy
+from pathlib import Path, PurePosixPath
+import tempfile
 import unittest
 
 from manager_sensei.core import MUSE_CODE_CRITERION, MUSE_CODE_PROFILE, Refusal, build_plan, validate_native_plan
-from manager_sensei.muse_adapter import bound_result
+from manager_sensei.muse_adapter import admitted_checkout, bound_result, scoped_paths
 from test_native import pilot
 
 
@@ -39,3 +41,28 @@ class MuseAdapterTests(unittest.TestCase):
             different = copy.deepcopy(expected)
             different["data"][field] = value
             self.assertFalse(bound_result(different, "one", candidate))
+
+
+    def test_source_path_and_base_must_match_the_plan(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            repo, other, alias = (root / name for name in ("repo", "other", "alias"))
+            repo.mkdir()
+            other.mkdir()
+            alias.symlink_to(repo, target_is_directory=True)
+            source = {"repository": str(repo), "base_commit": "a" * 40}
+            self.assertEqual(admitted_checkout(source, source), repo)
+            with self.assertRaisesRegex(Refusal, "admitted canonical checkout"):
+                admitted_checkout(source, source | {"repository": str(other)})
+            with self.assertRaisesRegex(Refusal, "admitted canonical checkout"):
+                admitted_checkout(source, source | {"base_commit": "b" * 40})
+            with self.assertRaisesRegex(Refusal, "admitted canonical checkout"):
+                admitted_checkout(source | {"repository": str(alias)}, source | {"repository": str(alias)})
+
+    def test_invalid_encoded_or_out_of_scope_diff_paths_refuse(self):
+        scopes = [PurePosixPath("allowed.py")]
+        scoped_paths(b"allowed.py\0", scopes)
+        with self.assertRaisesRegex(Refusal, "non-UTF-8"):
+            scoped_paths(b"not-utf8-\xff.py\0", scopes)
+        with self.assertRaisesRegex(Refusal, "outside the approved scope"):
+            scoped_paths(b"other.py\0", scopes)
