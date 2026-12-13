@@ -1,0 +1,17 @@
+{
+  "candidate_sha256": "53b2c6a9b83abae3f5a9850669d6119a8bb9e86584b32d67f2f8547769613977",
+  "code_gate_sha256": "abf98a3b7b0f3c9db5be94302d9b634ff14fc5cc0d3c15d809799875300da8a4",
+  "command_id": "proposal-1",
+  "component_run_ref": "2af97bd9-2852-42cc-bc8b-ae68191f0efa",
+  "effects": "confirmed",
+  "frozen_sha256": "09234d6d20a85ba3399ebd591f09fbd385eb269d69788ac9e0b5edec0b1a256f",
+  "handoff_operation_id": "op-implement",
+  "independently_accepted": true,
+  "native_app_approval": "not_observed",
+  "publication": null,
+  "review_sha256": "2d43306012e63ddd24b9fb33190ab40fcda8dfb40e65993947d216ab03614e43",
+  "state": "accepted",
+  "task_id": "implement",
+  "task_revision": 1,
+  "workflow_id": "addition-pilot"
+}
