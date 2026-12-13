@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 
 from manager_sensei.core import MUSE_CODE_CRITERION, MUSE_CODE_PROFILE, Journal, Refusal, build_plan, canonical, validate_native_plan
 from manager_sensei.native import digest, executable
-from manager_sensei.muse_adapter import GIT_BINDING, admitted_checkout, bound_result, git_binding, observe_git, scoped_paths, state_identity
+from manager_sensei.muse_adapter import GIT_BINDING, admitted_checkout, bound_result, git_binding, observe_git, scoped_paths, state_identity, verify_code_receipt
 from test_native import pilot
 
 
@@ -137,6 +137,30 @@ class MuseAdapterTests(unittest.TestCase):
         for task in tasks[:-1]:
             self.assertIn(MUSE_CODE_CRITERION, task["acceptance"])
 
+
+    def test_settlement_reopens_original_run_and_compares_all_proposal_digests(self):
+        candidate = {"commit": "a" * 40}
+        manifest = canonical(candidate)
+        h = {"native": {"settings": {"candidate_sha256": digest(manifest)}}}
+        names = ("request_digest", "proposal_digest", "patch_sha256")
+        envelope = {"kind": "command_result", "schema_version": "1.0", "ok": True,
+                    "command": "candidate-receipt", "errors": [],
+                    "data": {"implementation": dict.fromkeys(names, "b" * 64)}}
+        def reread(reserved, frozen, path):
+            self.assertIs(reserved, h)
+            self.assertEqual(frozen, candidate)
+            self.assertEqual(path.read_bytes(), manifest)
+            return canonical(envelope)
+        with patch("manager_sensei.muse_adapter.read_code_receipt", side_effect=reread) as native:
+            verify_code_receipt(h, candidate, manifest, canonical(envelope))
+            for name in names:
+                retained = copy.deepcopy(envelope)
+                retained["data"]["implementation"][name] = "c" * 64
+                with self.subTest(name=name), self.assertRaisesRegex(Refusal, "differs from the original"):
+                    verify_code_receipt(h, candidate, manifest, canonical(retained))
+            with self.assertRaisesRegex(Refusal, "reserved digest"):
+                verify_code_receipt(h, candidate, b"other", canonical(envelope))
+            self.assertEqual(native.call_count, 4)
 
     @unittest.skipUnless(shutil.which("git"), "requires Git")
     def test_git_observation_matches_frozen_commit_not_provider_patch(self):

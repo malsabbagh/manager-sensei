@@ -125,13 +125,10 @@ def observe_git(h, candidate, root):
                    "head": head[:-1].decode("ascii"), "tree": tree[:-1].decode("ascii")}
 
 
-def observe(h, journal, evidence):
+def read_code_receipt(h, candidate, path):
+    """Read the exact reserved run through the pinned Code executable, never Muse."""
     n = h["native"]
-    settings, root = n["settings"], Path(n["root"])
-    path = root / "candidate.json"
-    manifest = read(path)
-    check(digest(manifest) == settings["candidate_sha256"], "The frozen Muse candidate manifest changed.")
-    candidate = validate_candidate(parse(manifest), h["source"])
+    settings = n["settings"]
     repo = admitted_checkout(h["source"], candidate)
     # A pre-hardening journal may omit this redundant field; rederive from the original plan.
     checkout_binding = directory_identity(repo, label="checkout")
@@ -144,11 +141,35 @@ def observe(h, journal, evidence):
     check(n.get("state_identity", checked_state) == checked_state, "The reserved Muse state directory changed.")
     args = ["--state-dir", state, "candidate-receipt", "--repository", repo,
             "--candidate", path, "--run-id", n["run_ref"], "--json"]
-    code, raw = invoke(n["tool"], args, root)
+    code, raw = invoke(n["tool"], args, path.parent)
     check(code == 0 and state_identity(state) == checked_state,
           "Code Sensei could not verify the saved Muse proposal in the reserved state directory.")
     msg = command_result(raw, "candidate-receipt")
     check(bound_result(msg, n["run_ref"], candidate), "The Muse receipt did not bind this candidate and run.")
+    return raw
+
+
+def verify_code_receipt(h, candidate, manifest, retained):
+    """Do not accept supplied provenance digests without reopening the original run."""
+    from tempfile import TemporaryDirectory
+    check(digest(manifest) == h["native"]["settings"]["candidate_sha256"],
+          "The retained Muse manifest does not match the reserved digest.")
+    with TemporaryDirectory(prefix="sensei-muse-receipt-") as temp:
+        path = Path(temp) / "candidate.json"
+        path.write_bytes(manifest)
+        fresh = read_code_receipt(h, candidate, path)
+    check(command_result(fresh, "candidate-receipt") == command_result(retained, "candidate-receipt"),
+          "The retained Code receipt differs from the original Muse run evidence.")
+
+
+def observe(h, journal, evidence):
+    n = h["native"]
+    settings, root = n["settings"], Path(n["root"])
+    path = root / "candidate.json"
+    manifest = read(path)
+    check(digest(manifest) == settings["candidate_sha256"], "The frozen Muse candidate manifest changed.")
+    candidate = validate_candidate(parse(manifest), h["source"])
+    raw = read_code_receipt(h, candidate, path)
     patch, observed = observe_git(h, candidate, root)
     binding = git_binding(n["run_ref"], observed["repository"], observed["base"],
                           observed["head"], observed["tree"], digest(patch),

@@ -761,13 +761,16 @@ class Journal:
             if (native_blobs is not None and receipt["state"] == "passed"
                     and task["role"] == "code" and profile == MUSE_CODE_PROFILE):
                 from .current_gate import verify_current_muse
+                from .muse_adapter import verify_code_receipt
                 require(self._code_qualification(receipt) is not None, "invalid_muse_evidence",
                         "The Muse receipt does not match the reserved evidence.", 3)
-                patch_ref = next(a["sha256"] for a in receipt["artifacts"] if a["kind"] == "patch")
+                refs = {a["kind"]: a["sha256"] for a in receipt["artifacts"]}
                 try:
-                    verify_current_muse((op, self.artifact(patch_ref)), candidate)
+                    verify_code_receipt(op, candidate, self.artifact(refs["candidate_manifest"]),
+                                        self.artifact(refs["native_receipt"]))
+                    verify_current_muse((op, self.artifact(refs["patch"])), candidate)
                 except (OSError, ValueError, TypeError, KeyError) as exc:
-                    raise Refusal("invalid_muse_evidence", "Could not verify the admitted checkout at settlement.", 3) from exc
+                    raise Refusal("invalid_muse_evidence", "Could not recheck Code and Git evidence at settlement.", 3) from exc
             self.db.execute("UPDATE task SET state=?, receipt=? WHERE id=?", (receipt["state"], canonical(receipt).decode(), receipt["task_id"]))
             return {"task_id": receipt["task_id"], "state": receipt["state"], "receipt_digest": sha(receipt)}
         kind = "native_receipt.v1" if native_blobs is not None else ("observe_external" if external_observation else "record")

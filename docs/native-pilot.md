@@ -268,8 +268,9 @@ it does not issue another review request.
 New Muse reservations retain a Git observation alongside the Code receipt. It
 binds the resolved admitted checkout, observed base ancestry, HEAD and tree,
 frozen manifest digest, native Code receipt digest, and exact Git binary diff.
-Before recording a new passing settlement, the journal validates the Code
-receipt and independently recomputes the Git diff from the admitted checkout.
+Before recording a new passing settlement, the journal reopens the reserved
+run with the pinned Code executable and compares the full receipt, including
+its proposal digests. It also recomputes the Git diff from the admitted checkout.
 The recomputed bytes must exactly match the retained Git patch. Historical
 reporting and replay of an already-settled task verify the recorded binding
 without invoking Git, so they can recover even if the checkout no longer
