@@ -7,7 +7,7 @@ from unittest.mock import Mock
 
 from manager_sensei.core import MUSE_CODE_CRITERION, MUSE_CODE_PROFILE, Journal, Refusal, build_plan, canonical, validate_native_plan
 from manager_sensei.native import digest
-from manager_sensei.muse_adapter import admitted_checkout, bound_result, scoped_paths
+from manager_sensei.muse_adapter import admitted_checkout, bound_result, scoped_paths, state_identity
 from test_native import pilot
 
 
@@ -72,7 +72,10 @@ class MuseAdapterTests(unittest.TestCase):
 
     def test_replay_binds_both_git_bytes_and_original_manifest(self):
         patch = b"candidate git diff"
-        candidate = {"commit": "a" * 40, "diff_sha256": digest(patch)}
+        source = {"repository": "/example", "base_commit": "f" * 40}
+        candidate = {"schema": "sensei.candidate/1.0", **source, "commit": "a" * 40, "tree": "b" * 40,
+                     "dirty": False, "diff_sha256": digest(patch),
+                     **dict.fromkeys(("untracked_sha256", "fixture_sha256", "environment_sha256"), "c" * 64)}
         manifest = canonical(candidate)
         data = {"candidate": candidate, "state": "candidate_observed", "run_id": "one",
                 "reason_codes": [], "independently_accepted": False, "native_app_approval": "not_observed",
@@ -82,7 +85,7 @@ class MuseAdapterTests(unittest.TestCase):
         message = canonical({"kind": "command_result", "schema_version": "1.0", "ok": True,
                              "command": "candidate-receipt", "errors": [], "data": data})
         j = Mock()
-        j.operation.return_value = {"profile_ref": MUSE_CODE_PROFILE,
+        j.operation.return_value = {"profile_ref": MUSE_CODE_PROFILE, "source": source,
                                      "native": {"run_ref": "one", "settings": {"candidate_sha256": digest(manifest)}}}
         blobs = {digest(b): b for b in (patch, manifest, message)}
         j.artifact.side_effect = blobs.__getitem__
@@ -94,3 +97,14 @@ class MuseAdapterTests(unittest.TestCase):
             amended = copy.deepcopy(receipt)
             amended["artifacts"][i]["sha256"] = digest(b"replacement")
             self.assertIsNone(Journal._code_qualification(j, amended))
+
+
+    def test_directory_replacement_changes_pinned_state_identity(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            state = root / "state"
+            state.mkdir()
+            original = state_identity(state)
+            state.rename(root / "prior")
+            state.mkdir()
+            self.assertNotEqual(state_identity(state), original)

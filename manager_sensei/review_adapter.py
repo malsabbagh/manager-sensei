@@ -176,8 +176,9 @@ def observe(h, journal, evidence):
     if active and capture["exit_code"] != 1:
         check(bool(comments) and explicit_advisories,
               "ReviewSensei has open or unverified finding dispositions without matching advisories.")
-        check(all(type(i.get("fingerprint")) is str and i["fingerprint"] in advisory_ids for i in active),
-              "ReviewSensei has open or unverified finding dispositions.")
+        ids = [i.get("fingerprint") for i in active]
+        check(all(type(i) is str for i in ids) and len(ids) == len(comments) == len(advisory_ids)
+              and set(ids) == advisory_ids, "ReviewSensei has open or unverified finding dispositions.")
     needs_native_decision = False
     if "review_verdict" in result:
         verdict = result["review_verdict"]

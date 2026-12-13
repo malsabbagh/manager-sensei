@@ -446,6 +446,10 @@ class Journal:
             if (any(len(items) != 1 for items in refs.values()) or not isinstance(candidate, dict)
                     or receipt["component_run_ref"] != intent["native"]["run_ref"]):
                 return None
+            try:
+                validate_candidate(candidate, intent["source"])
+            except Refusal:
+                return None
             manifest_sha = refs["candidate_manifest"][0]["sha256"]
             patch_sha = refs["patch"][0]["sha256"]
             # The model's proposal patch and Git's binary diff differ in format.

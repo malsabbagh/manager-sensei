@@ -43,18 +43,26 @@ def scoped_paths(names, scopes):
           "Muse candidate changes paths outside the approved scope.")
 
 
+def state_identity(path):
+    check(path.is_absolute() and path.is_dir() and path.resolve(strict=True) == path,
+          "Select the canonical private Muse state directory.")
+    stat = path.stat()
+    return [stat.st_dev, stat.st_ino]
+
+
 def prepare(h, settings, root, journal):
     closed(settings, ["state_dir", "run_id", "candidate", "candidate_sha256"], "Muse candidate import")
     ident(settings["run_id"], "Muse run ID")
     state = Path(settings["state_dir"])
-    check(state.is_absolute() and state.is_dir() and state.resolve() == state
-          and Path(settings["candidate"]).is_absolute(), "Select an existing private Muse state and candidate.")
+    state_binding = state_identity(state)
+    check(Path(settings["candidate"]).is_absolute(), "Select an absolute Muse candidate manifest.")
     raw = freeze(root, "candidate.json", settings["candidate"], settings["candidate_sha256"])
     candidate = validate_candidate(parse(raw), h["source"])
     check(candidate["dirty"] is False and candidate["untracked_sha256"] == sha([])
           and h["task"]["acceptance"] == [MUSE_CODE_CRITERION], "Select one clean Muse proposal candidate.")
     repo = admitted_checkout(h["source"], candidate)
-    return {"run_ref": settings["run_id"], "git": executable("git"), "repository": str(repo)}
+    return {"run_ref": settings["run_id"], "git": executable("git"), "repository": str(repo),
+            "state_identity": state_binding}
 
 
 def launch(h, journal):
@@ -71,10 +79,16 @@ def observe(h, journal, evidence):
     repo = admitted_checkout(h["source"], candidate)
     # A pre-hardening journal may omit this redundant field; rederive from the original plan.
     check(n.get("repository", str(repo)) == str(repo), "The reserved Muse checkout changed.")
-    args = ["--state-dir", settings["state_dir"], "candidate-receipt", "--repository", repo,
+    state = Path(settings["state_dir"])
+    checked_state = state_identity(state)
+    # The state store can hold multiple runs. The Code receipt must separately
+    # bind the run ID to that store's original terminal event and proposal.
+    check(n.get("state_identity", checked_state) == checked_state, "The reserved Muse state directory changed.")
+    args = ["--state-dir", state, "candidate-receipt", "--repository", repo,
             "--candidate", path, "--run-id", n["run_ref"], "--json"]
     code, raw = invoke(n["tool"], args, root)
-    check(code == 0, "Code Sensei could not verify the saved Muse proposal.")
+    check(code == 0 and state_identity(state) == checked_state,
+          "Code Sensei could not verify the saved Muse proposal in the reserved state directory.")
     msg = command_result(raw, "candidate-receipt")
     check(bound_result(msg, n["run_ref"], candidate), "The Muse receipt did not bind this candidate and run.")
     repo_args = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",

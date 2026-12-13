@@ -59,6 +59,13 @@ class ReviewEvidenceTests(unittest.TestCase):
         for mark in ("H", "B"):
             with self.subTest(admission=mark), self.assertRaisesRegex(Refusal, "requires a decision"):
                 assess(advisory | {"review_verdict": selection | {"selected_admission": mark}}, outcome)
+        with self.assertRaisesRegex(Refusal, "finding dispositions"):
+            assess(advisory | {"finding_lifecycles": advisory["finding_lifecycles"] * 2}, outcome)
+        with self.assertRaisesRegex(Refusal, "finding dispositions"):
+            assess(advisory | {"comments": [note, note]}, outcome)
+        for field in ("unselected_blocking_defect", "unselected_human_decision"):
+            with self.subTest(unselected=field), self.assertRaisesRegex(Refusal, "requires a decision"):
+                assess(cloud | {"review_verdict": verdict | {field: True}}, outcome)
         handoff["native"]["provider"] = "fixture"
         for reason, change in (
             ("conflicting provider or candidate", lambda r, o: o.update(head_sha="e" * 40)),
