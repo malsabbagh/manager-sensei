@@ -26,6 +26,15 @@ NATIVE_EVIDENCE = {
     "review": {"native_receipt", "assessment"},
     "manager": {"resume_receipt"},
 }
+MUSE_CODE_PROFILE = "cli:code-sensei:muse-receipt"
+MUSE_CODE_CRITERION = "implementation_provenance"
+MUSE_CODE_EVIDENCE = {"native_receipt", "candidate_manifest", "patch"}
+
+
+def native_required_evidence(role, profile):
+    return MUSE_CODE_EVIDENCE if role == "code" and profile == MUSE_CODE_PROFILE else NATIVE_EVIDENCE[role]
+
+
 RETIRED_CODE_EVIDENCE = frozenset({"taskalong_status", "taskalong_registration", "taskalong_events"})
 EFFECTS = {"read_source", "workspace_write", "local_test"}
 HEX = re.compile(r"[0-9a-f]{64}\Z")
@@ -291,7 +300,7 @@ def _require_current_code_artifacts(artifacts, role, *, native):
 def validate_native_plan(plan):
     validate(plan)
     _require_current_native_code_route(plan)
-    profiles = {"qa": {"cli:qa-sensei"}, "code": {"cli:code-sensei"},
+    profiles = {"qa": {"cli:qa-sensei"}, "code": {"cli:code-sensei", MUSE_CODE_PROFILE},
                 "review": {"cli:review-sensei:fixture", "cli:review-sensei:local-ollama",
                            "cli:review-sensei:deep-verification"},
                 "manager": {"cli:manager-sensei"}}
@@ -311,7 +320,13 @@ def validate_native_plan(plan):
         require(task["role"] == role and subject in task["inputs"] and not {"candidate", "baseline"} <= set(task["inputs"])
                 and set(task["dependencies"]) == {by_stage[d]["task_id"] for d in dependencies},
                 "unsupported_native_plan", "Native stages must follow the fixed baseline and candidate dependencies.", 3)
+    if plan["routes"]["code"]["profile_ref"] == MUSE_CODE_PROFILE:
+        require(by_stage["propose_patch"]["acceptance"] == [MUSE_CODE_CRITERION]
+                and MUSE_CODE_CRITERION in plan["behavior"]["acceptance"],
+                "unsupported_native_plan", "The Muse route verifies implementation provenance only.", 3)
     product = set(by_stage["verify_candidate"]["acceptance"])
+    require(MUSE_CODE_CRITERION not in product, "unsupported_native_plan",
+            "Implementation provenance is not a QA or Review criterion.", 3)
     require("continuity" not in product and set(by_stage["qualify_route"]["acceptance"]) == product
             and set(by_stage["review_candidate"]["acceptance"]) == product
             and by_stage["prove_continuity"]["acceptance"] == ["continuity"],
@@ -418,6 +433,18 @@ class Journal:
         return {row["id"]: dict(row) for row in self.db.execute("SELECT * FROM task")}
 
     def _code_qualification(self, receipt):
+        intent = self.operation(receipt["handoff_operation_id"], kind="dispatch.v1")
+        if intent and intent.get("profile_ref") == MUSE_CODE_PROFILE:
+            from .code_adapter import command_result
+            from .muse_adapter import bound_result, PROOF
+            refs = [a for a in receipt["artifacts"] if a["kind"] == "native_receipt"]
+            if len(refs) != 1 or receipt["component_run_ref"] != intent["native"]["run_ref"]:
+                return None
+            try:
+                msg = command_result(self.artifact(refs[0]["sha256"]), "candidate-receipt")
+            except Refusal:
+                return None
+            return PROOF if bound_result(msg, intent["native"]["run_ref"], receipt["candidate"]) else None
         refs = [a for a in receipt["artifacts"] if a["kind"] == "code_sensei_status"]
         if len(refs) != 1:
             return None
@@ -442,8 +469,10 @@ class Journal:
         if native and receipt["state"] == "passed":
             settlement = self.operation("receipt." + sha(receipt), kind="native_receipt.v1")
             kinds = {a["kind"] for a in receipt["artifacts"]}
+            intent = self.operation(receipt["handoff_operation_id"], kind="dispatch.v1")
+            profile = intent.get("profile_ref") if intent else None
             if (not settlement or settlement.get("receipt_digest") != sha(receipt)
-                    or not (set(task["required_evidence"]) | NATIVE_EVIDENCE[task["role"]]) <= kinds
+                    or not (set(task["required_evidence"]) | native_required_evidence(task["role"], profile)) <= kinds
                     or task["role"] == "code" and self._code_qualification(receipt) is None):
                 return False
         for artifact in receipt["artifacts"]:
@@ -650,7 +679,7 @@ class Journal:
                 kinds = {a["kind"] for a in receipt["artifacts"]}
                 required = set(task["required_evidence"])
                 if native_route:
-                    required.update(NATIVE_EVIDENCE[task["role"]])
+                    required.update(native_required_evidence(task["role"], profile))
                 require(required <= kinds, "missing_evidence", "Passed task is missing required evidence.", 3)
                 if task["role"] == "code": require(candidate is not None, "candidate_required", "Code must name an immutable candidate.", 3)
                 if "candidate" in task["inputs"]:
@@ -701,6 +730,7 @@ class Journal:
             if native_workflow:
                 validate_native_plan(plan)
             fixture = native_workflow and plan["routes"]["review"]["profile_ref"].endswith(":fixture")
+            muse_proof = native_workflow and plan["routes"]["code"]["profile_ref"] == MUSE_CODE_PROFILE
             candidate = self._candidate(rows, plan)
             for task in plan["tasks"]:
                 row = rows[task["task_id"]]; state = row["state"]
@@ -755,7 +785,9 @@ class Journal:
                     "usage": {"status": "not_aggregated", "tokens": None, "cost": None},
                     "delivery": {"pr": "not_managed", "release": "not_managed", "live_recovery": "not_managed"},
                     "native_evidence_complete": complete and {"code", "review", "qa"} <= native_roles,
-                    "proof_scope": ("deterministic_fixture" if fixture else "native_component_evidence") if native_workflow else "operator_attestations",
+                    "proof_scope": ("experimental_muse_with_fixture_review" if muse_proof and fixture else
+                                     "experimental_muse_candidate" if muse_proof else
+                                     "deterministic_fixture" if fixture else "native_component_evidence") if native_workflow else "operator_attestations",
                     "dispatch": "fixed_native_cli" if native_workflow else "operator_driven_only"}
         finally: self.db.execute("COMMIT")
 
@@ -781,7 +813,7 @@ def build_plan(request, *, native=False):
     if native:
         require(isinstance(criteria, dict) and "continuity" in criteria and len(criteria) > 1,
                 "invalid_pilot_criteria", "The native template requires product criteria and a separate continuity criterion.")
-        product = [key for key in criteria if key != "continuity"]
+        product = [key for key in criteria if key not in {"continuity", MUSE_CODE_CRITERION}]
     else:
         require(isinstance(criteria, dict) and set(criteria) == {"route-qualified", "result-retained", "candidate-aligned", "no-duplicate-effects"},
                 "invalid_pilot_criteria", "G34 template requires route-qualified, result-retained, candidate-aligned and no-duplicate-effects.")
@@ -796,11 +828,14 @@ def build_plan(request, *, native=False):
             **{k: request[k] for k in ("behavior", "source", "limits", "routes")},
             "approvals": {"behavior": None, "implementation": None}}
     if native:
+        muse_proof = request["routes"]["code"]["profile_ref"] == MUSE_CODE_PROFILE
         plan["tasks"] = [
             task("qualify", "qa", "Witness the baseline behavior with the independent oracle.", [], ["baseline", "behavior"],
                  product, ["native_receipt", "qa_gate", "qa_export", "qa_bundle_manifest"], ["qualify_route"]),
             task("implement", "code", "Implement the bounded correction in the admitted Code Sensei unit.", ["qualify"], ["baseline"],
-                 product, ["native_receipt", "patch", "developer_tests", "candidate_manifest"], ["propose_patch"], request["write_paths"]),
+                 [MUSE_CODE_CRITERION] if muse_proof else product,
+                 sorted(MUSE_CODE_EVIDENCE) if muse_proof else ["native_receipt", "patch", "developer_tests", "candidate_manifest"],
+                 ["propose_patch"], request["write_paths"]),
             task("review", "review", "Independently review the complete candidate diff.", ["implement"], ["candidate", "behavior"],
                  product, ["native_receipt", "assessment"], ["review_candidate"]),
             task("qa", "qa", "Verify candidate behavior against the frozen oracle.", ["implement"], ["candidate", "behavior"],

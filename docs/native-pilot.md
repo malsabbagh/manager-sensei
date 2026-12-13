@@ -240,3 +240,27 @@ and checks the original attempt count and QA observation log. The fixture worker
 applies a supplied correction and the reviewer uses a supplied fixture response.
 A production implementation run, independent live review and native App approval
 on the shared product PR remain outstanding.
+
+### Import a retained experimental Muse proposal
+
+Select `cli:code-sensei:muse-receipt` in a new native workflow and add
+`implementation_provenance` to the behavior acceptance map. Manager reserves
+a read-only Code handoff with `state_dir`, `run_id`, `candidate`, and
+`candidate_sha256`. The referenced Muse proposal must already have completed
+and been independently inspected and applied to a disposable checkout.
+Use the Code Sensei implementation that supports Muse candidate receipts.
+
+Manager reopens the provider evidence through the installed Code CLI, checks
+the exact candidate, verifies the diff against the approved path scope, and
+retains the actual receipt and change by hash. Resuming this handoff cannot
+call Muse. The code criterion proves provenance only; Review and QA must each
+pass their separate full product criteria on the same commit. Current gate
+reports `experimental_muse_candidate`, or
+`experimental_muse_with_fixture_review` with a scripted reviewer. Neither is
+production route qualification, provider accounting, or GitHub App approval.
+
+A complete native review can retain explicitly non-blocking low-severity
+advisories. The pinned Review verdict and matched active finding identities must
+support that classification. Blocking, uncertain, unmatched, or human-decision
+findings still hold or fail the gate. Resume can recheck the original capture;
+it does not issue another review request.

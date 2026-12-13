@@ -45,6 +45,15 @@ class ReviewEvidenceTests(unittest.TestCase):
         self.assertEqual((rejected["state"], rejected["effects"], rejected["candidate"]), ("failed", "confirmed", c))
         with self.assertRaisesRegex(Refusal, "finding dispositions"):
             assess(negative, outcome)
+        note = {"path": "a.py", "line": 1, "body": "Consider more tests.", "severity": "low", "blocking": False}
+        fingerprint = digest(canonical({"path": "a.py", "evidence_id": "", "symbol": "", "defect_kind": "unknown", "evidence": ""}))
+        advisory = cloud | {"comments": [note], "finding_lifecycles": [{"state": "new", "fingerprint": fingerprint}]}
+        self.assertEqual(assess(advisory, outcome)["state"], "passed")
+        with self.assertRaisesRegex(Refusal, "finding dispositions"):
+            assess(advisory | {"finding_lifecycles": [{"state": "new", "fingerprint": "0" * 64}]}, outcome)
+        with self.assertRaisesRegex(Refusal, "requires a decision"):
+            assess(advisory | {"review_verdict": verdict | {"selected_admission": "H",
+                "selected_comments_sha256": digest(canonical([note]))}}, outcome)
         handoff["native"]["provider"] = "fixture"
         for reason, change in (
             ("conflicting provider or candidate", lambda r, o: o.update(head_sha="e" * 40)),

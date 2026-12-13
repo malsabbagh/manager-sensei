@@ -149,15 +149,34 @@ def observe(h, journal, evidence):
           and "bounded_work_receipt" not in result and ("decision_pass" not in result or
               isinstance(result["decision_pass"], dict) and result["decision_pass"].get("status") == "complete"),
           "ReviewSensei has pending or incomplete assessment work.")
-    # A full review that rejected the candidate can have active findings.
-    # A successful exit still requires every finding to have a closed disposition.
-    dispositions = ("fixed", "outdated")
-    if capture["exit_code"] == 1:
-        dispositions += ("new", "still-present")
-    check(type(result["comments"]) is list and type(result.get("finding_lifecycles", [])) is list
-          and all(isinstance(i, dict) and i.get("state") in dispositions
-          for i in result.get("finding_lifecycles", [])), "ReviewSensei has open or unverified finding dispositions.")
-    # This conservative pilot admits a clean result. Preserve advisory or undecided findings for disposition.
+    comments, lifecycles = result["comments"], result.get("finding_lifecycles", [])
+    check(type(comments) is list and type(lifecycles) is list
+          and all(isinstance(i, dict) and i.get("state") in
+                  {"fixed", "outdated", "new", "still-present"} for i in lifecycles),
+          "ReviewSensei has open or unverified finding dispositions.")
+    active = [i for i in lifecycles if i["state"] in {"new", "still-present"}]
+    # A successful native review may retain an explicitly non-blocking note.
+    # Match active lifecycle IDs using the pinned v0.9.0 identity, not list
+    # position, and never use an advisory to clear an unrelated obligation.
+    advisory_ids = set()
+    explicit_advisories = bool(comments)
+    for comment in comments:
+        if (type(comment) is not dict or comment.get("blocking") is not False
+                or comment.get("severity") != "low" or comment.get("path") not in files
+                or type(comment.get("body")) is not str or not comment["body"].strip()
+                or type(comment.get("line")) is not int or comment["line"] <= 0
+                or any(type(comment.get(k, "")) is not str for k in ("evidence_id", "symbol", "defect_kind"))):
+            explicit_advisories = False
+            break
+        parts = {"path": comment["path"], "evidence_id": comment.get("evidence_id", ""),
+                 "symbol": " ".join(comment.get("symbol", "").split()),
+                 "defect_kind": " ".join(comment.get("defect_kind", "").lower().split()) or "unknown",
+                 "evidence": ""}
+        advisory_ids.add(digest(json.dumps(parts, sort_keys=True, separators=(",", ":")).encode()))
+    if capture["exit_code"] != 1:
+        check(not active or explicit_advisories and all(type(i.get("fingerprint")) is str
+              and i["fingerprint"] in advisory_ids for i in active),
+              "ReviewSensei has open or unverified finding dispositions.")
     verdict = result.get("review_verdict", {})
     if "review_verdict" in result:
         closed(verdict, ["schema_version", "policy_digest", "unselected_blocking_defect", "unselected_human_decision",
@@ -170,10 +189,13 @@ def observe(h, journal, evidence):
               and verdict["selected_comments_sha256"] == digest(selection)
               and len(verdict["selected_admission"]) == len(result["comments"])
               and all(char in "ABH" for char in verdict["selected_admission"]), "Conflicting native review verdict.")
-    undecided = bool(result["comments"] or verdict.get("unselected_blocking_defect")
-                     or verdict.get("unselected_human_decision") or verdict.get("selected_admission"))
+    admission = verdict.get("selected_admission", "")
+    undecided = bool(comments and not explicit_advisories or verdict.get("unselected_blocking_defect")
+                     or verdict.get("unselected_human_decision")
+                     or any(mark != "A" for mark in admission))
     state = "failed" if capture["exit_code"] == 1 else "passed"
     check(capture["exit_code"] in (0, 1) and (not undecided or state == "failed"),
           "The independent review requires a decision or has conflicting findings.")
-    return evidence.receipt(state, f"Independent {n['provider']} review finished with exit {capture['exit_code']}.",
+    advisory = f" Retained {len(comments)} non-blocking advisory note(s)." if state == "passed" and explicit_advisories else ""
+    return evidence.receipt(state, f"Independent {n['provider']} review finished with exit {capture['exit_code']}." + advisory,
                             candidate=c, criteria=dict.fromkeys(h["task"]["acceptance"], state))

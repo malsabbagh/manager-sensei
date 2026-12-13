@@ -11,7 +11,7 @@ import stat
 import subprocess
 import tempfile
 
-from .core import MAX_BYTES, Refusal, closed, now, require, sha
+from .core import MAX_BYTES, MUSE_CODE_PROFILE, Refusal, closed, now, require, sha
 
 
 def check(condition, message):
@@ -157,11 +157,14 @@ class Evidence:
                 "artifacts": self.refs, "reason": reason}
 
 
-def adapter(role):
+def adapter(role, profile=None):
     if role == "qa":
         from . import qa_adapter
         return qa_adapter
     if role == "code":
+        if profile == MUSE_CODE_PROFILE:
+            from . import muse_adapter
+            return muse_adapter
         from . import code_adapter
         return code_adapter
     if role == "review":
@@ -178,7 +181,7 @@ def dispatch(journal, task_id, operation_id, revision, settings):
 
     def prepare(h):
         nonlocal root
-        impl = adapter(h["task"]["role"])
+        impl = adapter(h["task"]["role"], h["profile_ref"])
         tool = executable(impl.COMPONENT)
         # This runs only for a fresh, still uncommitted reservation. The
         # fixed adapter's compatibility probe must not start component work.
@@ -214,7 +217,7 @@ def collect(journal, handoff, *, launch=False):
     if not any(op["operation_id"] == handoff["operation_id"] for op in before["unresolved_operations"]):
         return
     evidence = Evidence(handoff)
-    impl = adapter(handoff["task"]["role"])
+    impl = adapter(handoff["task"]["role"], handoff["profile_ref"])
     try:
         if launch:
             impl.launch(handoff, journal)
