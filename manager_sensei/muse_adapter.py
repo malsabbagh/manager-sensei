@@ -149,16 +149,32 @@ def read_code_receipt(h, candidate, path):
     return raw
 
 
+def pin_code_receipt(h, root):
+    """Anchor all Code provenance fields before committing the reservation."""
+    path = root / "candidate.json"
+    manifest = read(path)
+    check(digest(manifest) == h["native"]["settings"]["candidate_sha256"],
+          "The frozen Muse candidate manifest changed.")
+    candidate = validate_candidate(parse(manifest), h["source"])
+    return receipt_identity(read_code_receipt(h, candidate, path))
+
+
+def receipt_identity(raw):
+    return sha(command_result(raw, "candidate-receipt"))
+
+
 def verify_code_receipt(h, candidate, manifest, retained):
     """Do not accept supplied provenance digests without reopening the original run."""
     from tempfile import TemporaryDirectory
     check(digest(manifest) == h["native"]["settings"]["candidate_sha256"],
           "The retained Muse manifest does not match the reserved digest.")
+    check(receipt_identity(retained) == h["native"].get("verified_code_receipt_sha256"),
+          "The retained Code receipt differs from the original reserved Muse evidence.")
     with TemporaryDirectory(prefix="sensei-muse-receipt-") as temp:
         path = Path(temp) / "candidate.json"
         path.write_bytes(manifest)
         fresh = read_code_receipt(h, candidate, path)
-    check(command_result(fresh, "candidate-receipt") == command_result(retained, "candidate-receipt"),
+    check(receipt_identity(fresh) == receipt_identity(retained),
           "The retained Code receipt differs from the original Muse run evidence.")
 
 

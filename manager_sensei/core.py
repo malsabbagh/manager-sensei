@@ -439,7 +439,7 @@ class Journal:
         intent = self.operation(receipt["handoff_operation_id"], kind="dispatch.v1")
         if intent and intent.get("profile_ref") == MUSE_CODE_PROFILE:
             from .code_adapter import command_result
-            from .muse_adapter import GIT_BINDING, PROOF, bound_result, git_binding
+            from .muse_adapter import GIT_BINDING, PROOF, bound_result, git_binding, receipt_identity
             refs = {kind: [a for a in receipt["artifacts"] if a["kind"] == kind] for kind in MUSE_CODE_EVIDENCE}
             candidate = receipt["candidate"]
             if (any(len(items) != 1 for items in refs.values()) or not isinstance(candidate, dict)
@@ -461,7 +461,11 @@ class Journal:
             receipt_sha = refs["native_receipt"][0]["sha256"]
             bindings = [a for a in receipt["artifacts"] if a["kind"] == "muse_git_binding"]
             try:
-                msg = command_result(self.artifact(receipt_sha), "candidate-receipt")
+                raw_receipt = self.artifact(receipt_sha)
+                msg = command_result(raw_receipt, "candidate-receipt")
+                pin = native.get("verified_code_receipt_sha256")
+                if pin is not None and receipt_identity(raw_receipt) != pin:
+                    return None
                 if parse(self.artifact(manifest_sha)) != candidate or not self.artifact(patch_sha):
                     return None
                 # New reservations require the original observed Git binding.
@@ -478,7 +482,9 @@ class Journal:
                         return None
             except (Refusal, KeyError, TypeError):
                 return None
-            return PROOF if bound_result(msg, native["run_ref"], candidate) else None
+            if not bound_result(msg, native["run_ref"], candidate):
+                return None
+            return PROOF if pin is not None and native.get("git_binding_contract") == GIT_BINDING and bindings else "historical_muse"
         refs = [a for a in receipt["artifacts"] if a["kind"] == "code_sensei_status"]
         if len(refs) != 1:
             return None
@@ -497,7 +503,7 @@ class Journal:
             return data["qualification"]
         return None
 
-    def _evidence_ok(self, receipt, task):
+    def _evidence_ok(self, receipt, task, *, historical=False):
         native = self._workflow_table() == "native_workflow"
         _require_current_code_artifacts(receipt["artifacts"], task["role"], native=native)
         if native and receipt["state"] == "passed":
@@ -508,9 +514,12 @@ class Journal:
             if task["role"] == "code" and profile not in ("cli:code-sensei", MUSE_CODE_PROFILE):
                 return False
             if (not intent or not settlement or settlement.get("receipt_digest") != sha(receipt)
-                    or not (set(task["required_evidence"]) | native_required_evidence(task["role"], profile)) <= kinds
-                    or task["role"] == "code" and self._code_qualification(receipt) is None):
+                    or not (set(task["required_evidence"]) | native_required_evidence(task["role"], profile)) <= kinds):
                 return False
+            if task["role"] == "code":
+                qualification = self._code_qualification(receipt)
+                if qualification is None or (qualification == "historical_muse" and not historical):
+                    return False
         for artifact in receipt["artifacts"]:
             stored = self.db.execute("SELECT content FROM artifact WHERE sha256=?", (artifact["sha256"],)).fetchone()
             if stored is None or len(stored[0]) != artifact["bytes"] or hashlib.sha256(stored[0]).hexdigest() != artifact["sha256"]:
@@ -555,13 +564,13 @@ class Journal:
         if "candidate" in task["inputs"] and self._candidate(rows, plan) is None: blockers.append("candidate_missing")
         return blockers
 
-    def _candidate(self, rows, plan):
+    def _candidate(self, rows, plan, *, historical=False):
         candidates = []
         for task in plan["tasks"]:
             row = rows[task["task_id"]]
             if task["role"] == "code" and row["state"] == "passed" and row["receipt"]:
                 receipt = stored_receipt(row["receipt"])
-                if receipt["state"] == "passed":
+                if receipt["state"] == "passed" and (historical or self._evidence_ok(receipt, task)):
                     candidates.append(receipt["candidate"])
         require(len({sha(c) for c in candidates}) <= 1, "candidate_conflict", "Code tasks disagree on final candidate.", 3)
         return candidates[0] if candidates else None
@@ -720,7 +729,9 @@ class Journal:
                     required.update(native_required_evidence(task["role"], profile))
                     if task["role"] == "code" and profile == MUSE_CODE_PROFILE:
                         from .muse_adapter import GIT_BINDING
-                        require(op["native"].get("git_binding_contract") == GIT_BINDING,
+                        pin = op["native"].get("verified_code_receipt_sha256")
+                        require(op["native"].get("git_binding_contract") == GIT_BINDING
+                                and isinstance(pin, str) and HEX.fullmatch(pin),
                                 "obsolete_muse_reservation",
                                 "The Muse handoff predates the Git evidence contract; preserve it and start a new verification plan.", 3)
                         required.add("muse_git_binding")
@@ -761,14 +772,13 @@ class Journal:
             if (native_blobs is not None and receipt["state"] == "passed"
                     and task["role"] == "code" and profile == MUSE_CODE_PROFILE):
                 from .current_gate import verify_current_muse
-                from .muse_adapter import verify_code_receipt
-                require(self._code_qualification(receipt) is not None, "invalid_muse_evidence",
+                from .muse_adapter import PROOF
+                require(self._code_qualification(receipt) == PROOF, "invalid_muse_evidence",
                         "The Muse receipt does not match the reserved evidence.", 3)
                 refs = {a["kind"]: a["sha256"] for a in receipt["artifacts"]}
                 try:
-                    verify_code_receipt(op, candidate, self.artifact(refs["candidate_manifest"]),
-                                        self.artifact(refs["native_receipt"]))
-                    verify_current_muse((op, self.artifact(refs["patch"])), candidate)
+                    verify_current_muse((op, self.artifact(refs["patch"]), self.artifact(refs["candidate_manifest"]),
+                                         self.artifact(refs["native_receipt"]), self.artifact(refs["muse_git_binding"])), candidate)
                 except (OSError, ValueError, TypeError, KeyError) as exc:
                     raise Refusal("invalid_muse_evidence", "Could not recheck Code and Git evidence at settlement.", 3) from exc
             self.db.execute("UPDATE task SET state=?, receipt=? WHERE id=?", (receipt["state"], canonical(receipt).decode(), receipt["task_id"]))
@@ -788,7 +798,8 @@ class Journal:
                 validate_native_plan(plan)
             fixture = native_workflow and plan["routes"]["review"]["profile_ref"].endswith(":fixture")
             muse_proof = native_workflow and plan["routes"]["code"]["profile_ref"] == MUSE_CODE_PROFILE
-            candidate = self._candidate(rows, plan)
+            candidate = self._candidate(rows, plan, historical=True)
+            historical_muse = False
             for task in plan["tasks"]:
                 row = rows[task["task_id"]]; state = row["state"]
                 blockers = self._blockers(plan, task, rows) if state == "proposed" else []
@@ -806,7 +817,12 @@ class Journal:
                         blockers.append("native_receipt_required")
                         state = "blocked"
                 if receipt:
-                    evidence_ok = self._evidence_ok(receipt, task)
+                    evidence_ok = self._evidence_ok(receipt, task, historical=True)
+                    if (evidence_ok and state == "passed" and muse_proof and task["role"] == "code"
+                            and self._code_qualification(receipt) == "historical_muse"):
+                        historical_muse = True
+                        blockers.append("historical_muse_evidence")
+                        state = "blocked"
                     if state == "passed" and native_workflow and task["mandatory"] and evidence_ok:
                         if task["role"] == "code":
                             fixture |= self._code_qualification(receipt) == "synthetic"
@@ -842,7 +858,8 @@ class Journal:
                     "usage": {"status": "not_aggregated", "tokens": None, "cost": None},
                     "delivery": {"pr": "not_managed", "release": "not_managed", "live_recovery": "not_managed"},
                     "native_evidence_complete": complete and {"code", "review", "qa"} <= native_roles,
-                    "proof_scope": ("experimental_muse_with_fixture_review" if muse_proof and fixture else
+                    "proof_scope": ("experimental_muse_historical" if historical_muse else
+                                     "experimental_muse_with_fixture_review" if muse_proof and fixture else
                                      "experimental_muse_candidate" if muse_proof else
                                      "deterministic_fixture" if fixture else "native_component_evidence") if native_workflow else "operator_attestations",
                     "dispatch": "fixed_native_cli" if native_workflow else "operator_driven_only"}

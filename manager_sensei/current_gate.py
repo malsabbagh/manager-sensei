@@ -149,21 +149,30 @@ def retained_muse_git_proof(journal, report):
     check(h is not None, "The original Code reservation is unavailable.")
     check(h["profile_ref"] == MUSE_CODE_PROFILE, "The current proof is not the original Muse reservation.")
     validate_candidate(candidate, h["source"])
-    refs = [a for a in receipt["artifacts"] if a["kind"] == "patch"]
-    check(len(refs) == 1 and refs[0]["sha256"] == candidate["diff_sha256"],
-          "The retained Muse diff does not match the frozen candidate.")
-    return h, journal.artifact(refs[0]["sha256"])
+    from .muse_adapter import PROOF
+    check(journal._code_qualification(receipt) == PROOF,
+          "The retained Muse receipt is not eligible for current proof.")
+    kinds = ("patch", "candidate_manifest", "native_receipt", "muse_git_binding")
+    refs = {a["kind"]: a["sha256"] for a in receipt["artifacts"] if a["kind"] in kinds}
+    return (h, *(journal.artifact(refs[kind]) for kind in kinds))
 
 
 def verify_current_muse(proof, candidate):
     if proof is None:
         return
-    from .muse_adapter import observe_git
-    handoff, original = proof
-    # Never depend on staging directories or consume another handoff.
+    from .muse_adapter import git_binding, observe_git, verify_code_receipt
+    handoff, original, manifest, receipt, retained_binding = proof
+    verify_code_receipt(handoff, candidate, manifest, receipt)
+    # Rebuild the entire evidence binding from the observed checkout, not only
+    # the diff, and compare it against the retained observation from settlement.
     with TemporaryDirectory(prefix="sensei-current-git-") as path:
-        patch, _ = observe_git(handoff, candidate, Path(path))
+        patch, observed = observe_git(handoff, candidate, Path(path))
     check(patch == original, "The current Git diff differs from the stored Muse evidence.")
+    native = handoff["native"]
+    binding = git_binding(native["run_ref"], observed["repository"], observed["base"],
+                          observed["head"], observed["tree"], digest(patch), digest(manifest),
+                          digest(receipt), native["git"]["sha256"])
+    check(parse(retained_binding) == binding, "The current Git identity or retained Code evidence differs.")
 
 
 def current_gate(journal):

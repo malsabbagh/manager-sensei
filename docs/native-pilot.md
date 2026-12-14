@@ -265,18 +265,17 @@ support that classification. Blocking, uncertain, unmatched, or human-decision
 findings still hold or fail the gate. Resume can recheck the original capture;
 it does not issue another review request.
 
-New Muse reservations retain a Git observation alongside the Code receipt. It
-binds the resolved admitted checkout, observed base ancestry, HEAD and tree,
-frozen manifest digest, native Code receipt digest, and exact Git binary diff.
-Before recording a new passing settlement, the journal reopens the reserved
-run with the pinned Code executable and compares the full receipt, including
-its proposal digests. It also recomputes the Git diff from the admitted checkout.
-The recomputed bytes must exactly match the retained Git patch. Historical
-reporting and replay of an already-settled task verify the recorded binding
-without invoking Git, so they can recover even if the checkout no longer
-exists. `gate --require-current` repeats the independent Git check alongside
-the QA freshness probe. The Code receipt's proposal patch digest identifies
-the model output; the candidate's diff digest identifies Git's binary diff. Already-settled historical reservations retain their original proof, without
-claiming a Git observation that was never stored. An unfinished historical Muse
-reservation cannot settle under the new contract: preserve its evidence and
-verify the existing proposal in a new workflow, without redispatching Muse.
+A new Muse reservation pins the Code receipt before the handoff can advance.
+The pinned Code executable checks the original saved run; no new model call
+is made. The proposal patch digest identifies model output. The candidate
+diff digest identifies Git's binary diff. They must remain separate.
+
+At new settlement and current gating, Manager reopens the reserved Code run,
+recomputes the Git diff from the admitted checkout, and checks the full
+binding (repository, base, head, tree, manifest, Code receipt and Git diff).
+Reporting and replay of settled work check the journal artifacts without
+accessing the checkout. Older Muse receipts without the complete reserved
+binding remain readable as `experimental_muse_historical`, but cannot
+advance work or qualify the candidate. An obsolete unfinished reservation
+cannot settle; start a new verification plan against the same retained Muse
+run without another provider call.

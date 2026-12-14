@@ -1,4 +1,5 @@
 """Keep experimental proposal provenance separate from product acceptance."""
+from contextlib import closing
 import copy
 from pathlib import Path, PurePosixPath
 import tempfile
@@ -8,8 +9,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 from manager_sensei.core import MUSE_CODE_CRITERION, MUSE_CODE_PROFILE, Journal, Refusal, build_plan, canonical, validate_native_plan
-from manager_sensei.native import digest, executable
-from manager_sensei.muse_adapter import GIT_BINDING, admitted_checkout, bound_result, git_binding, observe_git, scoped_paths, state_identity, verify_code_receipt
+from manager_sensei.native import Evidence, digest, executable
+from manager_sensei.muse_adapter import GIT_BINDING, admitted_checkout, bound_result, git_binding, observe_git, receipt_identity, scoped_paths, state_identity, verify_code_receipt
 from test_native import pilot
 
 
@@ -94,7 +95,7 @@ class MuseAdapterTests(unittest.TestCase):
         receipt = {"candidate": candidate, "handoff_operation_id": "op", "component_run_ref": "one",
             "artifacts": [{"kind": k, "sha256": digest(b)} for k,b in
                         (("patch",patch),("candidate_manifest",manifest),("native_receipt",message))]}
-        self.assertEqual(Journal._code_qualification(j, receipt), "experimental_proposal")
+        self.assertEqual(Journal._code_qualification(j, receipt), "historical_muse")
         for i in (0, 1):
             amended = copy.deepcopy(receipt)
             amended["artifacts"][i]["sha256"] = digest(b"replacement")
@@ -107,7 +108,12 @@ class MuseAdapterTests(unittest.TestCase):
         original = canonical(binding)
         blobs[digest(original)] = original
         receipt["artifacts"].append({"kind": "muse_git_binding", "sha256": digest(original)})
+        self.assertEqual(Journal._code_qualification(j, receipt), "historical_muse")
+        n["verified_code_receipt_sha256"] = receipt_identity(message)
         self.assertEqual(Journal._code_qualification(j, receipt), "experimental_proposal")
+        n["verified_code_receipt_sha256"] = "1" * 64
+        self.assertIsNone(Journal._code_qualification(j, receipt))
+        n["verified_code_receipt_sha256"] = receipt_identity(message)
         for field, bad in (("repository", "/elsewhere"), ("merge_base", "0" * 40), ("tree", "1" * 40),
                            ("diff_sha256", "2" * 64), ("code_receipt_sha256", "3" * 64)):
             forged = canonical(binding | {field: bad})
@@ -116,6 +122,34 @@ class MuseAdapterTests(unittest.TestCase):
             amended["artifacts"][-1]["sha256"] = digest(forged)
             self.assertIsNone(Journal._code_qualification(j, amended), field)
 
+
+    def test_obsolete_reservation_cannot_settle_or_advance(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            original = pilot(str(root / "disconnected"), "a" * 40)
+            original["routes"]["code"]["profile_ref"] = MUSE_CODE_PROFILE
+            original["behavior"]["acceptance"][MUSE_CODE_CRITERION] = "Verify exact proposal provenance."
+            request = {k: original[k] for k in ("workflow_id", "behavior", "source", "routes", "limits")}
+            request.update(schema="sensei.manager.request/1.0", write_paths=["arithmetic.py"])
+            plan = build_plan(request, native=True)
+            candidate = {"schema": "sensei.candidate/1.0", **plan["source"], "commit": "b" * 40,
+                         "tree": "c" * 40, "dirty": False,
+                         **dict.fromkeys(("diff_sha256", "untracked_sha256", "fixture_sha256", "environment_sha256"), "d" * 64)}
+            with closing(Journal(root / "journal.db", create=True)) as journal:
+                journal.init(plan, "init", native=True)
+                with patch.object(journal, "_blockers", return_value=[]):
+                    h, _ = journal.dispatch_intent("implement", "old", 1, {},
+                                                   lambda _: {"component": "code-sensei", "run_ref": "run-one",
+                                                              "tool": {"sha256": "e" * 64}, "settings": {}})
+                evidence = Evidence(h)
+                receipt = evidence.receipt("passed", "Old proof", candidate=candidate,
+                                           criteria={MUSE_CODE_CRITERION: "passed"})
+                with self.assertRaises(Refusal) as caught:
+                    journal.record(receipt, "obsolete", 2, native_blobs={})
+                self.assertEqual(caught.exception.code, "obsolete_muse_reservation")
+                self.assertIsNone(journal.operation("obsolete"))
+                self.assertEqual(journal._rows()["implement"]["state"], "running")
+                self.assertIsNone(journal._rows()["implement"]["receipt"])
 
     def test_directory_replacement_changes_pinned_state_identity(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -146,6 +180,7 @@ class MuseAdapterTests(unittest.TestCase):
         envelope = {"kind": "command_result", "schema_version": "1.0", "ok": True,
                     "command": "candidate-receipt", "errors": [],
                     "data": {"implementation": dict.fromkeys(names, "b" * 64)}}
+        h["native"]["verified_code_receipt_sha256"] = receipt_identity(canonical(envelope))
         def reread(reserved, frozen, path):
             self.assertIs(reserved, h)
             self.assertEqual(frozen, candidate)
@@ -160,7 +195,10 @@ class MuseAdapterTests(unittest.TestCase):
                     verify_code_receipt(h, candidate, manifest, canonical(retained))
             with self.assertRaisesRegex(Refusal, "reserved digest"):
                 verify_code_receipt(h, candidate, b"other", canonical(envelope))
-            self.assertEqual(native.call_count, 4)
+            self.assertEqual(native.call_count, 1)
+        with patch("manager_sensei.muse_adapter.read_code_receipt", return_value=canonical(retained)):
+            with self.assertRaisesRegex(Refusal, "differs from the original"):
+                verify_code_receipt(h, candidate, manifest, canonical(envelope))
 
     @unittest.skipUnless(shutil.which("git"), "requires Git")
     def test_git_observation_matches_frozen_commit_not_provider_patch(self):
@@ -194,13 +232,24 @@ class MuseAdapterTests(unittest.TestCase):
             with self.assertRaisesRegex(Refusal, "tree differs"):
                 observe_git(handoff, candidate | {"tree": "0" * 40}, repo)
 
-    def test_current_gate_checks_the_checkout_against_exact_retained_diff(self):
+    def test_current_gate_checks_full_observed_binding(self):
         from manager_sensei.current_gate import verify_current_muse
-        h, candidate, diff = {"source": {}}, {"commit": "a" * 40}, b"admitted diff"
-        with patch("manager_sensei.muse_adapter.observe_git", return_value=(diff, {})) as git:
-            verify_current_muse((h, diff), candidate)
-            git.assert_called_once()
+        observed = {"repository": "/admitted", "base": "a" * 40, "head": "b" * 40, "tree": "c" * 40}
+        h = {"native": {"run_ref": "one", "git": {"sha256": "d" * 64}}}
+        candidate = {"commit": observed["head"]}
+        binary_diff, manifest, receipt = b"admitted diff", b"manifest", b"receipt"
+        binding = git_binding("one", observed["repository"], observed["base"], observed["head"], observed["tree"],
+                              digest(binary_diff), digest(manifest), digest(receipt), "d" * 64)
+        proof = (h, binary_diff, manifest, receipt, canonical(binding))
+        with (patch("manager_sensei.muse_adapter.verify_code_receipt") as code,
+              patch("manager_sensei.muse_adapter.observe_git", return_value=(binary_diff, observed)) as git):
+            verify_current_muse(proof, candidate)
+            code.assert_called_once_with(h, candidate, manifest, receipt)
             self.assertEqual(git.call_args.args[:2], (h, candidate))
-        with patch("manager_sensei.muse_adapter.observe_git", return_value=(b"replacement diff", {})):
+            for field in ("repository", "merge_base", "head", "tree", "manifest_sha256", "code_receipt_sha256"):
+                changed = binding | {field: "different"}
+                with self.subTest(field=field), self.assertRaisesRegex(Refusal, "Git identity or retained Code"):
+                    verify_current_muse(proof[:-1] + (canonical(changed),), candidate)
+            git.return_value = (b"different diff", observed)
             with self.assertRaisesRegex(Refusal, "differs from the stored"):
-                verify_current_muse((h, diff), candidate)
+                verify_current_muse(proof, candidate)
