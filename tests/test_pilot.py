@@ -141,7 +141,18 @@ class InstalledPilot(CLI):
             "import json, os, signal, sys\n"
             "from manager_sensei.cli import main\n"
             "from manager_sensei import review_adapter, review_install\n"
+            "from manager_sensei.core import Refusal\n"
             "call = review_adapter.isolated_call\n"
+            "qualify = review_adapter.qualify_installation\n"
+            "checks = 0\n"
+            "def observe_qualification(tool):\n"
+            "    global checks\n"
+            "    checks += 1\n"
+            "    fault = os.environ.get('PILOT_REVIEW_FAULT')\n"
+            "    if (fault, checks) in [('before-commit', 3), ('after-commit', 4)]:\n"
+            "        raise Refusal('unqualified_review_cli', 'Synthetic install drift.', 3)\n"
+            "    return qualify(tool)\n"
+            "review_adapter.qualify_installation = observe_qualification\n"
             "read = review_install.read\n"
             "def observe_read(path):\n"
             "    raw = read(path)\n"
@@ -281,7 +292,8 @@ class InstalledPilot(CLI):
         refusal_probes = (("wheel", "unqualified_review_cli", []),
                           ("payload", "unqualified_review_cli", []),
                           ("inventory-io", "review_inventory_unavailable", ["--version", "plan"]),
-                          ("inventory", "review_inventory_unavailable", ["--version", "plan"]))
+                          ("inventory", "review_inventory_unavailable", ["--version", "plan"]),
+                          ("before-commit", "unqualified_review_cli", ["--version", "plan", "plan"]))
         for fault, code, probes in refusal_probes:
             with self.subTest(fault=fault):
                 database = self.db.read_bytes()
@@ -297,8 +309,26 @@ class InstalledPilot(CLI):
                 self.assertEqual(self.db.read_bytes(), database)
                 added = [json.loads(line) for line in self.calls.read_text().splitlines()[before_calls:]]
                 self.assertEqual([(name, args[0]) for name, args in added], [("review-sensei", op) for op in probes])
-        # A separate copy at this revision demonstrates the one-shot status gap.
+        # On a disposable journal copy the same refusal during launch preserves
+        # the committed operation and its blocked receipt, but never invokes Review.
         main_db = self.db
+        self.db = self.root / "launch-drift.db"
+        with closing(sqlite3.connect(main_db)) as source, closing(sqlite3.connect(self.db)) as target:
+            source.backup(target)
+        before_calls = len(self.calls.read_text().splitlines())
+        self.env["PILOT_REVIEW_FAULT"] = "after-commit"
+        try:
+            drifted = self.dispatch("review", review_settings)["data"]
+        finally:
+            self.env.pop("PILOT_REVIEW_FAULT")
+        receipt = self.task(drifted, "review")["receipt"]
+        self.assertEqual((receipt["state"], receipt["effects"]), ("blocked", "unknown"))
+        self.assertEqual(drifted["handoffs_used"], before["handoffs_used"] + 1)
+        self.assertEqual(self.dispatch("review", review_settings, revision=0)["data"], drifted)
+        added = [json.loads(line) for line in self.calls.read_text().splitlines()[before_calls:]]
+        self.assertEqual([(name, args[0]) for name, args in added],
+                         [("review-sensei", op) for op in ("--version", "plan", "plan")])
+        # A separate copy at this revision demonstrates the one-shot status gap.
         self.db = self.root / "lost-review.db"
         with closing(sqlite3.connect(main_db)) as source, closing(sqlite3.connect(self.db)) as target:
             source.backup(target)
@@ -371,7 +401,7 @@ class InstalledPilot(CLI):
         self.assertEqual(sum(name == "code-sensei" and "start" in args for name, args in calls), 1)
         self.assertEqual(sum(name == "review-sensei" and "--outcome" in args for name, args in calls), 2)
         self.assertEqual(sum(name == "review-sensei" and args == ["--version"] for name, args in calls),
-                         2 + sum("--version" in probes for _, _, probes in refusal_probes))
+                         3 + sum("--version" in probes for _, _, probes in refusal_probes))
         self.assertEqual(final["unresolved_operations"], [])
         self.assertEqual(final["handoffs_used"], 5)
         self.assertEqual(final["candidate"], json.loads(Path(settings["candidate"]).read_bytes()))

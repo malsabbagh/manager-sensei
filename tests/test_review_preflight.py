@@ -25,6 +25,16 @@ class ReviewPreflightTests(CLI):
         with self.assertRaisesRegex(Refusal, "reserved CLI executable changed"):
             invoke(tool, ["--outcome", "review-outcome.json"], self.root)
 
+    def test_install_inventory_refusal_is_preserved_before_version_probe(self):
+        tool = self.reviewer("raise AssertionError('version probe must not run')\n")
+        failure = Refusal("review_inventory_unavailable", "Inventory is unavailable.", 3)
+        with (patch.object(review_adapter, "qualify_installation", side_effect=failure),
+              patch.object(review_adapter, "isolated_call") as invoke,
+              self.assertRaises(Refusal) as refused):
+            review_adapter.preflight(tool, self.root)
+        self.assertIs(refused.exception, failure)
+        invoke.assert_not_called()
+
     def test_unknown_too_large_or_changed_version_refuses(self):
         cases = {
             "unknown version": "print('unknown')\n",
@@ -81,7 +91,7 @@ class ReviewPreflightTests(CLI):
             plan | {"verification": plan["verification"] | {"reviewed_paths": []}},
             plan | {"operations": plan["operations"] | {"provider_calls": 1}},
             *(plan | {"provider_configuration": provider | change} for change in (
-                {"model": "different"}, {"decision": {"enabled": True}},
+                {"model": "different"}, {"model": 1}, {"decision": {"enabled": True}},
                 {"qualification_status": "unknown"}, {"profile": None},
                 {"base_url": "https://example.invalid/api"})),
         ):

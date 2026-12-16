@@ -72,12 +72,19 @@ lines keep their original bytes. A converted whole-patch header is refused by
 the installed inventory rather than normalized to a different input digest.
 A fixture plan stays local and deterministic; local Ollama uses a loopback
 endpoint; the named cloud route uses its qualified endpoint and model. A second
-decision provider is not qualified by this fixed route. A refusal here leaves
-the journal, attempt budget and event log unchanged. These probes make no
-inference requests and do not authorize any later provider use.
+decision provider is not qualified by this fixed route. The version/install
+preflight can refuse with `unqualified_review_cli` or, for an unavailable
+installed inventory interface, `review_inventory_unavailable`. Inventory of
+the retained diff can also refuse with the latter code. The final install
+probe inside qualification also runs before the dispatch intent commits.
+Any of these refusals leaves the journal, attempt budget and event log
+unchanged. These probes make no inference requests and do not authorize any
+later provider use.
 
-A fresh launch still rechecks the reserved executable/package identity and
-frozen input bytes. An older settled Review receipt remains readable without
+After the commit, a fresh launch rechecks the reserved executable/package
+identity and frozen input bytes. Refusal at that boundary keeps the original
+dispatch and records a blocked receipt with unknown effects; it does not
+start Review or offer another attempt. An older settled Review receipt remains readable without
 the installed reviewer. An old captured invocation can only reconcile its
 original result and exit, not dispatch again or count as shared-wheel evidence.
 After a lost one-shot exit, resume keeps the original operation on hold.

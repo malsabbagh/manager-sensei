@@ -61,7 +61,12 @@ def inventory(patch, *, postimage=None):
 
 
 def preflight(tool, cwd):
-    """Qualify the exact resolved binary before the one-shot reservation."""
+    """Check the reviewer inside the uncommitted reservation.
+
+    An install that lacks inventory support keeps its
+    review_inventory_unavailable refusal. Other install failures and version
+    probe failures use unqualified_review_cli. Neither starts Review.
+    """
     qualify_installation(tool)
     message = f"Independent ReviewSensei requires a verified {VERSION} executable. No review was started."
     try:
