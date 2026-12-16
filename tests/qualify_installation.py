@@ -50,8 +50,8 @@ def audit(wheels, lock, sources):
             raise ValueError(f"{name} was not installed from its recorded wheel")
         qualified_tools[name] = {"version": dist.version, "wheel_sha256": archive_hash,
                                  "launcher_sha256": file_digest(selected)}
-    if not any(req.split(";")[0].strip() == f"review-sensei=={VERSION}" and "extra ==" in req
-               for req in metadata.requires("code-sensei") or []):
+    requirements = {"".join(req.split()).replace('"', "'") for req in metadata.requires("code-sensei") or []}
+    if f"review-sensei=={VERSION};extra=='review'" not in requirements:
         raise ValueError("Code's declared Review dependency is not the published shared wheel")
     qualify_installation(executable("review-sensei"))
     report = {"python": sys.version.split()[0], "review_lock_sha256": LOCK_SHA256, "review_release": qualified,
