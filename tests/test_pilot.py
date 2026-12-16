@@ -305,6 +305,21 @@ class InstalledPilot(CLI):
         self.assertEqual(qualification["policy"]["model"], "fixture-v1")
         self.assertEqual(h["native"]["tool"]["path"], str(self.reviewer.resolve()))
         with closing(Journal(self.db)) as journal:
+            exported = next(a for a in artifacts if a["kind"] == "developer_tests")
+            code_export = json.loads(journal.artifact(exported["sha256"]))
+            (code_review,) = (item for item in code_export["evidence"] if item["type"] == "review")
+            self.assertEqual(code_review["result"], "passed")
+            self.assertEqual(code_review["subject"]["diff_sha256"], qualification["diff_sha256"])
+            normalized, *originals = code_review["artifacts"]
+            self.assertIn(qualification["inventory_sha256"], [a["sha256"] for a in originals])
+            # The public Code export is a digest-only inventory. This private,
+            # disposable fixture can compare the actual admitted receipt bytes.
+            normalized_bytes = (Path(settings["state_dir"]) / "blobs" / normalized["sha256"]).read_bytes()
+            self.assertEqual(sha(normalized_bytes), normalized["sha256"])
+            code_receipt = json.loads(normalized_bytes)
+            self.assertEqual(code_receipt["wheel_sha256"], qualification["wheel_sha256"])
+            self.assertEqual(code_receipt["version"], qualification["version"])
+            self.assertEqual(code_receipt["executable_sha256"], h["native"]["tool"]["sha256"])
             checkpoint = journal.operation("capture." + document_sha("op-review"), kind="native_capture.v1")
             original = {k: v for k, v in checkpoint.items() if k != "revision"}
             blobs = {original[k]: journal.artifact(original[k]) for k in ("result", "outcome")}
