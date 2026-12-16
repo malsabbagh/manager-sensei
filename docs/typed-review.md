@@ -60,7 +60,7 @@ prerequisite, not a signature or a cross-host trust mechanism.
    `b8392d9fe8a99eb2f841d75fcfa80b1b7b0a8903`. Confirm that the
    ordinary installed suite passes first. Do not replace its Review wheel.
 2. Build the independent wheel from the clean [Review source at
-   a8f04c51](https://github.com/malsabbagh/review-sensei/commit/a8f04c511d5222bfdbd2c2dab75309041d8fc11a)
+   aace9cee](https://github.com/malsabbagh/review-sensei/commit/aace9cee7cd76dce67917d90157bff95342f0a20)
    for [Review #765](https://github.com/malsabbagh/review-sensei/pull/765).
    The qualification build used macOS arm64, CPython 3.14.6, build 1.6.1,
    setuptools 84.0.0, wheel 0.48.0 and packaging 26.4. With a fresh output
@@ -72,9 +72,9 @@ prerequisite, not a signature or a cross-host trust mechanism.
    ```
 
    The archive SHA-256 must equal
-   `f61a042a576c299a6ac4fb51cc6afbd429af8444afb9ac6af4efa2fdaeb7ff91`.
+   `22cdce4c28e4ba2a0b8bf092cd08908b5a39a935cda9b68972005a254df9d377`.
    Manager separately checks the installed payload SHA-256
-   `327e36cab888fd14da9427eca57eb0fa72e93fb94bbba94b51bcd31a767c3299`
+   `bf93beffd39c7885beee6f26236c4802716c9c0e33952f9f0f7709ab89249252`
    (canonical map of member names to SHA-256 except RECORD). Different
    build/compression settings may produce different bytes; a mismatch
    is a refusal, not a reason to widen the published allowlist.

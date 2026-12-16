@@ -20,8 +20,8 @@ PAYLOAD_SHA256 = "196fbda5b9de0dab180be8c9065c632511e337b272579902e5f5670ecc8661
 LOCK_SHA256 = "f07ec4e5a739269a5de10b16133d4863da1ae4e2b3b65de3ceea9a9cbaca6193"
 # Independent, unreleased qualification build. Never accept these bytes for
 # the published or default review routes, and never let a caller supply pins.
-TYPED_WHEEL = "f61a042a576c299a6ac4fb51cc6afbd429af8444afb9ac6af4efa2fdaeb7ff91"
-TYPED_PAYLOAD = "327e36cab888fd14da9427eca57eb0fa72e93fb94bbba94b51bcd31a767c3299"
+TYPED_WHEEL = "22cdce4c28e4ba2a0b8bf092cd08908b5a39a935cda9b68972005a254df9d377"
+TYPED_PAYLOAD = "bf93beffd39c7885beee6f26236c4802716c9c0e33952f9f0f7709ab89249252"
 DIST_INFO = f"review_sensei-{VERSION}.dist-info"
 METADATA = ("METADATA", "WHEEL", "entry_points.txt", "licenses/LICENSE", "top_level.txt")
 INVENTORY_FILES = {"review_sensei/diff_inventory.py", "review_sensei/schemas/diff-inventory.schema.json"}
