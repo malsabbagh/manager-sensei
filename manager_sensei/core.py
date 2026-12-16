@@ -26,6 +26,7 @@ NATIVE_EVIDENCE = {
     "review": {"native_receipt", "assessment"},
     "manager": {"resume_receipt"},
 }
+TYPED_REVIEW_PROFILE = "cli:review-sensei:typed-v1:fixture"
 MUSE_CODE_PROFILE = "cli:code-sensei:muse-receipt"
 MUSE_CODE_CRITERION = "implementation_provenance"
 MUSE_CODE_EVIDENCE = frozenset({"native_receipt", "candidate_manifest", "patch"})
@@ -34,6 +35,8 @@ MUSE_CODE_EVIDENCE = frozenset({"native_receipt", "candidate_manifest", "patch"}
 def native_required_evidence(role, profile):
     if role == "code" and profile == MUSE_CODE_PROFILE:
         return MUSE_CODE_EVIDENCE
+    if role == "review" and profile == TYPED_REVIEW_PROFILE:
+        return NATIVE_EVIDENCE[role] | {"typed_evidence"}
     return NATIVE_EVIDENCE[role]
 
 
@@ -334,7 +337,7 @@ def validate_native_plan(plan):
     _require_current_native_code_route(plan)
     profiles = {"qa": {"cli:qa-sensei"}, "code": {"cli:code-sensei", MUSE_CODE_PROFILE},
                 "review": {"cli:review-sensei:fixture", "cli:review-sensei:local-ollama",
-                           "cli:review-sensei:deep-verification"},
+                           "cli:review-sensei:deep-verification", TYPED_REVIEW_PROFILE},
                 "manager": {"cli:manager-sensei"}}
     require(all(plan["routes"][role]["profile_ref"] in allowed for role, allowed in profiles.items()),
             "unsupported_adapter", "Native journals require an explicit fixed CLI route for every role.", 3)
@@ -531,6 +534,12 @@ class Journal:
         refs = receipt["artifacts"]
         if len({ref["kind"] for ref in refs}) != len(refs) or any(ref["producer"] not in producers for ref in refs):
             return False
+        if profile == TYPED_REVIEW_PROFILE:
+            # Check the same journal-only proof both at settlement and on
+            # subsequent gates. Never inspect mutable producer directories.
+            from .typed_review import matches
+            if not matches(intent, self, receipt):
+                return False
         if task["required_capabilities"] == ["qualify_route"]:
             return (candidate["commit"] == plan["source"]["base_commit"] and not candidate["dirty"]
                     and candidate["untracked_sha256"] == sha([])
@@ -773,7 +782,7 @@ class Journal:
             # the exact response. In particular, an incomparable Review
             # capture must not turn a lost/failed exit into a confirmed pass.
             projection = None
-            if row["kind"] == "native_capture.v1":
+            if row["kind"] in {"native_capture.v1", "native_capture.v2"}:
                 original, projection = payload["operation"], payload["result"]
                 if (type(original) is not str or operation_id != "capture." + sha(original)
                         or type(projection) is not dict):
@@ -800,10 +809,14 @@ class Journal:
             return None
         return self._acknowledgment(operation_id, self._operation_row(operation_id), kind=kind)
 
-    def _capture_review(self, operation_id, result, blobs):
+    def _capture_review(self, operation_id, result, blobs, *, typed=False):
         # The one-shot process may finish alongside another stage. Bind its checkpoint
         # to the original review intent and read the current revision under one write lock.
-        require(type(result) is dict and set(result) <= {"exit_code", "result", "outcome"}
+        fields = {"exit_code", "result", "outcome"}
+        if typed:
+            fields.add("typed")
+        kind = "native_capture.v2" if typed else "native_capture.v1"
+        require(type(result) is dict and set(result) <= fields
                 and type(result.get("exit_code")) is int, "invalid_capture", "Invalid native review output.", 3)
         hashes = [v for k, v in result.items() if k != "exit_code"]
         require(all(type(v) is str and HEX.fullmatch(v) for v in hashes)
@@ -818,6 +831,8 @@ class Journal:
                     and intent["task_id"] == intent["task"]["task_id"] and intent["operation_id"] == operation_id
                     and intent["task"]["role"] == "review" and intent["native"]["component"] == "review-sensei",
                     "handoff_mismatch", "Capture requires an existing native review intent.", 3)
+            require((intent.get("profile_ref") == TYPED_REVIEW_PROFILE) is typed,
+                    "handoff_mismatch", "Review capture does not match the reserved evidence profile.", 3)
             row = self._rows()[intent["task_id"]]
             previous = stored_receipt(row["receipt"]) if row["receipt"] else None
             require(row["active_operation"] == operation_id and
@@ -829,7 +844,7 @@ class Journal:
 
         with self._write_transaction():
             _, revision = self._workflow()
-            return self._mutate_locked(key, {"kind": "native_capture.v1", "operation": operation_id, "result": result},
+            return self._mutate_locked(key, {"kind": kind, "operation": operation_id, "result": result},
                                        revision, action)
 
     @staticmethod
@@ -1104,7 +1119,9 @@ def build_plan(request, *, native=False):
                  sorted(MUSE_CODE_EVIDENCE) if muse_proof else ["native_receipt", "patch", "developer_tests", "candidate_manifest"],
                  ["propose_patch"], request["write_paths"]),
             task("review", "review", "Independently review the complete candidate diff.", ["implement"], ["candidate", "behavior"],
-                 product, ["native_receipt", "assessment"], ["review_candidate"]),
+                 product, ["native_receipt", "assessment"] + (
+                     ["typed_evidence"] if request["routes"]["review"]["profile_ref"] == TYPED_REVIEW_PROFILE else []),
+                 ["review_candidate"]),
             task("qa", "qa", "Verify candidate behavior against the frozen oracle.", ["implement"], ["candidate", "behavior"],
                  product, ["native_receipt", "qa_gate", "qa_export", "qa_bundle_manifest"], ["verify_candidate"]),
             task("continuity", "manager", "Recover the same candidate and verdicts in a fresh process.", ["review", "qa"], ["candidate"],

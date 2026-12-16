@@ -10,7 +10,7 @@ import sys
 import time
 from unittest.mock import patch
 
-from manager_sensei.core import Journal, Refusal, sha as document_sha
+from manager_sensei.core import Journal, Refusal, TYPED_REVIEW_PROFILE, sha as document_sha
 from manager_sensei.current_gate import current_gate
 from manager_sensei.review_adapter import inventory, validate_inventory
 from manager_sensei.review_install import VERSION, provenance
@@ -145,13 +145,13 @@ class InstalledPilot(CLI):
             "call = review_adapter.isolated_call\n"
             "qualify = review_adapter.qualify_installation\n"
             "checks = 0\n"
-            "def observe_qualification(tool):\n"
+            "def observe_qualification(tool, **options):\n"
             "    global checks\n"
             "    checks += 1\n"
             "    fault = os.environ.get('PILOT_REVIEW_FAULT')\n"
             "    if (fault, checks) in [('before-commit', 3), ('after-commit', 4)]:\n"
             "        raise Refusal('unqualified_review_cli', 'Synthetic install drift.', 3)\n"
-            "    return qualify(tool)\n"
+            "    return qualify(tool, **options)\n"
             "review_adapter.qualify_installation = observe_qualification\n"
             "read = review_install.read\n"
             "def observe_read(path):\n"
@@ -230,6 +230,10 @@ class InstalledPilot(CLI):
         original = pilot(str(self.repo), self.base)
         request = {k: original[k] for k in ("workflow_id", "behavior", "source", "routes", "limits")}
         request.update(schema="sensei.manager.request/1.0", write_paths=["arithmetic.py"])
+        typed_python = os.environ.get("MANAGER_TYPED_PYTHON")
+        typed = bool(typed_python)
+        if typed:
+            request["routes"]["review"]["profile_ref"] = TYPED_REVIEW_PROFILE
         planned = self.call([*self.manager, "plan", "--native", "--input", save(self.root / "request.json", request),
                              "--behavior-authority-ref", "fixture:existing", "--implementation-authority-ref", "fixture:existing"])
         plan = json.loads(planned)["data"]
@@ -282,8 +286,23 @@ class InstalledPilot(CLI):
         ])
         registration = next(a for a in artifacts if a["kind"] == "code_sensei_registration")
         self.assertEqual(registration["sha256"], settings["registration_sha256"])
+        response = self.response
+        if typed:
+            response = self.root / "typed-response.json"
+            save(response, {"summary": "Checked the arithmetic correction.", "candidates": []})
         review_settings = {"config": str(self.config), "config_sha256": sha(self.config.read_bytes()),
-                           "fixture_response": str(self.response), "fixture_sha256": sha(self.response.read_bytes())}
+                           "fixture_response": str(response), "fixture_sha256": sha(response.read_bytes())}
+        published_path = self.env["PATH"]
+        independent = self.reviewer
+        if typed:
+            # Same version number but not the evidence build: no claim, no process.
+            before_calls = self.calls.read_bytes()
+            denied = self.dispatch("review", review_settings, expected=3)
+            self.assertEqual(denied["error"]["code"], "unqualified_review_cli")
+            self.assertEqual(self.calls.read_bytes(), before_calls)
+            self.manager[0] = typed_python
+            independent = Path(typed_python).with_name("review-sensei")
+            self.env["PATH"] = str(independent.parent) + os.pathsep + published_path
         # Refuse missing inventory and same-version artifact substitutions
         # before changing the journal or starting Review. No foreign command
         # receives the candidate and no inference is performed.
@@ -333,11 +352,24 @@ class InstalledPilot(CLI):
         with closing(sqlite3.connect(main_db)) as source, closing(sqlite3.connect(self.db)) as target:
             source.backup(target)
         self.interrupted("review", review_settings, "review-sensei")
+        if typed:
+            with closing(Journal(self.db)) as journal:
+                op = journal.operation("op-review", kind="dispatch.v1")
+                self.assertIsNone(journal.operation("capture." + document_sha("op-review")))
+                run_root = Path(op["native"]["root"])
+                proof = json.loads((run_root / "typed.json").read_bytes())
+                self.assertEqual(proof["stage_output"]["candidates"], [])
+                self.assertEqual(proof["exit_code"], 0)
+                # Even real output files are not trustworthy terminal evidence.
+                (run_root / "result.json").unlink()
+                (run_root / "outcome.json").unlink()
+        lost_calls = self.calls.read_bytes()
         lost = self.cli("resume")["data"]
         self.assertEqual(self.task(lost, "review")["receipt"]["effects"], "unknown")
         self.assertFalse(self.cli("gate", expected=3)["data"]["complete"])
         self.dispatch("review", review_settings, revision=0)
         self.assertEqual(self.cli("resume")["data"]["revision"], lost["revision"])
+        self.assertEqual(self.calls.read_bytes(), lost_calls)
         self.db = main_db
         # Lose just the journal settlement after the one-shot exit/documents were
         # durably captured. A new Manager process can verify the captured bytes.
@@ -352,10 +384,11 @@ class InstalledPilot(CLI):
         with closing(sqlite3.connect(self.db)) as db:
             h = json.loads(db.execute("SELECT result FROM operation WHERE id='op-review'").fetchone()[0])
         qualification = h["native"]["review_qualification"]
-        self.assertEqual({k: qualification[k] for k in provenance()}, provenance())
+        expected = provenance(typed=typed)
+        self.assertEqual({k: qualification[k] for k in expected}, expected)
         self.assertEqual(qualification["diff_sha256"], h["candidate"]["diff_sha256"])
         self.assertEqual(qualification["policy"]["model"], "fixture-v1")
-        self.assertEqual(h["native"]["tool"]["path"], str(self.reviewer.resolve()))
+        self.assertEqual(h["native"]["tool"]["path"], str(independent.resolve()))
         with closing(Journal(self.db)) as journal:
             exported = next(a for a in artifacts if a["kind"] == "developer_tests")
             code_export = json.loads(journal.artifact(exported["sha256"]))
@@ -369,19 +402,47 @@ class InstalledPilot(CLI):
             normalized_bytes = (Path(settings["state_dir"]) / "blobs" / normalized["sha256"]).read_bytes()
             self.assertEqual(sha(normalized_bytes), normalized["sha256"])
             code_receipt = json.loads(normalized_bytes)
-            self.assertEqual(code_receipt["wheel_sha256"], qualification["wheel_sha256"])
+            self.assertEqual(code_receipt["wheel_sha256"], provenance()["wheel_sha256"])
             self.assertEqual(code_receipt["version"], qualification["version"])
-            self.assertEqual(code_receipt["executable_sha256"], h["native"]["tool"]["sha256"])
-            checkpoint = journal.operation("capture." + document_sha("op-review"), kind="native_capture.v1")
+            self.assertEqual(code_receipt["executable_sha256"], sha(self.reviewer.read_bytes()))
+            if typed:
+                self.assertNotEqual(code_receipt["wheel_sha256"], qualification["wheel_sha256"])
+            else:
+                self.assertEqual(code_receipt["wheel_sha256"], qualification["wheel_sha256"])
+                self.assertEqual(code_receipt["executable_sha256"], h["native"]["tool"]["sha256"])
+            kind = "native_capture.v2" if typed else "native_capture.v1"
+            checkpoint = journal.operation("capture." + document_sha("op-review"), kind=kind)
             original = {k: v for k, v in checkpoint.items() if k != "revision"}
-            blobs = {original[k]: journal.artifact(original[k]) for k in ("result", "outcome")}
-            self.assertEqual(journal._capture_review("op-review", original, blobs), checkpoint)
+            names = ("result", "outcome", "typed") if typed else ("result", "outcome")
+            blobs = {original[k]: journal.artifact(original[k]) for k in names}
+            if typed:
+                record = json.loads(blobs[original["typed"]])
+                self.assertNotEqual(record["admission"]["invocation_id"], proof["admission"]["invocation_id"])
+                self.assertEqual(record["admission"]["head_sha"], h["candidate"]["commit"])
+                self.assertEqual(record["coverage"], json.loads(blobs[original["result"]])["coverage"])
+                self.assertTrue(record["coverage"]["fully_reviewed"])
+                self.assertEqual(json.loads(blobs[original["outcome"]])["provider_calls"], 1)
+                self.assertEqual(record["stage_output"]["candidates"], [])
+                self.assertEqual(record["exit_code"], original["exit_code"])
+                self.assertEqual(original["exit_code"], 0)
+            self.assertEqual(journal._capture_review("op-review", original, blobs, typed=typed), checkpoint)
             with self.assertRaises(Refusal) as refused:
-                journal._capture_review("op-review", original | {"exit_code": 1}, blobs)
+                journal._capture_review("op-review", original | {"exit_code": 1}, blobs, typed=typed)
             self.assertEqual(refused.exception.code, "operation_conflict")
             self.assertEqual(journal.report()["revision"], checkpoint["revision"])
         shutil.rmtree(h["native"]["root"])
+        if typed:
+            # Restore the published-only venv before recovery. The evidence
+            # CLI and all its producer files are now unavailable to Manager.
+            self.manager[0] = sys.executable
+            self.env["PATH"] = published_path
+        recovery_calls = self.calls.read_bytes()
         review = self.cli("resume")["data"]
+        self.assertEqual(self.calls.read_bytes(), recovery_calls)
+        if typed:
+            refs = {a["kind"]: a["sha256"] for a in self.task(review, "review")["receipt"]["artifacts"]}
+            self.assertEqual(refs, {"native_receipt": original["outcome"], "assessment": original["result"],
+                                    "typed_evidence": original["typed"]})
         self.assertEqual(self.task(review, "review")["state"], "passed", self.task(review, "review"))
         self.assertFalse(review["complete"])
         self.interrupted("qa", qa, "qa-sensei")
@@ -412,14 +473,30 @@ class InstalledPilot(CLI):
             (self.root / "final-report.json").write_bytes(self.call([*self.manager, "report", "--db", self.db]))
         # Independently remove each mandatory native result from a copy, leaving
         # the retained complete journal available to inspect.
-        for name, kind in (("implement", "developer_tests"), ("review", "assessment"), ("qa", "native_receipt")):
+        removals = [("implement", "developer_tests"), ("review", "assessment"), ("qa", "native_receipt")]
+        if typed:
+            removals.append(("review", "typed_evidence"))
+        for name, kind in removals:
             with self.subTest(missing=kind):
                 key = next(a["sha256"] for a in self.task(final, name)["receipt"]["artifacts"] if a["kind"] == kind)
-                self.db = self.root / ("missing-" + name + ".db")
+                self.db = self.root / ("missing-" + name + "-" + kind + ".db")
                 with closing(sqlite3.connect(main_db)) as source, closing(sqlite3.connect(self.db)) as target, target:
                     source.backup(target)
                     target.execute("DELETE FROM artifact WHERE sha256=?", (key,))
                 self.assertFalse(self.cli("gate", expected=3)["data"]["native_evidence_complete"])
+        if typed:
+            # Do not trust an already-settled receipt if the runner's original
+            # terminal checkpoint stops matching its event. All files remain.
+            self.db = self.root / "typed-mismatched-exit.db"
+            key = "capture." + document_sha("op-review")
+            calls = self.calls.read_bytes()
+            with closing(sqlite3.connect(main_db)) as source, closing(sqlite3.connect(self.db)) as target, target:
+                source.backup(target)
+                projection = json.loads(target.execute("SELECT result FROM operation WHERE id=?", (key,)).fetchone()[0])
+                projection["exit_code"] = 1
+                target.execute("UPDATE operation SET result=? WHERE id=?", (json.dumps(projection), key))
+            self.assertFalse(self.cli("gate", expected=3)["data"]["native_evidence_complete"])
+            self.assertEqual(self.calls.read_bytes(), calls)
         self.db = self.root / "missing-settlement.db"
         with closing(sqlite3.connect(main_db)) as source, closing(sqlite3.connect(self.db)) as target, target:
             source.backup(target)

@@ -6,7 +6,7 @@ import re
 import tempfile
 from urllib.parse import urlsplit
 
-from .core import HEX, Refusal, closed, parse, require, sha
+from .core import HEX, TYPED_REVIEW_PROFILE, Refusal, closed, parse, require, sha
 from .native import check, digest, fields, file_digest, freeze, invoke, read
 from .review_install import VERSION, provenance, qualify_installation
 
@@ -60,14 +60,21 @@ def inventory(patch, *, postimage=None):
     return files, hunks
 
 
-def preflight(tool, cwd):
+def _verify_install(tool, typed):
+    if typed:
+        qualify_installation(tool, typed=True)
+    else:
+        qualify_installation(tool)
+
+
+def preflight(tool, cwd, *, typed=False):
     """Check the reviewer inside the uncommitted reservation.
 
     An install that lacks inventory support keeps its
     review_inventory_unavailable refusal. Other install failures and version
     probe failures use unqualified_review_cli. Neither starts Review.
     """
-    qualify_installation(tool)
+    _verify_install(tool, typed)
     message = f"Independent ReviewSensei requires a verified {VERSION} executable. No review was started."
     try:
         code, version = isolated_call(tool, ["--version"], cwd, timeout=VERSION_TIMEOUT_SECONDS,
@@ -152,7 +159,7 @@ def validate_policy(raw, provider, candidate, paths):
 
 def prepare(h, settings, root, journal):
     profile = h["profile_ref"]
-    check(profile in {"cli:review-sensei:fixture", "cli:review-sensei:local-ollama",
+    check(profile in {TYPED_REVIEW_PROFILE, "cli:review-sensei:fixture", "cli:review-sensei:local-ollama",
                       "cli:review-sensei:" + CLOUD_PROFILE},
           "Select a supported explicit ReviewSensei profile.")
     provider = profile.split(":")[-1]
@@ -172,12 +179,12 @@ def prepare(h, settings, root, journal):
     return {"run_ref": str(root), "provider": provider}
 
 
-def qualify(tool, *, root, provider, candidate):
+def qualify(tool, *, root, provider, candidate, typed=False):
     """Freeze the wheel, diff inventory and effective policy before the claim commits."""
     diff = root / "input.diff"
     patch = read(diff)
     check(digest(patch) == candidate["diff_sha256"], "The Review input is not the retained candidate diff.")
-    qualify_installation(tool)
+    _verify_install(tool, typed)
     unavailable = "The installed reviewer cannot inventory this diff. No review was started."
     try:
         code, raw = isolated_call(tool, ["plan", "--diff", diff, "--json", "--diff-inventory-only"], root,
@@ -194,8 +201,8 @@ def qualify(tool, *, root, provider, candidate):
         policy = validate_policy(plan, provider, candidate, observed["paths"])
     except (ValueError, TypeError) as exc:
         raise Refusal("native_evidence", "The installed reviewer reported an invalid policy.", 3) from exc
-    qualify_installation(tool)
-    return {"review_qualification": {**provenance(), "inventory_sha256": digest(raw),
+    _verify_install(tool, typed)
+    return {"review_qualification": {**provenance(typed=typed), "inventory_sha256": digest(raw),
                                     "diff_sha256": candidate["diff_sha256"], "policy": policy}}
 
 
@@ -205,7 +212,8 @@ def launch(h, journal):
     check(digest(read(root / "config.yml")) == settings["config_sha256"], "The reserved review configuration changed.")
     check(read(root / "input.diff") == journal.artifact(c["diff_sha256"]),
           "The reserved review diff changed.")
-    qualify_installation(n["tool"])
+    typed = h["profile_ref"] == TYPED_REVIEW_PROFILE
+    _verify_install(n["tool"], typed)
     args = ["--diff", root / "input.diff", "--config", root / "config.yml", "--base-sha", c["base_commit"],
             "--head-sha", c["commit"], "--format", "json", "--exit-semantics", "review", "--no-learning-proposals",
             "--output", root / "result.json", "--outcome", root / "outcome.json"]
@@ -215,19 +223,27 @@ def launch(h, journal):
     if n["provider"] == "fixture":
         check(digest(read(root / "fixture.json")) == settings["fixture_sha256"], "The reserved review fixture changed.")
         args.extend(["--fixture-response", root / "fixture.json"])
+    outputs = ["result", "outcome"]
+    if typed:
+        from .typed_review import launch_args
+        args.extend(launch_args(h))
+        outputs.append("typed")
     code, _ = isolated_call(n["tool"], args, root)
     blobs = {}
     capture = {"exit_code": code}
-    for name in ("result", "outcome"):
+    for name in outputs:
         path = root / (name + ".json")
         if path.exists():
             raw = read(path)
             capture[name] = digest(raw)
             blobs[capture[name]] = raw
-    journal._capture_review(h["operation_id"], capture, blobs)
+    journal._capture_review(h["operation_id"], capture, blobs, typed=typed)
 
 
 def observe(h, journal, evidence):
+    if h.get("profile_ref") == TYPED_REVIEW_PROFILE:
+        from .typed_review import observe as observe_typed
+        return observe_typed(h, journal, evidence)
     n, c = h["native"], h["candidate"]
     root = Path(n["root"])
     capture = journal.operation("capture." + sha(h["operation_id"]), kind="native_capture.v1")
