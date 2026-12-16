@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from manager_sensei.core import Journal, Refusal, sha as document_sha
 from manager_sensei.current_gate import current_gate
+from manager_sensei.review_adapter import inventory, validate_inventory
 from manager_sensei.review_install import VERSION, provenance
 from test_native import CLI, pilot, save, sha
 
@@ -39,6 +40,22 @@ class InstalledPilot(CLI):
 
     def code_cli(self, *args):
         return json.loads(self.call(["code-sensei", "--state-dir", self.root / "state", "--json", *map(str, args)]))["data"]
+
+    def assert_native_inventory_framing(self):
+        framing = self.root / "framing.patch"
+        patch = (b"diff --git a/source.py b/source.py\nindex 1234567..2345678 100644\n"
+                 b"--- a/source.py\n+++ b/source.py\n@@ -1 +1 @@\n-old\r\n"
+                 + "+new\u2028continued\r\n".encode())
+        args = ["review-sensei", "plan", "--diff", framing, "--json", "--diff-inventory-only"]
+        framing.write_bytes(patch)
+        observed = validate_inventory(self.call(args), patch)
+        self.assertEqual(observed["diff_sha256"], sha(patch))
+        self.assertEqual(observed["hunks"], [{"index": 1, "path": "source.py"}])
+        transported = patch.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+        framing.write_bytes(transported)
+        self.call(args, expected=2)
+        with self.assertRaisesRegex(Refusal, "LF-delimited Git diff headers"):
+            inventory(transported)
 
     def fixture_run(self):
         # Same disposable synthetic worker protocol and admission as Code Sensei's
@@ -191,6 +208,7 @@ class InstalledPilot(CLI):
         self.assertEqual(self.calls.read_bytes(), calls)
 
     def test_candidate_across_installed_components(self):
+        self.assert_native_inventory_framing()
         self.make_product()
         self.config = self.root / "review.yml"
         self.config.write_text("schema: 1\n")

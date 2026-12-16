@@ -280,6 +280,25 @@ class RetainedBundleTests(CLI):
         self.assertIn("completion marker changed", receipt["reason"])
         self.assertEqual(receipt["artifacts"], [])
 
+    def test_retained_bundle_keeps_original_export_and_only_verifies_it(self):
+        original = (self.copy / "export.json").read_bytes()
+        calls = []
+
+        def observe(tool, args, cwd, **bounds):
+            calls.append(args[0])
+            self.assertIn(args[0], {"capabilities", "schema", "verify-export", "gate"})
+            return invoke(tool, args, cwd, **bounds)
+
+        with closing(Journal(self.db)) as journal, patch.object(qa_adapter, "invoke", side_effect=observe):
+            report = native_dispatch(journal, "qa", "observe-bundle", 1, self.settings)
+            task = self.task(report, "qa")
+            self.assertEqual(task["state"], "passed", task)
+            ref = next(a for a in task["receipt"]["artifacts"] if a["kind"] == "qa_export")
+            self.assertEqual(journal.artifact(ref["sha256"]), original)
+        self.assertEqual(calls.count("verify-export"), 1)
+        self.assertEqual(calls.count("gate"), 1)
+        self.assertEqual((self.repo / ".qa-observations").read_bytes(), b"-1\n")
+
     def assert_export_verification_holds(self, fault, reason):
         observed = self.repo / ".qa-observations"
         original = (self.copy / "export.json").read_bytes()

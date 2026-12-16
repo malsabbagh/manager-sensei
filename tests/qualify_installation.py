@@ -35,6 +35,10 @@ def audit(wheels, lock, sources):
     venv_bin = Path(sys.executable).absolute().parent.resolve()
     if sys.prefix == sys.base_prefix or not site.is_relative_to(Path(sys.prefix).resolve()):
         raise ValueError("The pilot requires a single clean Python environment")
+    for name, expected in members.items():
+        installed = site / name
+        if not installed.is_file() or installed.is_symlink() or file_digest(installed) != expected:
+            raise ValueError("Installed Review payload differs from the verified wheel")
     qualified_tools = {}
     for name, module in names.items():
         selected = Path(shutil.which(name) or "").resolve()

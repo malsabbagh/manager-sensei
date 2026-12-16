@@ -32,6 +32,11 @@ def inventory(patch, *, postimage=None):
             left -= line[0] in " -"
             right -= line[0] in " +"
             check(min(left, right) >= 0, "Inconsistent diff hunk lengths.")
+        elif line.endswith("\r"):
+            # Follow the released inventory's Git framing. CR is allowed
+            # inside source lines, but normalizing transport headers would
+            # change the bytes and path syntax the reviewer actually saw.
+            check(False, "Review requires LF-delimited Git diff headers; CRLF source lines are allowed.")
         elif line.startswith("diff --git "):
             match = re.fullmatch(r"diff --git a/([\w./-]+) b/\1", line)
             check(match and match[1] not in files, "Review requires distinct ordinary text file modifications.")
@@ -161,28 +166,26 @@ def prepare(h, settings, root, journal):
     return {"run_ref": str(root), "provider": provider}
 
 
-def qualify(h, tool):
+def qualify(tool, *, root, provider, candidate):
     """Freeze the wheel, diff inventory and effective policy before the claim commits."""
-    n, c = h["native"], h["candidate"]
-    root, provider = Path(n["root"]), n["provider"]
     diff = root / "input.diff"
     patch = read(diff)
-    check(digest(patch) == c["diff_sha256"], "The Review input is not the retained candidate diff.")
+    check(digest(patch) == candidate["diff_sha256"], "The Review input is not the retained candidate diff.")
     code, raw = isolated_call(tool, ["plan", "--diff", diff, "--json", "--diff-inventory-only"], root,
                               timeout=PLAN_TIMEOUT_SECONDS)
     require(code == 0, "review_inventory_unavailable", "The installed reviewer cannot inventory this diff.", 3)
     observed = validate_inventory(raw, patch)
     code, plan = isolated_call(tool, ["plan", "--diff", diff, "--json", "--config", root / "config.yml",
-                               "--base-sha", c["base_commit"], "--head-sha", c["commit"],
+                               "--base-sha", candidate["base_commit"], "--head-sha", candidate["commit"],
                                *provider_args(provider)], root, timeout=PLAN_TIMEOUT_SECONDS)
     check(code == 0, "The installed reviewer could not resolve this policy.")
     try:
-        policy = validate_policy(plan, provider, c, observed["paths"])
+        policy = validate_policy(plan, provider, candidate, observed["paths"])
     except (ValueError, TypeError) as exc:
         raise Refusal("native_evidence", "The installed reviewer reported an invalid policy.", 3) from exc
     qualify_installation(tool)
     return {"review_qualification": {**provenance(), "inventory_sha256": digest(raw),
-                                    "diff_sha256": c["diff_sha256"], "policy": policy}}
+                                    "diff_sha256": candidate["diff_sha256"], "policy": policy}}
 
 
 def launch(h, journal):
@@ -225,14 +228,26 @@ def observe(h, journal, evidence):
     evidence.add("assessment", result_raw, root / "result.json")
     fields(outcome, ("schema_version", "base_sha", "head_sha", "status", "stage_summary"), "ReviewSensei outcome")
     fields(result, ("provider", "coverage", "review_status", "evidence_policy", "comments"), "ReviewSensei result")
-    expected_provider = n["provider"]
+    route = expected_provider = n["provider"]
     if "review_qualification" in n:
-        observed = n["review_qualification"]
-        check(all(observed.get(k) == v for k, v in provenance().items())
+        pinned = provenance()
+        observed = fields(n["review_qualification"], (*pinned, "diff_sha256", "inventory_sha256", "policy"),
+                          "retained Review qualification")
+        policy = fields(observed["policy"], ("provider", "model", "profile", "inference_location"),
+                        "retained Review policy")
+        expected_provider = "ollama" if route in {"local-ollama", CLOUD_PROFILE} else route
+        check(route in {"fixture", "local-ollama", CLOUD_PROFILE}
+              and all(observed[k] == v for k, v in pinned.items())
               and observed["diff_sha256"] == c["diff_sha256"]
-              and result.get("model") == observed["policy"]["model"],
-              "The review differs from its reserved wheel, candidate, or effective model.")
-    if expected_provider == CLOUD_PROFILE:
+              and type(observed["inventory_sha256"]) is str and HEX.fullmatch(observed["inventory_sha256"])
+              and policy["provider"] == expected_provider
+              and policy["profile"] == (CLOUD_PROFILE if route == CLOUD_PROFILE else None)
+              and policy["inference_location"] == ("remote" if route == CLOUD_PROFILE else "local")
+              and type(policy["model"]) is str and bool(policy["model"].strip())
+              and (route != "fixture" or policy["model"] == "fixture-v1")
+              and result.get("model") == policy["model"] and result["provider"] == policy["provider"],
+              "The review differs from its reserved wheel, candidate, or effective provider policy.")
+    if route == CLOUD_PROFILE:
         check(result.get("model") == CLOUD_MODEL, "The review model differs from the selected profile.")
         expected_provider = "ollama"
     check(outcome["schema_version"] == "1.0" and outcome["base_sha"] == c["base_commit"]

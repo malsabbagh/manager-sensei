@@ -175,6 +175,7 @@ def observe(h, journal, evidence):
     candidate_file = root / "candidate.json"
     marker_raw = completion_marker(bundle, settings["plan_sha256"])
     if "bundle" in settings:
+        # Retained imports keep the pinned export; they never regenerate it.
         raw = read(root / "export.json")
         check(digest(raw) == settings["export_sha256"], "The retained native export changed.")
     else:

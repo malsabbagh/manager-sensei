@@ -67,6 +67,9 @@ Before committing a fresh Review handoff, Manager checks the exact installed
 wheel, package bytes, launcher, environment and executable version. It compares
 ReviewSensei's local inventory of the retained diff to the requested paths and
 hunks, then checks the read-only plan's base/head, coverage, provider and model.
+Git headers are LF-delimited; CRLF and Unicode line separators within source
+lines keep their original bytes. A converted whole-patch header is refused by
+the installed inventory rather than normalized to a different input digest.
 A fixture plan stays local and deterministic; local Ollama uses a loopback
 endpoint; the named cloud route uses its qualified endpoint and model. A second
 decision provider is not qualified by this fixed route. A refusal here leaves
@@ -239,6 +242,8 @@ sufficient. Use a short venv path with a standard pip POSIX launcher. The
 bytes being attested are the wheel and its installed payload, not the host
 interpreter, third-party dependencies or a provider. Legacy 0.8.8 and 0.9.0
 fixtures are historical comparisons and are not fresh dispatch options.
+A user-site installation or extra files in the verified package (other than
+ordinary bytecode caches) are not part of this qualification.
 
 Follow the native-pilot CI commands to build wheels, install those four
 paths together including Code's Review extra, and run `pip check`. Set
