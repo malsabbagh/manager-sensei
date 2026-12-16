@@ -55,7 +55,10 @@ one operation. An interrupted invocation with only a typed sidecar stays
 blocked. A committed full capture recovers in another Manager process
 without the producer files or another Review invocation. Only complete
 coverage plus an explicitly empty collection qualifies this offline step.
-This does not qualify external import by Code, a live provider or App approval.
+The merged Review producer (40916777) rebuilt byte-for-byte against both
+experimental pins on macOS. The hosted ordinary pilot retains published
+Review 0.9.4. Neither proof qualifies external import by Code, a live
+provider or App approval.
 
 ## Original operator workflow validation
 

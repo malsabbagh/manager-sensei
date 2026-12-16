@@ -17,7 +17,9 @@ of a process exit.
 The trusted runner commits the actual exit, original result, outcome and
 evidence together before settlement. Without that capture, including after
 a crash with files present, resume holds and must not start another review.
-With that capture, fresh processes verify it from the journal even when
+Missing any output leaves the original intent unresolved; there is no
+partial v2 checkpoint to settle. Never overwrite a reserved request.
+With a complete capture, fresh processes verify it from the journal even when
 run directories are gone. Exact coverage and explicit empty findings can
 satisfy this synthetic review step. Omitted or ambiguous data and unresolved
 findings never pass. No automatic migration, re-dispatch, provider calls on
@@ -59,9 +61,12 @@ prerequisite, not a signature or a cross-host trust mechanism.
    Code at `0a6f86d4ee2e5d01a1ce08742dbc5737f1bce1b0` and QA at
    `b8392d9fe8a99eb2f841d75fcfa80b1b7b0a8903`. Confirm that the
    ordinary installed suite passes first. Do not replace its Review wheel.
-2. Build the independent wheel from the clean [Review source at
-   aace9cee](https://github.com/malsabbagh/review-sensei/commit/aace9cee7cd76dce67917d90157bff95342f0a20)
-   for [Review #765](https://github.com/malsabbagh/review-sensei/pull/765).
+2. Build the independent wheel from the clean [merged Review source at
+   40916777](https://github.com/malsabbagh/review-sensei/commit/40916777ed718767f8afc06a51efb42d455f888a).
+   [Review #765](https://github.com/malsabbagh/review-sensei/pull/765)
+   was approved on [aace9cee](https://github.com/malsabbagh/review-sensei/commit/aace9cee7cd76dce67917d90157bff95342f0a20).
+   Both commits have tree `8183c1cb4e46187095793fdf7bc451365fef8388`.
+   The clean rebuild from the merged commit matched the approved wheel.
    The qualification build used macOS arm64, CPython 3.14.6, build 1.6.1,
    setuptools 84.0.0, wheel 0.48.0 and packaging 26.4. With a fresh output
    directory and those tools installed:
@@ -98,8 +103,8 @@ prerequisite, not a signature or a cross-host trust mechanism.
    the test plan, **not** Manager defaults. The test switches to the
    second installed environment only for independent Review, then switches
    back for resume. Code's own internal Review retains its published pin.
-   The interrupted and complete examples run against separate journal
-   copies with different invocation IDs. The first is not retried. The
-   second settles the original bytes after its producer files are removed.
+   The missing-output, interrupted and complete examples run against
+   separate journal copies. Neither incomplete case is retried. Only the
+   full capture settles after its producer files are removed.
    A QA pass and a separate continuity check are still required. The final
    report remains `deterministic_fixture`, never live acceptance.

@@ -99,6 +99,18 @@ def closed(value, fields, where):
             f"{where} requires exactly: {', '.join(fields)}.")
 
 
+def require_typed_capture_fields(value, *, persisted):
+    """Check field presence only. The journal checks hashes, bytes, exit type
+    and event revision. Only the writer adds the revision to the observation.
+    """
+    observed = ("exit_code", "result", "outcome", "typed")
+    checkpoint = (*observed, "revision")
+    # The original hold reason contributes to the idempotency key. Preserve
+    # it across first observation and replay, including older held journals.
+    require(type(value) is dict and set(value) == set(checkpoint if persisted else observed),
+            "invalid_capture", f"typed Review terminal capture requires exactly: {', '.join(checkpoint)}.", 3)
+
+
 def string(value, where):
     require(type(value) is str and bool(value.strip()), "invalid_contract", f"{where} must be nonempty text.")
 
@@ -812,12 +824,15 @@ class Journal:
     def _capture_review(self, operation_id, result, blobs, *, typed=False):
         # The one-shot process may finish alongside another stage. Bind its checkpoint
         # to the original review intent and read the current revision under one write lock.
-        fields = {"exit_code", "result", "outcome"}
         if typed:
-            fields.add("typed")
+            # Missing outputs leave the original operation unresolved, not
+            # eligible for redispatch. Never write a partial v2 checkpoint.
+            require_typed_capture_fields(result, persisted=False)
+        else:
+            require(type(result) is dict and set(result) <= {"exit_code", "result", "outcome"},
+                    "invalid_capture", "Invalid native review output.", 3)
         kind = "native_capture.v2" if typed else "native_capture.v1"
-        require(type(result) is dict and set(result) <= fields
-                and type(result.get("exit_code")) is int, "invalid_capture", "Invalid native review output.", 3)
+        require(type(result.get("exit_code")) is int, "invalid_capture", "Invalid native review output.", 3)
         hashes = [v for k, v in result.items() if k != "exit_code"]
         require(all(type(v) is str and HEX.fullmatch(v) for v in hashes)
                 and set(blobs) == set(hashes) and all(type(raw) is bytes and len(raw) <= MAX_BYTES

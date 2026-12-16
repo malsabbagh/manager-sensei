@@ -171,6 +171,8 @@ class InstalledPilot(CLI):
             "    if '--diff-inventory-only' in args and os.environ.get('PILOT_REVIEW_FAULT') == 'inventory-io':\n"
             "        raise OSError('synthetic inventory probe unavailable')\n"
             "    result = call(tool, args, cwd, **bounds)\n"
+            "    if '--review-evidence' in args and os.environ.get('PILOT_REVIEW_FAULT') == 'missing-typed':\n"
+            "        args[args.index('--review-evidence') + 1].unlink()\n"
             "    if '--outcome' in args and os.environ.get('PILOT_LOSE_ACK') == 'review-sensei':\n"
             "        os.kill(os.getpid(), signal.SIGKILL)\n"
             "    return result\n"
@@ -347,6 +349,28 @@ class InstalledPilot(CLI):
         added = [json.loads(line) for line in self.calls.read_text().splitlines()[before_calls:]]
         self.assertEqual([(name, args[0]) for name, args in added],
                          [("review-sensei", op) for op in ("--version", "plan", "plan")])
+        if typed:
+            # A real successful process with a missing output must not be
+            # represented by a partial v2 terminal checkpoint.
+            self.db = self.root / "missing-typed.db"
+            with closing(sqlite3.connect(main_db)) as source, closing(sqlite3.connect(self.db)) as target:
+                source.backup(target)
+            self.env["PILOT_REVIEW_FAULT"] = "missing-typed"
+            try:
+                missing = self.dispatch("review", review_settings)["data"]
+            finally:
+                self.env.pop("PILOT_REVIEW_FAULT")
+            receipt = self.task(missing, "review")["receipt"]
+            self.assertEqual((receipt["state"], receipt["effects"]), ("blocked", "unknown"))
+            with closing(Journal(self.db)) as journal:
+                self.assertIsNone(journal.operation("capture." + document_sha("op-review")))
+                missing_root = Path(journal.operation("op-review", kind="dispatch.v1")["native"]["root"])
+            self.assertIn("typed Review terminal capture", receipt["reason"])
+            no_retry, frozen_db = self.calls.read_bytes(), self.db.read_bytes()
+            self.assertEqual(self.cli("resume")["data"], missing)
+            self.assertEqual(self.cli("gate", expected=3)["data"], missing)
+            self.assertEqual(self.calls.read_bytes(), no_retry)
+            self.assertEqual(self.db.read_bytes(), frozen_db)
         # A separate copy at this revision demonstrates the one-shot status gap.
         self.db = self.root / "lost-review.db"
         with closing(sqlite3.connect(main_db)) as source, closing(sqlite3.connect(self.db)) as target:
@@ -460,9 +484,15 @@ class InstalledPilot(CLI):
         calls = [json.loads(line) for line in self.calls.read_text().splitlines()]
         self.assertEqual(sum(name == "qa-sensei" and args[0] == "run" for name, args in calls), 2)
         self.assertEqual(sum(name == "code-sensei" and "start" in args for name, args in calls), 1)
-        self.assertEqual(sum(name == "review-sensei" and "--outcome" in args for name, args in calls), 2)
+        reviewed = [Path(args[args.index("--outcome") + 1]).parent
+                    for name, args in calls if name == "review-sensei" and "--outcome" in args]
+        if typed:
+            self.assertEqual(reviewed, [missing_root, run_root, Path(h["native"]["root"])])
+            self.assertEqual(len(set(reviewed)), 3)  # One invocation per disposable journal, no retries.
+        else:
+            self.assertEqual(len(reviewed), 2)
         self.assertEqual(sum(name == "review-sensei" and args == ["--version"] for name, args in calls),
-                         3 + sum("--version" in probes for _, _, probes in refusal_probes))
+                         len(reviewed) + 1 + sum("--version" in probes for _, _, probes in refusal_probes))
         self.assertEqual(final["unresolved_operations"], [])
         self.assertEqual(final["handoffs_used"], 5)
         self.assertEqual(final["candidate"], json.loads(Path(settings["candidate"]).read_bytes()))

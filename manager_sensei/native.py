@@ -188,6 +188,7 @@ def dispatch(journal, task_id, operation_id, revision, settings):
         preflight = getattr(impl, "preflight", None)
         typed = h["task"]["role"] == "review" and h["profile_ref"] == TYPED_REVIEW_PROFILE
         if typed:
+            check(callable(preflight), "Typed Review requires an installation preflight.")
             preflight(tool, journal.path.parent, typed=True)
         elif preflight is not None:
             preflight(tool, journal.path.parent)

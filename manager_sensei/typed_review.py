@@ -12,6 +12,7 @@ from .core import (
     canonical,
     closed,
     parse,
+    require_typed_capture_fields,
     sha,
     validate_candidate,
 )
@@ -34,9 +35,10 @@ def _document(raw):
     """Turn malformed or over-nested local evidence into a refusal, not a crash."""
     try:
         value = parse(raw)
+        check(type(value) is dict, "Typed Review documents must be JSON objects.")
         wire(value)
         return value
-    except (ValueError, RecursionError) as exc:
+    except (TypeError, ValueError, RecursionError) as exc:
         raise Refusal("native_evidence", "Invalid typed Review document.", 3) from exc
 
 
@@ -86,21 +88,29 @@ def snapshot(h, root, patch):
         and git_call("merge-base", base, head) == (0, base.encode() + b"\n"),
         "Git cannot confirm the frozen candidate tree and merge base.",
     )
+    diff_args = ("diff", "--no-ext-diff", "--no-textconv", "--binary", base, head, "--")
     check(
-        git_call("diff", "--no-ext-diff", "--no-textconv", "--binary", base, head, "--") == (0, patch)
-        and digest(patch) == c["diff_sha256"],
+        digest(patch) == c["diff_sha256"] and git_call(*diff_args) == (0, patch),
         "Git cannot confirm the frozen Review diff.",
     )
+    paths = expected_inventory(patch)["paths"]
     files = {}
     size = 0
-    for path in expected_inventory(patch)["paths"]:
+    for index, path in enumerate(paths, start=1):
         code, blob = git_call("cat-file", "blob", head + ":" + path)
         size += len(blob)
-        check(code == 0 and size <= MAX_BYTES and b"\0" not in blob, "Review requires bounded text postimages.")
-        files[path] = blob.decode("utf-8")
+        # Refer to the ordered inventory, not a private path or blob.
+        error = f"Review postimage {index} must be available, bounded UTF-8 text."
+        check(code == 0 and size <= MAX_BYTES and b"\0" not in blob, error)
+        try:
+            files[path] = blob.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise Refusal("native_evidence", error, 3) from exc
     check(
-        directory_identity(repo, label="candidate checkout") == binding and local_object_store(git_call) == store,
-        "Git storage changed during Review admission.",
+        git_call(*diff_args) == (0, patch)
+        and directory_identity(repo, label="candidate checkout") == binding
+        and local_object_store(git_call) == store,
+        "Git diff or storage changed during Review admission.",
     )
     return files
 
@@ -177,10 +187,15 @@ def admit(h):
     request = admission(h | {"native": h["native"] | {"typed": pin}})
     raw = wire(request | {"snapshot": files})
     check(len(raw) <= MAX_BYTES, "Typed Review admission exceeds 1 MiB.")
-    with open(root / "request.json", "xb", opener=lambda path, flags: os.open(path, flags, 0o600)) as output:
-        output.write(raw)
-        output.flush()
-        os.fsync(output.fileno())
+    # Each new reservation owns a fresh private directory. Never overwrite or
+    # adopt a pre-existing request, even one with identical bytes.
+    try:
+        with open(root / "request.json", "xb", opener=lambda path, flags: os.open(path, flags, 0o600)) as output:
+            output.write(raw)
+            output.flush()
+            os.fsync(output.fileno())
+    except FileExistsError as exc:
+        raise Refusal("handoff_mismatch", "The reserved Review request already exists.", 3) from exc
     return pin
 
 
@@ -204,7 +219,7 @@ def observe(h, journal, evidence):
     """Only an original, complete, explicit zero-finding observation qualifies this profile."""
     n, c = h["native"], h["candidate"]
     capture = journal.operation("capture." + sha(h["operation_id"]), kind="native_capture.v2")
-    closed(capture, ("exit_code", "result", "outcome", "typed", "revision"), "typed Review terminal capture")
+    require_typed_capture_fields(capture, persisted=True)
     docs = {}
     for name, kind in (("outcome", "native_receipt"), ("result", "assessment"), ("typed", "typed_evidence")):
         raw = journal.artifact(capture[name])
@@ -330,5 +345,5 @@ def observe(h, journal, evidence):
 def matches(intent, journal, receipt):
     try:
         return canonical(observe(intent, journal, Evidence(intent))) == canonical(receipt)
-    except (Refusal, TypeError, ValueError, KeyError, AttributeError, RecursionError):
+    except (Refusal, OSError, TypeError, ValueError, KeyError, AttributeError, RecursionError):
         return False

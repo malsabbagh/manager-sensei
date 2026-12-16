@@ -3,16 +3,32 @@
 import json
 import subprocess
 from copy import deepcopy
+from itertools import combinations
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
-from manager_sensei.core import TYPED_REVIEW_PROFILE, Refusal, canonical, sha
-from manager_sensei.native import Evidence, digest
+from manager_sensei.core import (
+    MAX_BYTES,
+    TYPED_REVIEW_PROFILE,
+    Refusal,
+    canonical,
+    require_typed_capture_fields,
+    sha,
+)
+from manager_sensei.native import Evidence, digest, dispatch, invoke
 from manager_sensei.review_adapter import observe
 from manager_sensei.review_install import provenance
-from manager_sensei.typed_review import admission, admit, launch_args, snapshot, wire
+from manager_sensei.typed_review import (
+    _document,
+    admission,
+    admit,
+    launch_args,
+    matches,
+    snapshot,
+    wire,
+)
 
 
 class TypedReviewTests(TestCase):
@@ -155,6 +171,49 @@ class TypedReviewTests(TestCase):
         journal.operation.assert_called_once_with("capture." + sha(h["operation_id"]), kind="native_capture.v2")
         return receipt
 
+    def test_no_partial_capture_and_no_new_hold_on_replay(self):
+        observation = {"exit_code": 0, "result": "a" * 64, "outcome": "b" * 64, "typed": "c" * 64}
+        require_typed_capture_fields(observation, persisted=False)
+        require_typed_capture_fields(observation | {"revision": 5}, persisted=True)
+        with self.assertRaises(Refusal):
+            require_typed_capture_fields(observation | {"revision": 5}, persisted=False)
+        with self.assertRaises(Refusal) as absent:
+            require_typed_capture_fields(None, persisted=True)
+        self.assertEqual(
+            absent.exception.message,
+            "typed Review terminal capture requires exactly: exit_code, result, outcome, typed, revision.",
+        )
+        for count in range(len(observation)):
+            for keys in combinations(observation, count):
+                with self.subTest(keys=keys), self.assertRaises(Refusal) as invalid:
+                    require_typed_capture_fields({k: observation[k] for k in keys}, persisted=False)
+                self.assertEqual(invalid.exception.message, absent.exception.message)
+
+    def test_codec_errors_and_unavailable_checkpoints_are_holds(self):
+        for raw in (b"[", b"null", b"[]", b'{"id":1,"id":2}', b'{"n":1e9999}', b"[" * 2000 + b"]" * 2000):
+            with self.subTest(size=len(raw)), self.assertRaises(Refusal):
+                _document(raw)
+        # A JSON parser cannot produce tuple keys. Even a broken internal
+        # codec must not turn this boundary into a traceback.
+        with patch("manager_sensei.typed_review.parse", return_value={("not", "json"): 1}), self.assertRaises(Refusal):
+            _document(b"{}")
+        for error in (Refusal("native_evidence", "unavailable", 3), OSError("unavailable")):
+            journal = Mock()
+            journal.operation.side_effect = error
+            with self.subTest(error=type(error).__name__):
+                self.assertFalse(matches(self.h, journal, {}))
+
+    def test_typed_dispatch_refuses_an_unqualified_adapter(self):
+        journal = Mock()
+        journal.dispatch_intent.side_effect = lambda *args: args[-1](self.h | {"task": {"role": "review"}})
+        with (
+            patch("manager_sensei.native.adapter", return_value=Mock(spec=["COMPONENT"])),
+            patch("manager_sensei.native.executable"),
+            self.assertRaisesRegex(Refusal, "preflight"),
+        ):
+            dispatch(journal, "review", "op", 0, {})
+        journal.operation.assert_not_called()
+
     def test_only_the_explicit_empty_witness_passes(self):
         receipt = self.observe()
         self.assertEqual(receipt["state"], "passed")
@@ -239,7 +298,12 @@ class TypedReviewTests(TestCase):
             (root / "input.diff").write_bytes(self.patch)
             with patch("manager_sensei.typed_review.snapshot", return_value={"a.py": "new\n"}):
                 h["native"]["typed"] = admit(h)
-            dest = root / "request.json"
+                dest = root / "request.json"
+                original = dest.read_bytes()
+                with self.assertRaises(Refusal) as conflict:
+                    admit(h)
+                self.assertEqual(conflict.exception.code, "handoff_mismatch")
+                self.assertEqual(dest.read_bytes(), original)
             self.assertEqual(launch_args(h), ["--evidence-request", dest, "--review-evidence", root / "typed.json"])
             request = json.loads(dest.read_bytes())
             for raw in (
@@ -306,8 +370,36 @@ class TypedReviewTests(TestCase):
             h = self.h | {"source": source, "candidate": c}
             path.write_bytes(b"do not read me\n")
             self.assertEqual(snapshot(h, root, patch_bytes), {"a.py": "committed\n"})
+            path.unlink()
+            self.assertEqual(snapshot(h, root, patch_bytes), {"a.py": "committed\n"})
             changed = patch_bytes.replace(b"committed", b"changing")
             with self.assertRaises(Refusal):
                 snapshot(h | {"candidate": c | {"diff_sha256": digest(changed)}}, root, changed)
             with self.assertRaises(Refusal):
                 snapshot(h | {"candidate": c | {"tree": "e" * 40}}, root, patch_bytes)
+
+            for fault in ((1, b""), (0, b"bad\0file"), (0, b"\xff"), (0, b"x" * (MAX_BYTES + 1))):
+
+                def fail_postimage(tool, args, *rest, fault=fault, **kwargs):
+                    if "cat-file" in args:
+                        return fault
+                    return invoke(tool, args, *rest, **kwargs)
+
+                with (
+                    self.subTest(status=fault[0], size=len(fault[1])),
+                    patch("manager_sensei.typed_review.invoke", side_effect=fail_postimage),
+                    self.assertRaisesRegex(Refusal, "postimage 1"),
+                ):
+                    snapshot(h, root, patch_bytes)
+
+            diffs = []
+
+            def changed_diff(tool, args, *rest, **kwargs):
+                if "diff" in args:
+                    diffs.append(args)
+                    if len(diffs) == 2:
+                        return 0, changed
+                return invoke(tool, args, *rest, **kwargs)
+
+            with patch("manager_sensei.typed_review.invoke", side_effect=changed_diff), self.assertRaises(Refusal):
+                snapshot(h, root, patch_bytes)
