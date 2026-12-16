@@ -228,7 +228,7 @@ records the Manager commit under test and the exact QA, Code and Review pins:
 | --- | --- |
 | Manager Sensei 0.1.0a1 | The exact tested Manager checkout, from its built wheel on top of [the v1 gate controls](https://github.com/malsabbagh/manager-sensei/pull/26). |
 | QA Sensei 0.1.0a2 | [Merged QA `b8392d9`](https://github.com/malsabbagh/qa-sensei/commit/b8392d9fe8a99eb2f841d75fcfa80b1b7b0a8903), including the native export replay control. |
-| Code Sensei 0.1.0a1 | [Code `996542a`](https://github.com/malsabbagh/code-sensei/commit/996542a8198f3795a562953e3542e5724744ab6e), including `code-sensei[review]`. Requalify on its exact merged revision before using this proof for a trial. |
+| Code Sensei 0.1.0a1 | [Merged Code `0a6f86d`](https://github.com/malsabbagh/code-sensei/commit/0a6f86d4ee2e5d01a1ce08742dbc5737f1bce1b0), including the `code-sensei[review]` dependency from [Code #88](https://github.com/malsabbagh/code-sensei/pull/88). |
 | ReviewSensei 0.9.4, shared by Code and Manager | The published core wheel in the [approved immutable lock](https://github.com/malsabbagh/review-sensei/blob/1dd6fb80fe80f581e7719abb09ef64bf299e9421/docs/validation/review-0.9.4.lock.json). Its core wheel SHA-256 is `83f64f830198ebb7f708762f9f2c8500353d978ea6f011d202c4056c16f21264`. The hosted release in that lock is not installed for this local control. |
 
 Install the Review wheel from the verified local archive rather than from an
