@@ -161,6 +161,65 @@ class MuseAdapterTests(unittest.TestCase):
                 self.assertEqual(journal._rows()["implement"]["state"], "running")
                 self.assertIsNone(journal._rows()["implement"]["receipt"])
 
+    def test_pre_contract_journal_remains_readable_without_qualifying_candidate(self):
+        from manager_sensei.current_gate import current_gate
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            original = pilot(str(root / "archived-checkout"), "a" * 40)
+            original["routes"]["code"]["profile_ref"] = MUSE_CODE_PROFILE
+            original["behavior"]["acceptance"][MUSE_CODE_CRITERION] = "Verify exact proposal provenance."
+            request = {k: original[k] for k in ("workflow_id", "behavior", "source", "routes", "limits")}
+            request.update(schema="sensei.manager.request/1.0", write_paths=["arithmetic.py"])
+            plan = build_plan(request, native=True)
+            old_diff = b"archived candidate diff"
+            candidate = {"schema": "sensei.candidate/1.0", **plan["source"], "commit": "b" * 40,
+                         "tree": "c" * 40, "dirty": False, "diff_sha256": digest(old_diff),
+                         **dict.fromkeys(("untracked_sha256", "fixture_sha256", "environment_sha256"), "d" * 64)}
+            manifest = canonical(candidate)
+            data = {"candidate": candidate, "state": "candidate_observed", "run_id": "run-one",
+                    "reason_codes": [], "independently_accepted": False, "native_app_approval": "not_observed",
+                    "implementation": {"run_id": "run-one", "provider": "muse",
+                        "qualification": "experimental_proposal", "binding": "base_snapshot_and_exact_postimages",
+                        "controller_submissions": 1,
+                        **dict.fromkeys(("request_digest", "proposal_digest", "patch_sha256"), "e" * 64)}}
+            message = canonical({"kind": "command_result", "schema_version": "1.0", "ok": True,
+                                 "command": "candidate-receipt", "errors": [], "data": data})
+            db = root / "legacy.db"
+            with closing(Journal(db, create=True)) as journal:
+                journal.init(plan, "init", native=True)
+                with patch.object(journal, "_blockers", return_value=[]):
+                    h, _ = journal.dispatch_intent("implement", "old", 1, {}, lambda _: {
+                        "component": "code-sensei", "run_ref": "run-one", "tool": {"sha256": "f" * 64},
+                        "settings": {"candidate_sha256": digest(manifest)},
+                        "verified_code_receipt_sha256": receipt_identity(message), "created_at": "2026-01-01T00:00:00Z"})
+                evidence = Evidence(h)
+                for kind, blob in (("patch", old_diff), ("candidate_manifest", manifest),
+                                   ("native_receipt", message)):
+                    evidence.add(kind, blob, root / kind)
+                receipt = evidence.receipt("passed", "Archived Muse observation", candidate=candidate,
+                                           criteria={MUSE_CODE_CRITERION: "passed"})
+                # Restore the settlement format written by the earlier version.
+                # Current Journal.record must not write this historical format.
+                def legacy_settlement():
+                    for key, blob in evidence.blobs.items():
+                        journal._store_blob(key, blob)
+                    journal.db.execute("UPDATE task SET state=?, receipt=? WHERE id=?",
+                                       ("passed", canonical(receipt).decode(), "implement"))
+                    return {"receipt_digest": digest(canonical(receipt))}
+                journal._mutate("receipt." + digest(canonical(receipt)),
+                                {"kind": "native_receipt.v1", "receipt": receipt}, 2, legacy_settlement)
+            with closing(Journal(db)) as recovered:
+                report = recovered.report()
+                self.assertEqual(report["candidate"], candidate)
+                self.assertEqual(report["proof_scope"], "experimental_muse_historical")
+                self.assertFalse(report["native_evidence_complete"])
+                code = next(t for t in report["tasks"] if t["role"] == "code")
+                self.assertEqual(code["state"], "blocked")
+                self.assertIn("historical_muse_evidence", code["blockers"])
+                gated, status = current_gate(recovered)
+                self.assertEqual((status, gated["current_candidate"]["reason"]), (3, "historical_muse_evidence"))
+
     def test_directory_replacement_changes_pinned_state_identity(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()
@@ -243,6 +302,10 @@ class MuseAdapterTests(unittest.TestCase):
             observed, identity = observe_git(handoff, candidate, repo)
             self.assertEqual(observed, binary_diff)
             self.assertEqual(identity, {"repository": str(repo), "base": base, "head": head, "tree": tree})
+            invalid_pin = copy.deepcopy(handoff)
+            invalid_pin["native"]["git"]["sha256"] = "0" * 64
+            with self.assertRaisesRegex(Refusal, "reserved CLI executable changed"):
+                observe_git(invalid_pin, candidate, repo)
             with self.assertRaisesRegex(Refusal, "differs from the frozen"):
                 observe_git(handoff, candidate | {"diff_sha256": digest(provider_patch)}, repo)
             with self.assertRaisesRegex(Refusal, "tree differs"):
