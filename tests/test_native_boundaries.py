@@ -496,6 +496,42 @@ class JournalSettlementTests(CLI):
                     self.assertEqual(report["unresolved_operations"], original["unresolved_operations"])
             self.assertEqual(journal.report(), original)
 
+    def test_malformed_passed_projections_are_held_without_reopening_work(self):
+        with closing(Journal(self.db)) as journal:
+            self._reserve_code(journal)
+            before = journal.report()
+            plan, _ = journal._workflow()
+            rows = journal._rows()
+            receipt = self.task(before, "qualify")["receipt"]
+            lookup = journal.operation
+            settlement = "receipt." + sha(receipt)
+
+            def assert_held():
+                report = journal.report()
+                task = self.task(report, "qualify")
+                self.assertEqual(task["state"], "blocked")
+                self.assertIn("native_obligation_mismatch", task["blockers"])
+                self.assertEqual(report["unresolved_operations"], before["unresolved_operations"])
+                self.assertEqual(report["revision"], before["revision"])
+
+            for edit in ({"artifacts": {}}, {"artifacts": [{}]}, {"criteria": []},
+                         {"candidate": []}, {"handoff_operation_id": []}):
+                changed = receipt | edit
+                row = rows["qualify"] | {"receipt": canonical(changed).decode()}
+                with self.subTest(edit=edit), patch.object(journal, "_rows", return_value=rows | {"qualify": row}):
+                    assert_held()
+                    self.assertFalse(journal._native_pass_matches(plan, self.h["task"], row, changed, self.h))
+
+            for key, value in (("baseline", []), ("baseline", self.h | {"native": "unknown"}),
+                               ("baseline", self.h | {"native": {"run_ref": "baseline-run"}}),
+                               (settlement, []), (settlement, {"state": "passed"})):
+                def read(op, key=key, value=value, **kwargs):
+                    return value if op == key else lookup(op, **kwargs)
+
+                with self.subTest(key=key, value=value), patch.object(journal, "operation", side_effect=read):
+                    assert_held()
+            self.assertEqual(journal.report(), before)
+
     def test_malformed_native_code_artifacts_are_refused_on_write_and_read(self):
         with closing(Journal(self.db)) as journal:
             handoff = self._reserve_code(journal)
