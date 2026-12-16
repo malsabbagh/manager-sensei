@@ -82,6 +82,27 @@ def launch(h, journal):
     """No provider work: the retained proposal already exists."""
 
 
+def local_object_store(git_call):
+    """Keep the exact-commit probe inside the admitted, complete Git store."""
+    code, raw = git_call("rev-parse", "--path-format=absolute", "--git-common-dir")
+    check(code == 0 and raw.endswith(b"\n"), "Git did not report the common metadata directory.")
+    common = Path(os.fsdecode(raw[:-1])).resolve(strict=True)
+    objects = common / "objects"
+    identity = directory_identity(objects, label="Git object store")
+    code, raw_objects = git_call("rev-parse", "--path-format=absolute", "--git-path", "objects")
+    check(code == 0 and raw_objects == os.fsencode(objects) + b"\n",
+          "Git did not select the admitted repository object store.")
+    check(not any(p.exists() or p.is_symlink() for p in (
+        objects / "info" / "alternates", objects / "info" / "http-alternates",
+        common / "info" / "grafts", common / "shallow",
+    )), "Muse verification requires local Git history without alternate, grafted, or shallow storage.")
+    code, _ = git_call("config", "--includes", "--name-only", "--get-regexp",
+                       r"^(extensions\.partialclone|remote\..*\.promisor)$")
+    check(code == 1 and not any((objects / "pack").glob("*.promisor")),
+          "Muse verification requires a complete local Git object store.")
+    return common, identity
+
+
 def observe_git(h, candidate, root):
     """Re-derive local Git evidence without invoking Code or any model."""
     n = h["native"]
@@ -101,6 +122,11 @@ def observe_git(h, candidate, root):
     check(code == 0 and git_root.endswith(b"\n"), "Git did not report its object store.")
     git_path = Path(os.fsdecode(git_root[:-1])).resolve(strict=True)
     metadata_identity = directory_identity(git_path, label="Git metadata")
+    storage = local_object_store(git_call)
+    for oid in (candidate["base_commit"], candidate["commit"]):
+        code, resolved = git_call("rev-parse", "--verify", oid + "^{commit}")
+        check(code == 0 and resolved == oid.encode() + b"\n",
+              "The admitted Git store does not contain the exact base and candidate commits.")
     code, head = git_call("rev-parse", "--verify", "HEAD")
     check(code == 0 and head == candidate["commit"].encode() + b"\n", "The admitted checkout no longer contains the frozen HEAD.")
     code, tree = git_call("rev-parse", "--verify", candidate["commit"] + "^{tree}")
@@ -119,7 +145,8 @@ def observe_git(h, candidate, root):
     code, git_root_after = git_call("rev-parse", "--absolute-git-dir")
     check(code == 0 and git_root_after == git_root
           and directory_identity(repo, label="checkout") == checkout_binding
-          and directory_identity(git_path, label="Git metadata") == metadata_identity,
+          and directory_identity(git_path, label="Git metadata") == metadata_identity
+          and local_object_store(git_call) == storage,
           "The admitted checkout or Git metadata changed during verification.")
     return patch, {"repository": os.fsdecode(checkout[:-1]), "base": ancestor[:-1].decode("ascii"),
                    "head": head[:-1].decode("ascii"), "tree": tree[:-1].decode("ascii")}

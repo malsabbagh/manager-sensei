@@ -327,9 +327,11 @@ def validate_native_plan(plan):
                 and MUSE_CODE_CRITERION in plan["behavior"]["acceptance"],
                 "unsupported_native_plan", "The Muse route verifies implementation provenance only.", 3)
     product = set(by_stage["verify_candidate"]["acceptance"])
-    if plan["routes"]["code"]["profile_ref"] == MUSE_CODE_PROFILE:
-        require(MUSE_CODE_CRITERION not in product, "unsupported_native_plan",
-                "The Muse implementation criterion is not a QA or Review criterion.", 3)
+    muse = plan["routes"]["code"]["profile_ref"] == MUSE_CODE_PROFILE
+    excluded = {"continuity", MUSE_CODE_CRITERION} if muse else {"continuity"}
+    require(product == set(plan["behavior"]["acceptance"]) - excluded
+            and (muse or set(by_stage["propose_patch"]["acceptance"]) == product),
+            "unsupported_native_plan", "Native stages must preserve all declared product criteria.", 3)
     require("continuity" not in product and set(by_stage["qualify_route"]["acceptance"]) == product
             and set(by_stage["review_candidate"]["acceptance"]) == product
             and by_stage["prove_continuity"]["acceptance"] == ["continuity"],

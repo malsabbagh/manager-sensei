@@ -96,6 +96,14 @@ explicit in `proof_scope`. The envelope includes native operation, attempt,
 component run reference and normalized input digest. Artifact digests cover
 the original bytes including trailing newlines.
 
+For the experimental Muse route, settlement and the current gate derive the
+candidate diff from the admitted checkout. The supported Git store is local,
+complete, and canonical: alternate object stores, grafts, shallow history,
+and promisor objects are not accepted. A journal-only replay checks retained
+evidence; it is not a fresh checkout observation. Both QA stages and Review
+must account for every declared product criterion. Only the Muse route reserves
+`implementation_provenance` as separate Code-only evidence.
+
 ## Recovery and local storage
 
 The transaction reserving the handoff commits before the first child invocation.

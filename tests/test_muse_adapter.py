@@ -147,6 +147,14 @@ class MuseAdapterTests(unittest.TestCase):
                 with self.assertRaises(Refusal) as caught:
                     journal.record(receipt, "obsolete", 2, native_blobs={})
                 self.assertEqual(caught.exception.code, "obsolete_muse_reservation")
+                with self.assertRaises(Refusal) as caught:
+                    journal.record(receipt, "external", 2, external_observation=True)
+                self.assertEqual(caught.exception.code, "observation_not_acceptance")
+                with self.assertRaises(Refusal) as caught:
+                    journal.record(receipt, "no-blobs", 2)
+                self.assertEqual(caught.exception.code, "native_receipt_required")
+                self.assertIsNone(journal.operation("external"))
+                self.assertIsNone(journal.operation("no-blobs"))
                 self.assertIsNone(journal.operation("obsolete"))
                 self.assertEqual(journal._rows()["implement"]["state"], "running")
                 self.assertIsNone(journal._rows()["implement"]["receipt"])
@@ -167,9 +175,15 @@ class MuseAdapterTests(unittest.TestCase):
         original["behavior"]["acceptance"][MUSE_CODE_CRITERION] = "A product criterion, not a Muse handoff."
         request = {k: original[k] for k in ("workflow_id", "behavior", "source", "routes", "limits")}
         request.update(schema="sensei.manager.request/1.0", write_paths=["arithmetic.py"])
-        tasks = build_plan(request, native=True)["tasks"]
-        for task in tasks[:-1]:
+        plan = build_plan(request, native=True)
+        for task in plan["tasks"][:-1]:
             self.assertIn(MUSE_CODE_CRITERION, task["acceptance"])
+        omitted = copy.deepcopy(plan)
+        for task in omitted["tasks"]:
+            if task["role"] in {"qa", "review"}:
+                task["acceptance"] = [k for k in task["acceptance"] if k != MUSE_CODE_CRITERION]
+        with self.assertRaisesRegex(Refusal, "preserve all declared product criteria"):
+            validate_native_plan(omitted)
 
 
     def test_settlement_reopens_original_run_and_compares_all_proposal_digests(self):
@@ -231,6 +245,18 @@ class MuseAdapterTests(unittest.TestCase):
                 observe_git(handoff, candidate | {"diff_sha256": digest(provider_patch)}, repo)
             with self.assertRaisesRegex(Refusal, "tree differs"):
                 observe_git(handoff, candidate | {"tree": "0" * 40}, repo)
+            alt = repo / ".git" / "objects" / "info" / "alternates"
+            # Even an alternate that was unnecessary for this diff is outside
+            # the supported single-store contract.
+            alt.write_text(str(repo / ".git" / "objects") + "\n")
+            with self.assertRaisesRegex(Refusal, "alternate, grafted, or shallow"):
+                observe_git(handoff, candidate, repo)
+            alt.unlink()
+            git("config", "remote.origin.promisor", "true")
+            with self.assertRaisesRegex(Refusal, "complete local Git object store"):
+                observe_git(handoff, candidate, repo)
+            git("config", "--unset", "remote.origin.promisor")
+            self.assertEqual(observe_git(handoff, candidate, repo), (binary_diff, identity))
 
     def test_current_gate_checks_full_observed_binding(self):
         from manager_sensei.current_gate import verify_current_muse
