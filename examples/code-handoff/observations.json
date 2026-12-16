@@ -24,7 +24,8 @@
       "outcome": "passed"
     }
   ],
-  "proposal": "diff --git a/arithmetic.py b/arithmetic.py\nindex 12ee743..4693ad3 100644\n--- a/arithmetic.py\n+++ b/arithmetic.py\n@@ -1,2 +1,2 @@\n def add(a, b):\n-    return a - b\n+    return a + b\n",
+  "git_diff": "diff --git a/arithmetic.py b/arithmetic.py\nindex 12ee743..4693ad3 100644\n--- a/arithmetic.py\n+++ b/arithmetic.py\n@@ -1,2 +1,2 @@\n def add(a, b):\n-    return a - b\n+    return a + b\n",
+  "proposal": "diff --git a/arithmetic.py b/arithmetic.py\nindex 12ee7431b8e0e3e366c904c33ef3dee767b1bc20..4693ad3cf8b0903b98497fb89b8b524fbf1b93f4 100644\n--- a/arithmetic.py\n+++ b/arithmetic.py\n@@ -1,2 +1,2 @@\n-def add(a, b):\n-    return a - b\n+def add(a, b):\n+    return a + b\n",
   "qa": {
     "candidate_sha256": "53b2c6a9b83abae3f5a9850669d6119a8bb9e86584b32d67f2f8547769613977",
     "criterion": "sum",

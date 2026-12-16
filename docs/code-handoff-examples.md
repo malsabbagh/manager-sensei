@@ -26,8 +26,22 @@ are already established. It never emits a readiness decision.
 
 The identifiers bind the task revision, original handoff, command and Code run
 across both snapshots. The task maps native `propose_patch` to `implement`.
-The request permits no publication. The proposal hash covers the exact UTF-8
-patch. The candidate hash covers all fields of `sensei.candidate/1.0`.
+The request permits no publication. Code's `file-replacements/1` proposal
+rewrites the whole file, while Git retains an unchanged context line. Both
+change subtraction to addition. The proposal hash covers the original UTF-8
+`proposal` including its final newline. The candidate's `diff_sha256` covers
+the separate `git_diff` bytes including their final newline. Comparing these
+two hashes for equality would reject the correct application. The test pins
+this particular pair independently. It does not verify arbitrary applications:
+that needs Code's native verification of the baseline and resulting files.
+Commit, tree, path and run identifiers here are illustrative.
+The [Code-side frozen sample](https://github.com/malsabbagh/code-sensei/blob/4caa170c76244e4ece12ff97c8fa8788685e2207/docs/examples/code-handoff/frozen.json)
+is byte-identical (`6020e63dd7a115152d46f7d39738274542d48cea7221ff77a43175edcdaffe77`).
+The [producer control](https://github.com/malsabbagh/code-sensei/blob/4caa170c76244e4ece12ff97c8fa8788685e2207/tests/test_frozen_handoff.py)
+is distinct from this consumer example. Only Manager models the later
+accepted projection here.
+
+The candidate hash covers all fields of `sensei.candidate/1.0`.
 The acceptance links to SHA-256 of the **original file bytes** of
 `frozen.json`, including its final newline. Other JSON value hashes use
 sorted compact UTF-8 without a trailing newline. The check list is ordered.

@@ -4,7 +4,7 @@
   "command_id": "proposal-1",
   "component_run_ref": "2af97bd9-2852-42cc-bc8b-ae68191f0efa",
   "effects": "confirmed",
-  "frozen_sha256": "09234d6d20a85ba3399ebd591f09fbd385eb269d69788ac9e0b5edec0b1a256f",
+  "frozen_sha256": "6020e63dd7a115152d46f7d39738274542d48cea7221ff77a43175edcdaffe77",
   "handoff_operation_id": "op-implement",
   "independently_accepted": true,
   "native_app_approval": "not_observed",

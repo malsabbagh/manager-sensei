@@ -96,6 +96,21 @@ explicit in `proof_scope`. The envelope includes native operation, attempt,
 component run reference and normalized input digest. Artifact digests cover
 the original bytes including trailing newlines.
 
+The fixed v1 gate rechecks the initialized plan (including authority
+references), task inventory and journal revision. A conflicting snapshot
+refuses with `native_snapshot_mismatch`. Settlement and replay bind each
+native pass to its original task, dispatch settings, producer, run and
+criterion set. A changed binding blocks the task with
+`native_obligation_mismatch`. Baseline QA must name the clean base, while
+Review, candidate QA and continuity must match the entire Code candidate,
+not just its commit. A check's exit code cannot replace its reported result.
+
+Keep the original journal for history. A new policy or task definition
+requires its own reviewed plan and journal. These are consistency checks
+inside a trusted local journal, not authentication of an untrusted database
+or a check for external authority revocation. Use `gate --require-current`
+for a fresh source check. Neither gate authorizes publication or merge.
+
 For the experimental Muse route, settlement and the current gate derive the
 candidate diff from the admitted checkout. The supported Git store is local,
 complete, and canonical: alternate object stores, grafts, shallow history,

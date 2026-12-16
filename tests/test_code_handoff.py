@@ -15,6 +15,15 @@ class CodeHandoffExamples(unittest.TestCase):
         self.frozen = (ROOT / "frozen.json").read_bytes()
         self.accepted = (ROOT / "accepted.json").read_bytes()
 
+    def test_shared_fixture_bytes_include_final_newlines(self):
+        # Shared Code/Manager projection samples, not native receipt digests.
+        self.assertEqual(digest((ROOT / "observations.json").read_bytes()),
+                         "533cb93b038848914d40007e2d6a610253278c80fec4521feb72de0feba5b5e5")
+        self.assertEqual(digest(self.frozen),
+                         "6020e63dd7a115152d46f7d39738274542d48cea7221ff77a43175edcdaffe77")
+        self.assertEqual(digest(self.accepted),
+                         "13b4237930ea0c26ad78a2aec1181968b567051ec27a7f774daa0d10cd0d8a56")
+
     def test_freeze_unlocks_inspection_without_passing_code(self):
         observed = assess(self.inputs, self.frozen)
         self.assertTrue(observed.can_inspect)
@@ -65,6 +74,30 @@ class CodeHandoffExamples(unittest.TestCase):
                        {"developer_checks": [self.inputs["developer_checks"][0] | {"outcome": "failed"}]}):
             with self.subTest(change=change), self.assertRaises(Refusal):
                 assess(self.inputs | change, self.frozen)
+
+    def test_proposal_and_git_diff_are_distinct_and_not_interchangeable(self):
+        proposal, diff = self.inputs["proposal"], self.inputs["git_diff"]
+        freeze = parse(self.frozen)
+        self.assertNotEqual(proposal, diff)
+        self.assertEqual(digest(proposal.encode()), freeze["proposal_sha256"])
+        self.assertEqual(digest(diff.encode()), freeze["candidate"]["diff_sha256"])
+        for change in ({"proposal": diff}, {"git_diff": proposal}, {"git_diff": diff.rstrip()},
+                       {"proposal": proposal.rstrip()}, {"git_diff": None}, {"proposal": None}):
+            with self.subTest(changed=change), self.assertRaises(Refusal):
+                assess(self.inputs | change, self.frozen)
+        # A sender that re-hashes both altered documents must not choose its
+        # own correspondence between the proposal and the candidate.
+        for field in ("proposal", "git_diff"):
+            edited = self.inputs | {field: self.inputs[field].replace("a + b", "a * b")}
+            updated = parse(self.frozen)
+            updated["proposal_sha256"] = digest(edited["proposal"].encode())
+            updated["candidate"]["diff_sha256"] = digest(edited["git_diff"].encode())
+            edited["candidate_sha256"] = sha(updated["candidate"])
+            edited["developer_checks"] = [c | {"candidate_sha256": edited["candidate_sha256"]}
+                                          for c in edited["developer_checks"]]
+            updated["developer_checks_sha256"] = sha(edited["developer_checks"])
+            with self.subTest(rehashed=field), self.assertRaises(Refusal):
+                assess(edited, canonical(updated))
 
     def test_either_receipt_must_bind_the_original_run_and_task(self):
         for edit in ({"task_revision": 2}, {"task_revision": True}, {"component_run_ref": "another"},

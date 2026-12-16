@@ -1,6 +1,6 @@
 # Progress
 
-December 13, 2026. The native pilot and the original operator workflow are alpha source capabilities.
+December 16, 2026. The native pilot and the original operator workflow are alpha source capabilities.
 
 ## Implemented
 
@@ -34,6 +34,12 @@ and both documents remained usable after removing the review output directory.
 Losing the one-shot exit before capture left that operation unresolved.
 Copied QA bundles round-trip with the original export and native receipt digests.
 [Source pins and commands](docs/native-pilot.md#qualification)
+
+The [#19 gate controls](https://github.com/malsabbagh/manager-sensei/issues/19)
+now recheck the originally committed plan, native handoffs and settlements
+before reusing a pass. The [Code handoff example](docs/code-handoff-examples.md)
+distinguishes the provider proposal from Git's diff. It is a synthetic
+compatibility check, not a new dispatch route or a live delivery result.
 
 ## Original operator workflow validation
 
