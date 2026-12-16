@@ -207,9 +207,12 @@ class MuseAdapterTests(unittest.TestCase):
                     journal.db.execute("UPDATE task SET state=?, receipt=? WHERE id=?",
                                        ("passed", canonical(receipt).decode(), "implement"))
                     return {"receipt_digest": digest(canonical(receipt))}
-                journal._mutate("receipt." + digest(canonical(receipt)),
-                                {"kind": "native_receipt.v1", "receipt": receipt}, 2, legacy_settlement)
+                key = "receipt." + digest(canonical(receipt))
+                command = {"kind": "native_receipt.v1", "receipt": receipt}
+                acknowledged = journal._mutate(key, command, 2, legacy_settlement)
+            retained = db.read_bytes()
             with closing(Journal(db)) as recovered:
+                self.assertEqual(recovered.operation(key, kind="native_receipt.v1"), acknowledged)
                 report = recovered.report()
                 self.assertEqual(report["candidate"], candidate)
                 self.assertEqual(report["proof_scope"], "experimental_muse_historical")
@@ -219,6 +222,7 @@ class MuseAdapterTests(unittest.TestCase):
                 self.assertIn("historical_muse_evidence", code["blockers"])
                 gated, status = current_gate(recovered)
                 self.assertEqual((status, gated["current_candidate"]["reason"]), (3, "historical_muse_evidence"))
+            self.assertEqual(db.read_bytes(), retained)
 
     def test_directory_replacement_changes_pinned_state_identity(self):
         with tempfile.TemporaryDirectory() as temp:
