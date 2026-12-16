@@ -41,6 +41,12 @@ before reusing a pass. The [Code handoff example](docs/code-handoff-examples.md)
 distinguishes the provider proposal from Git's diff. It is a synthetic
 compatibility check, not a new dispatch route or a live delivery result.
 
+The [shared Review wheel control](docs/native-pilot.md#qualification) replaces
+the split Review environments for the installed pilot. A fresh Review claim
+requires the released wheel, exact candidate inventory and resolved provider
+policy. Both QA exports must be reproducible from the journal alone. The
+control remains deterministic and must run again on the final merged pins.
+
 ## Original operator workflow validation
 
 Local macOS / Python 3.14.6: 20 deterministic controls passed (10.458 seconds).

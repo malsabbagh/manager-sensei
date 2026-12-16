@@ -6,6 +6,7 @@ from unittest.mock import Mock
 from manager_sensei.core import Refusal, canonical
 from manager_sensei.native import Evidence, digest
 from manager_sensei.review_adapter import observe
+from manager_sensei.review_install import provenance
 
 
 class ReviewEvidenceTests(unittest.TestCase):
@@ -97,3 +98,20 @@ class ReviewEvidenceTests(unittest.TestCase):
             change(r, o)
             with self.subTest(result=r, outcome=o), self.assertRaisesRegex(Refusal, reason):
                 assess(r, o)
+
+        for name, provider, model in (("fixture", "fixture", "fixture-v1"),
+                                      ("local-ollama", "ollama", "fixture-model")):
+            native = handoff["native"]
+            native["provider"] = name
+            policy = {"provider": provider, "model": model, "profile": None, "inference_location": "local"}
+            qualified = {**provenance(), "diff_sha256": c["diff_sha256"], "inventory_sha256": "f" * 64,
+                         "policy": policy}
+            native["review_qualification"] = qualified
+            admitted = result | {"model": model, "provider": provider}
+            with self.subTest(route=name):
+                self.assertEqual(assess(admitted, outcome)["state"], "passed")
+                with self.assertRaisesRegex(Refusal, "effective provider policy"):
+                    assess(admitted | {"provider": "other"}, outcome)
+                native["review_qualification"] = qualified | {"policy": policy | {"profile": "different"}}
+                with self.assertRaisesRegex(Refusal, "effective provider policy"):
+                    assess(admitted, outcome)

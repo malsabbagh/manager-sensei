@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 from manager_sensei import qa_adapter
 from manager_sensei.core import Journal, Refusal, behavior_digest, canonical, qa_manifest_entries
-from manager_sensei.native import dispatch as native_dispatch, invoke
+from manager_sensei.native import dispatch as native_dispatch, executable, invoke, resume as native_resume
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -279,6 +279,100 @@ class RetainedBundleTests(CLI):
         self.assertEqual((receipt["state"], receipt["effects"]), ("blocked", "unknown"))
         self.assertIn("completion marker changed", receipt["reason"])
         self.assertEqual(receipt["artifacts"], [])
+
+    def test_retained_bundle_keeps_original_export_and_only_verifies_it(self):
+        original = (self.copy / "export.json").read_bytes()
+        calls = []
+
+        def observe(tool, args, cwd, **bounds):
+            calls.append(args[0])
+            self.assertIn(args[0], {"capabilities", "schema", "verify-export", "gate"})
+            return invoke(tool, args, cwd, **bounds)
+
+        with closing(Journal(self.db)) as journal, patch.object(qa_adapter, "invoke", side_effect=observe):
+            report = native_dispatch(journal, "qa", "observe-bundle", 1, self.settings)
+            task = self.task(report, "qa")
+            self.assertEqual(task["state"], "passed", task)
+            ref = next(a for a in task["receipt"]["artifacts"] if a["kind"] == "qa_export")
+            self.assertEqual(journal.artifact(ref["sha256"]), original)
+        self.assertEqual(calls.count("verify-export"), 1)
+        self.assertEqual(calls.count("gate"), 1)
+        self.assertEqual((self.repo / ".qa-observations").read_bytes(), b"-1\n")
+
+    def assert_export_verification_holds(self, fault, reason):
+        observed = self.repo / ".qa-observations"
+        original = (self.copy / "export.json").read_bytes()
+        calls = []
+
+        def observe(tool, args, cwd, **bounds):
+            operation = args[0]
+            calls.append(operation)
+            code, raw = invoke(tool, args, cwd, **bounds)
+            if operation == "capabilities" and fault == "unavailable":
+                report = json.loads(raw)
+                report["operations"].remove("verify-export")
+                return code, json.dumps(report).encode()
+            if operation == "verify-export" and fault == "different-bytes":
+                self.assertEqual(raw, original)
+                return code, raw + b"\n"
+            return code, raw
+
+        with closing(Journal(self.db)) as journal, patch.object(qa_adapter, "invoke", side_effect=observe):
+            report = native_dispatch(journal, "qa", "observe-bundle", 1, self.settings)
+        receipt = self.task(report, "qa")["receipt"]
+        self.assertEqual((receipt["state"], receipt["effects"]), ("blocked", "unknown"))
+        self.assertIn(reason, receipt["reason"])
+        self.assertNotIn("gate", calls)
+        self.assertNotIn("run", calls)
+        self.assertNotIn("export", calls)
+        self.assertEqual((self.copy / "export.json").read_bytes(), original)
+        self.assertEqual(observed.read_bytes(), b"-1\n")
+
+    def test_missing_native_export_verifier_cannot_settle_new_qa(self):
+        self.assert_export_verification_holds("unavailable", "requires native verify-export")
+
+    def test_changed_native_export_bytes_cannot_settle_new_qa(self):
+        self.assert_export_verification_holds("different-bytes", "could not reproduce")
+
+    def test_fresh_qa_resume_checks_the_verifier_before_export(self):
+        # Restore only the completed synthetic producer evidence for a fresh
+        # reservation whose caller lost the response. Recovery cannot run it.
+        root = self.root / "unacknowledged"
+        root.mkdir()
+        tool = executable("qa-sensei")
+        settings = {k: self.settings[k] for k in ("suite", "expected_verdict", "plan_sha256")}
+        settings["plan"] = str(self.copy / "bundle" / "plan.json")
+        calls = []
+
+        def prepare(h):
+            details = qa_adapter.prepare(h, settings, root, journal)
+            return {"component": "qa-sensei", "tool": tool, "root": str(root), "settings": settings,
+                    "created_at": "fixture", **details}
+
+        def old_cli(tool, args, cwd, **bounds):
+            calls.append(args[0])
+            self.assertIn(args[0], {"capabilities", "schema"})
+            code, raw = invoke(tool, args, cwd, **bounds)
+            if args[0] == "capabilities":
+                offered = json.loads(raw)
+                offered["operations"].remove("verify-export")
+                raw = canonical(offered)
+            return code, raw
+
+        with closing(Journal(self.db)) as journal:
+            h, _ = journal.dispatch_intent("qa", "original-qa", 1, settings, prepare)
+            shutil.copytree(self.copy / "bundle", Path(h["native"]["run_ref"]))
+            shutil.copyfile(self.copy / "candidate.json", root / "candidate.json")
+            with patch.object(qa_adapter, "invoke", side_effect=old_cli):
+                report = native_resume(journal)
+            task = self.task(report, "qa")
+            self.assertEqual(task["receipt"]["effects"], "unknown")
+            self.assertIn("requires native verify-export", task["receipt"]["reason"])
+            self.assertEqual(report["handoffs_used"], 1)
+            self.assertEqual([x["operation_id"] for x in report["unresolved_operations"]], ["original-qa"])
+        self.assertIn("capabilities", calls)
+        self.assertTrue({"export", "gate", "run", "verify-export"}.isdisjoint(calls))
+        self.assertEqual((self.repo / ".qa-observations").read_bytes(), b"-1\n")
 
     def test_missing_evidence_and_schema_conflict(self):
         p = self.copy / "bundle/receipt.json"

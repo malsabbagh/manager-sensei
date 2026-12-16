@@ -195,6 +195,9 @@ def dispatch(journal, task_id, operation_id, revision, settings):
         details = impl.prepare(h, settings, root, journal)
         intent = {"component": impl.COMPONENT, "tool": tool, "root": str(root),
                   "created_at": now(), "settings": settings, **details}
+        if h["task"]["role"] == "review":
+            provider = fields(details, ("provider",), "Review preparation")["provider"]
+            intent.update(impl.qualify(tool, root=root, provider=provider, candidate=h["candidate"]))
         if h["profile_ref"] == MUSE_CODE_PROFILE:
             intent["verified_code_receipt_sha256"] = impl.pin_code_receipt(h | {"native": intent}, root)
         return intent

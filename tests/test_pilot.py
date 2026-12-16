@@ -12,11 +12,13 @@ from unittest.mock import patch
 
 from manager_sensei.core import Journal, Refusal, sha as document_sha
 from manager_sensei.current_gate import current_gate
+from manager_sensei.review_adapter import inventory, validate_inventory
+from manager_sensei.review_install import VERSION, provenance
 from test_native import CLI, pilot, save, sha
 
 
 PILOT_READY = (
-    all(os.environ.get(k) for k in ("CODE_SENSEI_FIXTURE_SOURCE", "MANAGER_EMBEDDED_REVIEW", "MANAGER_CLI"))
+    all(os.environ.get(k) for k in ("CODE_SENSEI_FIXTURE_SOURCE", "MANAGER_CLI"))
     and all(shutil.which(n) for n in ("code-sensei", "review-sensei", "qa-sensei", "manager-sensei"))
 )
 
@@ -26,7 +28,7 @@ class InstalledPilot(CLI):
         if not PILOT_READY:
             if os.environ.get("MANAGER_REQUIRE_PILOT") == "1":
                 self.fail("MANAGER_REQUIRE_PILOT=1 requires CODE_SENSEI_FIXTURE_SOURCE, "
-                          "MANAGER_EMBEDDED_REVIEW, MANAGER_CLI, and all four Sensei CLIs on PATH")
+                          "MANAGER_CLI, and all four Sensei CLIs on PATH")
             self.skipTest("needs four pinned installed CLIs and the published Code Sensei fixture worker")
         super().setUp()
         if os.environ.get("MANAGER_PILOT_OUT"):
@@ -38,6 +40,22 @@ class InstalledPilot(CLI):
 
     def code_cli(self, *args):
         return json.loads(self.call(["code-sensei", "--state-dir", self.root / "state", "--json", *map(str, args)]))["data"]
+
+    def assert_native_inventory_framing(self):
+        framing = self.root / "framing.patch"
+        patch = (b"diff --git a/source.py b/source.py\nindex 1234567..2345678 100644\n"
+                 b"--- a/source.py\n+++ b/source.py\n@@ -1 +1 @@\n-old\r\n"
+                 + "+new\u2028continued\r\n".encode())
+        args = ["review-sensei", "plan", "--diff", framing, "--json", "--diff-inventory-only"]
+        framing.write_bytes(patch)
+        observed = validate_inventory(self.call(args), patch)
+        self.assertEqual(observed["diff_sha256"], sha(patch))
+        self.assertEqual(observed["hunks"], [{"index": 1, "path": "source.py"}])
+        transported = patch.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+        framing.write_bytes(transported)
+        self.call(args, expected=2)
+        with self.assertRaisesRegex(Refusal, "LF-delimited Git diff headers"):
+            inventory(transported)
 
     def fixture_run(self):
         # Same disposable synthetic worker protocol and admission as Code Sensei's
@@ -62,8 +80,10 @@ class InstalledPilot(CLI):
                    "qualification_receipt_ids": []}
         profile = self.code_cli("register-profile", "--profile", save(self.root / "profile.json", fixture))
         self.code_cli("configure-sandbox", "--executable", runner)
-        reviewer = Path(os.environ["MANAGER_EMBEDDED_REVIEW"])
-        self.assertEqual(self.call([reviewer, "--version"]).strip(), b"0.8.8")
+        reviewer = Path(shutil.which("review-sensei"))
+        self.assertEqual(reviewer.parent.resolve(), Path(sys.executable).parent.resolve())
+        self.assertEqual(self.call([reviewer, "--version"]).strip(), VERSION.encode())
+        self.reviewer = reviewer
         self.code_cli("configure-review", "--config", self.config, "--fixture-response", self.response,
                 "--executable", reviewer, "--python-executable", reviewer.with_name("python"))
         spec = {"task_id": "addition-fix", "revision": 1, "goal": "Correct the addition function.",
@@ -78,7 +98,7 @@ class InstalledPilot(CLI):
                                 "allowed_effects": ["execute", "verify", "commit_candidate"]},
                 "budget": {"max_attempts": 1, "attempt_seconds": 15, "total_active_seconds": 60,
                            "max_output_bytes": 1048576, "hard_cost_usd": None, "hard_tokens": None},
-                "review": {"required": True, "integration": "reviewsensei", "contract": "0.8.8/v1",
+                "review": {"required": True, "integration": "reviewsensei", "contract": VERSION + "/v1",
                            "config_digest": sha(self.config.read_bytes()), "require_full_coverage": True},
                 "publication": None, "qualification": "synthetic"}
         path = self.root / "task.json"
@@ -101,20 +121,63 @@ class InstalledPilot(CLI):
         folder = self.root / "instrumented"
         folder.mkdir()
         self.calls = self.root / "calls.jsonl"
-        for name in ("code-sensei", "qa-sensei", "review-sensei"):
+        for name in ("code-sensei", "qa-sensei"):
             actual = shutil.which(name)
             script = folder / name
             script.write_text("#!" + sys.executable + "\nimport json,os,signal,subprocess,sys\n"
                 + f"name={name!r}\nargs=sys.argv[1:]\n"
                 + f"with open({str(self.calls)!r},'a') as f: f.write(json.dumps([name,args])+'\\n')\n"
                 + f"program={actual!r}\n"
-                + "if name=='review-sensei': program=os.environ.get('PILOT_REVIEW_EXECUTABLE', program)\n"
                 + "rc=subprocess.call([program,*args])\n"
                 + "if os.environ.get('PILOT_LOSE_ACK')==name and "
                   "(('start' in args and '--key' in args) or args[0]=='run' or '--outcome' in args):\n"
                   "    os.kill(os.getppid(),signal.SIGKILL)\nsys.exit(rc)\n")
             script.chmod(0o700)
         self.env["PATH"] = str(folder) + os.pathsep + self.env["PATH"]
+        # Exercise the installed CLI's public main without replacing the
+        # qualified Review launcher. Controls affect only this test process.
+        hook = self.root / "manager_control.py"
+        hook.write_text(
+            "import json, os, signal, sys\n"
+            "from manager_sensei.cli import main\n"
+            "from manager_sensei import review_adapter, review_install\n"
+            "from manager_sensei.core import Refusal\n"
+            "call = review_adapter.isolated_call\n"
+            "qualify = review_adapter.qualify_installation\n"
+            "checks = 0\n"
+            "def observe_qualification(tool):\n"
+            "    global checks\n"
+            "    checks += 1\n"
+            "    fault = os.environ.get('PILOT_REVIEW_FAULT')\n"
+            "    if (fault, checks) in [('before-commit', 3), ('after-commit', 4)]:\n"
+            "        raise Refusal('unqualified_review_cli', 'Synthetic install drift.', 3)\n"
+            "    return qualify(tool)\n"
+            "review_adapter.qualify_installation = observe_qualification\n"
+            "read = review_install.read\n"
+            "def observe_read(path):\n"
+            "    raw = read(path)\n"
+            "    if path.name == 'direct_url.json' and os.environ.get('PILOT_REVIEW_FAULT') == 'wheel':\n"
+            "        origin = json.loads(raw)\n"
+            "        origin['archive_info'] = {'hashes': {'sha256': '0' * 64}}\n"
+            "        return json.dumps(origin).encode()\n"
+            "    if path.name == 'top_level.txt' and os.environ.get('PILOT_REVIEW_FAULT') == 'payload':\n"
+            "        return raw + b'\\n'\n"
+            "    return raw\n"
+            "def observe_call(tool, args, cwd, **bounds):\n"
+            f"    with open({str(self.calls)!r}, 'a') as stream:\n"
+            "        stream.write(json.dumps(['review-sensei', list(map(str, args))]) + '\\n')\n"
+            "    if '--diff-inventory-only' in args and os.environ.get('PILOT_REVIEW_FAULT') == 'inventory':\n"
+            "        return 2, b''\n"
+            "    if '--diff-inventory-only' in args and os.environ.get('PILOT_REVIEW_FAULT') == 'inventory-io':\n"
+            "        raise OSError('synthetic inventory probe unavailable')\n"
+            "    result = call(tool, args, cwd, **bounds)\n"
+            "    if '--outcome' in args and os.environ.get('PILOT_LOSE_ACK') == 'review-sensei':\n"
+            "        os.kill(os.getpid(), signal.SIGKILL)\n"
+            "    return result\n"
+            "review_install.read = observe_read\n"
+            "review_adapter.isolated_call = observe_call\n"
+            "raise SystemExit(main())\n")
+        self.manager = [sys.executable, "-I", hook]
 
     def interrupted(self, task, settings, binary):
         revision = self.cli("status")["data"]["revision"]
@@ -158,6 +221,7 @@ class InstalledPilot(CLI):
         self.assertEqual(self.calls.read_bytes(), calls)
 
     def test_candidate_across_installed_components(self):
+        self.assert_native_inventory_framing()
         self.make_product()
         self.config = self.root / "review.yml"
         self.config.write_text("schema: 1\n")
@@ -220,24 +284,51 @@ class InstalledPilot(CLI):
         self.assertEqual(registration["sha256"], settings["registration_sha256"])
         review_settings = {"config": str(self.config), "config_sha256": sha(self.config.read_bytes()),
                            "fixture_response": str(self.response), "fixture_sha256": sha(self.response.read_bytes())}
-        # The real installed 0.8.8 binary is qualified for the embedded
-        # fixture only. Reject it as the independent reviewer without consuming
-        # the handoff or charging an inference call.
+        # Refuse missing inventory and same-version artifact substitutions
+        # before changing the journal or starting Review. No foreign command
+        # receives the candidate and no inference is performed.
         before = self.cli("report")["data"]
         events = self.cli("events")["data"]
-        before_calls = self.calls.read_text().splitlines()
-        self.env["PILOT_REVIEW_EXECUTABLE"] = self.env["MANAGER_EMBEDDED_REVIEW"]
-        try:
-            refusal = self.dispatch("review", review_settings, expected=3)
-            self.assertEqual(refusal["error"]["code"], "unqualified_review_cli")
-        finally:
-            self.env.pop("PILOT_REVIEW_EXECUTABLE")
-        self.assertEqual(self.cli("report")["data"], before)
-        self.assertEqual(self.cli("events")["data"], events)
-        self.assertEqual([json.loads(line) for line in self.calls.read_text().splitlines()[len(before_calls):]],
-                         [["review-sensei", ["--version"]]])
-        # A separate copy at this revision demonstrates the one-shot status gap.
+        refusal_probes = (("wheel", "unqualified_review_cli", []),
+                          ("payload", "unqualified_review_cli", []),
+                          ("inventory-io", "review_inventory_unavailable", ["--version", "plan"]),
+                          ("inventory", "review_inventory_unavailable", ["--version", "plan"]),
+                          ("before-commit", "unqualified_review_cli", ["--version", "plan", "plan"]))
+        for fault, code, probes in refusal_probes:
+            with self.subTest(fault=fault):
+                database = self.db.read_bytes()
+                before_calls = len(self.calls.read_text().splitlines())
+                self.env["PILOT_REVIEW_FAULT"] = fault
+                try:
+                    refusal = self.dispatch("review", review_settings, expected=3)
+                    self.assertEqual(refusal["error"]["code"], code)
+                finally:
+                    self.env.pop("PILOT_REVIEW_FAULT")
+                self.assertEqual(self.cli("report")["data"], before)
+                self.assertEqual(self.cli("events")["data"], events)
+                self.assertEqual(self.db.read_bytes(), database)
+                added = [json.loads(line) for line in self.calls.read_text().splitlines()[before_calls:]]
+                self.assertEqual([(name, args[0]) for name, args in added], [("review-sensei", op) for op in probes])
+        # On a disposable journal copy the same refusal during launch preserves
+        # the committed operation and its blocked receipt, but never invokes Review.
         main_db = self.db
+        self.db = self.root / "launch-drift.db"
+        with closing(sqlite3.connect(main_db)) as source, closing(sqlite3.connect(self.db)) as target:
+            source.backup(target)
+        before_calls = len(self.calls.read_text().splitlines())
+        self.env["PILOT_REVIEW_FAULT"] = "after-commit"
+        try:
+            drifted = self.dispatch("review", review_settings)["data"]
+        finally:
+            self.env.pop("PILOT_REVIEW_FAULT")
+        receipt = self.task(drifted, "review")["receipt"]
+        self.assertEqual((receipt["state"], receipt["effects"]), ("blocked", "unknown"))
+        self.assertEqual(drifted["handoffs_used"], before["handoffs_used"] + 1)
+        self.assertEqual(self.dispatch("review", review_settings, revision=0)["data"], drifted)
+        added = [json.loads(line) for line in self.calls.read_text().splitlines()[before_calls:]]
+        self.assertEqual([(name, args[0]) for name, args in added],
+                         [("review-sensei", op) for op in ("--version", "plan", "plan")])
+        # A separate copy at this revision demonstrates the one-shot status gap.
         self.db = self.root / "lost-review.db"
         with closing(sqlite3.connect(main_db)) as source, closing(sqlite3.connect(self.db)) as target:
             source.backup(target)
@@ -260,7 +351,27 @@ class InstalledPilot(CLI):
                 db.execute("DROP TRIGGER IF EXISTS lose_settlement")
         with closing(sqlite3.connect(self.db)) as db:
             h = json.loads(db.execute("SELECT result FROM operation WHERE id='op-review'").fetchone()[0])
+        qualification = h["native"]["review_qualification"]
+        self.assertEqual({k: qualification[k] for k in provenance()}, provenance())
+        self.assertEqual(qualification["diff_sha256"], h["candidate"]["diff_sha256"])
+        self.assertEqual(qualification["policy"]["model"], "fixture-v1")
+        self.assertEqual(h["native"]["tool"]["path"], str(self.reviewer.resolve()))
         with closing(Journal(self.db)) as journal:
+            exported = next(a for a in artifacts if a["kind"] == "developer_tests")
+            code_export = json.loads(journal.artifact(exported["sha256"]))
+            (code_review,) = (item for item in code_export["evidence"] if item["type"] == "review")
+            self.assertEqual(code_review["result"], "passed")
+            self.assertEqual(code_review["subject"]["diff_sha256"], qualification["diff_sha256"])
+            normalized, *originals = code_review["artifacts"]
+            self.assertIn(qualification["inventory_sha256"], [a["sha256"] for a in originals])
+            # The public Code export is a digest-only inventory. This private,
+            # disposable fixture can compare the actual admitted receipt bytes.
+            normalized_bytes = (Path(settings["state_dir"]) / "blobs" / normalized["sha256"]).read_bytes()
+            self.assertEqual(sha(normalized_bytes), normalized["sha256"])
+            code_receipt = json.loads(normalized_bytes)
+            self.assertEqual(code_receipt["wheel_sha256"], qualification["wheel_sha256"])
+            self.assertEqual(code_receipt["version"], qualification["version"])
+            self.assertEqual(code_receipt["executable_sha256"], h["native"]["tool"]["sha256"])
             checkpoint = journal.operation("capture." + document_sha("op-review"), kind="native_capture.v1")
             original = {k: v for k, v in checkpoint.items() if k != "revision"}
             blobs = {original[k]: journal.artifact(original[k]) for k in ("result", "outcome")}
@@ -289,7 +400,8 @@ class InstalledPilot(CLI):
         self.assertEqual(sum(name == "qa-sensei" and args[0] == "run" for name, args in calls), 2)
         self.assertEqual(sum(name == "code-sensei" and "start" in args for name, args in calls), 1)
         self.assertEqual(sum(name == "review-sensei" and "--outcome" in args for name, args in calls), 2)
-        self.assertEqual(sum(name == "review-sensei" and args == ["--version"] for name, args in calls), 3)
+        self.assertEqual(sum(name == "review-sensei" and args == ["--version"] for name, args in calls),
+                         3 + sum("--version" in probes for _, _, probes in refusal_probes))
         self.assertEqual(final["unresolved_operations"], [])
         self.assertEqual(final["handoffs_used"], 5)
         self.assertEqual(final["candidate"], json.loads(Path(settings["candidate"]).read_bytes()))
