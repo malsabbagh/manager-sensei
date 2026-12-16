@@ -18,8 +18,10 @@ original operation rather than allocating a replacement.
 This is a consistency check on Manager's trusted local journal. It does not
 authenticate an imported database, authorize cancellation or move component
 state into Manager. It does not change the database layout or rewrite
-historical records. Native dispatch still reports the current workflow when
-the original intent is retried; it does not redispatch that intent.
+historical records. The archived digest-only Muse settlement remains readable
+as historical evidence, not as a current pass. Native dispatch still reports
+the current workflow when the original intent is retried; it does not
+redispatch that intent.
 
 This control addresses the existing v1 replay boundary of
 [Manager #18](https://github.com/malsabbagh/manager-sensei/issues/18).

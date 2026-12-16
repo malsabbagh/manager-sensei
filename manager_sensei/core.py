@@ -782,6 +782,13 @@ class Journal:
                 receipt = payload["receipt"]
                 projection = {"task_id": receipt["task_id"], "state": receipt["state"],
                               "receipt_digest": sha(receipt)}
+                # The earlier Muse proof retained a digest-only settlement.
+                # Keep reading that exact projection; it never adds a state
+                # or satisfies the current native proof contract.
+                if (row["kind"] == "native_receipt.v1" and set(result) == {"receipt_digest", "revision"}
+                        and receipt["state"] == "passed" and set(receipt["criteria"]) == {MUSE_CODE_CRITERION}
+                        and {a["kind"] for a in receipt["artifacts"]} == MUSE_CODE_EVIDENCE):
+                    projection = {"receipt_digest": projection["receipt_digest"]}
             if projection is not None and result_bytes != canonical(projection | {"revision": row["seq"]}):
                 return None
         except (Refusal, TypeError, ValueError, KeyError, RecursionError):
