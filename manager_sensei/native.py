@@ -11,7 +11,7 @@ import stat
 import subprocess
 import tempfile
 
-from .core import MAX_BYTES, MUSE_CODE_PROFILE, Refusal, closed, now, require, sha
+from .core import MAX_BYTES, MUSE_CODE_PROFILE, TYPED_REVIEW_PROFILE, Refusal, closed, now, require, sha
 
 
 def check(condition, message):
@@ -186,7 +186,11 @@ def dispatch(journal, task_id, operation_id, revision, settings):
         # This runs only for a fresh, still uncommitted reservation. The
         # fixed adapter's compatibility probe must not start component work.
         preflight = getattr(impl, "preflight", None)
-        if preflight is not None:
+        typed = h["task"]["role"] == "review" and h["profile_ref"] == TYPED_REVIEW_PROFILE
+        if typed:
+            check(callable(preflight), "Typed Review requires an installation preflight.")
+            preflight(tool, journal.path.parent, typed=True)
+        elif preflight is not None:
             preflight(tool, journal.path.parent)
         private = journal.path.with_name(journal.path.name + ".runs")
         private.mkdir(exist_ok=True, mode=0o700)
@@ -197,7 +201,10 @@ def dispatch(journal, task_id, operation_id, revision, settings):
                   "created_at": now(), "settings": settings, **details}
         if h["task"]["role"] == "review":
             provider = fields(details, ("provider",), "Review preparation")["provider"]
-            intent.update(impl.qualify(tool, root=root, provider=provider, candidate=h["candidate"]))
+            intent.update(impl.qualify(tool, root=root, provider=provider, candidate=h["candidate"], typed=typed))
+            if typed:
+                from .typed_review import admit
+                intent["typed"] = admit(h | {"native": intent})
         if h["profile_ref"] == MUSE_CODE_PROFILE:
             intent["verified_code_receipt_sha256"] = impl.pin_code_receipt(h | {"native": intent}, root)
         return intent
