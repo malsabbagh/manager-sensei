@@ -4,6 +4,11 @@ from typing import NamedTuple
 from manager_sensei.core import canonical, parse, sha, validate_candidate
 from manager_sensei.native import check, digest
 
+# This single published fixture represents an already verified application.
+# Do not let an edited sender supply both the change and its own expected pair.
+PROPOSAL_SHA256 = "66fef5cb76f2e5716f987a40c43216d2960d115d3be6635faa72b701f89ba0e8"
+GIT_DIFF_SHA256 = "41ffedc056da67fff6bf8c18e19278d2bfb18c672056e1d0d36d547f4a4d3c63"
+
 
 class Observation(NamedTuple):
     can_inspect: bool
@@ -30,8 +35,12 @@ def assess(inputs, frozen, *, review=None, accepted=None, qa=None):
           and candidate["untracked_sha256"] == sha([])
           and all(len(candidate[k]) == 40 for k in ("base_commit", "commit", "tree")),
           "Expected one clean local SHA-1 candidate.")
+    check(all(type(inputs.get(key)) is str for key in ("proposal", "git_diff")),
+          "Expected both original patch representations.")
     proposal = digest(inputs["proposal"].encode("utf-8"))
-    check(candidate["diff_sha256"] == proposal, "Unexpected committed patch.")
+    check(proposal == PROPOSAL_SHA256, "Unexpected proposal bytes.")
+    check(candidate["diff_sha256"] == digest(inputs["git_diff"].encode("utf-8")) == GIT_DIFF_SHA256,
+          "Unexpected committed patch.")
     checks = inputs["developer_checks"]
     check(bool(task["check_ids"]), "Developer checks are mandatory.")
     matches(checks, [{"id": name, "candidate_sha256": identity, "exit_code": 0, "outcome": "passed"}

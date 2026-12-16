@@ -18,7 +18,7 @@
   "handoff_operation_id": "op-implement",
   "independently_accepted": false,
   "native_app_approval": "not_observed",
-  "proposal_sha256": "41ffedc056da67fff6bf8c18e19278d2bfb18c672056e1d0d36d547f4a4d3c63",
+  "proposal_sha256": "66fef5cb76f2e5716f987a40c43216d2960d115d3be6635faa72b701f89ba0e8",
   "publication": null,
   "state": "candidate_observed",
   "task_id": "implement",

@@ -26,8 +26,17 @@ are already established. It never emits a readiness decision.
 
 The identifiers bind the task revision, original handoff, command and Code run
 across both snapshots. The task maps native `propose_patch` to `implement`.
-The request permits no publication. The proposal hash covers the exact UTF-8
-patch. The candidate hash covers all fields of `sensei.candidate/1.0`.
+The request permits no publication. Code's `file-replacements/1` proposal
+rewrites the whole file, while Git retains an unchanged context line. Both
+change subtraction to addition. The proposal hash covers the original UTF-8
+`proposal` including its final newline. The candidate's `diff_sha256` covers
+the separate `git_diff` bytes including their final newline. Comparing these
+two hashes for equality would reject the correct application. The test pins
+this particular pair independently. It does not verify arbitrary applications:
+that needs Code's native verification of the baseline and resulting files.
+Commit, tree, path and run identifiers here are illustrative.
+
+The candidate hash covers all fields of `sensei.candidate/1.0`.
 The acceptance links to SHA-256 of the **original file bytes** of
 `frozen.json`, including its final newline. Other JSON value hashes use
 sorted compact UTF-8 without a trailing newline. The check list is ordered.
