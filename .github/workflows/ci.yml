@@ -66,6 +66,7 @@ jobs:
           mkdir -p "$wheels" "$evidence"
           lock=component-src/review-lock/docs/validation/review-0.9.4.lock.json
           printf '%s  %s\n' f07ec4e5a739269a5de10b16133d4863da1ae4e2b3b65de3ceea9a9cbaca6193 "$lock" | sha256sum -c -
+          # The next build uses these exact build tools in this environment.
           python -m pip install 'setuptools==84.0.0' 'wheel==0.48.0'
           python -m pip wheel --no-deps --no-build-isolation --wheel-dir "$wheels" . ./component-src/code ./component-src/qa
           python -m pip download --no-deps --only-binary=:all: --dest "$wheels" 'review-sensei==0.9.4'

@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 from manager_sensei import qa_adapter
 from manager_sensei.core import Journal, Refusal, behavior_digest, canonical, qa_manifest_entries
-from manager_sensei.native import dispatch as native_dispatch, invoke
+from manager_sensei.native import dispatch as native_dispatch, executable, invoke, resume as native_resume
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -324,6 +324,7 @@ class RetainedBundleTests(CLI):
         self.assertIn(reason, receipt["reason"])
         self.assertNotIn("gate", calls)
         self.assertNotIn("run", calls)
+        self.assertNotIn("export", calls)
         self.assertEqual((self.copy / "export.json").read_bytes(), original)
         self.assertEqual(observed.read_bytes(), b"-1\n")
 
@@ -332,6 +333,46 @@ class RetainedBundleTests(CLI):
 
     def test_changed_native_export_bytes_cannot_settle_new_qa(self):
         self.assert_export_verification_holds("different-bytes", "could not reproduce")
+
+    def test_fresh_qa_resume_checks_the_verifier_before_export(self):
+        # Restore only the completed synthetic producer evidence for a fresh
+        # reservation whose caller lost the response. Recovery cannot run it.
+        root = self.root / "unacknowledged"
+        root.mkdir()
+        tool = executable("qa-sensei")
+        settings = {k: self.settings[k] for k in ("suite", "expected_verdict", "plan_sha256")}
+        settings["plan"] = str(self.copy / "bundle" / "plan.json")
+        calls = []
+
+        def prepare(h):
+            details = qa_adapter.prepare(h, settings, root, journal)
+            return {"component": "qa-sensei", "tool": tool, "root": str(root), "settings": settings,
+                    "created_at": "fixture", **details}
+
+        def old_cli(tool, args, cwd, **bounds):
+            calls.append(args[0])
+            self.assertIn(args[0], {"capabilities", "schema"})
+            code, raw = invoke(tool, args, cwd, **bounds)
+            if args[0] == "capabilities":
+                offered = json.loads(raw)
+                offered["operations"].remove("verify-export")
+                raw = canonical(offered)
+            return code, raw
+
+        with closing(Journal(self.db)) as journal:
+            h, _ = journal.dispatch_intent("qa", "original-qa", 1, settings, prepare)
+            shutil.copytree(self.copy / "bundle", Path(h["native"]["run_ref"]))
+            shutil.copyfile(self.copy / "candidate.json", root / "candidate.json")
+            with patch.object(qa_adapter, "invoke", side_effect=old_cli):
+                report = native_resume(journal)
+            task = self.task(report, "qa")
+            self.assertEqual(task["receipt"]["effects"], "unknown")
+            self.assertIn("requires native verify-export", task["receipt"]["reason"])
+            self.assertEqual(report["handoffs_used"], 1)
+            self.assertEqual([x["operation_id"] for x in report["unresolved_operations"]], ["original-qa"])
+        self.assertIn("capabilities", calls)
+        self.assertTrue({"export", "gate", "run", "verify-export"}.isdisjoint(calls))
+        self.assertEqual((self.repo / ".qa-observations").read_bytes(), b"-1\n")
 
     def test_missing_evidence_and_schema_conflict(self):
         p = self.copy / "bundle/receipt.json"

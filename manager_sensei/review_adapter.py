@@ -162,7 +162,8 @@ def prepare(h, settings, root, journal):
     check(c and c["dirty"] is False, "Review requires a frozen candidate.")
     patch = journal.artifact(c["diff_sha256"])
     inventory(patch)
-    (root / "input.diff").write_bytes(patch)
+    with (root / "input.diff").open("xb") as stream:
+        stream.write(patch)
     return {"run_ref": str(root), "provider": provider}
 
 
@@ -171,9 +172,14 @@ def qualify(tool, *, root, provider, candidate):
     diff = root / "input.diff"
     patch = read(diff)
     check(digest(patch) == candidate["diff_sha256"], "The Review input is not the retained candidate diff.")
-    code, raw = isolated_call(tool, ["plan", "--diff", diff, "--json", "--diff-inventory-only"], root,
-                              timeout=PLAN_TIMEOUT_SECONDS)
-    require(code == 0, "review_inventory_unavailable", "The installed reviewer cannot inventory this diff.", 3)
+    qualify_installation(tool)
+    unavailable = "The installed reviewer cannot inventory this diff. No review was started."
+    try:
+        code, raw = isolated_call(tool, ["plan", "--diff", diff, "--json", "--diff-inventory-only"], root,
+                                  timeout=PLAN_TIMEOUT_SECONDS)
+    except (Refusal, OSError) as exc:
+        raise Refusal("review_inventory_unavailable", unavailable, 3) from exc
+    require(code == 0, "review_inventory_unavailable", unavailable, 3)
     observed = validate_inventory(raw, patch)
     code, plan = isolated_call(tool, ["plan", "--diff", diff, "--json", "--config", root / "config.yml",
                                "--base-sha", candidate["base_commit"], "--head-sha", candidate["commit"],

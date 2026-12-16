@@ -157,6 +157,8 @@ class InstalledPilot(CLI):
             "        stream.write(json.dumps(['review-sensei', list(map(str, args))]) + '\\n')\n"
             "    if '--diff-inventory-only' in args and os.environ.get('PILOT_REVIEW_FAULT') == 'inventory':\n"
             "        return 2, b''\n"
+            "    if '--diff-inventory-only' in args and os.environ.get('PILOT_REVIEW_FAULT') == 'inventory-io':\n"
+            "        raise OSError('synthetic inventory probe unavailable')\n"
             "    result = call(tool, args, cwd, **bounds)\n"
             "    if '--outcome' in args and os.environ.get('PILOT_LOSE_ACK') == 'review-sensei':\n"
             "        os.kill(os.getpid(), signal.SIGKILL)\n"
@@ -278,6 +280,7 @@ class InstalledPilot(CLI):
         events = self.cli("events")["data"]
         for fault, code, probes in (("wheel", "unqualified_review_cli", []),
                                     ("payload", "unqualified_review_cli", []),
+                                    ("inventory-io", "review_inventory_unavailable", ["--version", "plan"]),
                                     ("inventory", "review_inventory_unavailable", ["--version", "plan"])):
             with self.subTest(fault=fault):
                 database = self.db.read_bytes()

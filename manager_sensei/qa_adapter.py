@@ -174,27 +174,30 @@ def observe(h, journal, evidence):
     settings = n["settings"]
     candidate_file = root / "candidate.json"
     marker_raw = completion_marker(bundle, settings["plan_sha256"])
-    if "bundle" in settings:
+    imported = "bundle" in settings
+    if imported:
         # Retained imports keep the pinned export; they never regenerate it.
         raw = read(root / "export.json")
         check(digest(raw) == settings["export_sha256"], "The retained native export changed.")
-    else:
+    # Recheck before export even when resuming a completed producer. Older
+    # reservations without the requirement retain their original read path.
+    operations = capabilities(h) if imported or n.get("require_verify_export") is True else ()
+    if not imported:
         code, raw = invoke(n["tool"], ["export", "--bundle", bundle, "--candidate", candidate_file,
                                        "--task-id", h["task_id"], "--suite", settings["suite"]], root)
         check(code == 0, "QASensei could not verify and export the reserved bundle.")
-    if "bundle" in settings or n.get("require_verify_export") is True:
-        if "verify-export" in capabilities(h):
-            data = parse(raw)
-            expected = h["candidate"] if "candidate" in h["task"]["inputs"] else data["candidate"]
-            with tempfile.TemporaryDirectory(dir=root) as scratch:
-                directory = Path(scratch)
-                target, original = directory / "expected.json", directory / "original.json"
-                target.write_bytes(canonical(expected))
-                original.write_bytes(raw)
-                code, verified = invoke(n["tool"], ["verify-export", "--bundle", bundle, "--export", original,
-                    "--export-sha256", digest(raw), "--plan-sha256", settings["plan_sha256"],
-                    "--candidate", target, "--suite", settings["suite"], "--task-id", h["task_id"]], root)
-            check(code == 0 and verified == raw, "QASensei could not reproduce the pinned native export bytes.")
+    if "verify-export" in operations:
+        data = parse(raw)
+        expected = h["candidate"] if "candidate" in h["task"]["inputs"] else data["candidate"]
+        with tempfile.TemporaryDirectory(dir=root) as scratch:
+            directory = Path(scratch)
+            target, original = directory / "expected.json", directory / "original.json"
+            target.write_bytes(canonical(expected))
+            original.write_bytes(raw)
+            code, verified = invoke(n["tool"], ["verify-export", "--bundle", bundle, "--export", original,
+                "--export-sha256", digest(raw), "--plan-sha256", settings["plan_sha256"],
+                "--candidate", target, "--suite", settings["suite"], "--task-id", h["task_id"]], root)
+        check(code == 0 and verified == raw, "QASensei could not reproduce the pinned native export bytes.")
     gate_code, gate_raw = invoke(n["tool"], ["gate", "--bundle", bundle], root)
     gate = parse(gate_raw)
     data = parse(raw)
