@@ -278,10 +278,11 @@ class InstalledPilot(CLI):
         # receives the candidate and no inference is performed.
         before = self.cli("report")["data"]
         events = self.cli("events")["data"]
-        for fault, code, probes in (("wheel", "unqualified_review_cli", []),
-                                    ("payload", "unqualified_review_cli", []),
-                                    ("inventory-io", "review_inventory_unavailable", ["--version", "plan"]),
-                                    ("inventory", "review_inventory_unavailable", ["--version", "plan"])):
+        refusal_probes = (("wheel", "unqualified_review_cli", []),
+                          ("payload", "unqualified_review_cli", []),
+                          ("inventory-io", "review_inventory_unavailable", ["--version", "plan"]),
+                          ("inventory", "review_inventory_unavailable", ["--version", "plan"]))
+        for fault, code, probes in refusal_probes:
             with self.subTest(fault=fault):
                 database = self.db.read_bytes()
                 before_calls = len(self.calls.read_text().splitlines())
@@ -369,7 +370,8 @@ class InstalledPilot(CLI):
         self.assertEqual(sum(name == "qa-sensei" and args[0] == "run" for name, args in calls), 2)
         self.assertEqual(sum(name == "code-sensei" and "start" in args for name, args in calls), 1)
         self.assertEqual(sum(name == "review-sensei" and "--outcome" in args for name, args in calls), 2)
-        self.assertEqual(sum(name == "review-sensei" and args == ["--version"] for name, args in calls), 3)
+        self.assertEqual(sum(name == "review-sensei" and args == ["--version"] for name, args in calls),
+                         2 + sum("--version" in probes for _, _, probes in refusal_probes))
         self.assertEqual(final["unresolved_operations"], [])
         self.assertEqual(final["handoffs_used"], 5)
         self.assertEqual(final["candidate"], json.loads(Path(settings["candidate"]).read_bytes()))
