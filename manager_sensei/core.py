@@ -420,10 +420,13 @@ class Journal:
         table = self._workflow_table()
         # An exact retry reads only the committed result. It never runs action(),
         # so a replayed dispatch intent cannot grant another launch.
-        old = self.db.execute("SELECT * FROM operation WHERE id=?", (operation_id,)).fetchone()
+        old = self._operation_row(operation_id)
         if old:
             require(old["payload_digest"] == sha(payload), "operation_conflict", "Operation ID was already used with a different payload.", 3)
-            return json.loads(old["result"])
+            result = self._acknowledgment(operation_id, old, kind=payload["kind"])
+            require(result is not None, "operation_evidence_mismatch",
+                    "The retained acknowledgment does not match its original event. Preserve the journal.", 3)
+            return result
         row = self.db.execute(f"SELECT plan,revision FROM {table} WHERE id=1").fetchone()
         if table == "native_workflow" and row is not None:
             # The originating runtime owns every new operation on a retired plan.
@@ -743,20 +746,52 @@ class Journal:
         handoff = self._mutate(operation_id, payload, revision, action)
         return handoff, launch
 
+    def _operation_row(self, operation_id):
+        # A row missing its event still owns the operation ID. It is not a new claim.
+        return self.db.execute("SELECT o.result, o.payload_digest, e.seq, e.kind, e.payload FROM operation o "
+                               "LEFT JOIN event e ON e.operation_id=o.id WHERE o.id=?", (operation_id,)).fetchone()
+
+    @staticmethod
+    def _acknowledgment(operation_id, row, *, kind=None):
+        """Read only a result consistent with the original committed event."""
+        if row is None or type(row["seq"]) is not int or (kind is not None and row["kind"] != kind):
+            return None
+        if type(row["payload"]) is not str or type(row["result"]) is not str:
+            return None
+        try:
+            request_bytes = row["payload"].encode("utf-8")
+            result_bytes = row["result"].encode("utf-8")
+            payload = json.loads(request_bytes, object_pairs_hook=_pairs)
+            result = json.loads(result_bytes, object_pairs_hook=_pairs)
+            if (type(payload) is not dict or payload.get("kind") != row["kind"]
+                    or canonical(payload) != request_bytes
+                    or hashlib.sha256(request_bytes).hexdigest() != row["payload_digest"]
+                    or type(result) is not dict or type(result.get("revision")) is not int
+                    or result["revision"] != row["seq"] or canonical(result) != result_bytes):
+                return None
+            # These command events retain enough information to reconstruct
+            # the exact response. In particular, an incomparable Review
+            # capture must not turn a lost/failed exit into a confirmed pass.
+            projection = None
+            if row["kind"] == "native_capture.v1":
+                original, projection = payload["operation"], payload["result"]
+                if (type(original) is not str or operation_id != "capture." + sha(original)
+                        or type(projection) is not dict):
+                    return None
+            elif row["kind"] in {"record", "observe_external", "native_receipt.v1"}:
+                receipt = payload["receipt"]
+                projection = {"task_id": receipt["task_id"], "state": receipt["state"],
+                              "receipt_digest": sha(receipt)}
+            if projection is not None and result_bytes != canonical(projection | {"revision": row["seq"]}):
+                return None
+        except (Refusal, TypeError, ValueError, KeyError, RecursionError):
+            return None
+        return result
+
     def operation(self, operation_id, *, kind=None):
         if type(operation_id) is not str:
             return None
-        row = self.db.execute("SELECT o.result, o.payload_digest, e.kind, e.payload FROM operation o "
-                              "JOIN event e ON e.operation_id=o.id WHERE o.id=?", (operation_id,)).fetchone()
-        if not row:
-            return None
-        try:
-            if kind and (row["kind"] != kind or sha(json.loads(row["payload"], object_pairs_hook=_pairs)) != row["payload_digest"]):
-                return None
-            result = json.loads(row["result"], object_pairs_hook=_pairs)
-        except (Refusal, TypeError, ValueError, RecursionError):
-            return None
-        return result if type(result) is dict else None
+        return self._acknowledgment(operation_id, self._operation_row(operation_id), kind=kind)
 
     def _capture_review(self, operation_id, result, blobs):
         # The one-shot process may finish alongside another stage. Bind its checkpoint
