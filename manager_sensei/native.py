@@ -11,7 +11,7 @@ import stat
 import subprocess
 import tempfile
 
-from .core import MAX_BYTES, Refusal, closed, now, require, sha
+from .core import MAX_BYTES, MUSE_CODE_PROFILE, Refusal, closed, now, require, sha
 
 
 def check(condition, message):
@@ -70,7 +70,7 @@ def file_digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-async def _read_process(program, argv, cwd, timeout, stdout_limit):
+async def _read_process(program, argv, cwd, timeout, stdout_limit, env):
     loop = asyncio.get_running_loop()
     output = bytearray()
     complete = loop.create_future()
@@ -94,7 +94,7 @@ async def _read_process(program, argv, cwd, timeout, stdout_limit):
             closed.set()
 
     grouped = os.name == "posix"
-    transport, _ = await loop.subprocess_exec(Output, program, *argv, cwd=cwd, stdin=subprocess.DEVNULL,
+    transport, _ = await loop.subprocess_exec(Output, program, *argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=grouped)
     try:
         await asyncio.wait_for(complete, timeout)
@@ -116,14 +116,14 @@ async def _read_process(program, argv, cwd, timeout, stdout_limit):
         await closed.wait()
 
 
-def invoke(tool, argv, cwd, *, timeout=120, max_stdout_bytes=None):
+def invoke(tool, argv, cwd, *, timeout=120, max_stdout_bytes=None, env=None):
     """Bound the direct CLI's output. A process error conveys no effect certainty."""
     check(file_digest(tool["path"]) == tool["sha256"], "The reserved CLI executable changed.")
     check(isinstance(argv, (tuple, list)) and all(isinstance(arg, (str, Path)) for arg in argv),
           "Native arguments must be explicit text or paths.")
     stdout_limit = MAX_BYTES if max_stdout_bytes is None else max_stdout_bytes
     check(type(stdout_limit) is int and 0 < stdout_limit <= MAX_BYTES, "Invalid native stdout limit.")
-    return asyncio.run(_read_process(tool["path"], argv, cwd, timeout, stdout_limit))
+    return asyncio.run(_read_process(tool["path"], argv, cwd, timeout, stdout_limit, env))
 
 
 class Evidence:
@@ -157,11 +157,14 @@ class Evidence:
                 "artifacts": self.refs, "reason": reason}
 
 
-def adapter(role):
+def adapter(role, profile=None):
     if role == "qa":
         from . import qa_adapter
         return qa_adapter
     if role == "code":
+        if profile == MUSE_CODE_PROFILE:
+            from . import muse_adapter
+            return muse_adapter
         from . import code_adapter
         return code_adapter
     if role == "review":
@@ -178,7 +181,7 @@ def dispatch(journal, task_id, operation_id, revision, settings):
 
     def prepare(h):
         nonlocal root
-        impl = adapter(h["task"]["role"])
+        impl = adapter(h["task"]["role"], h["profile_ref"])
         tool = executable(impl.COMPONENT)
         # This runs only for a fresh, still uncommitted reservation. The
         # fixed adapter's compatibility probe must not start component work.
@@ -190,8 +193,11 @@ def dispatch(journal, task_id, operation_id, revision, settings):
         check(private.is_dir() and not private.is_symlink(), "Select a private local run directory.")
         root = Path(tempfile.mkdtemp(prefix="run-", dir=private)).resolve()
         details = impl.prepare(h, settings, root, journal)
-        return {"component": impl.COMPONENT, "tool": tool, "root": str(root),
-                "created_at": now(), "settings": settings, **details}
+        intent = {"component": impl.COMPONENT, "tool": tool, "root": str(root),
+                  "created_at": now(), "settings": settings, **details}
+        if h["profile_ref"] == MUSE_CODE_PROFILE:
+            intent["verified_code_receipt_sha256"] = impl.pin_code_receipt(h | {"native": intent}, root)
+        return intent
 
     try:
         h, launch = journal.dispatch_intent(task_id, operation_id, revision, settings, prepare)
@@ -214,7 +220,7 @@ def collect(journal, handoff, *, launch=False):
     if not any(op["operation_id"] == handoff["operation_id"] for op in before["unresolved_operations"]):
         return
     evidence = Evidence(handoff)
-    impl = adapter(handoff["task"]["role"])
+    impl = adapter(handoff["task"]["role"], handoff["profile_ref"])
     try:
         if launch:
             impl.launch(handoff, journal)

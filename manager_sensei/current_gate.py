@@ -7,7 +7,7 @@ import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 
-from .core import Journal, Refusal, closed, parse, qa_manifest_entries, sha, validate_candidate
+from .core import Journal, MUSE_CODE_PROFILE, Refusal, closed, parse, qa_manifest_entries, sha, validate_candidate
 from .native import check, digest, file_digest, invoke, read
 from .qa_adapter import COMPONENT, frozen_plan
 
@@ -136,23 +136,71 @@ def observe_candidate(proof, expected):
     return None
 
 
+def retained_muse_git_proof(journal, report):
+    """Historical recovery is journal-only; current Muse qualification also probes Git."""
+    if report.get("proof_scope") not in {"experimental_muse_candidate", "experimental_muse_with_fixture_review"}:
+        return None
+    candidate = report["candidate"]
+    code_rows = [r for r in report["tasks"] if r["role"] == "code" and r["state"] == "passed"]
+    check(len(code_rows) == 1, "A unique completed Code reservation is required.")
+    row = code_rows[0]
+    receipt = row["receipt"]
+    check(receipt["candidate"] == candidate, "The retained Muse receipt names a different candidate.")
+    h = journal.operation(row["native_operation"]["operation_id"], kind="dispatch.v1")
+    check(h is not None, "The original Code reservation is unavailable.")
+    check(h["profile_ref"] == MUSE_CODE_PROFILE, "The current proof is not the original Muse reservation.")
+    validate_candidate(candidate, h["source"])
+    from .muse_adapter import PROOF
+    check(journal._code_qualification(receipt) == PROOF,
+          "The retained Muse receipt is not eligible for current proof.")
+    kinds = ("patch", "candidate_manifest", "native_receipt", "muse_git_binding")
+    refs = {a["kind"]: a["sha256"] for a in receipt["artifacts"] if a["kind"] in kinds}
+    return (h, *(journal.artifact(refs[kind]) for kind in kinds))
+
+
+def verify_current_muse(proof, candidate):
+    if proof is None:
+        return
+    from .muse_adapter import git_binding, observe_git, verify_code_receipt
+    handoff, original, manifest, receipt, retained_binding = proof
+    verify_code_receipt(handoff, candidate, manifest, receipt)
+    # Rebuild the entire evidence binding from the observed checkout, not only
+    # the diff, and compare it against the retained observation from settlement.
+    with TemporaryDirectory(prefix="sensei-current-git-") as path:
+        patch, observed = observe_git(handoff, candidate, Path(path))
+    check(patch == original, "The current Git diff differs from the stored Muse evidence.")
+    native = handoff["native"]
+    binding = git_binding(native["run_ref"], observed["repository"], observed["base"],
+                          observed["head"], observed["tree"], digest(patch), digest(manifest),
+                          digest(receipt), native["git"]["sha256"])
+    check(parse(retained_binding) == binding, "The current Git identity or retained Code evidence differs.")
+
+
 def current_gate(journal):
     def result(report, status, reason):
         return (report | {"current_candidate": {"status": status, "reason": reason}},
                 0 if status == "verified" else 3)
 
     initial = journal.report()
+    if initial.get("proof_scope") == "experimental_muse_historical":
+        return result(initial, "not_verified", "historical_muse_evidence")
     if not initial["native_evidence_complete"] or not initial["candidate"]:
         return result(initial, "not_verified", "no_complete_native_candidate")
     try:
         stat_before = journal.path.stat()
         proof = retained_qa_proof(journal, initial)
+        muse_proof = retained_muse_git_proof(journal, initial)
     except (OSError, Refusal, ValueError, TypeError, KeyError):
         return result(initial, "not_verified", "retained_qa_proof_unavailable")
     try:
         reason = observe_candidate(proof, initial["candidate"])
     except (OSError, Refusal, ValueError, TypeError, KeyError):
         reason = "qa_probe_unavailable"
+    if reason is None:
+        try:
+            verify_current_muse(muse_proof, initial["candidate"])
+        except (OSError, Refusal, ValueError, TypeError, KeyError):
+            reason = "muse_git_probe_unavailable_or_mismatched"
     try:
         # A fresh connection also rejects replacement of the path, rather than
         # validating a journal that was unlinked while the probe was active.
@@ -160,7 +208,8 @@ def current_gate(journal):
             latest = fresh.report()
             stat_after = fresh.path.stat()
             if ((stat_before.st_dev, stat_before.st_ino) != (stat_after.st_dev, stat_after.st_ino)
-                    or initial != latest or proof != retained_qa_proof(fresh, latest)):
+                    or initial != latest or proof != retained_qa_proof(fresh, latest)
+                    or muse_proof != retained_muse_git_proof(fresh, latest)):
                 return result(latest, "not_verified", "workflow_changed")
     except (OSError, Refusal, ValueError, TypeError, KeyError):
         return result(initial, "not_verified", "workflow_unavailable")
