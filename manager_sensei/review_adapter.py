@@ -1,17 +1,21 @@
 """One independent ReviewSensei invocation for the exact retained text diff."""
 import json
+import os
 from pathlib import Path
 import re
+import tempfile
+from urllib.parse import urlsplit
 
 from .core import HEX, Refusal, closed, parse, require, sha
 from .native import check, digest, fields, file_digest, freeze, invoke, read
+from .review_install import VERSION, provenance, qualify_installation
 
 COMPONENT = "review-sensei"
-VERSION = "0.9.0"
 CLOUD_PROFILE = "deep-verification"
 CLOUD_MODEL = "deepseek-v4.1-flash:cloud"
 VERSION_TIMEOUT_SECONDS = 5
 VERSION_OUTPUT_BYTES = 256
+PLAN_TIMEOUT_SECONDS = 15
 
 
 def inventory(patch, *, postimage=None):
@@ -20,7 +24,7 @@ def inventory(patch, *, postimage=None):
     path = None
     left = right = 0
     header = False
-    for line in patch.decode("utf-8").splitlines():
+    for line in patch.decode("utf-8").split("\n"):
         if left or right:
             if line == r"\ No newline at end of file":
                 continue
@@ -53,15 +57,87 @@ def inventory(patch, *, postimage=None):
 
 def preflight(tool, cwd):
     """Qualify the exact resolved binary before the one-shot reservation."""
+    qualify_installation(tool)
     message = f"Independent ReviewSensei requires a verified {VERSION} executable. No review was started."
     try:
-        code, version = invoke(tool, ["--version"], cwd, timeout=VERSION_TIMEOUT_SECONDS,
-                               max_stdout_bytes=VERSION_OUTPUT_BYTES)
+        code, version = isolated_call(tool, ["--version"], cwd, timeout=VERSION_TIMEOUT_SECONDS,
+                                      max_stdout_bytes=VERSION_OUTPUT_BYTES)
         unchanged = file_digest(tool["path"]) == tool["sha256"]
     except (OSError, Refusal) as exc:
         raise Refusal("unqualified_review_cli", message, 3) from exc
-    require(code == 0 and version.strip() == VERSION.encode() and unchanged,
+    require(code == 0 and version.strip() in {VERSION.encode(), f"review-sensei {VERSION}".encode()} and unchanged,
             "unqualified_review_cli", message, 3)
+
+
+def isolated_call(tool, args, cwd, **bounds):
+    # Avoid inherited Python search paths and cached bytecode for this subprocess.
+    # The venv and its dependencies are trusted, not a sandbox for arbitrary code.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PYTHON")}
+    with tempfile.TemporaryDirectory(prefix="review-pycache-", dir=cwd) as cache:
+        env.update(PYTHONNOUSERSITE="1", PYTHONSAFEPATH="1", PYTHONDONTWRITEBYTECODE="1",
+                   PYTHONPYCACHEPREFIX=cache)
+        return invoke(tool, args, cwd, env=env, **bounds)
+
+
+def provider_args(provider):
+    if provider == CLOUD_PROFILE:
+        return ["--provider", "cloud-ollama", "--profile", CLOUD_PROFILE, "--model", CLOUD_MODEL]
+    if provider == "fixture":
+        return ["--provider", "fixture", "--model", "fixture-v1"]
+    return ["--provider", "local-ollama"]
+
+
+def validate_inventory(raw, patch):
+    actual = parse(raw)
+    files, hunks = inventory(patch)
+    expected = {"schema_version": "1.0", "diff_sha256": digest(patch), "paths": files,
+                "hunks": [{"index": index, "path": path} for index, path in hunks]}
+    # Compare canonical JSON, not Python equality (True is not a hunk index).
+    check(sha(actual) == sha(expected), "The installed inventory differs from the original diff.")
+    return actual
+
+
+def validate_policy(raw, provider, candidate, paths):
+    plan = parse(raw)
+    fields(plan, ("schema_version", "status", "identity", "diff", "verification", "operations",
+                  "provider_configuration"), "Review plan")
+    identity = fields(plan["identity"], ("base_sha", "head_sha", "repository", "pull_request"), "Review plan identity")
+    scope = fields(plan["verification"], ("coverage_mode", "changed_paths", "reviewed_paths"), "Review plan coverage")
+    diff = fields(plan["diff"], ("status", "supplied", "files"), "Review plan diff")
+    effect_free = {"approval": False, "publication": False, "github_writes": 0, "provider_calls": 0}
+    check(plan["schema_version"] == "v1" and plan["status"] == "ready"
+          and diff["status"] == "ready" and diff["supplied"] is True and type(diff["files"]) is int
+          and diff["files"] == len(paths)
+          and identity["base_sha"] == candidate["base_commit"] and identity["head_sha"] == candidate["commit"]
+          and identity["repository"] is None and identity["pull_request"] is None
+          and scope["coverage_mode"] == "full"
+          and all(type(scope[name]) is list and all(type(path) is str for path in scope[name])
+                  and sorted(scope[name]) == sorted(paths) for name in ("changed_paths", "reviewed_paths"))
+          and sha(plan["operations"]) == sha(effect_free), "Review planning did not describe a complete, read-only candidate.")
+    selected = fields(plan["provider_configuration"], ("provider", "profile", "model", "base_url",
+                       "execution_location", "inference_location", "qualification_status", "decision"), "Review provider policy")
+    model = selected["model"]
+    decision = fields(selected["decision"], ("enabled",), "Review decision policy")
+    check(type(model) is str and bool(model.strip()) and type(selected["base_url"]) is str
+          and selected["execution_location"] == "local" and decision["enabled"] is False,
+          "The fixed Review route requires a model and no secondary decision route.")
+    if provider == "fixture":
+        check(selected["provider"] == "fixture" and model == "fixture-v1" and selected["base_url"] == ""
+              and selected["profile"] is None and selected["inference_location"] == "local",
+              "Review planning selected a different fixture policy.")
+    elif provider == CLOUD_PROFILE:
+        check(selected["provider"] == "ollama" and model == CLOUD_MODEL and selected["profile"] == CLOUD_PROFILE
+              and selected["base_url"] == "https://ollama.com/api" and selected["qualification_status"] == "qualified"
+              and selected["inference_location"] == "remote", "Review planning selected a different cloud policy.")
+    else:
+        url = urlsplit(selected["base_url"])
+        check(provider == "local-ollama" and selected["provider"] == "ollama" and selected["profile"] is None
+              and selected["inference_location"] == "local" and url.scheme in {"http", "https"}
+              and url.hostname in {"127.0.0.1", "::1", "localhost"} and url.username is None and url.password is None
+              and not url.query and not url.fragment, "Review planning selected a non-local provider policy.")
+    # Do not persist credential status, endpoints, or the unfiltered plan output.
+    return {"provider": selected["provider"], "model": model, "profile": selected["profile"],
+            "inference_location": selected["inference_location"]}
 
 
 def prepare(h, settings, root, journal):
@@ -81,27 +157,51 @@ def prepare(h, settings, root, journal):
     check(c and c["dirty"] is False, "Review requires a frozen candidate.")
     patch = journal.artifact(c["diff_sha256"])
     inventory(patch)
+    (root / "input.diff").write_bytes(patch)
     return {"run_ref": str(root), "provider": provider}
+
+
+def qualify(h, tool):
+    """Freeze the wheel, diff inventory and effective policy before the claim commits."""
+    n, c = h["native"], h["candidate"]
+    root, provider = Path(n["root"]), n["provider"]
+    diff = root / "input.diff"
+    patch = read(diff)
+    check(digest(patch) == c["diff_sha256"], "The Review input is not the retained candidate diff.")
+    code, raw = isolated_call(tool, ["plan", "--diff", diff, "--json", "--diff-inventory-only"], root,
+                              timeout=PLAN_TIMEOUT_SECONDS)
+    require(code == 0, "review_inventory_unavailable", "The installed reviewer cannot inventory this diff.", 3)
+    observed = validate_inventory(raw, patch)
+    code, plan = isolated_call(tool, ["plan", "--diff", diff, "--json", "--config", root / "config.yml",
+                               "--base-sha", c["base_commit"], "--head-sha", c["commit"],
+                               *provider_args(provider)], root, timeout=PLAN_TIMEOUT_SECONDS)
+    check(code == 0, "The installed reviewer could not resolve this policy.")
+    try:
+        policy = validate_policy(plan, provider, c, observed["paths"])
+    except (ValueError, TypeError) as exc:
+        raise Refusal("native_evidence", "The installed reviewer reported an invalid policy.", 3) from exc
+    qualify_installation(tool)
+    return {"review_qualification": {**provenance(), "inventory_sha256": digest(raw),
+                                    "diff_sha256": c["diff_sha256"], "policy": policy}}
 
 
 def launch(h, journal):
     n = h["native"]
     root, c, settings = Path(n["root"]), h["candidate"], n["settings"]
     check(digest(read(root / "config.yml")) == settings["config_sha256"], "The reserved review configuration changed.")
-    patch = journal.artifact(c["diff_sha256"])
-    with (root / "input.diff").open("xb") as f:
-        f.write(patch)
+    check(read(root / "input.diff") == journal.artifact(c["diff_sha256"]),
+          "The reserved review diff changed.")
+    qualify_installation(n["tool"])
     args = ["--diff", root / "input.diff", "--config", root / "config.yml", "--base-sha", c["base_commit"],
             "--head-sha", c["commit"], "--format", "json", "--exit-semantics", "review", "--no-learning-proposals",
             "--output", root / "result.json", "--outcome", root / "outcome.json"]
-    if n["provider"] == CLOUD_PROFILE:
-        args.extend(["--provider", "cloud-ollama", "--profile", CLOUD_PROFILE, "--model", CLOUD_MODEL])
-    else:
-        args.extend(["--provider", n["provider"]])
+    args.extend(provider_args(n["provider"]))
+    if n["provider"] == "local-ollama":
+        args.extend(["--model", n["review_qualification"]["policy"]["model"]])
     if n["provider"] == "fixture":
         check(digest(read(root / "fixture.json")) == settings["fixture_sha256"], "The reserved review fixture changed.")
-        args.extend(["--model", "fixture-v1", "--fixture-response", root / "fixture.json"])
-    code, _ = invoke(n["tool"], args, root)
+        args.extend(["--fixture-response", root / "fixture.json"])
+    code, _ = isolated_call(n["tool"], args, root)
     blobs = {}
     capture = {"exit_code": code}
     for name in ("result", "outcome"):
@@ -126,6 +226,12 @@ def observe(h, journal, evidence):
     fields(outcome, ("schema_version", "base_sha", "head_sha", "status", "stage_summary"), "ReviewSensei outcome")
     fields(result, ("provider", "coverage", "review_status", "evidence_policy", "comments"), "ReviewSensei result")
     expected_provider = n["provider"]
+    if "review_qualification" in n:
+        observed = n["review_qualification"]
+        check(all(observed.get(k) == v for k, v in provenance().items())
+              and observed["diff_sha256"] == c["diff_sha256"]
+              and result.get("model") == observed["policy"]["model"],
+              "The review differs from its reserved wheel, candidate, or effective model.")
     if expected_provider == CLOUD_PROFILE:
         check(result.get("model") == CLOUD_MODEL, "The review model differs from the selected profile.")
         expected_provider = "ollama"
@@ -161,7 +267,7 @@ def observe(h, journal, evidence):
           "ReviewSensei has open or unverified finding dispositions.")
     active = [i for i in lifecycles if i["state"] in {"new", "still-present"}]
     # A successful native review may retain an explicitly non-blocking note.
-    # Match active lifecycle IDs using the pinned v0.9.0 identity, not list
+    # Match active lifecycle IDs using the supported lifecycle identity, not list
     # position, and never use an advisory to clear an unrelated obligation.
     advisory_ids = set()
     explicit_advisories = bool(comments)

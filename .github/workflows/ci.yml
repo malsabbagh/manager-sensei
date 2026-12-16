@@ -36,54 +36,45 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: malsabbagh/qa-sensei
-          ref: 7b80bac58a185ccda9ac90298a3d9cee6beb1454
+          ref: b8392d9fe8a99eb2f841d75fcfa80b1b7b0a8903
           path: component-src/qa
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: malsabbagh/code-sensei
-          ref: 184be3c5570a197015482951bee1c5c954fd3080
+          ref: 996542a8198f3795a562953e3542e5724744ab6e
           path: component-src/code
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: malsabbagh/review-sensei
-          ref: 6a8bece004b5c4d99da00f324239d93d75c09eab
-          path: component-src/review
+          ref: 1dd6fb80fe80f581e7719abb09ef64bf299e9421
+          path: component-src/review-lock
           persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: malsabbagh/review-sensei
-          ref: a69fb60915f9d3046fcbb1a4b8dc796f2e9e57ea
-          path: component-src/embedded-review
-          persist-credentials: false
-      - name: Install pinned CLIs and exercise interruption controls
+      - name: Install one published Review wheel and qualify all four CLIs
+        env:
+          SOURCE_DATE_EPOCH: '1700000000'
         run: |
           python -m venv "$RUNNER_TEMP/pilot"
-          python -m venv "$RUNNER_TEMP/embedded"
-          "$RUNNER_TEMP/embedded/bin/python" -m pip install ./component-src/embedded-review
-          pair="$RUNNER_TEMP/qa-manager-wheels"
-          "$RUNNER_TEMP/pilot/bin/python" -m pip wheel --no-deps --wheel-dir "$pair" . ./component-src/qa
-          git rev-parse HEAD
-          git -C component-src/qa rev-parse HEAD
-          sha256sum "$pair"/*.whl
-          "$RUNNER_TEMP/pilot/bin/python" -m pip install "$pair"/*.whl ./component-src/code ./component-src/review
           export PATH="$RUNNER_TEMP/pilot/bin:$PATH"
           export MANAGER_CLI="$RUNNER_TEMP/pilot/bin/manager-sensei"
-          export MANAGER_EMBEDDED_REVIEW="$RUNNER_TEMP/embedded/bin/review-sensei"
           export CODE_SENSEI_FIXTURE_SOURCE="$GITHUB_WORKSPACE/component-src/code"
           export MANAGER_REQUIRE_PILOT=1
-          test "$(command -v review-sensei)" = "$RUNNER_TEMP/pilot/bin/review-sensei"
-          embedded_version=$("$MANAGER_EMBEDDED_REVIEW" --version)
-          independent_version=$(review-sensei --version)
-          echo "Embedded ReviewSensei $embedded_version, independent ReviewSensei $independent_version"
-          test "$embedded_version" = '0.8.8'
-          test "$independent_version" = '0.9.0'
-          python -VV
-          uname -srm
+          export MANAGER_PILOT_OUT="$RUNNER_TEMP/manager-shared-review-run"
+          wheels="$RUNNER_TEMP/qualification-wheels"
+          evidence="$RUNNER_TEMP/shared-review-evidence"
+          mkdir -p "$wheels" "$evidence"
+          lock=component-src/review-lock/docs/validation/review-0.9.4.lock.json
+          printf '%s  %s\n' f07ec4e5a739269a5de10b16133d4863da1ae4e2b3b65de3ceea9a9cbaca6193 "$lock" | sha256sum -c -
+          python -m pip install 'setuptools==84.0.0' 'wheel==0.48.0'
+          python -m pip wheel --no-deps --no-build-isolation --wheel-dir "$wheels" . ./component-src/code ./component-src/qa
+          python -m pip download --no-deps --only-binary=:all: --dest "$wheels" 'review-sensei==0.9.4'
+          review="$wheels/review_sensei-0.9.4-py3-none-any.whl"
+          printf '%s  %s\n' 83f64f830198ebb7f708762f9f2c8500353d978ea6f011d202c4056c16f21264 "$review" | sha256sum -c -
+          code=("$wheels"/code_sensei-*.whl)
+          python -m pip install "${code[0]}[review]" "$wheels"/manager_sensei-*.whl "$wheels"/qa_sensei-*.whl "$review"
           python -m pip check
-          qa-sensei capabilities --json
-          manager-sensei capabilities --json
+          python -I tests/qualify_installation.py "$wheels" "$lock" . component-src/code component-src/qa | tee "$evidence/installation.json"
           python -I - <<'PY'
           import unittest
 
@@ -92,3 +83,21 @@ jobs:
           if not result.testsRun or result.skipped or not result.wasSuccessful():
               raise SystemExit("The installed pilot requires a complete run without skips")
           PY
+          # Replay with the actual QA consumer, not a copy of Manager's assertions.
+          cp "$MANAGER_PILOT_OUT/journal.db" "$RUNNER_TEMP/qa-replay.db"
+          mv "$MANAGER_PILOT_OUT" "$MANAGER_PILOT_OUT-offline"
+          python -I component-src/qa/tests/qualify_manager.py "$RUNNER_TEMP/qa-replay.db" > "$evidence/qa-replay.json"
+          python -I - <<'PY'
+          import unittest
+
+          suite = unittest.defaultTestLoader.discover("component-src/qa/tests", pattern="qualify_manager_bounds.py")
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if not result.testsRun or result.skipped or not result.wasSuccessful():
+              raise SystemExit("QA retained-replay controls did not all pass")
+          PY
+          cp "$lock" "$evidence/review-0.9.4.lock.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shared-review-qualification
+          path: ${{ runner.temp }}/shared-review-evidence/
+          if-no-files-found: error

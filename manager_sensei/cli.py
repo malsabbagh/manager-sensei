@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .review_adapter import VERSION as INDEPENDENT_REVIEW_VERSION
+from .review_install import VERSION as REVIEW_VERSION, provenance as review_provenance
 from .core import (Journal, MAX_ARTIFACTS, MAX_BYTES, Refusal, behavior_digest,
                    build_plan, canonical, interview, load, require, validate)
 
@@ -56,7 +56,8 @@ def parser():
 
 def capabilities():
     return {"schema": "sensei.manager.capabilities/1.0", "version": __version__,
-            "qualified_review_versions": {"independent": INDEPENDENT_REVIEW_VERSION, "code_sensei_fixture": "0.8.8"},
+            "qualified_review_versions": {"independent": REVIEW_VERSION, "code_sensei_fixture": REVIEW_VERSION},
+            "review_wheel": review_provenance(),
             "operations": ["plan", "validate", "interview", "init", "claim", "dispatch", "record", "observe", "status", "resume", "report", "gate", "events", "export-artifact"],
             "schemas": ["sensei.manager.plan/1.0", "sensei.manager.handoff/1.0", "sensei.manager.receipt/1.0", "sensei.candidate/1.0"],
             "automatic_dispatch": True, "fixed_adapters": ["cli:qa-sensei", "cli:code-sensei", "cli:code-sensei:muse-receipt", "cli:review-sensei:fixture", "cli:review-sensei:local-ollama", "cli:review-sensei:deep-verification", "cli:manager-sensei"], "native_status_reconciliation": True,

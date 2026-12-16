@@ -280,6 +280,40 @@ class RetainedBundleTests(CLI):
         self.assertIn("completion marker changed", receipt["reason"])
         self.assertEqual(receipt["artifacts"], [])
 
+    def assert_export_verification_holds(self, fault, reason):
+        observed = self.repo / ".qa-observations"
+        original = (self.copy / "export.json").read_bytes()
+        calls = []
+
+        def observe(tool, args, cwd, **bounds):
+            operation = args[0]
+            calls.append(operation)
+            code, raw = invoke(tool, args, cwd, **bounds)
+            if operation == "capabilities" and fault == "unavailable":
+                report = json.loads(raw)
+                report["operations"].remove("verify-export")
+                return code, json.dumps(report).encode()
+            if operation == "verify-export" and fault == "different-bytes":
+                self.assertEqual(raw, original)
+                return code, raw + b"\n"
+            return code, raw
+
+        with closing(Journal(self.db)) as journal, patch.object(qa_adapter, "invoke", side_effect=observe):
+            report = native_dispatch(journal, "qa", "observe-bundle", 1, self.settings)
+        receipt = self.task(report, "qa")["receipt"]
+        self.assertEqual((receipt["state"], receipt["effects"]), ("blocked", "unknown"))
+        self.assertIn(reason, receipt["reason"])
+        self.assertNotIn("gate", calls)
+        self.assertNotIn("run", calls)
+        self.assertEqual((self.copy / "export.json").read_bytes(), original)
+        self.assertEqual(observed.read_bytes(), b"-1\n")
+
+    def test_missing_native_export_verifier_cannot_settle_new_qa(self):
+        self.assert_export_verification_holds("unavailable", "requires native verify-export")
+
+    def test_changed_native_export_bytes_cannot_settle_new_qa(self):
+        self.assert_export_verification_holds("different-bytes", "could not reproduce")
+
     def test_missing_evidence_and_schema_conflict(self):
         p = self.copy / "bundle/receipt.json"
         p.write_bytes(p.read_bytes() + b" ")
