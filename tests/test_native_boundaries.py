@@ -379,7 +379,7 @@ class JournalSettlementTests(CLI):
         reported = self.task(self.cli("report")["data"], "qualify")
         self.assertEqual((reported["state"], reported["receipt"]), ("failed", receipt))
 
-    def _reserve_code(self, journal):
+    def _passing_baseline(self):
         # Provide a baseline verdict and retain its complete two-leaf QA bundle
         # so the normal reservation gate, not a manually reset state, runs.
         qa = Evidence(self.h)
@@ -390,8 +390,17 @@ class JournalSettlementTests(CLI):
             for name, ref in zip(("plan.json", "receipt.json"), qa.refs[:2])
         ]
         qa.add("qa_bundle_manifest", canonical({"artifacts": leaves}), self.root / "manifest.json")
-        receipt = qa.receipt("passed", "Baseline independently qualified.", criteria={"sum": "passed"})
-        journal.record(receipt, "receipt." + sha(receipt), 2, native_blobs=qa.blobs)
+        baseline = {"schema": "sensei.candidate/1.0", **self.h["source"],
+                    "commit": self.h["source"]["base_commit"], "tree": "c" * 40,
+                    "diff_sha256": digest(b""), "dirty": False, "untracked_sha256": sha([]),
+                    "fixture_sha256": "e" * 64, "environment_sha256": "f" * 64}
+        receipt = qa.receipt("passed", "Baseline independently qualified.", candidate=baseline,
+                             criteria={"sum": "passed"})
+        return receipt, qa.blobs
+
+    def _reserve_code(self, journal):
+        receipt, blobs = self._passing_baseline()
+        journal.record(receipt, "receipt." + sha(receipt), 2, native_blobs=blobs)
         handoff, launch = journal.dispatch_intent(
             "implement", "code", 3, {},
             lambda _h: {"component": "code-sensei", "run_ref": "code-run", "root": str(self.root),
@@ -399,6 +408,93 @@ class JournalSettlementTests(CLI):
         )
         self.assertTrue(launch)
         return handoff
+
+    def test_native_snapshot_keeps_the_original_policy_inventory_and_revision(self):
+        with closing(Journal(self.db)) as journal:
+            plan, revision = journal._workflow()
+            rows = journal._rows()
+            new_policy = deepcopy(plan)
+            new_policy["approvals"]["behavior"] = None
+            new_checks = deepcopy(plan)
+            new_checks["behavior"]["acceptance"]["extra"] = "Additional required criterion."
+            for task in new_checks["tasks"]:
+                if task["role"] != "manager":
+                    task["acceptance"].append("extra")
+            for approval in new_checks["approvals"].values():
+                approval["digest"] = behavior_digest(new_checks)
+            validate_native_plan(new_checks)
+            for name, snapshot, inventory in (
+                ("policy", (new_policy, revision), rows),
+                ("criteria", (new_checks, revision), rows),
+                ("revision", (plan, revision - 1), rows),
+                ("incomplete", (plan, revision), {k: r for k, r in rows.items() if k != "qa"}),
+                ("extra", (plan, revision), rows | {"other": rows["qualify"]}),
+            ):
+                with (self.subTest(name=name), patch.object(journal, "_workflow", return_value=snapshot),
+                      patch.object(journal, "_rows", return_value=inventory)):
+                    with self.assertRaises(Refusal) as rejected:
+                        journal.report()
+                    self.assertEqual(rejected.exception.code, "native_snapshot_mismatch")
+                    self.assertEqual(rejected.exception.exit_code, 3)
+            self.assertEqual(journal.report()["revision"], revision)
+
+    def test_native_pass_requires_the_original_subject_producer_and_confirmed_work(self):
+        receipt, blobs = self._passing_baseline()
+        with closing(Journal(self.db)) as journal:
+            before = journal.report()
+            for edit, expected in (
+                ({"effects": "not_sent"}, "native_obligation_mismatch"),
+                ({"candidate": None}, "native_obligation_mismatch"),
+                ({"candidate": receipt["candidate"] | {"commit": "b" * 40}}, "native_obligation_mismatch"),
+                ({"artifacts": [a | {"producer": "review-sensei"} for a in receipt["artifacts"]]},
+                 "native_obligation_mismatch"),
+                ({"artifacts": receipt["artifacts"] + receipt["artifacts"][:1]}, "native_obligation_mismatch"),
+                ({"criteria": {}}, "coverage_mismatch"),
+                *(({"criteria": {"sum": result}}, "incomplete_acceptance")
+                  for result in ("skipped", "flaky", "not_run", "failed", "blocked")),
+            ):
+                amended = receipt | edit
+                with self.subTest(edit=edit):
+                    with self.assertRaises(Refusal) as rejected:
+                        journal.record(amended, "receipt." + sha(amended), 2, native_blobs=blobs)
+                    self.assertEqual(rejected.exception.code, expected)
+            self.assertEqual(journal.report(), before)
+            # A known failure and an unknown effect are independent facts.
+            failure = receipt | {"state": "failed", "criteria": {"sum": "failed"}, "effects": "unknown",
+                                 "obligations": ["Verify outstanding usage."], "reason": "Baseline not qualified."}
+            journal.record(failure, "receipt." + sha(failure), 2, native_blobs=blobs)
+        held = self.cli("gate", "--require-current", expected=3)["data"]
+        self.assertEqual(self.task(held, "qualify")["state"], "failed")
+        self.assertEqual([h["operation_id"] for h in held["unresolved_operations"]], ["baseline"])
+        self.assertFalse(held["native_evidence_complete"])
+
+    def test_replay_rechecks_baseline_task_role_criteria_and_dispatch(self):
+        with closing(Journal(self.db)) as journal:
+            self._reserve_code(journal)
+            original = journal.report()
+            self.assertEqual(self.task(original, "qualify")["state"], "passed")
+            lookup = journal.operation
+            intent = lookup("baseline")
+            for key, edit in (
+                ("task", {"role": "review"}),
+                ("task", {"required_capabilities": ["verify_candidate"]}),
+                ("task", {"acceptance": []}),
+                ("task", {"acceptance": ["sum", "sum"]}),
+                ("native", {"component": "review-sensei"}),
+                ("native", {"settings": {"suite": "other"}}),
+                ("source", {"base_commit": "b" * 40}),
+            ):
+                changed = intent | {key: intent[key] | edit}
+
+                def read(op, changed=changed, **kwargs):
+                    return changed if op == "baseline" else lookup(op, **kwargs)
+
+                with self.subTest(edit=edit), patch.object(journal, "operation", side_effect=read):
+                    report = journal.report()
+                    self.assertEqual(self.task(report, "qualify")["state"], "blocked")
+                    self.assertIn("native_obligation_mismatch", self.task(report, "qualify")["blockers"])
+                    self.assertEqual(report["unresolved_operations"], original["unresolved_operations"])
+            self.assertEqual(journal.report(), original)
 
     def test_malformed_native_code_artifacts_are_refused_on_write_and_read(self):
         with closing(Journal(self.db)) as journal:

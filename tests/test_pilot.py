@@ -8,8 +8,10 @@ import signal
 import sqlite3
 import sys
 import time
+from unittest.mock import patch
 
 from manager_sensei.core import Journal, Refusal, sha as document_sha
+from manager_sensei.current_gate import current_gate
 from test_native import CLI, pilot, save, sha
 
 
@@ -125,6 +127,35 @@ class InstalledPilot(CLI):
             self.env.pop("PILOT_LOSE_ACK")
         report = self.cli("gate", expected=3)["data"]
         self.assertEqual([o["operation_id"] for o in report["unresolved_operations"]], ["op-" + task])
+
+    def assert_replay_subjects(self, final):
+        """A single inconsistent read is a hold, not a reason to rerun a component."""
+        calls = self.calls.read_bytes()
+        with closing(Journal(self.db)) as journal:
+            original = journal.operation
+            subject = final["candidate"]
+            for name in ("review", "qa", "continuity"):
+                receipt = self.task(final, name)["receipt"]
+                dispatch_id = receipt["handoff_operation_id"]
+                settlement_id = "receipt." + document_sha(receipt)
+                for key, change in (
+                    (dispatch_id, {"candidate": subject | {"tree": "0" * 40}}),
+                    (dispatch_id, {"candidate": subject | {"fixture_sha256": "0" * 64}}),
+                    (settlement_id, {"state": "failed"}),
+                    (settlement_id, {"task_id": "implement"}),
+                ):
+                    def read(op, key=key, change=change, **kwargs):
+                        observed = original(op, **kwargs)
+                        return observed | change if op == key else observed
+
+                    with self.subTest(stage=name, change=change), patch.object(journal, "operation", side_effect=read):
+                        held, status = current_gate(journal)
+                        self.assertEqual(status, 3)
+                        self.assertFalse(held["native_evidence_complete"])
+                        self.assertIn("native_obligation_mismatch", self.task(held, name)["blockers"])
+                        self.assertEqual(held["current_candidate"]["reason"], "no_complete_native_candidate")
+            self.assertEqual(journal.report(), final)
+        self.assertEqual(self.calls.read_bytes(), calls)
 
     def test_candidate_across_installed_components(self):
         self.make_product()
@@ -263,6 +294,7 @@ class InstalledPilot(CLI):
         self.assertEqual(final["handoffs_used"], 5)
         self.assertEqual(final["candidate"], json.loads(Path(settings["candidate"]).read_bytes()))
         self.assertEqual(self.cli("resume")["data"], final)
+        self.assert_replay_subjects(final)
         self.assertEqual(len(self.code_cli("status", settings["run_id"])["attempts"]), 1)
         if os.environ.get("MANAGER_PILOT_OUT"):
             (self.root / "final-report.json").write_bytes(self.call([*self.manager, "report", "--db", self.db]))

@@ -437,6 +437,70 @@ class Journal:
     def _rows(self):
         return {row["id"]: dict(row) for row in self.db.execute("SELECT * FROM task")}
 
+    def _recorded(self, operation_id, revision, kind, **values):
+        """Compare a projection with the command committed at its own revision."""
+        if type(revision) is not int or not 0 < revision < 2**63:
+            return False
+        entry = self.db.execute(
+            "SELECT e.operation_id,e.kind,e.payload,o.payload_digest FROM event e "
+            "JOIN operation o ON o.id=e.operation_id WHERE e.seq=?", (revision,)
+        ).fetchone()
+        command = {"kind": kind, **values}
+        return (entry is not None and (kind == "native_init.v1" or operation_id == entry["operation_id"])
+                and entry["kind"] == kind and entry["payload"] == canonical(command).decode()
+                and entry["payload_digest"] == sha(command))
+
+    def _check_native_snapshot(self, plan, revision, rows):
+        # V1 has no in-place plan amendment. The original approvals, not just
+        # the digest of the behavior, are part of the initialization command.
+        validate_native_plan(plan)
+        count, bound, last = self.db.execute(
+            "SELECT COUNT(*),COUNT(o.id),MAX(e.seq) FROM event e LEFT JOIN operation o ON o.id=e.operation_id"
+        ).fetchone()
+        require(count == bound == last == revision and self._recorded(None, 1, "native_init.v1", plan=plan)
+                and rows.keys() == {task["task_id"] for task in plan["tasks"]},
+                "native_snapshot_mismatch", "The native journal no longer matches its original plan or revision.", 3)
+
+    def _native_pass_matches(self, plan, task, row, receipt, intent):
+        """A passed projection must still describe the original native task."""
+        profile = plan["routes"][task["role"]]["profile_ref"]
+        native = intent.get("native")
+        # A v1 task may only be claimed once. Compare the full task, including
+        # purpose and criterion inventory, without treating True as integer 1.
+        expected = {"schema": "sensei.manager.handoff/1.0", "workflow_id": plan["workflow_id"],
+                    "task_id": task["task_id"], "task": task, "attempt_id": task["task_id"] + ".1",
+                    "operation_id": row["active_operation"], "dispatch": "intent_committed",
+                    "profile_ref": profile, "source": plan["source"], "behavior_digest": behavior_digest(plan),
+                    "candidate": receipt["candidate"] if "candidate" in task["inputs"] else None}
+        if (row["attempts"] != 1 or not expected.keys() <= intent.keys()
+                or canonical({k: intent[k] for k in expected}) != canonical(expected)):
+            return False
+        if (not isinstance(native, dict) or native.get("component") != profile.split(":")[1]
+                or native.get("run_ref") != receipt["component_run_ref"]
+                or receipt["workflow_id"] != plan["workflow_id"] or receipt["task_id"] != task["task_id"]
+                or receipt["handoff_operation_id"] != row["active_operation"]
+                or not self._recorded(row["active_operation"], intent.get("revision"), "dispatch.v1",
+                                      task_id=task["task_id"], settings=native.get("settings"))):
+            return False
+        if (receipt["effects"] != "confirmed" or receipt["obligations"]
+                or set(receipt["criteria"]) != set(task["acceptance"])
+                or any(value not in ("passed", "pass") for value in receipt["criteria"].values())):
+            return False
+        # The QA bundle's own ArtifactRefs use its native producer spelling.
+        producers = {"qa-sensei", "qasensei"} if task["role"] == "qa" else {native["component"]}
+        refs = receipt["artifacts"]
+        if len({ref["kind"] for ref in refs}) != len(refs) or any(ref["producer"] not in producers for ref in refs):
+            return False
+        try:
+            candidate = validate_candidate(receipt["candidate"], plan["source"])
+        except Refusal:
+            return False
+        if task["required_capabilities"] == ["qualify_route"]:
+            return (candidate["commit"] == plan["source"]["base_commit"] and not candidate["dirty"]
+                    and candidate["untracked_sha256"] == sha([])
+                    and candidate["diff_sha256"] == hashlib.sha256(b"").hexdigest())
+        return True
+
     def _code_qualification(self, receipt, *, historical=False):
         intent = self.operation(receipt["handoff_operation_id"], kind="dispatch.v1")
         if intent and intent.get("profile_ref") == MUSE_CODE_PROFILE:
@@ -507,38 +571,51 @@ class Journal:
             return data["qualification"]
         return None
 
-    def _evidence_ok(self, receipt, task, *, historical=False):
+    def _evidence_blocker(self, receipt, task, plan, row, *, historical=False):
         native = self._workflow_table() == "native_workflow"
         _require_current_code_artifacts(receipt["artifacts"], task["role"], native=native)
-        if native and receipt["state"] == "passed":
-            settlement = self.operation("receipt." + sha(receipt), kind="native_receipt.v1")
+        if native and row["state"] == "passed":
+            if receipt["state"] != "passed":
+                return "native_obligation_mismatch"
+            receipt_digest = sha(receipt)
+            settlement_id = "receipt." + receipt_digest
+            settlement = self.operation(settlement_id, kind="native_receipt.v1")
             kinds = {a["kind"] for a in receipt["artifacts"]}
             intent = self.operation(receipt["handoff_operation_id"], kind="dispatch.v1")
             profile = intent.get("profile_ref") if intent else None
             if task["role"] == "code" and profile not in ("cli:code-sensei", MUSE_CODE_PROFILE):
-                return False
-            if (not intent or not settlement or settlement.get("receipt_digest") != sha(receipt)
+                return "native_obligation_mismatch"
+            if (not intent or not settlement or settlement.get("receipt_digest") != receipt_digest
                     or not (set(task["required_evidence"]) | native_required_evidence(task["role"], profile)) <= kinds):
-                return False
+                return "retained_artifact_integrity"
+            historical_muse = False
             if task["role"] == "code":
                 qualification = self._code_qualification(receipt, historical=historical)
                 if qualification is None:
-                    return False
+                    return "retained_artifact_integrity"
+                historical_muse = qualification == "historical_muse"
+            # Pre-contract Muse receipts remain visible only as blocked history.
+            if not historical_muse:
+                if (not self._native_pass_matches(plan, task, row, receipt, intent)
+                        or settlement.get("task_id") != task["task_id"] or settlement.get("state") != "passed"
+                        or not self._recorded(settlement_id, settlement.get("revision"),
+                                              "native_receipt.v1", receipt=receipt)):
+                    return "native_obligation_mismatch"
         for artifact in receipt["artifacts"]:
             stored = self.db.execute("SELECT content FROM artifact WHERE sha256=?", (artifact["sha256"],)).fetchone()
             if stored is None or len(stored[0]) != artifact["bytes"] or hashlib.sha256(stored[0]).hexdigest() != artifact["sha256"]:
-                return False
+                return "retained_artifact_integrity"
             if artifact["kind"] == "qa_bundle_manifest" and native:
                 # The native manifest also binds plan.json, receipt.json and every check log.
                 try:
                     entries = qa_manifest_entries(parse(stored[0]))
                 except Refusal:
-                    return False
+                    return "retained_artifact_integrity"
                 for entry in entries:
-                    row = self.db.execute("SELECT content FROM artifact WHERE sha256=?", (entry["sha256"],)).fetchone()
-                    if row is None or len(row[0]) != entry["size"] or hashlib.sha256(row[0]).hexdigest() != entry["sha256"]:
-                        return False
-        return True
+                    leaf = self.db.execute("SELECT content FROM artifact WHERE sha256=?", (entry["sha256"],)).fetchone()
+                    if leaf is None or len(leaf[0]) != entry["size"] or hashlib.sha256(leaf[0]).hexdigest() != entry["sha256"]:
+                        return "retained_artifact_integrity"
+        return None
 
     def _blockers(self, plan, task, rows):
         blockers = []
@@ -555,7 +632,8 @@ class Journal:
         by_id = {item["task_id"]: item for item in plan["tasks"]}
         for dependency in task["dependencies"]:
             if rows[dependency]["state"] != "passed": blockers.append(f"dependency:{dependency}")
-            elif not rows[dependency]["receipt"] or not self._evidence_ok(stored_receipt(rows[dependency]["receipt"]), by_id[dependency]):
+            elif not rows[dependency]["receipt"] or self._evidence_blocker(
+                    stored_receipt(rows[dependency]["receipt"]), by_id[dependency], plan, rows[dependency]):
                 blockers.append(f"dependency_evidence:{dependency}")
         route = plan["routes"][task["role"]]
         if not route["available"]: blockers.append(f"route_unavailable:{task['role']}")
@@ -574,19 +652,22 @@ class Journal:
             row = rows[task["task_id"]]
             if task["role"] == "code" and row["state"] == "passed" and row["receipt"]:
                 receipt = stored_receipt(row["receipt"])
-                if receipt["state"] == "passed" and self._evidence_ok(receipt, task, historical=historical):
+                if receipt["state"] == "passed" and not self._evidence_blocker(
+                        receipt, task, plan, row, historical=historical):
                     candidates.append(receipt["candidate"])
         require(len({sha(c) for c in candidates}) <= 1, "candidate_conflict", "Code tasks disagree on final candidate.", 3)
         return candidates[0] if candidates else None
 
     def _reserve(self, task_id, operation_id, *, native):
-        plan, _ = self._workflow(); rows = self._rows()
+        plan, revision = self._workflow(); rows = self._rows()
+        require((self._workflow_table() == "native_workflow") == native, "route_mismatch",
+                "Use the handoff operation declared by the approved route.", 3)
+        if native:
+            self._check_native_snapshot(plan, revision, rows)
         tasks = {t["task_id"]: t for t in plan["tasks"]}
         require(task_id in tasks, "task_missing", "Unknown task ID.")
         row, task = rows[task_id], tasks[task_id]
         require(row["state"] == "proposed", "task_not_claimable", "Task already has an outcome or unresolved handoff; reconcile its receipt.", 3)
-        require((self._workflow_table() == "native_workflow") == native, "route_mismatch",
-                "Use the handoff operation declared by the approved route.", 3)
         blockers = self._blockers(plan, task, rows)
         require(not blockers, "task_blocked", ", ".join(blockers), 3)
         attempt = row["attempts"] + 1
@@ -674,11 +755,13 @@ class Journal:
                     "External observation imports facts and blockers; it cannot establish acceptance or authorize dispatch.", 3)
         # Persist paths only as original transport provenance, never re-execute them.
         def action():
-            plan, _ = self._workflow(); rows = self._rows()
+            plan, revision = self._workflow(); rows = self._rows()
             require(receipt["workflow_id"] == plan["workflow_id"], "identity_mismatch", "Receipt names another workflow.", 3)
             task = next((t for t in plan["tasks"] if t["task_id"] == receipt["task_id"]), None)
             require(task is not None, "task_missing", "Unknown task.")
             native_route = self._workflow_table() == "native_workflow"
+            if native_route:
+                self._check_native_snapshot(plan, revision, rows)
             require(not native_route or native_blobs is not None or external_observation,
                     "native_receipt_required", "A native route requires evidence from its reserved CLI.", 3)
             profile = plan["routes"][task["role"]]["profile_ref"]
@@ -744,6 +827,9 @@ class Journal:
                 if task["role"] == "code": require(candidate is not None, "candidate_required", "Code must name an immutable candidate.", 3)
                 if "candidate" in task["inputs"]:
                     require(candidate == self._candidate(rows, plan), "stale_candidate", "Verdict does not bind the current candidate.", 3)
+                if native_route:
+                    require(self._native_pass_matches(plan, task, row, receipt, op),
+                            "native_obligation_mismatch", "Result does not satisfy the reserved native task.", 3)
             if native_blobs is not None:
                 expected = {a["sha256"] for a in receipt["artifacts"]}
                 require(type(native_blobs) is dict and expected <= native_blobs.keys(), "artifact_integrity",
@@ -802,7 +888,7 @@ class Journal:
             native_roles = set()
             native_workflow = self._workflow_table() == "native_workflow"
             if native_workflow:
-                validate_native_plan(plan)
+                self._check_native_snapshot(plan, revision, rows)
             fixture = native_workflow and plan["routes"]["review"]["profile_ref"].endswith(":fixture")
             muse_proof = native_workflow and plan["routes"]["code"]["profile_ref"] == MUSE_CODE_PROFILE
             candidate = self._candidate(rows, plan, historical=True)
@@ -824,17 +910,17 @@ class Journal:
                         blockers.append("native_receipt_required")
                         state = "blocked"
                 if receipt:
-                    evidence_ok = self._evidence_ok(receipt, task, historical=True)
-                    if (evidence_ok and state == "passed" and muse_proof and task["role"] == "code"
+                    problem = self._evidence_blocker(receipt, task, plan, row, historical=True)
+                    if (not problem and state == "passed" and muse_proof and task["role"] == "code"
                             and self._code_qualification(receipt, historical=True) == "historical_muse"):
                         historical_muse = True
                         blockers.append("historical_muse_evidence")
                         state = "blocked"
-                    if state == "passed" and native_workflow and task["mandatory"] and evidence_ok:
+                    if state == "passed" and native_workflow and task["mandatory"] and not problem:
                         if task["role"] == "code":
                             fixture |= self._code_qualification(receipt) == "synthetic"
                         native_roles.add(task["role"])
-                    if not evidence_ok: blockers.append("retained_artifact_integrity")
+                    if problem: blockers.append(problem)
                     if blockers and state == "passed": state = "blocked"
                 unresolved = row["active_operation"] and (receipt is None or self._unresolved(receipt))
                 if unresolved:

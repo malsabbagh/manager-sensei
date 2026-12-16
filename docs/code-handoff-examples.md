@@ -35,6 +35,11 @@ two hashes for equality would reject the correct application. The test pins
 this particular pair independently. It does not verify arbitrary applications:
 that needs Code's native verification of the baseline and resulting files.
 Commit, tree, path and run identifiers here are illustrative.
+The [Code-side frozen sample](https://github.com/malsabbagh/code-sensei/blob/4caa170c76244e4ece12ff97c8fa8788685e2207/docs/examples/code-handoff/frozen.json)
+is byte-identical (`6020e63dd7a115152d46f7d39738274542d48cea7221ff77a43175edcdaffe77`).
+The [producer control](https://github.com/malsabbagh/code-sensei/blob/4caa170c76244e4ece12ff97c8fa8788685e2207/tests/test_frozen_handoff.py)
+is distinct from this consumer example. Only Manager models the later
+accepted projection here.
 
 The candidate hash covers all fields of `sensei.candidate/1.0`.
 The acceptance links to SHA-256 of the **original file bytes** of
