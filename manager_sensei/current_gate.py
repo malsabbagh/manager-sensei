@@ -145,6 +145,7 @@ def retained_muse_git_proof(journal, report):
     check(len(code_rows) == 1, "A unique completed Code reservation is required.")
     row = code_rows[0]
     receipt = row["receipt"]
+    check(receipt["candidate"] == candidate, "The retained Muse receipt names a different candidate.")
     h = journal.operation(row["native_operation"]["operation_id"], kind="dispatch.v1")
     check(h is not None, "The original Code reservation is unavailable.")
     check(h["profile_ref"] == MUSE_CODE_PROFILE, "The current proof is not the original Muse reservation.")
@@ -181,6 +182,8 @@ def current_gate(journal):
                 0 if status == "verified" else 3)
 
     initial = journal.report()
+    if initial.get("proof_scope") == "experimental_muse_historical":
+        return result(initial, "not_verified", "historical_muse_evidence")
     if not initial["native_evidence_complete"] or not initial["candidate"]:
         return result(initial, "not_verified", "no_complete_native_candidate")
     try:

@@ -95,7 +95,8 @@ class MuseAdapterTests(unittest.TestCase):
         receipt = {"candidate": candidate, "handoff_operation_id": "op", "component_run_ref": "one",
             "artifacts": [{"kind": k, "sha256": digest(b)} for k,b in
                         (("patch",patch),("candidate_manifest",manifest),("native_receipt",message))]}
-        self.assertEqual(Journal._code_qualification(j, receipt), "historical_muse")
+        self.assertIsNone(Journal._code_qualification(j, receipt))
+        self.assertEqual(Journal._code_qualification(j, receipt, historical=True), "historical_muse")
         for i in (0, 1):
             amended = copy.deepcopy(receipt)
             amended["artifacts"][i]["sha256"] = digest(b"replacement")
@@ -108,7 +109,8 @@ class MuseAdapterTests(unittest.TestCase):
         original = canonical(binding)
         blobs[digest(original)] = original
         receipt["artifacts"].append({"kind": "muse_git_binding", "sha256": digest(original)})
-        self.assertEqual(Journal._code_qualification(j, receipt), "historical_muse")
+        self.assertIsNone(Journal._code_qualification(j, receipt))
+        self.assertEqual(Journal._code_qualification(j, receipt, historical=True), "historical_muse")
         n["verified_code_receipt_sha256"] = receipt_identity(message)
         self.assertEqual(Journal._code_qualification(j, receipt), "experimental_proposal")
         n["verified_code_receipt_sha256"] = "1" * 64
@@ -279,3 +281,20 @@ class MuseAdapterTests(unittest.TestCase):
             git.return_value = (b"different diff", observed)
             with self.assertRaisesRegex(Refusal, "differs from the stored"):
                 verify_current_muse(proof, candidate)
+
+    def test_historical_or_mismatched_muse_candidate_cannot_reach_current_gate(self):
+        from manager_sensei.current_gate import current_gate, retained_muse_git_proof
+
+        journal = Mock()
+        journal.report.return_value = {"proof_scope": "experimental_muse_historical",
+                                       "native_evidence_complete": True, "candidate": {"commit": "a" * 40}}
+        report, status = current_gate(journal)
+        self.assertEqual(status, 3)
+        self.assertEqual(report["current_candidate"]["reason"], "historical_muse_evidence")
+        journal.operation.assert_not_called()
+        mismatch = {"proof_scope": "experimental_muse_candidate", "candidate": {"commit": "a" * 40},
+                    "tasks": [{"role": "code", "state": "passed",
+                               "receipt": {"candidate": {"commit": "b" * 40}}}]}
+        with self.assertRaisesRegex(Refusal, "different candidate"):
+            retained_muse_git_proof(journal, mismatch)
+        journal.operation.assert_not_called()

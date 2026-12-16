@@ -14,7 +14,7 @@ VERSION_TIMEOUT_SECONDS = 5
 VERSION_OUTPUT_BYTES = 256
 
 
-def inventory(patch):
+def inventory(patch, *, postimage=None):
     """Count text hunks. Git's newline markers consume no lines; original patch bytes are retained."""
     files, hunks = [], []
     path = None
@@ -38,10 +38,14 @@ def inventory(patch):
             check(path and line == "+++ b/" + path, "Unsupported review file identity.")
             header = True
         elif line.startswith("@@ "):
-            match = re.match(r"@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@", line)
+            match = re.match(r"@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", line)
             check(header and match, "Unsupported review hunk.")
-            left, right = (int(n) if n is not None else 1 for n in match.groups())
+            left = int(match[1]) if match[1] is not None else 1
+            right = int(match[3]) if match[3] is not None else 1
             hunks.append((len(hunks) + 1, path))
+            if postimage is not None and right:
+                start = int(match[2])
+                postimage.setdefault(path, []).append(range(start, start + right))
     check(not left and not right and files and set(files) == {p for _, p in hunks},
           "Every changed file must have a complete reviewable hunk.")
     return files, hunks
@@ -128,7 +132,8 @@ def observe(h, journal, evidence):
     check(outcome["schema_version"] == "1.0" and outcome["base_sha"] == c["base_commit"]
           and outcome["head_sha"] == c["commit"] and result["provider"] == expected_provider,
           "The independent review has a conflicting provider or candidate.")
-    files, hunks = inventory(journal.artifact(c["diff_sha256"]))
+    postimage = {}
+    files, hunks = inventory(journal.artifact(c["diff_sha256"]), postimage=postimage)
     coverage = fields(result["coverage"], ("schema_version", "enumeration_complete", "fully_reviewed", "enumerated_paths",
                                           "files", "hunks"), "ReviewSensei coverage")
     check(all(type(coverage[k]) is list for k in ("enumerated_paths", "files", "hunks"))
@@ -165,6 +170,7 @@ def observe(h, journal, evidence):
                 or comment.get("severity") != "low" or comment.get("path") not in files
                 or type(comment.get("body")) is not str or not comment["body"].strip()
                 or type(comment.get("line")) is not int or comment["line"] <= 0
+                or not any(comment["line"] in span for span in postimage.get(comment["path"], ()))
                 or any(type(comment.get(k, "")) is not str for k in ("evidence_id", "symbol", "defect_kind"))):
             explicit_advisories = False
             break

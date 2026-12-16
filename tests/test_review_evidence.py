@@ -57,6 +57,10 @@ class ReviewEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(Refusal, "finding dispositions"):
             assess(advisory | {"comments": []}, outcome)
         with self.assertRaisesRegex(Refusal, "finding dispositions"):
+            assess(advisory | {"comments": [note | {"line": 2}]}, outcome)
+        with self.assertRaisesRegex(Refusal, "finding dispositions"):
+            assess(advisory | {"comments": [note | {"path": "elsewhere.py"}]}, outcome)
+        with self.assertRaisesRegex(Refusal, "finding dispositions"):
             assess(advisory | {"finding_lifecycles": []}, outcome)
         selection = verdict | {"selected_comments_sha256": digest(canonical([note])), "selected_admission": "A"}
         self.assertEqual(assess(advisory | {"review_verdict": selection}, outcome)["state"], "passed")
