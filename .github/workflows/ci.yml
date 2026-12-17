@@ -137,7 +137,7 @@ jobs:
         env:
           SOURCE_DATE_EPOCH: '1700000000'
         run: |
-          python -m pip install 'build==1.6.1' 'setuptools==84.0.0' 'wheel==0.48.0' 'packaging==26.4'
+          python -m pip install 'build==1.6.1' 'setuptools==84.0.0' 'wheel==0.48.0' 'packaging==26.4' 'jsonschema==4.26.0'
           wheels="$RUNNER_TEMP/typed-wheels"
           for src in . component-src/code component-src/qa component-src/review; do
             python -m build --no-isolation --wheel --outdir "$wheels" "$src"

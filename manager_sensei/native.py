@@ -245,7 +245,7 @@ def collect(journal, handoff, *, launch=False):
                 t["task_id"] == handoff["task_id"] and t["next_action"] in
                 {"awaiting_independent_review", "settle_original_code"} for t in before["tasks"]):
             # A failed settlement read must never overwrite the recoverable freeze.
-            raise Refusal("code_settlement_held", "Preserve the frozen run and original Review; settlement failed.", 3) from exc
+            raise Refusal("code_settlement_held", "Preserve the frozen run and original Review; settlement failed.", 3) from None
         # Never expose a provider diagnostic or treat a transport error as no effect.
         reason = exc.message if isinstance(exc, Refusal) else "Native evidence is missing or incompatible."
         receipt = evidence.receipt("blocked", reason, effects="unknown",

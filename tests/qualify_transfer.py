@@ -143,6 +143,13 @@ class InstalledTransfer(CLI):
         self.assertEqual(self.task(frozen, "review")["state"], "ready")
         self.assertEqual(self.cli("resume")["data"], frozen)
         self.assertEqual(self.dispatch("implement", self.settings)["data"], frozen)
+        # Replaying the exact operation reads the old reservation. A new
+        # operation cannot reserve that same implementation a second time.
+        duplicate = self.cli("dispatch", "--task-id", "implement", "--operation-id", "other-implement",
+                             "--expected-revision", frozen["revision"],
+                             "--input", save(self.root / "second.json", self.settings), expected=3)
+        self.assertEqual(duplicate["error"]["code"], "task_not_claimable")
+        self.assertEqual(self.cli("status")["data"], frozen)
         self.assertEqual(self.task(frozen, "qa")["state"], "ready")
         self.assertEqual(frozen["candidate"], self.candidate)
         read = ("manager-handoff", "read", "--run-id", self.run)

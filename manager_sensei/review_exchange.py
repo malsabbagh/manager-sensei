@@ -150,4 +150,7 @@ def read_handoff_v1(path, operation_id, *, require_review=False):
         check(journal_identity(db) == binding["journal_sha256"], "Journal changed during import.")
         return packet
     finally:
-        journal.close()
+        try:
+            journal.db.rollback()  # End the read snapshot on success and refusal.
+        finally:
+            journal.close()

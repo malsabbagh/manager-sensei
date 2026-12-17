@@ -37,6 +37,8 @@ def prepare(h, settings, root, journal):
           == {r["path"]: r["sha256"] for r in settings["admission"]["expectations"]},
           "The frozen postimages differ from the approved developer checks.")
     info.update(review_tool=tool, inventory=inv, snapshot_sha256=digest(wire(files)))
+    # Recheck after the subprocess and snapshot: installation drift while
+    # the inventory ran must roll back this reservation, not spend it.
     qualify_installation(tool, typed=True)
     journal._store_blob(c["diff_sha256"], patch)
     return info
