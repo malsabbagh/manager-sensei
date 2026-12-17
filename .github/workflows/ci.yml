@@ -102,3 +102,68 @@ jobs:
           name: shared-review-qualification
           path: ${{ runner.temp }}/shared-review-evidence/
           if-no-files-found: error
+  keyed-typed-transfer:
+    # Isolated from the ordinary published-wheel pilot: one exact unreleased
+    # Review build shared by both consumers in a single clean environment.
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: '3.14.6'
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          repository: malsabbagh/code-sensei
+          ref: b06b5346c3e35eb5aeec1dbdaa26847f95fff9fb
+          path: component-src/code
+          persist-credentials: false
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          repository: malsabbagh/review-sensei
+          ref: 40916777ed718767f8afc06a51efb42d455f888a
+          path: component-src/review
+          persist-credentials: false
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          repository: malsabbagh/qa-sensei
+          ref: b8392d9fe8a99eb2f841d75fcfa80b1b7b0a8903
+          path: component-src/qa
+          persist-credentials: false
+      - name: Verify the shared typed build, recover the original run and reject held evidence
+        shell: bash
+        env:
+          SOURCE_DATE_EPOCH: '1700000000'
+        run: |
+          python -m pip install 'build==1.6.1' 'setuptools==84.0.0' 'wheel==0.48.0' 'packaging==26.4' 'jsonschema==4.26.0'
+          wheels="$RUNNER_TEMP/typed-wheels"
+          for src in . component-src/code component-src/qa component-src/review; do
+            python -m build --no-isolation --wheel --outdir "$wheels" "$src"
+          done
+          review="$wheels/review_sensei-0.9.4-py3-none-any.whl"
+          printf '%s  %s\n' 22cdce4c28e4ba2a0b8bf092cd08908b5a39a935cda9b68972005a254df9d377 "$review" | shasum -a 256 -c -
+          python -m venv "$RUNNER_TEMP/typed"
+          export PATH="$RUNNER_TEMP/typed/bin:$PATH" MANAGER_CLI="$RUNNER_TEMP/typed/bin/manager-sensei"
+          code=("$wheels"/code_sensei-*.whl)
+          python -m pip install "${code[0]}[review]" "$wheels"/manager_sensei-*.whl "$wheels"/qa_sensei-*.whl "$review"
+          python -m pip check
+          tests="$GITHUB_WORKSPACE/tests"
+          src="$GITHUB_WORKSPACE/component-src"
+          cd "$RUNNER_TEMP"
+          python -I "$tests/qualify_installation.py" --typed "$wheels" "$src/review" "$GITHUB_WORKSPACE" "$src/code" "$src/qa" | tee typed-installation.json
+          python -I - "$tests" <<'PY'
+          import sys
+          import unittest
+
+          suite = unittest.defaultTestLoader.discover(sys.argv[1], pattern="qualify_transfer.py")
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if result.testsRun < 4 or result.skipped or not result.wasSuccessful():
+              raise SystemExit("Every installed transfer control is mandatory")
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: keyed-typed-installation
+          path: ${{ runner.temp }}/typed-installation.json
+          if-no-files-found: error

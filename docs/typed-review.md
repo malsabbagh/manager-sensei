@@ -4,7 +4,9 @@ Use the explicit native plan profile `cli:review-sensei:typed-v1:fixture`
 for a single independent review of a frozen candidate. Keep the ordinary
 fixture, local and cloud profiles on the exact published Review wheel. A
 feature build is not interchangeable with that wheel even at the same
-version. Code's own Reviewer stays on its existing published pin.
+version. Code's own Reviewer stays on its existing published pin. The
+[separate keyed handoff](keyed-review.md) uses the same typed build as
+Manager for independent evidence instead of invoking another reviewer.
 
 The new profile uses a separately pinned build of ReviewSensei. Before
 dispatch Manager checks its executable, full payload and origin, the native

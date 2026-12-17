@@ -11,6 +11,10 @@ The installed distributions and operator are trusted. Keep native captures priva
 For older journals, read [Retired native journals](#retired-native-journals)
 before using the workflow or recovery commands.
 
+For the separate operator-driven, synthetic keyed Code profile, see
+[settling the original run with one typed review](keyed-review.md). Use its
+isolated four-wheel environment, not the published setup below.
+
 ## Create the workflow
 
 Start with a `sensei.manager.request/1.0` such as the supplied

@@ -11,6 +11,19 @@ December 16, 2026. The native pilot and the original operator workflow are alpha
 - Fresh-process resume/report and a fail-closed acceptance gate.
 - Portable source, deterministic controls, MIT packaging and initial CI configuration.
 
+## Original keyed Code run and typed Review (offline)
+
+The [installed transfer control](docs/keyed-review.md) exercises the
+Manager #9 and #7 boundary with Code #74/#83. On December 16, four controls
+passed on each macOS Python 3.11.15 and 3.14.6 environment with Code
+`b06b5346c3e3`, QA `b8392d9fe8a9` and Review `40916777ed71`. Manager
+holds the observed candidate until Code consumes the exact independently
+captured review. Lost acknowledgment and concurrent recovery reuse the
+original run. Missing evidence and a required finding remain blocked.
+All 120 ordinary tests passed in the separate installed environment with
+the published Review wheel on Python 3.14.6. These are synthetic results
+only. Live qualification, publication and hosted approvals remain separate.
+
 ## Native CLI qualification
 
 On macOS with Python 3.14.6 the installed Manager, Code Sensei, ReviewSensei and

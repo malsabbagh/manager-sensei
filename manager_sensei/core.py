@@ -27,12 +27,15 @@ NATIVE_EVIDENCE = {
     "manager": {"resume_receipt"},
 }
 TYPED_REVIEW_PROFILE = "cli:review-sensei:typed-v1:fixture"
+KEYED_CODE_PROFILE = "cli:code-sensei:keyed-typed:fixture"
 MUSE_CODE_PROFILE = "cli:code-sensei:muse-receipt"
 MUSE_CODE_CRITERION = "implementation_provenance"
 MUSE_CODE_EVIDENCE = frozenset({"native_receipt", "candidate_manifest", "patch"})
 
 
 def native_required_evidence(role, profile):
+    if role == "code" and profile == KEYED_CODE_PROFILE:
+        return {"native_receipt", "code_freeze", "patch", "candidate_manifest", "developer_tests"}
     if role == "code" and profile == MUSE_CODE_PROFILE:
         return MUSE_CODE_EVIDENCE
     if role == "review" and profile == TYPED_REVIEW_PROFILE:
@@ -347,7 +350,7 @@ def _require_current_code_artifacts(artifacts, role, *, native):
 def validate_native_plan(plan):
     validate(plan)
     _require_current_native_code_route(plan)
-    profiles = {"qa": {"cli:qa-sensei"}, "code": {"cli:code-sensei", MUSE_CODE_PROFILE},
+    profiles = {"qa": {"cli:qa-sensei"}, "code": {"cli:code-sensei", MUSE_CODE_PROFILE, KEYED_CODE_PROFILE},
                 "review": {"cli:review-sensei:fixture", "cli:review-sensei:local-ollama",
                            "cli:review-sensei:deep-verification", TYPED_REVIEW_PROFILE},
                 "manager": {"cli:manager-sensei"}}
@@ -367,6 +370,12 @@ def validate_native_plan(plan):
         require(task["role"] == role and subject in task["inputs"] and not {"candidate", "baseline"} <= set(task["inputs"])
                 and set(task["dependencies"]) == {by_stage[d]["task_id"] for d in dependencies},
                 "unsupported_native_plan", "Native stages must follow the fixed baseline and candidate dependencies.", 3)
+    if plan["routes"]["code"]["profile_ref"] == KEYED_CODE_PROFILE:
+        inputs = by_stage["propose_patch"]["inputs"]
+        pins = [s.removeprefix("code-admission:") for s in inputs if s.startswith("code-admission:")]
+        require(len(pins) == 1 and HEX.fullmatch(pins[0])
+                and plan["routes"]["review"]["profile_ref"] == TYPED_REVIEW_PROFILE,
+                "unsupported_native_plan", "Keyed Code needs one approved admission and the typed fixture reviewer.", 3)
     if plan["routes"]["code"]["profile_ref"] == MUSE_CODE_PROFILE:
         require(by_stage["propose_patch"]["acceptance"] == [MUSE_CODE_CRITERION]
                 and MUSE_CODE_CRITERION in plan["behavior"]["acceptance"],
@@ -509,7 +518,7 @@ class Journal:
                 and set(rows) == {task["task_id"] for task in plan["tasks"]},
                 "native_snapshot_mismatch", "The native journal no longer matches its original plan or revision.", 3)
 
-    def _native_pass_matches(self, plan, task, row, receipt, intent):
+    def _native_pass_matches(self, plan, task, row, receipt, intent, *, frozen=False):
         """A passed projection must still describe the original native task."""
         native = native_details(intent)
         if native is None:
@@ -537,6 +546,13 @@ class Journal:
                 or not self._recorded(row["active_operation"], intent.get("revision"), "dispatch.v1",
                                       task_id=task["task_id"], settings=native.get("settings"))):
             return False
+        if frozen:
+            # Not a pass. Only this confirmed, pending observation can reserve
+            # the two independent checks. They cannot accept Code for it.
+            return (profile == KEYED_CODE_PROFILE and receipt["state"] == "blocked"
+                    and receipt["effects"] == "confirmed"
+                    and receipt["obligations"] == ["awaiting_independent_review"]
+                    and receipt["criteria"] == dict.fromkeys(task["acceptance"], "not_run"))
         if (receipt["state"] != "passed" or receipt["effects"] != "confirmed" or receipt["obligations"]
                 or set(receipt["criteria"]) != set(task["acceptance"])
                 or any(value not in ("passed", "pass") for value in receipt["criteria"].values())):
@@ -560,6 +576,9 @@ class Journal:
 
     def _code_qualification(self, receipt, *, historical=False):
         intent = self.operation(receipt["handoff_operation_id"], kind="dispatch.v1")
+        if intent and intent.get("profile_ref") == KEYED_CODE_PROFILE:
+            from .keyed_adapter import matches
+            return "synthetic" if matches(self, intent, receipt, settled=True) else None
         if intent and intent.get("profile_ref") == MUSE_CODE_PROFILE:
             from .code_adapter import command_result
             from .muse_adapter import GIT_BINDING, PROOF, bound_result, git_binding, receipt_identity
@@ -682,6 +701,20 @@ class Journal:
             return "native_obligation_mismatch"
         return None
 
+    def _frozen(self, plan, task, row):
+        if (task["role"] != "code" or row["state"] != "blocked" or not row["receipt"]
+                or plan["routes"]["code"]["profile_ref"] != KEYED_CODE_PROFILE
+                or self._workflow_table() != "native_workflow"):
+            return None
+        from .keyed_adapter import matches
+        receipt = replay_receipt(row, native=True)
+        intent = self.operation(row["active_operation"], kind="dispatch.v1")
+        if (receipt and self._artifacts_intact(receipt, native=True)
+                and self._native_pass_matches(plan, task, row, receipt, intent, frozen=True)
+                and matches(self, intent, receipt, settled=False)):
+            return receipt["candidate"]
+        return None
+
     def _blockers(self, plan, task, rows):
         blockers = []
         baseline_qualification = (task["role"] == "qa" and not task["dependencies"]
@@ -695,8 +728,13 @@ class Journal:
                 if approval is None: blockers.append(f"missing_{kind}_authority")
         if any(value is None for value in plan["limits"].values()): blockers.append("unresolved_limits")
         by_id = {item["task_id"]: item for item in plan["tasks"]}
+        if task["role"] == "manager" and plan["routes"]["code"]["profile_ref"] == KEYED_CODE_PROFILE:
+            if any(rows[t["task_id"]]["state"] != "passed" for t in plan["tasks"] if t["role"] == "code"):
+                blockers.append("code_settlement_required")
         for dependency in task["dependencies"]:
             dep = rows[dependency]
+            if task["role"] in {"review", "qa"} and self._frozen(plan, by_id[dependency], dep):
+                continue
             if dep["state"] != "passed":
                 blockers.append(f"dependency:{dependency}")
                 continue
@@ -718,6 +756,9 @@ class Journal:
         candidates = []
         for task in plan["tasks"]:
             row = rows[task["task_id"]]
+            pending = self._frozen(plan, task, row)
+            if pending:
+                candidates.append(pending)
             if task["role"] == "code" and row["state"] == "passed" and row["receipt"]:
                 receipt = replay_receipt(row, native=self._workflow_table() == "native_workflow")
                 if receipt and receipt["state"] == "passed" and not self._evidence_blocker(
@@ -939,7 +980,7 @@ class Journal:
                 kinds = {a["kind"] for a in receipt["artifacts"]}
                 required = set(task["required_evidence"])
                 if native_route:
-                    require(task["role"] != "code" or profile in ("cli:code-sensei", MUSE_CODE_PROFILE),
+                    require(task["role"] != "code" or profile in ("cli:code-sensei", MUSE_CODE_PROFILE, KEYED_CODE_PROFILE),
                             "unsupported_adapter", "Unknown native Code receipt route.", 3)
                     required.update(native_required_evidence(task["role"], profile))
                     if task["role"] == "code" and profile == MUSE_CODE_PROFILE:
@@ -987,6 +1028,15 @@ class Journal:
                     require(manifest == candidate, "candidate_artifact_mismatch", "Retained candidate manifest differs from the receipt identity.", 3)
                 if native_blobs is None:
                     self._store_blob(artifact["sha256"], content)
+            if (native_route and profile == KEYED_CODE_PROFILE and task["role"] == "code"
+                    and (receipt["state"] == "passed" or receipt["candidate"] is not None)):
+                from .keyed_adapter import matches
+                settled = receipt["state"] == "passed"
+                previous_freeze = self._frozen(plan, task, row)
+                require(op is not None and (previous_freeze == candidate if settled else
+                        self._native_pass_matches(plan, task, row, receipt, op, frozen=True))
+                        and matches(self, op, receipt, settled=settled, recording=True),
+                        "invalid_code_exchange", "The original Code observation or typed Review settlement differs.", 3)
             if (native_route and receipt["state"] == "passed"
                     and task["role"] == "code" and profile == MUSE_CODE_PROFILE):
                 require(native_blobs is not None and op is not None, "native_receipt_required",
@@ -1060,6 +1110,11 @@ class Journal:
                 next_action = "none"
                 if unresolved:
                     next_action = "reconcile_existing_component"
+                    if self._frozen(plan, task, row):
+                        next_action = ("settle_original_code" if any(
+                            t["role"] == "review" and rows[t["task_id"]]["state"] == "passed"
+                            for t in plan["tasks"]) else "awaiting_independent_review")
+                        obligation.update(effects="confirmed", execution_status="candidate_observed", action=next_action)
                 elif state == "ready":
                     next_action = "dispatch" if native_workflow else "claim"
                 view = {"task_id": task["task_id"], "role": task["role"], "state": state, "attempts": row["attempts"],
@@ -1102,7 +1157,16 @@ def build_plan(request, *, native=False):
     """Build the fixed five tasks for a bounded bug or the legacy G34 request."""
     if request.get("schema") == "sensei.manager.plan/1.0":
         return validate_native_plan(request) if native else validate(request)
-    closed(request, ["schema", "workflow_id", "behavior", "source", "limits", "routes", "write_paths"], "request")
+    routes = request.get("routes")
+    keyed = (native and type(routes) is dict and type(routes.get("code")) is dict
+             and routes["code"].get("profile_ref") == KEYED_CODE_PROFILE)
+    request_fields = ["schema", "workflow_id", "behavior", "source", "limits", "routes", "write_paths"]
+    if keyed:
+        request_fields.append("code_admission_sha256")
+    closed(request, request_fields, "request")
+    if keyed:
+        require(type(request["code_admission_sha256"]) is str and HEX.fullmatch(request["code_admission_sha256"]),
+                "invalid_contract", "Pin the approved Code admission by SHA-256.")
     require(request["schema"] == "sensei.manager.request/1.0", "unsupported_schema", "Unsupported request schema.")
     criteria = request["behavior"].get("acceptance", {}) if isinstance(request["behavior"], dict) else {}
     if native:
@@ -1141,6 +1205,9 @@ def build_plan(request, *, native=False):
                  product, ["native_receipt", "qa_gate", "qa_export", "qa_bundle_manifest"], ["verify_candidate"]),
             task("continuity", "manager", "Recover the same candidate and verdicts in a fresh process.", ["review", "qa"], ["candidate"],
                  ["continuity"], ["resume_receipt"], ["prove_continuity"])]
+        if keyed:
+            plan["tasks"][1]["inputs"].append("code-admission:" + request["code_admission_sha256"])
+            plan["tasks"][1]["required_evidence"].append("code_freeze")
     else:
         plan["tasks"] = [
                     task("qualify", "qa", "Qualify the full baseline route or name the earlier guard.", [], ["baseline", "behavior"],

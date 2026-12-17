@@ -11,7 +11,7 @@ import stat
 import subprocess
 import tempfile
 
-from .core import MAX_BYTES, MUSE_CODE_PROFILE, TYPED_REVIEW_PROFILE, Refusal, closed, now, require, sha
+from .core import MAX_BYTES, KEYED_CODE_PROFILE, MUSE_CODE_PROFILE, TYPED_REVIEW_PROFILE, Refusal, closed, now, require, sha
 
 
 def check(condition, message):
@@ -162,6 +162,9 @@ def adapter(role, profile=None):
         from . import qa_adapter
         return qa_adapter
     if role == "code":
+        if profile == KEYED_CODE_PROFILE:
+            from . import keyed_adapter
+            return keyed_adapter
         if profile == MUSE_CODE_PROFILE:
             from . import muse_adapter
             return muse_adapter
@@ -204,6 +207,8 @@ def dispatch(journal, task_id, operation_id, revision, settings):
             intent.update(impl.qualify(tool, root=root, provider=provider, candidate=h["candidate"], typed=typed))
             if typed:
                 from .typed_review import admit
+                from .keyed_adapter import bind_review
+                bind_review(journal, intent)
                 intent["typed"] = admit(h | {"native": intent})
         if h["profile_ref"] == MUSE_CODE_PROFILE:
             intent["verified_code_receipt_sha256"] = impl.pin_code_receipt(h | {"native": intent}, root)
@@ -236,6 +241,11 @@ def collect(journal, handoff, *, launch=False):
             impl.launch(handoff, journal)
         receipt = impl.observe(handoff, journal, evidence)
     except (OSError, Refusal, TypeError, ValueError, KeyError, IndexError, AttributeError) as exc:
+        if handoff["profile_ref"] == KEYED_CODE_PROFILE and any(
+                t["task_id"] == handoff["task_id"] and t["next_action"] in
+                {"awaiting_independent_review", "settle_original_code"} for t in before["tasks"]):
+            # A failed settlement read must never overwrite the recoverable freeze.
+            raise Refusal("code_settlement_held", "Preserve the frozen run and original Review; settlement failed.", 3) from None
         # Never expose a provider diagnostic or treat a transport error as no effect.
         reason = exc.message if isinstance(exc, Refusal) else "Native evidence is missing or incompatible."
         receipt = evidence.receipt("blocked", reason, effects="unknown",

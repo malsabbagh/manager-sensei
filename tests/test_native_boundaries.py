@@ -32,6 +32,32 @@ class ContractTests(CLI):
                 validate_native_plan(plan)
             self.assertEqual(refused.exception.code, expected)
 
+    def test_keyed_fixture_requires_an_approved_admission_and_the_typed_route(self):
+        from manager_sensei.core import KEYED_CODE_PROFILE, TYPED_REVIEW_PROFILE, build_plan
+        plan = pilot(str(self.root), "a" * 40)
+        request = {k: plan[k] for k in ("workflow_id", "source", "behavior", "routes", "limits")}
+        request.update(schema="sensei.manager.request/1.0", write_paths=["arithmetic.py"])
+        request["routes"]["code"]["profile_ref"] = KEYED_CODE_PROFILE
+        with self.assertRaises(Refusal):
+            build_plan(request, native=True)
+        request["code_admission_sha256"] = "b" * 64
+        with self.assertRaises(Refusal):
+            build_plan(request, native=True)
+        request["routes"]["review"]["profile_ref"] = TYPED_REVIEW_PROFILE
+        result = build_plan(request, native=True)
+        self.assertIn("code-admission:" + "b" * 64, result["tasks"][1]["inputs"])
+        self.assertIn("code_freeze", result["tasks"][1]["required_evidence"])
+        self.assertIn("typed_evidence", result["tasks"][2]["required_evidence"])
+        for bad in (None, True, "", "b" * 63, "g" * 64):
+            with self.subTest(bad=bad), self.assertRaises(Refusal):
+                build_plan(request | {"code_admission_sha256": bad}, native=True)
+        result["tasks"][1]["inputs"].append("code-admission:" + "c" * 64)
+        with self.assertRaises(Refusal):
+            validate_native_plan(result)
+        request["routes"]["code"]["profile_ref"] = "cli:code-sensei"
+        with self.assertRaises(Refusal):
+            build_plan(request, native=True)
+
     def _retired_plan(self):
         plan = pilot(str(self.root), "a" * 40)
         plan["routes"]["code"]["profile_ref"] = "cli:taskalong"
