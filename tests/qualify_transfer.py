@@ -1,0 +1,307 @@
+"""Exercise the opt-in transfer through all four installed entry points, no network."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+import json
+from pathlib import Path
+import shlex
+import shutil
+import sqlite3
+import subprocess
+import sys
+
+from manager_sensei.core import Journal, TYPED_REVIEW_PROFILE, behavior_digest, sha as hash_json
+from manager_sensei.review_install import TYPED_WHEEL
+from test_native import CLI, pilot, save, sha
+import test_pilot
+
+
+AFTER = "def add(a, b):\n    return a + b\n"
+FAKE = r"""
+import json,sys
+from pathlib import Path
+packet = json.loads(sys.stdin.buffer.read().splitlines()[-1])
+with Path(sys.argv[1]).open("a") as ledger:
+    ledger.write(packet["bundle_digest"]+"\n")
+result = Path(sys.argv[sys.argv.index("--output-last-message")+1])
+result.write_text(json.dumps({"bundle_digest": packet["bundle_digest"],
+                              "changes": {"arithmetic.py": "def add(a, b):\n    return a + b\n"}}))
+result.chmod(0o600)
+print('{"type":"thread.started","thread_id":"addition-fixture"}')
+print('{"type":"turn.completed","usage":{"input_tokens":3}}')
+"""
+
+
+class InstalledTransfer(CLI):
+    instrument = test_pilot.InstalledPilot.instrument
+    read_qa_export = test_pilot.InstalledPilot.read_qa_export
+
+    def code(self, *args, expected=0):
+        return json.loads(self.call(["code-sensei", "--state-dir", self.root / "state", "--json", *args],
+                                    expected=expected))
+
+    def prepare(self, *, finding=False):
+        self.make_product()
+        self.assertEqual(Path(shutil.which("code-sensei")).parent, Path(sys.executable).parent)
+        self.assertEqual(Path(shutil.which("manager-sensei")).parent, Path(sys.executable).parent)
+        self.instrument()
+        self.provider_calls = self.root / "provider-calls"
+        exe = self.root / "fake-codex"
+        invocation = shlex.join([sys.executable, "-I", "-S", "-c", FAKE, str(self.provider_calls)])
+        exe.write_text(f'#!/bin/sh\nexec {invocation} "$@"\n')
+        exe.chmod(0o700)
+        config = {"format": "configured-provider-profile/1", "provider": "codex",
+                  "adapter_configuration": {"format": "codex-local/1",
+                        "executable": {"path": str(exe), "version": "synthetic", "sha256": sha(exe.read_bytes())},
+                        "model": "synthetic-model", "effort": "high", "context": "include",
+                        "runtime_closure": {"kind": "native"}},
+                  "limits": {"attempt_seconds": 60, "max_output_bytes": 4194304, "max_protocol_records": 8192,
+                             "max_record_bytes": 1048576, "max_proposal_bytes": 65536,
+                             "max_controller_submissions": 1}}
+        cfg = self.code("configure-provider", "codex", "--config", save(self.root / "profile", config))["data"]
+        request = {"repository": str(self.repo), "base_commit": self.base, "writable_paths": ["arithmetic.py"],
+                   "artifact_format": "file-replacements/1", "task": "Implement addition."}
+        req = save(self.root / "request", request)
+        native = self.code("prepare-provider-task", "codex", "--request", req)["data"]
+        config_file = self.root / "review.yml"
+        config_file.write_bytes(b"schema: 1\n")
+        fixture = self.root / "fixture.json"
+        candidates = []
+        if finding:
+            candidates.append({"schema_version": "1.0", "claim": "This changes the arithmetic contract.",
+                               "triggering_conditions": "A caller requires subtraction.",
+                               "impacted_path": "arithmetic.py", "severity": "high",
+                               "severity_rationale": "The previous behavior is no longer available.",
+                               "remedy": "Retain a named subtraction function.",
+                               "evidence": [{"path": "arithmetic.py", "line": 2, "excerpt": "    return a + b",
+                                             "snapshot_sha256": hash_json({"arithmetic.py": AFTER})}]})
+        save(fixture, {"summary": "Checked the arithmetic correction.", "candidates": candidates})
+        self.review = {"config": str(config_file), "config_sha256": sha(config_file.read_bytes()),
+                       "fixture_response": str(fixture), "fixture_sha256": sha(fixture.read_bytes())}
+        admission = {"command_id": "addition-proposal", "request_digest": native["digest"],
+                     "configuration_digest": cfg["configuration_digest"], "fixture_sha256": self.review["fixture_sha256"],
+                     "expectations": [{"criterion": "sum", "path": "arithmetic.py", "sha256": sha(AFTER.encode())}]}
+        plan = pilot(str(self.repo), self.base)
+        plan["routes"]["code"]["profile_ref"] = "cli:code-sensei:keyed-typed:fixture"
+        plan["routes"]["review"]["profile_ref"] = TYPED_REVIEW_PROFILE
+        request = {k: plan[k] for k in ("workflow_id", "source", "behavior", "routes", "limits")}
+        request.update(schema="sensei.manager.request/1.0", write_paths=["arithmetic.py"],
+                       code_admission_sha256=hash_json(admission))
+        plan = json.loads(self.call([*self.manager, "plan", "--native", "--input",
+                                     save(self.root / "plan-input.json", request),
+                                     "--behavior-authority-ref", "fixture:owner",
+                                     "--implementation-authority-ref", "fixture:owner"]))["data"]
+        self.assertEqual(plan["approvals"]["implementation"]["digest"], behavior_digest(plan))
+        self.init(plan)
+        self.baseline = self.freeze_qa("baseline")
+        baseline_file = self.root / "baseline-candidate.json"
+        self.call(["qa-sensei", "candidate", "--plan", self.baseline["plan"], "--base-commit", self.base,
+                   "--out", baseline_file])
+        self.original = json.loads(baseline_file.read_bytes())
+        first = self.dispatch("qualify", self.baseline)["data"]
+        self.assertEqual(self.task(first, "qualify")["state"], "passed")
+        self.red = self.read_qa_export(first, "qualify", baseline_file)
+        self.assertEqual((self.repo / ".qa-observations").read_text(), "-1\n")
+        (self.repo / ".qa-observations").rename(self.root / "baseline-observations")
+        # The configured owner executes exactly once. Neither Manager nor the importer reruns it.
+        args = ("run", "--provider", "codex", "--request", req, "--key", admission["command_id"])
+        reply = self.code(*args)
+        self.assertEqual(reply, self.code(*args))
+        run = reply["data"]
+        self.assertEqual(run["state"], "proposal_ready")
+        self.assertFalse(run["acceptance_allowed"])
+        self.run = run["run_id"]
+        self.assertEqual(run["request_digest"], native["digest"])
+        patch = Path(run["proposal_path"])
+        self.assertEqual(sha(patch.read_bytes()), "66fef5cb76f2e5716f987a40c43216d2960d115d3be6635faa72b701f89ba0e8")
+        self.git("apply", "--index", str(patch))
+        (self.repo / "arithmetic.py").chmod(0o644)
+        self.git("commit", "-qm", "Manually inspected fixture")
+        self.call([sys.executable, "-B", self.repo / "check.py"])
+        self.qa = self.freeze_qa("candidate")
+        self.path = self.root / "candidate.json"
+        self.call(["qa-sensei", "candidate", "--plan", self.qa["plan"], "--base-commit", self.base, "--out", self.path])
+        self.candidate = json.loads(self.path.read_bytes())
+        self.settings = {"state_dir": str(self.root / "state"), "run_id": self.run,
+                         "candidate": self.candidate, "admission": admission}
+        self.handle = ("--journal", self.db, "--operation-id", "op-implement", "--run-id", self.run)
+
+    def test_original_review_settles_only_the_original_run(self):
+        self.prepare()
+        initial = self.cli("status")["data"]
+        for fault in ("wheel", "payload", "inventory"):
+            self.env["PILOT_REVIEW_FAULT"] = fault
+            with self.subTest(fault=fault):
+                self.dispatch("implement", self.settings, expected=3)
+                self.assertEqual(self.cli("status")["data"], initial)
+        self.env.pop("PILOT_REVIEW_FAULT")
+        self.dispatch("implement", self.settings | {"admission": self.settings["admission"] |
+                      {"command_id": "unadmitted"}}, expected=3)
+        frozen = self.dispatch("implement", self.settings)["data"]
+        code = self.task(frozen, "implement")
+        self.assertEqual(code["next_action"], "awaiting_independent_review", code)
+        self.assertNotEqual(code["state"], "passed")
+        self.assertEqual(self.task(frozen, "review")["state"], "ready")
+        self.assertEqual(self.cli("resume")["data"], frozen)
+        self.assertEqual(self.dispatch("implement", self.settings)["data"], frozen)
+        self.assertEqual(self.task(frozen, "qa")["state"], "ready")
+        self.assertEqual(frozen["candidate"], self.candidate)
+        read = ("manager-handoff", "read", "--run-id", self.run)
+        observation = self.code(*read)["data"]
+        self.assertEqual(observation["state"], "candidate_observed")
+        self.assertFalse(observation["independently_accepted"])
+        self.code("manager-handoff", "settle", *self.handle, expected=3)
+        self.assertEqual(self.code(*read)["data"], observation)
+        self.dispatch("review", self.review | {"fixture_sha256": "f" * 64}, expected=3)
+        reviewed = self.dispatch("review", self.review)["data"]
+        self.assertEqual(self.task(reviewed, "review")["state"], "passed", self.task(reviewed, "review"))
+        self.assertFalse(reviewed["complete"])
+        self.assertNotEqual(self.task(reviewed, "implement")["state"], "passed")
+        self.assertEqual(self.cli("gate", expected=3)["data"], reviewed)
+        # Simulate loss after Code commits but before Manager records the response.
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("CREATE TRIGGER lose_ack BEFORE INSERT ON event WHEN NEW.kind='native_receipt.v1' "
+                       "BEGIN SELECT RAISE(ABORT, 'simulated loss'); END")
+        try:
+            self.cli("resume", expected=4)
+        finally:
+            with closing(sqlite3.connect(self.db)) as db, db:
+                db.execute("DROP TRIGGER lose_ack")
+        accepted = self.code(*read)["data"]
+        self.assertEqual(accepted["state"], "accepted", accepted)
+        self.assertTrue(accepted["independently_accepted"])
+        self.assertEqual(accepted["qualification"], "synthetic")
+        self.assertIsNone(accepted["publication"])
+        self.assertEqual(accepted["run_id"], self.run)
+        self.assertEqual(accepted["frozen_sha256"], hash_json(observation))
+        self.assertEqual(accepted["review"]["wheel_sha256"], TYPED_WHEEL)
+        self.assertEqual(self.code("manager-handoff", "settle", *self.handle)["data"], accepted)
+        self.assertEqual(self.code("manager-handoff", "freeze", *self.handle)["data"], observation)
+        recovered = self.cli("resume")["data"]
+        self.assertEqual(self.task(recovered, "implement")["state"], "passed", self.task(recovered, "implement"))
+        self.assertEqual(self.task(recovered, "implement")["attempts"], 1)
+        self.assertEqual(self.cli("gate", expected=3)["data"], recovered)
+        self.assertEqual(self.task(recovered, "qa")["state"], "ready")
+        self.assertEqual(self.task(recovered, "continuity")["state"], "blocked")
+        qa = self.dispatch("qa", self.qa)["data"]
+        self.assertEqual(self.task(qa, "qa")["state"], "passed", self.task(qa, "qa"))
+        green = self.read_qa_export(qa, "qa", self.path)
+        self.dispatch("continuity", {})
+        final = self.cli("gate")["data"]
+        self.assertEqual(final["proof_scope"], "deterministic_fixture")
+        self.assertEqual(final["handoffs_used"], 5)
+        self.assertEqual(final["candidate"], self.candidate)
+        self.assertTrue(final["native_evidence_complete"])
+        self.assertTrue(self.cli("gate", "--require-current")["data"]["complete"])
+        before = self.calls.read_bytes()
+        self.assertEqual(self.cli("resume")["data"], final)
+        self.assertEqual(before, self.calls.read_bytes())
+        calls = [json.loads(s) for s in self.calls.read_text().splitlines()]
+        self.assertEqual(sum(name == "review-sensei" and "--outcome" in args for name, args in calls), 1)
+        self.assertEqual(sum(name == "qa-sensei" and args[0] == "run" for name, args in calls), 2)
+        self.assertEqual(self.provider_calls.read_text().splitlines(), [self.settings["admission"]["request_digest"]])
+        self.assertEqual((self.repo / ".qa-observations").read_text(), "5\n")
+        self.repo.rename(self.root / "source-offline")
+        (self.root / "state").rename(self.root / "state-offline")
+        self.db.with_name(self.db.name + ".runs").rename(self.root / "runs-offline")
+        self.assertEqual(self.cli("gate")["data"], final)
+        self.assertEqual(self.cli("resume")["data"], final)
+        self.assertEqual(before, self.calls.read_bytes())
+        self.assert_journal_qa("qualify", self.baseline, self.original, self.red, entry_count=4)
+        self.assert_journal_qa("qa", self.qa, self.candidate, green, entry_count=4)
+
+    def assert_once(self):
+        calls = [json.loads(s) for s in self.calls.read_text().splitlines()]
+        self.assertEqual(sum(name == "review-sensei" and "--outcome" in args for name, args in calls), 1)
+        self.assertEqual(self.provider_calls.read_text().splitlines(), [self.settings["admission"]["request_digest"]])
+
+    def test_required_finding_never_accepts_or_redispatches(self):
+        self.prepare(finding=True)
+        self.dispatch("implement", self.settings)
+        frozen = self.code("manager-handoff", "read", "--run-id", self.run)["data"]
+        blocked = self.dispatch("review", self.review)["data"]
+        self.assertEqual(self.task(blocked, "review")["state"], "blocked")
+        with closing(Journal(self.db)) as journal:
+            capture = journal.operation("capture." + hash_json("op-review"), kind="native_capture.v2")
+            self.assertEqual(capture["exit_code"], 1)
+            self.assertEqual(json.loads(journal.artifact(capture["typed"]))["stage_output"]["candidates"][0]["severity"], "high")
+        self.code("manager-handoff", "settle", *self.handle, expected=3)
+        self.assertEqual(self.cli("resume")["data"], blocked)
+        self.assertEqual(self.cli("gate", expected=3)["data"], blocked)
+        self.assertEqual(self.code("manager-handoff", "read", "--run-id", self.run)["data"], frozen)
+        self.assert_once()
+
+    def test_missing_one_shot_document_is_held_even_with_passing_candidate_qa(self):
+        self.prepare()
+        self.dispatch("implement", self.settings)
+        self.env["PILOT_REVIEW_FAULT"] = "missing-typed"
+        blocked = self.dispatch("review", self.review)["data"]
+        self.env.pop("PILOT_REVIEW_FAULT")
+        self.assertEqual(self.task(blocked, "review")["state"], "blocked")
+        with closing(Journal(self.db)) as journal:
+            self.assertIsNone(journal.operation("capture." + hash_json("op-review")))
+        self.code("manager-handoff", "settle", *self.handle, expected=3)
+        after = self.dispatch("qa", self.qa)["data"]
+        self.assertEqual(self.task(after, "qa")["state"], "passed")
+        self.assertEqual(self.task(after, "implement")["state"], "blocked")
+        self.assertEqual(self.task(after, "continuity")["state"], "blocked")
+        self.assertFalse(self.cli("resume")["data"]["complete"])
+        self.assertFalse(self.cli("resume")["data"]["complete"])
+        self.assertEqual((self.repo / ".qa-observations").read_text(), "5\n")
+        self.assert_once()
+
+    def test_substitution_stale_source_and_racing_recovery(self):
+        self.prepare()
+        self.dispatch("implement", self.settings)
+        self.assertEqual(self.task(self.dispatch("qa", self.qa)["data"], "qa")["state"], "passed")
+        reviewed = self.dispatch("review", self.review)["data"]
+        self.assertEqual(self.task(reviewed, "implement")["next_action"], "settle_original_code")
+        self.assertIn("code_settlement_required", self.task(reviewed, "continuity")["blockers"])
+        other = self.root / "other.db"
+        shutil.copyfile(self.db, other)
+        for index, value in ((1, other), (3, "op-review"), (5, "00000000-0000-4000-8000-000000000000")):
+            argv = list(self.handle)
+            argv[index] = value
+            self.code("manager-handoff", "settle", *argv, expected=3)
+        with closing(sqlite3.connect(self.db)) as db:
+            key = "capture." + hash_json("op-review")
+            raw = db.execute("SELECT result FROM operation WHERE id=?", (key,)).fetchone()[0]
+            capture = json.loads(raw)
+            with db:
+                db.execute("UPDATE operation SET result=? WHERE id=?",
+                           (json.dumps(capture | {"exit_code": 1}, sort_keys=True, separators=(",", ":")), key))
+            self.code("manager-handoff", "settle", *self.handle, expected=3)
+            with db:
+                db.execute("UPDATE operation SET result=? WHERE id=?", (raw, key))
+            target = capture["typed"]
+            original = db.execute("SELECT content FROM artifact WHERE sha256=?", (target,)).fetchone()[0]
+            with db:
+                db.execute("UPDATE artifact SET content=? WHERE sha256=?", (original + b"\n", target))
+            self.code("manager-handoff", "settle", *self.handle, expected=3)
+            with db:
+                db.execute("UPDATE artifact SET content=? WHERE sha256=?", (original, target))
+        product = self.repo / "arithmetic.py"
+        product.write_text(AFTER.replace("a + b", "b + a"))
+        self.cli("resume", expected=3)
+        self.assertEqual(self.cli("gate", expected=3)["data"], reviewed)
+        self.assertEqual(self.code("manager-handoff", "read", "--run-id", self.run)["data"]["state"], "candidate_observed")
+        product.write_text(AFTER)
+
+        # Two consumers can race the same reconciliation. The loser may see
+        # the run-specific guard, never a new Review, run or extra settlement.
+        def resume(_):
+            return subprocess.run([*self.manager, "resume", "--db", self.db], cwd=self.root, env=self.env,
+                                  timeout=60, capture_output=True)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            responses = list(pool.map(resume, range(2)))
+        self.assertIn(0, [r.returncode for r in responses], responses)
+        for r in responses:
+            self.assertIn(r.returncode, (0, 3), (r.stdout, r.stderr))
+            if r.returncode == 3:
+                self.assertEqual(json.loads(r.stdout)["error"]["code"], "code_settlement_held")
+        accepted = self.cli("resume")["data"]
+        self.assertEqual(self.task(accepted, "implement")["state"], "passed")
+        self.assertEqual(accepted["revision"], reviewed["revision"] + 1)
+        self.assertEqual(accepted["handoffs_used"], 4)
+        self.assertEqual(self.task(accepted, "continuity")["state"], "ready")
+        self.assertFalse(accepted["complete"])
+        self.assert_once()

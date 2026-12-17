@@ -149,6 +149,8 @@ def admission(h):
             "source",
         )
     }
+    if "code_freeze_sha256" in n:
+        subject["code_freeze_sha256"] = n["code_freeze_sha256"]
     subject.update(
         run_ref=n["run_ref"],
         tool=n["tool"],
