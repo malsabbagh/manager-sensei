@@ -161,6 +161,7 @@ jobs:
           required = {
               "qualify_transfer.py": 5, "qualify_remediation.py": 3,
               "qualify_ownership.py": 3, "qualify_decision.py": 2,
+              "qualify_submission.py": 7,
           }
           for name, minimum in required.items():
               controls = unittest.TestLoader().discover(sys.argv[1], pattern=name)

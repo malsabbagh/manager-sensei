@@ -792,17 +792,21 @@ class Journal:
         return self._mutate(operation_id, {"kind": "claim", "task_id": task_id}, expected_revision,
                             lambda: self._reserve(task_id, operation_id, native=False))
 
+    def _prepare_intent(self, task_id, operation_id, prepare):
+        handoff = self._reserve(task_id, operation_id, native=True)
+        intent = prepare(handoff)
+        return handoff | {"dispatch": "intent_committed", "native": intent,
+                          "next_action": "reconcile_native_evidence"}
+
     def dispatch_intent(self, task_id, operation_id, revision, settings, prepare):
         # Only the process that committed a new reservation receives launch=True.
         launch = False
 
         def action():
             nonlocal launch
-            handoff = self._reserve(task_id, operation_id, native=True)
-            intent = prepare(handoff)
+            handoff = self._prepare_intent(task_id, operation_id, prepare)
             launch = True
-            return handoff | {"dispatch": "intent_committed", "native": intent,
-                              "next_action": "reconcile_native_evidence"}
+            return handoff
 
         payload = {"kind": "dispatch.v1", "task_id": task_id, "settings": settings}
         handoff = self._mutate(operation_id, payload, revision, action)
@@ -839,6 +843,11 @@ class Journal:
                 original, projection = payload["operation"], payload["result"]
                 if (type(original) is not str or operation_id != "capture." + sha(original)
                         or type(projection) is not dict):
+                    return None
+            elif row["kind"] == "native_submit.v1":
+                projection = payload["receipt"]
+                if (type(projection) is not dict or projection["command_id"] != operation_id
+                        or projection["handoff_revision"] != row["seq"] - 1):
                     return None
             elif row["kind"] in {"record", "observe_external", "native_receipt.v1"}:
                 receipt = payload["receipt"]

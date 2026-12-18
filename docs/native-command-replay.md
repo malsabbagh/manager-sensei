@@ -23,7 +23,11 @@ as historical evidence, not as a current pass. Native dispatch still reports
 the current workflow when the original intent is retried; it does not
 redispatch that intent.
 
+For a new native dispatch, [`submit`](native-submit.md) separates the
+command from the handoff. It retains the original input bytes and
+reservation in the same transaction, including on process interruption.
+
 This control addresses the existing v1 replay boundary of
 [Manager #18](https://github.com/malsabbagh/manager-sensei/issues/18).
-The cross-tool wire contract, distinct submit/cancel/reconcile identities
+The cross-tool wire contract, separate cancel and reconcile commands
 and verification of cancellation effects remain separate work.

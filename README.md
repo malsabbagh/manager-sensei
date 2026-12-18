@@ -166,6 +166,10 @@ actions. Usage remains explicitly `not_aggregated`/null; no zero-cost inference
 claim is made. Publication, release and live recovery are separate, unmanaged
 statuses. `events --after-seq N` exports committed sequenced events.
 
+Use [`submit`](docs/native-submit.md) for an exact request and a separate
+command ID when reserving a new native handoff. Its response acknowledges
+the original reservation even on replay. Read `status` for the latest state.
+
 ## Persistence, bounds and trust
 
 One SQLite transaction commits the task, operation receipt, reserved handoff,
