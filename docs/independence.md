@@ -4,13 +4,15 @@ The [installed pilot](native-pilot.md#qualification) first tests all
 four distributions together. The [standalone controls](../tests/qualify_independence.py)
 then reuse the same wheel files. Each fresh environment gets one of those
 archives and its ordinary dependencies.
+The environments link the host interpreter so portable macOS builds can
+find their Python library. Each environment has its own installed packages.
 The test probes actual import resolution, runs `pip check` and invokes
 the installed executable with its own disposable home and work directory.
 Neither a source checkout nor another Sensei install is on its search path.
 
 | Owner | Standalone operation | Integration boundary |
 | --- | --- | --- |
-| Manager | `plan`, `validate`, `init` and `gate` on the G34 example | The operator plan is valid. Without work and receipts the gate exits 3. Manager owns the coordination journal and retained copies. |
+| Manager | [Inspect a blocked G34 draft](#inspect-a-blocked-g34-draft) with Manager installed alone | The operator plan is valid. A refused QA claim consumes no handoff. Manager can still report the incomplete workflow from its journal. |
 | Code | `guide` and `providers` with empty state | The optional `manager-handoff freeze` must report `manager_exchange_unavailable` and `not_sent` without creating a peer database. Code owns implementation runs and settlements. |
 | Review | `plan --diff-inventory-only` and a read-only fixture review | Require the original input bytes and local fixture profile. Planning reports zero calls. Review records one fixture response and owns its result and outcome. The inventory must reject an unsupported diff with exit 2. No provider account or hosted publication participates. |
 | QA | `verify-export` and `gate` on both public invoice exports | Candidate passes, baseline fails and all original bundle files remain byte-identical. Withholding the completion marker must block even a previously passing result. QA owns the check and verdict. |
@@ -41,6 +43,53 @@ wheelhouse containing the ordinary dependencies. The [CI workflow](../.github/wo
 records the source and archive identities in the matching `installation.json` from
 the same CI run. The current fixture reviewer cannot qualify a live route
 or select a production provider.
+
+## Inspect a blocked G34 draft
+
+Install only the Manager wheel and set `MANAGER_SOURCE` to the absolute
+path of the checkout containing the [public request](../examples/g34-request.json).
+This example creates a temporary work directory. Save the plan from the
+command envelope's `data` field. After initialization the journal is enough.
+
+```sh
+(
+  set -eu
+  work=$(mktemp -d)
+  cd "$work"
+  manager-sensei plan --input "$MANAGER_SOURCE/examples/g34-request.json" > envelope.json
+  python3 -c 'import json, sys; json.dump(json.load(sys.stdin)["data"], sys.stdout)' \
+    < envelope.json > plan.json
+  manager-sensei validate --plan plan.json
+  manager-sensei interview --plan plan.json
+  manager-sensei init --plan plan.json --db draft.db --operation-id init
+  mv plan.json saved-plan.json
+  manager-sensei status --db draft.db
+  claim_exit=0
+  manager-sensei claim --db draft.db --task-id qualify --operation-id try-qa \
+    --expected-revision 1 || claim_exit=$?
+  test "$claim_exit" -eq 3
+  manager-sensei resume --db draft.db
+  manager-sensei report --db draft.db
+  gate_exit=0
+  manager-sensei gate --db draft.db || gate_exit=$?
+  test "$gate_exit" -eq 3
+  manager-sensei events --db draft.db --after-seq 1
+)
+```
+
+The request declares Code, QA and Review unavailable. The interview lists
+those routes, two missing approvals, two unset limits and the missing
+implementation write scope. These observations come from the plan.
+
+Both `claim` and `gate` exit 3. Check the JSON envelope to tell them apart.
+
+| Command | Expected result |
+| --- | --- |
+| `claim` | `ok: false`, error `task_blocked`. The QA route and required capability are unavailable and limits are unresolved. |
+| `gate` | `ok: true`, `data.complete: false`. Its report matches `status`, `resume` and `report` at revision 1 with zero handoffs. |
+
+The last command returns an empty `data.events` list. Initialization is
+still the only event. No QA command runs.
 
 ## Ownership during a transfer
 

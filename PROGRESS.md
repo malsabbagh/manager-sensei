@@ -199,6 +199,9 @@ now has [installed controls](docs/independence.md) for four standalone
 workflows, the opt-in Code to Manager read API and rejection of direct
 private imports. The test uses the same four wheel files as the keyed
 fixture transfer and installs them separately for this check only.
+The [G34 draft](docs/independence.md#inspect-a-blocked-g34-draft) checks
+that a refused QA claim leaves the standalone Manager journal at revision 1
+with no handoffs. The incomplete gate still returns a readable report.
 The [ownership controls](docs/independence.md#ownership-during-a-transfer)
 also check verifier isolation on the frozen checkout, peer state, the
 single-writer plan, refused output redirection and the current gate after
