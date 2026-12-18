@@ -115,7 +115,16 @@ def execute(args):
             ack, pending = journal.handoff_command(args.command_id, args.submission_id,
                                                    args.handoff_operation_id, args.expected_revision, args.action)
             if pending is not None:
-                collect(journal, pending, launch=False)
+                hint = ("Manager saved the reconciliation request. Repeat the identical command "
+                        "for its acknowledgement. Check status before requesting more work.")
+                try:
+                    collect(journal, pending, launch=False)
+                except Refusal as exc:
+                    raise Refusal(exc.code, hint + " " + exc.message, exc.exit_code) from exc
+                except (OSError, sqlite3.Error) as exc:
+                    raise Refusal("reconciliation_io_failed", hint + " Local I/O failed.", 4) from exc
+                except (ValueError, TypeError, KeyError, AttributeError, IndexError, RecursionError) as exc:
+                    raise Refusal("reconciliation_invalid", hint + " Check the original evidence.", 2) from exc
             return ack, 3 if ack["outcome"] == "cancellation_unsupported" else 0
         if cmd == "dispatch":
             from .native import dispatch

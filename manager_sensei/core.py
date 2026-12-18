@@ -439,7 +439,8 @@ class Journal:
         try:
             yield
         finally:
-            self.db.execute("COMMIT")
+            # End this snapshot without persisting any incidental write.
+            self.db.rollback()
 
     @contextmanager
     def _write_transaction(self):

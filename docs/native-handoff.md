@@ -13,6 +13,8 @@ manager-sensei handoff --db workflow.db --action observe \
 ```
 
 Use a different command ID and the latest revision for each new action.
+Manager checks the expected revision when committing a new request.
+Reads of the same saved request still work with a stale revision.
 On response loss repeat the same arguments. The command returns the
 original observation, even if a later command has recovered the task.
 Use `status` or a fresh observation to see the latest state.
@@ -34,7 +36,13 @@ A null run ID alone tells you nothing about effects. Read `effects` and
 acceptance still awaits independent Review.
 
 An interruption after recording the request may leave reconciliation
-unfinished. Replaying the acknowledgment never invokes a tool. Use
+unfinished. A later settlement write can also fail after acknowledgment.
+In that case `reconciliation_io_failed` (exit 4) reports the saved request.
+Malformed observations can return `reconciliation_invalid` (exit 2).
+Native refusals retain their own codes. A recorded blocked observation
+remains visible through `status` even when the command itself succeeded.
+
+Replaying the acknowledgment never invokes a tool. Use
 `status` first. For an outstanding operation use a fresh reconciliation
 command or `resume`. Keep the original limits, obligations and accounting.
 No additional authority or allowance comes from any of these actions.
@@ -44,7 +52,7 @@ Receipt ingestion still uses its own record ID. Operator `record` cannot
 substitute for native settlement. Native adapters retain `native_receipt.v1`
 under a separate ID derived from the complete receipt. The [installed
 controls](../tests/qualify_handoff.py) check response loss, conflicting
-evidence, interrupted QA, concurrent reconciliation and operator record
+evidence, interrupted QA, concurrent reconciliation, failed settlement writes and operator record
 replay. A Code refusal with `not_sent` and an interrupted QA operation with
 `unknown` both lack a returned run ID. Only the latter spent a handoff in
 this control. The cases use synthetic inputs.

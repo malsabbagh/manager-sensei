@@ -1,13 +1,17 @@
 """Command-specific recovery at the installed Manager boundary."""
 from concurrent.futures import ThreadPoolExecutor
+from io import StringIO
 import json
 import signal
 import sqlite3
-from contextlib import closing
+from threading import Barrier
+from contextlib import closing, redirect_stdout
+from unittest.mock import patch
 
 import qualify_transfer
 import test_manager
-from manager_sensei.core import sha as hash_json
+from manager_sensei import cli, native
+from manager_sensei.core import Journal, Refusal, sha as hash_json
 import test_pilot
 from test_native import CLI, pilot, save
 
@@ -136,6 +140,105 @@ class HandoffControls(CLI):
         self.assertEqual(self.cli("status")["data"]["handoffs_used"], 1)
         self.assertEqual((self.repo / ".qa-observations").read_text(), "-1\n")
 
+    def test_read_snapshot_never_commits_an_incidental_write(self):
+        with closing(Journal(self.db)) as journal:
+            for fails in (False, True):
+                with self.subTest(fails=fails):
+                    try:
+                        with journal._read_transaction():
+                            journal.db.execute("INSERT INTO artifact VALUES (?, ?)", ("sentinel-" + str(fails), b"test"))
+                            if fails:
+                                raise RuntimeError("original read error")
+                    except RuntimeError as exc:
+                        self.assertTrue(fails)
+                        self.assertEqual(str(exc), "original read error")
+                    else:
+                        self.assertFalse(fails)
+                    self.assertFalse(journal.db.in_transaction)
+                    self.assertEqual(journal.db.execute("SELECT count(*) FROM artifact").fetchone()[0], 0)
+
+    def test_failed_settlement_write_preserves_reconciliation_acknowledgement(self):
+        pending = self.interrupt()
+        # The child has completed. Let the follow-up commit and fail only the
+        # subsequent settlement transaction in this disposable test journal.
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("CREATE TRIGGER hold_settlement BEFORE INSERT ON event "
+                       "WHEN NEW.kind='native_receipt.v1' BEGIN SELECT RAISE(ABORT, 'fixture'); END")
+        refused = self.follow("reconcile", "inspect", pending["revision"], expected=4)
+        self.assertFalse(refused["ok"])
+        self.assertEqual(refused["error"]["code"], "reconciliation_io_failed")
+        self.assertIn("saved the reconciliation request", refused["error"]["message"])
+        self.assertNotIn("fixture", refused["error"]["message"])
+        before = self.calls.read_bytes()
+        retry = self.follow("reconcile", "inspect", pending["revision"])["data"]
+        self.assertEqual(retry["outcome"], "reconciliation_requested")
+        self.assertTrue(retry["unresolved"])
+        self.assertEqual(before, self.calls.read_bytes())
+        held = self.cli("status")["data"]
+        self.assertEqual(held["unresolved_operations"], pending["unresolved_operations"])
+        self.assertEqual(held["revision"], pending["revision"] + 1)
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("DROP TRIGGER hold_settlement")
+        self.follow("reconcile", "recover", held["revision"])
+        after = self.cli("status")["data"]
+        self.assertEqual(self.task(after, "qualify")["state"], "passed")
+        self.assertEqual(after["handoffs_used"], 1)
+        self.assertEqual((self.repo / ".qa-observations").read_text(), "-1\n")
+
+    def test_post_commit_refusal_and_malformed_observation_are_distinct(self):
+        pending = self.interrupt()
+        for key, fault, code, expected in (
+            ("held", Refusal("operation_conflict", "Retain the original operation.", 3), "operation_conflict", 3),
+            ("shape", KeyError("private detail"), "reconciliation_invalid", 2),
+        ):
+            with self.subTest(key=key):
+                revision = self.cli("status")["data"]["revision"]
+                stream = StringIO()
+                with patch.object(native, "collect", side_effect=fault), redirect_stdout(stream):
+                    rc = cli.main(["handoff", "--action", "reconcile", "--db", str(self.db),
+                                   "--command-id", key, "--submission-id", "submit",
+                                   "--handoff-operation-id", "qa-once", "--expected-revision", str(revision)])
+                self.assertEqual(rc, expected)
+                result = json.loads(stream.getvalue())
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["error"]["code"], code)
+                self.assertIn("saved the reconciliation request", result["error"]["message"])
+                self.assertNotIn("private detail", stream.getvalue())
+                replay = self.follow("reconcile", key, revision)["data"]
+                self.assertEqual(replay["outcome"], "reconciliation_requested")
+                self.assertEqual(self.cli("status")["data"]["unresolved_operations"],
+                                 pending["unresolved_operations"])
+
+    def test_two_absent_reads_recheck_in_the_write_transaction(self):
+        pending = self.interrupt()
+        readers = Barrier(2, timeout=10)
+        before = self.calls.read_bytes()
+
+        def contender(_):
+            with closing(Journal(self.db)) as journal:
+                read = journal._prior_followup
+                seen = []
+
+                def inspect(request):
+                    result = read(request)
+                    seen.append(result is not None)
+                    if len(seen) == 1:
+                        readers.wait()
+                    return result
+
+                journal._prior_followup = inspect
+                ack, original = journal.handoff_command("race", "submit", "qa-once",
+                                                        pending["revision"], "reconcile")
+                return ack, original is not None, seen
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            a, b = pool.map(contender, range(2))
+        self.assertEqual(a[0], b[0])
+        self.assertEqual(sorted([a[1:], b[1:]]), [(False, [False, True]), (True, [False, False])])
+        self.assertEqual(self.follow("reconcile", "race", pending["revision"])["data"], a[0])
+        self.assertEqual(before, self.calls.read_bytes())
+        self.assertEqual(self.cli("status")["data"]["revision"], pending["revision"] + 1)
+
     def test_observation_replay_checks_the_original_evidence_even_alongside_another_writer(self):
         submit = self.cli(*self.args)["data"]
         now = self.cli("status")["data"]
@@ -170,6 +273,8 @@ class KeyedControls(qualify_transfer.TransferFixture):
             self.assertEqual(result["native_run_id"], self.run)
             self.assertEqual(result["effects"], "confirmed")
             self.assertTrue(result["unresolved"])
+            pending = self.cli("status")["data"]["unresolved_operations"]
+            self.assertEqual([op["operation_id"] for op in pending], ["op-implement"])
             self.assertFalse(result["cancellation_confirmed"])
         after = self.cli("gate", expected=3)["data"]
         self.assertEqual(self.task(after, "implement")["next_action"], "awaiting_independent_review")
