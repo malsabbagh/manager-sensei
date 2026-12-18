@@ -5,7 +5,7 @@ import json
 import os
 from unittest.mock import patch
 
-from manager_sensei import native, review_adapter, typed_review
+from manager_sensei import keyed_adapter, native, review_adapter, review_authority, typed_review
 from manager_sensei.core import Journal, Refusal, behavior_digest, sha
 from manager_sensei.native import dispatch
 from qualify_transfer import TransferFixture
@@ -103,8 +103,17 @@ class ReviewAuthority(TransferFixture):
         def revoke(handoff, journal):
             plan, revision = journal._workflow()
             plan["approvals"]["implementation"] = None
-            with patch.object(journal, "_workflow", return_value=(plan, revision)):
-                return original(handoff, journal)
+            # The keyed freeze also rejects revoked approvals. Require
+            # the fresh authority decision itself to stop the launch first.
+            with (patch.object(journal, "_workflow", return_value=(plan, revision)),
+                  patch.object(review_authority, "decision", wraps=review_authority.decision) as decide,
+                  patch.object(keyed_adapter, "bind_review", wraps=keyed_adapter.bind_review) as freeze):
+                with self.assertRaises(native.ReviewWithheld) as withheld:
+                    original(handoff, journal)
+                decide.assert_called_once_with(handoff, journal, handoff["native"]["tool"],
+                                               handoff["native"]["settings"])
+                freeze.assert_not_called()
+                raise withheld.exception
 
         with closing(Journal(self.db)) as journal, patch.dict(os.environ, self.env):
             with (patch.object(review_adapter, "launch", side_effect=revoke) as submit,

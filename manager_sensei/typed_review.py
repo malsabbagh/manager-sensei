@@ -187,6 +187,11 @@ def admission(h):
 
 
 def admit(h):
+    # Only the standalone inventory exercise lacks a Manager dispatch.
+    # Use admission() directly to reconstruct historical evidence.
+    if "dispatch" in h:
+        check(h["dispatch"] == "not_performed" and type(h["native"].get("review_authority")) is dict,
+              "A fresh Manager request requires typed Review authority.")
     root = Path(h["native"]["root"])
     fixture = read(root / "fixture.json")
     check(digest(fixture) == h["native"]["settings"]["fixture_sha256"], "The original Review fixture changed.")

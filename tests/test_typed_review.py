@@ -290,6 +290,20 @@ class TypedReviewTests(TestCase):
             with self.subTest(delta=delta), self.assertRaises(Refusal):
                 self.observe(h=self.h | delta)
 
+    def test_new_manager_request_cannot_fall_back_to_a_legacy_invocation(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            h = deepcopy(self.h)
+            h["dispatch"] = "not_performed"
+            h["native"].update(root=tmp, run_ref=tmp)
+            (root / "fixture.json").write_bytes(self.fixture)
+            (root / "input.diff").write_bytes(self.patch)
+            with patch("manager_sensei.typed_review.snapshot", return_value={"a.py": "new\\n"}) as snapshot:
+                with self.assertRaisesRegex(Refusal, "authority"):
+                    admit(h)
+                snapshot.assert_not_called()
+            self.assertFalse((root / "request.json").exists())
+
     def test_snapshot_and_frozen_request_must_match_before_launch(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
