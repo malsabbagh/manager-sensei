@@ -97,7 +97,8 @@ class IndependentProducts(unittest.TestCase):
 
                 prefix, work = root / "env", root / "work"
                 work.mkdir()
-                venv.EnvBuilder(with_pip=False).create(prefix)
+                # A copied portable macOS interpreter can lose its relative libpython path.
+                venv.EnvBuilder(with_pip=False, symlinks=True).create(prefix)
                 python = prefix / "bin/python"
                 pip = [sys.executable, "-I", "-m", "pip", "--python", python]
                 subprocess.run([*pip, "install", "--disable-pip-version-check", "--quiet", wheel],
@@ -131,9 +132,43 @@ class IndependentProducts(unittest.TestCase):
         plan = work / "plan.json"
         plan.write_text(json.dumps(result["data"]))
         self.assertTrue(cli("validate", "--plan", plan)["data"]["valid"])
-        db = work / "private.db"
-        cli("init", "--db", db, "--plan", plan, "--operation-id", "init")
-        self.assertFalse(cli("gate", "--db", db, expected=3)["data"]["complete"])
+        interview = cli("interview", "--plan", plan)["data"]
+        self.assertCountEqual(interview["unavailable_routes"], ["code", "qa", "review"])
+        self.assertCountEqual([item["field"] for item in interview["unresolved"]], [
+            "approvals.behavior", "approvals.implementation", "limits.max_handoffs",
+            "limits.repair_limit", "implement.write_paths",
+        ])
+
+        db = ("--db", work / "private.db")
+        cli("init", *db, "--plan", plan, "--operation-id", "init")
+        plan.unlink()
+        before = cli("status", *db)["data"]
+        self.assertEqual(before["behavior_digest"], interview["behavior_digest"])
+        self.assertEqual((before["revision"], before["handoffs_used"]), (1, 0))
+        self.assertEqual(before["unresolved_operations"], [])
+        self.assertFalse(before["complete"])
+        baseline = [task for task in before["tasks"] if task["task_id"] == "qualify"]
+        self.assertEqual(len(baseline), 1)
+        self.assertEqual((baseline[0]["state"], baseline[0]["attempts"]), ("blocked", 0))
+        blockers = baseline[0]["blockers"]
+        self.assertCountEqual(blockers, [
+            "unresolved_limits", "route_unavailable:qa", "required_capability_unavailable",
+        ])
+
+        # A refused claim and a readable but incomplete gate both exit 3.
+        refused = cli("claim", *db, "--task-id", "qualify", "--operation-id", "try-qa",
+                      "--expected-revision", "1", expected=3)
+        self.assertFalse(refused["ok"])
+        self.assertEqual(refused["error"]["code"], "task_blocked")
+        for blocker in blockers:
+            self.assertIn(blocker, refused["error"]["message"])
+        for command, code in (("status", 0), ("resume", 0), ("report", 0), ("gate", 3)):
+            reply = cli(command, *db, expected=code)
+            self.assertTrue(reply["ok"], command)
+            self.assertEqual(reply["data"], before, command)
+        events = cli("events", *db)["data"]["events"]
+        self.assertEqual([(e["seq"], e["kind"]) for e in events], [(1, "init")])
+        self.assertEqual(cli("events", *db, "--after-seq", "1")["data"]["events"], [])
 
     def code(self, cli, work):
         args = ["--state-dir", work / "state", "--json"]
