@@ -322,6 +322,20 @@ class InstalledProposal(ProposalFixture):
             message = parse(raw)
         settings = self.settings_before
         self.assertEqual(proposal._observation(ack, settings, raw)["run_id"], observed["run_id"])
+        pin = settings["admission"]
+        # Ask the owner again by the admitted key, without supplying any run ID.
+        lookup = ("provider-operation", "--provider", "codex", "--request", self.root / "request",
+                  "--key", pin["command_id"], "--expected-plan-digest", pin["request_digest"],
+                  "--expected-configuration-digest", pin["configuration_digest"], "--include-reservation",
+                  "--handoff-digest")
+        self.assertEqual(self.code(*lookup, ack["handoff_digest"]), message)
+        refused = self.code(*lookup, "0" * 64, expected=4)
+        self.assertFalse(refused["ok"])
+        self.assertEqual(refused["errors"][0]["code"], "provider_handoff_mismatch")
+        self.assertFalse(refused["extensions"])
+        for key in ("command_id", "handoff_operation_id", "identity_sha256", "executable_sha256"):
+            with self.subTest(manager=key), self.assertRaises(Refusal):
+                proposal._observation(ack | {key: "b" * 64}, settings, raw)
         variants = [("operation_key", "elsewhere"), ("run_revision", False), ("warnings", ["ambiguous"]),
                     ("data.run_id", "other"), ("data.controller_submissions", True),
                     ("data.limits.max_controller_submissions", 2), ("data.configuration_digest", "d" * 64),

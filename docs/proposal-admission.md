@@ -128,6 +128,15 @@ code-sensei --state-dir "$state" --json provider-operation \
   --handoff-digest "$handoff_digest" --include-reservation
 ```
 
+Code allocates the run ID after Manager's reservation. The initial
+Manager acknowledgement cannot predict it. The approved Code reader
+looks up the key and verifies the recorded request, configuration, plan
+and handoff before reading the run from the original State. Manager
+checks its own command, handoff, installation and launcher against the
+approved owner and retains the original response. A replacement reader
+or a rewritten State is outside this trusted local fixture. Stop and
+preserve the evidence if either trust assumption fails.
+
 Manager requires Code's `extensions["code-sensei:reservation-v1"]`.
 The record joins the original key, request and output selection, approved
 plan, configuration, handoff and run ID. Both the envelope and the native

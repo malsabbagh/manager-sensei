@@ -93,8 +93,11 @@ def bind(journal, h, *, implementation=None):
                "approval_sha256": sha(plan["approvals"]), "baseline_sha256": sha(red),
                "dispatch_sha256": sha(h), "admission_sha256": sha(s["admission"]),
                "candidate_sha256": sha(s["candidate"]), "journal_sha256": n["journal_identity"]}
-    from .proposal import check_history
-    check_history(journal, h, binding, prior["revision"], implementation)
+    if "proposal_owner" in s["admission"]:  # validate_settings checked the closed admission.
+        from .proposal import check_history
+        check_history(journal, h, binding, prior["revision"], implementation)
+    else:
+        check("proposal_sha256" not in n, "Unexpected managed proposal.")
     return binding
 
 

@@ -93,6 +93,15 @@ def _valid_run(run_id):
 def _reservation_record(ack, settings, msg):
     """Bind the native run to Code's original reservation, independently of the event."""
     pin = settings["admission"]
+    # Code allocates a run only after Manager commits its reservation.
+    # The pinned provider-operation reader returns that owner's record by
+    # the original key and handoff. A run reply alone is never evidence.
+    admitted = pin.get("proposal_owner")
+    check(type(admitted) is dict and admitted["command_id"] == ack["command_id"]
+          and admitted["handoff_operation_id"] == ack["handoff_operation_id"]
+          and admitted["identity_sha256"] == ack["identity_sha256"]
+          and admitted["launcher_sha256"] == ack["executable_sha256"],
+          "The proposal command or its original owner changed.")
     extensions = msg["extensions"]
     closed(extensions, ("code-sensei:reservation-v1",), "Code reservation evidence")
     record = extensions["code-sensei:reservation-v1"]
@@ -268,10 +277,7 @@ def check_history(journal, h, binding, baseline_revision, implementation):
     """Reconstruct the original subject without opening any component State."""
     n = h["native"]
     pin = n["settings"].get("admission")
-    check(type(pin) is dict, "Missing Code admission.")
-    if "proposal_owner" not in pin:
-        check("proposal_sha256" not in n, "Unexpected managed proposal.")
-        return
+    check(type(pin) is dict and "proposal_owner" in pin, "Missing managed Code admission.")
     ack = reservation(journal)
     check(ack and n.get("proposal_sha256") == sha(ack), "Missing original managed proposal.")
     saved = observed(journal, ack)

@@ -11,7 +11,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from manager_sensei.core import Journal, TYPED_REVIEW_PROFILE, behavior_digest, sha as hash_json
 from manager_sensei.review_install import WHEEL_SHA256
@@ -186,6 +186,12 @@ class InstalledTransfer(TransferFixture):
         self.dispatch("implement", self.settings | {"admission": self.settings["admission"] |
                       {"command_id": "unadmitted"}}, expected=3)
         frozen = self.dispatch("implement", self.settings)["data"]
+        # A manual handoff has no Manager-owned proposal to replay.
+        from manager_sensei.review_exchange import read_handoff_v1
+        with patch("manager_sensei.proposal.check_history", side_effect=AssertionError("managed-only reader")):
+            original = read_handoff_v1(self.db, "op-implement")
+        self.assertEqual(original["settings"]["run_id"], self.run)
+        self.assertNotIn("proposal_owner", original["settings"]["admission"])
         code = self.task(frozen, "implement")
         self.assertEqual(code["next_action"], "awaiting_independent_review", code)
         self.assertNotEqual(code["state"], "passed")

@@ -1030,9 +1030,11 @@ class Journal:
                     return None
             elif row["kind"] in {"native_proposal.v1", "native_proposal_observed.v1"}:
                 projection = payload["receipt"]
+                if type(projection) is not dict or type(projection.get("command_id")) is not str:
+                    return None
                 original = projection["command_id"]
                 key = original if row["kind"] == "native_proposal.v1" else "capture." + sha(original)
-                if type(original) is not str or operation_id != key:
+                if operation_id != key:
                     return None
             elif row["kind"] == "native_followup.v1":
                 projection = payload["receipt"]
