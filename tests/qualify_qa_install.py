@@ -99,6 +99,12 @@ class InstalledQA(CLI):
                 self.assertFalse((self.repo / ".qa-observations").exists())
 
     def test_changed_build_after_selection_preserves_the_one_reservation(self):
+        self.hold_selection(before=False)
+
+    def test_changed_build_between_capabilities_and_selection_holds_before_candidate(self):
+        self.hold_selection(before=True)
+
+    def hold_selection(self, *, before):
         from manager_sensei import qa_install
 
         original = qa_install.read
@@ -106,15 +112,20 @@ class InstalledQA(CLI):
         qualify = qa_adapter.qualify_installation
 
         def checked(tool):
+            calls.append("installation")
             try:
                 return qualify(tool)
             except Refusal as exc:
                 refusals.append(exc.code)
+                calls.append("refused")
                 raise
 
         def changed(path):
             raw = original(path)
-            if path.name == "qasensei.py" and "candidate" in calls:
+            # The first capabilities call belongs to reservation. The next
+            # one belongs to admission for candidate selection.
+            drift = calls.count("capabilities") == 2 if before else "candidate" in calls
+            if path.name == "qasensei.py" and drift:
                 mutations.append(path.name)
                 return raw + b"\n"
             return raw
@@ -136,7 +147,12 @@ class InstalledQA(CLI):
         self.assertIn("qualified QA", held["reason"])
         self.assertEqual(report["handoffs_used"], 1)
         self.assertEqual([op["operation_id"] for op in report["unresolved_operations"]], ["original"])
-        self.assertEqual(calls.count("candidate"), 1)
+        admission = ["installation", "capabilities", "schema", "schema", "installation"]
+        # Before selection the last installation check refuses. When the
+        # change follows selection the very next check must stop execution.
+        boundary = [] if before else ["candidate", "installation"]
+        self.assertEqual(calls, admission + admission + boundary + ["refused"])
+        self.assertEqual(calls.count("candidate"), 0 if before else 1)
         self.assertNotIn("run", calls)
         self.assertFalse((self.repo / ".qa-observations").exists())
 
@@ -229,11 +245,20 @@ class InstalledQA(CLI):
                     result = qa_adapter.observe(earlier, journal, Evidence(earlier))
                     self.assertEqual(result["state"], "passed")
                     self.assertEqual(sha(earlier), before)
-            damaged = old | {"schema": "sensei.manager.qa-admission/1.1"}
-            changed_record = h | {"native": previous | {"qa_admission": damaged}}
-            with patch.object(qa_adapter, "invoke") as probe, self.assertRaises(Refusal):
-                qa_adapter.observe(changed_record, journal, Evidence(changed_record))
-            probe.assert_not_called()
+            for damaged, reason in (
+                (None, "Damaged QA admission"),
+                ([], "Damaged QA admission"),
+                (old | {"installation": None}, "Damaged legacy QA admission"),
+                (old | {"installation": n["qa_admission"]["installation"]}, "Damaged legacy QA admission"),
+                (old | {"schema": "sensei.manager.qa-admission/1.1"}, "QA installation evidence"),
+                (old | {"schema": "unknown"}, "Unsupported QA admission"),
+            ):
+                changed_record = h | {"native": previous | {"qa_admission": damaged}}
+                with self.subTest(reason=reason), patch.object(qa_adapter, "invoke") as probe:
+                    with self.assertRaises(Refusal) as held:
+                        qa_adapter.observe(changed_record, journal, Evidence(changed_record))
+                    self.assertIn(reason, held.exception.message)
+                    probe.assert_not_called()
         self.assertEqual((self.repo / ".qa-observations").read_text(), "-1\n")
 
     def test_archive_hash_map_is_required_and_the_legacy_hash_must_agree(self):

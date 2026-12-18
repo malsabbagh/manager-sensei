@@ -207,10 +207,12 @@ def required_installation(h, journal):
     expected = qualified_build()
     if "qa_admission" in n:
         saved = n["qa_admission"]
-        check(type(saved) is dict and (
-            (saved.get("schema") == PINNED_ADMISSION and saved.get("installation") == expected)
-            or (saved.get("schema") == LEGACY_ADMISSION and "installation" not in saved)
-        ), "The keyed QA reservation has incompatible installation evidence.")
+        check(type(saved) is dict, "Damaged QA admission record.")
+        if saved.get("schema") == LEGACY_ADMISSION:
+            check("installation" not in saved, "Damaged legacy QA admission contains installation evidence.")
+        else:
+            check(saved.get("schema") == PINNED_ADMISSION, "Unsupported QA admission schema.")
+            check(saved.get("installation") == expected, "QA installation evidence is missing or changed.")
     return expected
 
 
