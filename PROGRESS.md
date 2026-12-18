@@ -83,6 +83,14 @@ observation led to one linked correction within nine total handoffs. The
 original gate still failed after the successor passed. One trusted operator
 owns cross-journal reservations. No live charge or retry policy was tested.
 
+## Reproducible local gate decisions
+
+[Manager #19](https://github.com/malsabbagh/manager-sensei/issues/19)
+adds [`gate --decision`](docs/gate-decision.md) for the full native plan.
+Installed controls cover a verified behavioral failure with an open Code
+operation and a complete candidate invalidated by later source drift.
+The command records no new journal event and grants no delivery authority.
+
 ## Standalone CLI boundaries
 
 [Manager #21](https://github.com/malsabbagh/manager-sensei/issues/21)
