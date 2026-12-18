@@ -71,6 +71,11 @@ The [QA evidence round trip](docs/protocol-v1.md#qa-evidence-round-trip)
 restores both invoice bundles from the published references and retained
 bytes. The installed QA CLI reproduces both original exports and verdicts.
 
+The [Review evidence round trip](docs/protocol-v1.md#review-evidence-round-trip)
+recovers both historical examples from separate Manager journals. The
+installed Review CLI reproduces the original inventory from each exported
+patch. Only the advisory retains an unresolved finding.
+
 ## Native compatibility catalog
 
 The [offline catalog](docs/native-catalog.md) for
