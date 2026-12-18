@@ -1,4 +1,5 @@
 """The opt-in live check may not advance or settle the workflow."""
+from contextlib import nullcontext
 from unittest.mock import Mock, patch
 
 from manager_sensei import current_gate
@@ -56,3 +57,20 @@ class CurrentGateControls(CLI):
             data, code = current_gate.current_gate(journal)
         self.assertEqual(code, 3)
         self.assertEqual(data["current_candidate"]["reason"], "workflow_changed")
+
+    def test_decision_rejects_a_different_authority_even_with_the_same_report(self):
+        self.db.touch()
+        report = {"revision": 5, "native_evidence_complete": True, "candidate": {"commit": "a" * 40}}
+        initial = {"approvals": {"behavior": {"authority_ref": "first"}}}
+        changed = {"approvals": {"behavior": {"authority_ref": "second"}}}
+        journal = Mock(path=self.db)
+        fresh = Mock(path=self.db, snapshot=Mock(return_value=nullcontext((changed, report))))
+        proof = current_gate.QAProof({"path": "/fixture/qa-sensei", "sha256": "a" * 64}, b"plan")
+        with (
+            patch.object(current_gate, "Journal", return_value=fresh),
+            patch.object(current_gate, "observe_candidate", return_value=None),
+            patch.object(current_gate, "retained_qa_proof", return_value=proof),
+        ):
+            data, code = current_gate.current_gate(journal, snapshot=(initial, report, self.db.stat()))
+        self.assertEqual(code, 3)
+        self.assertEqual(data["current_candidate"], {"status": "not_verified", "reason": "workflow_changed"})

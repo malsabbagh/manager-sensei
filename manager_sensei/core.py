@@ -1057,6 +1057,11 @@ class Journal:
         return self._mutate(operation_id, {"kind": kind, "receipt": receipt}, expected_revision, action)
 
     def report(self):
+        with self.snapshot() as (_, report):
+            return report
+
+    @contextmanager
+    def snapshot(self):
         # A read transaction guarantees one coherent snapshot during concurrent writes.
         self.db.execute("BEGIN")
         try:
@@ -1127,7 +1132,7 @@ class Journal:
                 tasks.append(view)
             mandatory = {t["task_id"] for t in plan["tasks"] if t["mandatory"]}
             complete = all(t["state"] == "passed" for t in tasks if t["task_id"] in mandatory) and not obligations
-            return {"schema": "sensei.manager.report/1.0", "workflow_id": plan["workflow_id"], "revision": revision,
+            report = {"schema": "sensei.manager.report/1.0", "workflow_id": plan["workflow_id"], "revision": revision,
                     "behavior_digest": behavior_digest(plan), "candidate": candidate,
                     "tasks": tasks, "complete": complete, "unresolved_operations": obligations,
                     "handoffs_used": sum(t["attempts"] for t in tasks), "limits": plan["limits"],
@@ -1139,6 +1144,7 @@ class Journal:
                                      "experimental_muse_candidate" if muse_proof else
                                      "deterministic_fixture" if fixture else "native_component_evidence") if native_workflow else "operator_attestations",
                     "dispatch": "fixed_native_cli" if native_workflow else "operator_driven_only"}
+            yield plan, report
         finally: self.db.execute("COMMIT")
 
     def events(self, after=0):

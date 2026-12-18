@@ -47,6 +47,8 @@ def parser():
     for name in ("status", "resume", "report", "gate", "events", "export-artifact"):
         p = command(name); p.add_argument("--db", required=True)
         if name == "gate":
+            p.add_argument("--decision", action="store_true",
+                           help="Emit a decision record for the full native plan without changing the workflow.")
             p.add_argument("--require-current", action="store_true",
                            help="Also verify the exact frozen candidate against its current checkout.")
         if name == "events": p.add_argument("--after-seq", type=int, default=0)
@@ -99,6 +101,9 @@ def execute(args):
             content = journal.artifact(args.sha256)
             with Path(args.output).open("xb") as stream: stream.write(content)
             return {"sha256": args.sha256, "bytes": len(content), "output": args.output}, 0
+        if cmd == "gate" and args.decision:
+            from .decision import decide
+            return decide(journal, require_current=args.require_current)
         if cmd == "gate" and args.require_current:
             from .current_gate import current_gate
             return current_gate(journal)

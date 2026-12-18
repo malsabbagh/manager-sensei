@@ -61,6 +61,11 @@ reconciles only the original handoffs. Use a complete local checkout:
 partial/promisor Git configuration is refused, not used to fetch missing
 objects.
 
+To retain a [native decision record](docs/gate-decision.md), add
+`--decision` to either gate command. This read-only option reports a
+failure alongside unresolved operations, binds the plan and evidence
+digests, and distinguishes a historical result from a current evaluation.
+
 ## Public commands and contracts
 
 `plan --input request.json` emits a fixed dependency graph:
