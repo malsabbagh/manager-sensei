@@ -88,6 +88,8 @@ jobs:
           export PATH="$RUNNER_TEMP/pilot/bin:$PATH"
           export MANAGER_CLI="$RUNNER_TEMP/pilot/bin/manager-sensei" MANAGER_REQUIRE_PILOT=1
           export CODE_SENSEI_FIXTURE_SOURCE="$src/code"
+          export QA_SENSEI_FIXTURE_SOURCE="$src/qa"
+          export REVIEW_SENSEI_FIXTURE_SOURCE="$src/review-lock"
           export MANAGER_PILOT_OUT="$RUNNER_TEMP/manager-shared-review-run"
           code=("$wheels"/code_sensei-*.whl)
           python -m pip install "${code[0]}[review]" "$wheels"/manager_sensei-*.whl "$wheels"/qa_sensei-*.whl "$review"
@@ -99,6 +101,7 @@ jobs:
 
           for root, pattern, minimum in (
               (sys.argv[1], "test*.py", 131),
+              (sys.argv[1], "qualify_catalog.py", 5),
               (sys.argv[1], "qualify_transfer.py", 5),
               (sys.argv[1], "qualify_remediation.py", 3),
               (sys.argv[1], "qualify_ownership.py", 3),
@@ -126,6 +129,7 @@ jobs:
           done
           mv "$RUNNER_TEMP/pilot-installation.json" "$evidence/installation.json"
           cp "$lock" "$evidence/"
+          cp "$GITHUB_WORKSPACE/examples/protocol-v1/catalog.json" "$evidence/"
       - name: Reject private imports and run each wheel without its peers
         env:
           SENSEI_QUALIFICATION_WHEELS: ${{ runner.temp }}/qualification-wheels

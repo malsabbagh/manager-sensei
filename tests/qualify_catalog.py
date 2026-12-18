@@ -1,0 +1,200 @@
+"""Offline contract checks against pinned public fixtures and installed CLIs."""
+import os
+import re
+from pathlib import Path
+import shutil
+import tempfile
+import unittest
+
+from jsonschema import Draft202012Validator
+
+from code_handoff_example import assess
+from manager_sensei import qa_adapter, review_adapter
+from manager_sensei.core import Refusal, canonical, parse, sha, validate_candidate, validate_receipt
+from manager_sensei.native import Evidence, digest, executable, read
+from manager_sensei.review_install import LOCK_SHA256, WHEEL_SHA256, qualify_installation
+from manager_sensei.typed_review import wire
+
+
+ROOT = Path(__file__).resolve().parents[1]
+CATALOG_SHA256 = "f7457db36d222c099e3cf92d6af76359161e9a399499579f91610bf56f155754"
+
+
+def pinned(path, expected):
+    raw = read(path)
+    if digest(raw) != expected:
+        raise Refusal("catalog_mismatch", f"Unexpected bytes for {path.name}.", 3)
+    return raw
+
+
+def clean_subject(candidate, source):
+    target = validate_candidate(candidate, source)
+    if (target["dirty"] or target["untracked_sha256"] != sha([])
+            or not all(re.fullmatch("[0-9a-f]{40}", target[k]) for k in ("base_commit", "commit", "tree"))):
+        raise Refusal("catalog_mismatch", "The catalog requires a clean SHA-1 subject.", 3)
+    return target
+
+
+class NativeCatalog(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.roots = {"manager": ROOT, **{
+            name: Path(os.environ[name.upper() + "_SENSEI_FIXTURE_SOURCE"]).resolve()
+            for name in ("code", "qa", "review")
+        }}
+        cls.catalog = parse(pinned(ROOT / "examples/protocol-v1/catalog.json", CATALOG_SHA256))
+        cls.inputs = {role: {name: pinned(cls.roots[role] / name, key) for name, key in files.items()}
+                      for role, files in cls.catalog["inputs"].items()}
+
+    def test_raw_identity_and_subject_are_not_interchangeable(self):
+        path = ROOT / "examples/code-handoff/frozen.json"
+        raw = read(path)
+        target = parse(raw)["candidate"]
+        source = parse(self.inputs["manager"]["examples/code-handoff/observations.json"])["task"]["source"]
+        with self.assertRaises(Refusal):
+            pinned(path, sha(parse(raw)))
+        for delta in ({"commit": "e" * 64}, {"dirty": True}, {"untracked_sha256": "f" * 64},
+                      {"base_commit": "a" * 40}):
+            with self.subTest(delta=delta), self.assertRaises(Refusal):
+                clean_subject(target | delta, source)
+
+    def test_frozen_and_settled_are_different_observations(self):
+        examples = self.inputs["manager"]
+        inputs = parse(examples["examples/code-handoff/observations.json"])
+        frozen = self.inputs["code"]["tests/fixtures/code-handoff/frozen.json"]
+        self.assertEqual(frozen, examples["examples/code-handoff/frozen.json"])
+        self.assertEqual(assess(inputs, frozen).outstanding, {"code", "qa", "review", "continuity"})
+        state = assess(inputs, frozen, review=inputs["review"], qa=inputs["qa"],
+                       accepted=examples["examples/code-handoff/accepted.json"])
+        self.assertTrue(state.code_accepted)
+        self.assertEqual(state.outstanding, {"continuity"})
+
+    def test_installed_qa_verification_and_manager_observation(self):
+        # Copy only this public fixture. The absolute producer paths in the
+        # export are inert provenance. No original repository is needed.
+        prefix = "fixtures/manager-m1/v1/"
+        vectors = parse(self.inputs["qa"][prefix + "vectors.json"])
+        self.assertEqual(vectors["producer_commit"], self.catalog["producer_revisions"]["qa"])
+        bounds = parse(self.inputs["qa"][prefix + "evidence-limits.json"])["native_profile"]
+        self.assertEqual((bounds["checks"], bounds["indexed_entries"], bounds["max_bytes_per_indexed_entry"],
+                          bounds["max_plan_bytes"], bounds["marker_indexed"]), (32, 66, 1048576, 262144, False))
+        self.assertEqual(set(vectors["cases"]), {"baseline", "candidate"})
+        original = vectors["cases"]["baseline"]["sha256"]["candidate.json"]
+        baseline = parse(pinned(self.roots["qa"] / prefix / "baseline/candidate.json", original))
+        for name, case in vectors["cases"].items():
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve() / name
+                shutil.copytree(self.roots["qa"] / prefix / name, root, symlinks=True)
+                files = {k: pinned(root / k, v) for k, v in case["sha256"].items()}
+                subject = parse(files["candidate.json"])
+                plan = parse(files["bundle/plan.json"])
+                target = clean_subject(subject, {"repository": plan["spec"]["repository"],
+                                                 "base_commit": baseline["commit"]})
+                self.assertEqual(sha(target), case["candidate_normalized_sha256"])
+                settings = {"suite": vectors["suite"], "bundle": str(root / "bundle"),
+                            "plan_sha256": digest(files["bundle/plan.json"]),
+                            "export_sha256": digest(files["export.json"]), "expected_verdict": "passed"}
+                handoff = {
+                    "workflow_id": vectors["workflow_id"], "task_id": vectors["task_id"], "operation_id": "import",
+                    "candidate": target, "source": {key: target[key] for key in ("repository", "base_commit")},
+                    "task": {"acceptance": [case["check_id"]], "inputs": ["candidate"], "required_evidence": []},
+                    "native": {"component": "qa-sensei", "tool": executable("qa-sensei"), "created_at": "fixture",
+                               "settings": settings, "run_ref": settings["bundle"], "root": str(root),
+                               "require_verify_export": True},
+                }
+                captured = Evidence(handoff)
+                receipt = qa_adapter.observe(handoff, None, captured)
+                validate_receipt(receipt)
+                self.assertEqual(receipt["candidate"], target)
+                self.assertEqual(receipt["state"], case["verdict"])
+                self.assertEqual(receipt["criteria"], {case["check_id"]: case["outcome"]})
+                report = parse(files["bundle/receipt.json"])
+                (check,) = report["checks"]
+                self.assertEqual(check["observed"]["printed_total_cents"], case["observed_cents"])
+                self.assertEqual(check["exit_code"], 0)
+                self.assertEqual(receipt["effects"], "confirmed")
+                for path, raw in files.items():
+                    if path != "candidate.json":
+                        self.assertEqual(captured.blobs[digest(raw)], raw)
+                for leaf in parse(files["bundle/manifest.json"])["artifacts"]:
+                    self.assertEqual(captured.blobs[leaf["sha256"]],
+                                     qa_adapter.bundle_bytes(root / "bundle", leaf["path"]))
+
+    def assert_inventory(self, patch, golden):
+        tool = executable("review-sensei")
+        qualify_installation(tool, typed=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            diff = Path(tmp) / "input.patch"
+            diff.write_bytes(patch)
+            code, raw = review_adapter.isolated_call(tool, ["plan", "--diff", diff, "--json", "--diff-inventory-only"],
+                                                     Path(tmp), timeout=15)
+            self.assertEqual(code, 0)
+            self.assertEqual(canonical(review_adapter.validate_inventory(raw, patch)), canonical(parse(golden)))
+            self.assertEqual(diff.read_bytes(), patch)
+
+    def test_published_inventory(self):
+        inputs = self.inputs["review"]
+        lock = inputs["docs/validation/review-0.9.5.lock.json"]
+        self.assertEqual(digest(lock), LOCK_SHA256)
+        self.assertEqual(parse(lock)["core"]["sha256"], WHEEL_SHA256)
+        hashes = parse(lock)["fixture_sha256"]
+        patch = parse(inputs["tests/fixtures/diff-inventory/ordinary-text.json"])["diff_utf8"].encode()
+        self.assertEqual(digest(patch), hashes["ordinary-text.patch"])
+        golden = self.roots["review"] / "tests/fixtures/schemas/golden/diff-inventory.json"
+        self.assert_inventory(patch, pinned(golden, hashes["diff-inventory.json"]))
+
+    def test_historical_envelopes_keep_their_own_producer(self):
+        review = self.roots["review"]
+        samples = review / "tests/fixtures/review-protocol/v1"
+        catalog = parse(self.inputs["review"]["tests/fixtures/review-protocol/v1/catalog.json"])
+        schemas = {}
+        for name, key in catalog["schema_sha256"].items():
+            schema = parse(pinned(review / "docs/protocol/review/v1" / name, key))
+            Draft202012Validator.check_schema(schema)
+            schemas[name] = Draft202012Validator(schema)
+
+        def document(path, pin, kind):
+            raw = pinned(path, pin["sha256"])
+            value = parse(raw)
+            schemas[kind + ".schema.json"].validate(value)
+            self.assertEqual(digest(wire(value)), pin["normalized_sha256"])
+            return value
+
+        native = {name: pinned(review / "tests/fixtures/review-correspondence/v1" / name, key)
+                  for name, key in catalog["native_sha256"].items()}
+        old = parse(pinned(review / "docs/validation/review-0.9.4.lock.json", catalog["producer_lock_sha256"]))["core"]
+        self.assertEqual(old["commit"], self.catalog["producer_revisions"]["review"])
+        request = document(samples / "request.json", catalog["request"], "request")
+        self.assertEqual(request["producer"], {"name": old["name"], "version": old["version"],
+                         "wheel_sha256": old["sha256"], "inventory_capability": "diff-inventory/1.0"})
+        self.assertEqual(request["purpose"], "qualification")
+        for key in ("candidate", "inventory"):
+            raw = native[key + ".json"]
+            self.assertEqual(request[key + "_sha256"], digest(raw))
+            self.assertEqual(canonical(request[key]), canonical(parse(raw)))
+        for key, path in (("config", "config.yml"), ("context", "context.json"), ("snapshot", "snapshot.json")):
+            pinned(samples / path, request[key + "_sha256"])
+        native_candidate = parse(native["candidate.json"])
+        target = clean_subject(request["candidate"], {"base_commit": request["merge_base_sha"],
+                                                           "repository": native_candidate["repository"]})
+        self.assertEqual(target["commit"], parse(native["outcome.json"])["head_sha"])
+        self.assertEqual(target["diff_sha256"], digest(native["candidate.patch"]))
+        self.assert_inventory(native["candidate.patch"], native["inventory.json"])
+
+        for name, expected in catalog["examples"].items():
+            clean = name == "clean"
+            result = native["result.json"] if clean else read(samples / "finding/result.json")
+            receipt = document(samples / ("review.json" if clean else "finding/review.json"), expected, "review")
+            self.assertEqual(receipt["request_sha256"], catalog["request"]["sha256"])
+            self.assertEqual(receipt["invocation_id"], request["invocation_id"])
+            self.assertEqual(receipt["result_sha256"], digest(result))
+            self.assertEqual(receipt["outcome_sha256"], digest(native["outcome.json"]))
+            self.assertEqual(parse(native["outcome.json"])["provider_calls"], 0)
+            self.assertEqual(receipt["publication"], "not_requested")
+            self.assertEqual(bool(receipt["findings"]), not clean)
+            self.assertEqual(bool(receipt["obligations"]), not clean)
+            self.assertEqual(expected["status"], "consistent" if clean else "held")
+            if not clean:
+                (finding,) = receipt["findings"]
+                pinned(samples / "finding/finding-1.json", finding["candidate_finding_sha256"])
+                pinned(samples / "finding/verification-1.json", finding["verification_result_sha256"])
