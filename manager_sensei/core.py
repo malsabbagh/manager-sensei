@@ -785,7 +785,7 @@ class Journal:
         require(len({sha(c) for c in candidates}) <= 1, "candidate_conflict", "Code tasks disagree on final candidate.", 3)
         return candidates[0] if candidates else None
 
-    def _reserve(self, task_id, operation_id, *, native):
+    def _claimable(self, task_id, *, native):
         plan, revision = self._workflow(); rows = self._rows()
         require((self._workflow_table() == "native_workflow") == native, "route_mismatch",
                 "Use the handoff operation declared by the approved route.", 3)
@@ -797,7 +797,11 @@ class Journal:
         require(row["state"] == "proposed", "task_not_claimable", "Task already has an outcome or unresolved handoff; reconcile its receipt.", 3)
         blockers = self._blockers(plan, task, rows)
         require(not blockers, "task_blocked", ", ".join(blockers), 3)
-        attempt = row["attempts"] + 1
+        return plan, task, rows
+
+    def _reserve(self, task_id, operation_id, *, native):
+        plan, task, rows = self._claimable(task_id, native=native)
+        attempt = rows[task_id]["attempts"] + 1
         self.db.execute("UPDATE task SET state='running', attempts=?, active_operation=? WHERE id=?", (attempt, operation_id, task_id))
         return {"schema": "sensei.manager.handoff/1.0", "workflow_id": plan["workflow_id"],
                 "task_id": task_id, "attempt_id": f"{task_id}.{attempt}", "operation_id": operation_id,

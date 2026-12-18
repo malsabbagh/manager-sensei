@@ -53,6 +53,9 @@ class TransferFixture(CLI):
         self.start()
         self.propose(finding=finding)
 
+    def approve_owner(self, admission):
+        return admission
+
     def run_owner(self, admission, req):
         # A bounded correction shares the ledger with its failed predecessor.
         prior = self.provider_calls.read_bytes() if self.provider_calls.exists() else b""
@@ -126,6 +129,7 @@ class TransferFixture(CLI):
         admission = {"command_id": command_id, "request_digest": native["digest"],
                      "configuration_digest": self.configuration_digest, "fixture_sha256": self.review["fixture_sha256"],
                      "expectations": [{"criterion": "sum", "path": "arithmetic.py", "sha256": sha(postimage.encode())}]}
+        admission = self.approve_owner(admission)
         plan = pilot(str(self.repo), self.base)
         plan["workflow_id"] = workflow_id
         plan["routes"]["code"]["profile_ref"] = "cli:code-sensei:keyed-typed:fixture"

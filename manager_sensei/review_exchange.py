@@ -25,9 +25,15 @@ def validate_settings(task, source, settings):
     candidate = validate_candidate(settings["candidate"], source)
     check(not candidate["dirty"] and candidate["untracked_sha256"] == sha([])
           and candidate["commit"] != source["base_commit"], "Select a clean, changed Git candidate.")
-    pin = settings["admission"]
-    closed(pin, ("command_id", "configuration_digest", "request_digest", "fixture_sha256",
-                 "expectations"), "approved Code admission")
+    validate_admission(task, settings["admission"])
+    return candidate
+
+
+def validate_admission(task, pin, *, managed=False):
+    fields = ("command_id", "configuration_digest", "request_digest", "fixture_sha256", "expectations")
+    if managed:
+        fields += ("proposal_owner",)
+    closed(pin, fields, "approved Code admission")
     ident(pin["command_id"], "Code command ID")
     check("code-admission:" + sha(pin) in task["inputs"]
           and all(type(pin[k]) is str and HEX.fullmatch(pin[k])
@@ -45,7 +51,6 @@ def validate_settings(task, source, settings):
         paths.add(path)
         criteria.add(item["criterion"])
     check(criteria == set(task["acceptance"]), "Postimages must cover the exact Code criteria.")
-    return candidate
 
 
 def _passed(journal, plan, task, row):
