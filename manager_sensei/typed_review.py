@@ -243,6 +243,7 @@ def observe(h, journal, evidence):
     inv = expected_inventory(journal.artifact(c["diff_sha256"]))
     expected = {
         **provenance(typed=True),
+        "launcher_sha256": n["tool"]["sha256"],
         "diff_sha256": inv["diff_sha256"],
         "inventory_sha256": digest(wire(inv) + b"\n"),
         "policy": {"provider": "fixture", "model": "fixture-v1", "profile": None, "inference_location": "local"},

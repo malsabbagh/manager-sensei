@@ -163,8 +163,11 @@ def qualify(tool, *, root, provider, candidate, typed=False):
     except (ValueError, TypeError) as exc:
         raise Refusal("native_evidence", "The installed reviewer reported an invalid policy.", 3) from exc
     _verify_install(tool, typed)
-    return {"review_qualification": {**provenance(typed=typed), "inventory_sha256": digest(raw),
-                                    "diff_sha256": candidate["diff_sha256"], "policy": policy}}
+    qualification = {**provenance(typed=typed), "inventory_sha256": digest(raw),
+                     "diff_sha256": candidate["diff_sha256"], "policy": policy}
+    if typed:
+        qualification["launcher_sha256"] = tool["sha256"]
+    return {"review_qualification": qualification}
 
 
 def launch(h, journal):
@@ -175,6 +178,9 @@ def launch(h, journal):
           "The reserved review diff changed.")
     typed = h["profile_ref"] == TYPED_REVIEW_PROFILE
     _verify_install(n["tool"], typed)
+    if typed:
+        check(n["review_qualification"].get("launcher_sha256") == n["tool"]["sha256"],
+              "The typed Review launcher differs from its qualification.")
     args = ["--diff", root / "input.diff", "--config", root / "config.yml", "--base-sha", c["base_commit"],
             "--head-sha", c["commit"], "--format", "json", "--exit-semantics", "review", "--no-learning-proposals",
             "--output", root / "result.json", "--outcome", root / "outcome.json"]

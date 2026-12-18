@@ -12,7 +12,7 @@ import zipfile
 
 from manager_sensei.native import executable, file_digest
 from manager_sensei.review_install import (
-    LOCK_SHA256, PAYLOAD_SHA256, VERSION, WHEEL_SHA256, qualify_installation,
+    LOCK_SHA256, PAYLOAD_MEMBERS, PAYLOAD_SHA256, TYPED_MODULES, VERSION, WHEEL_SHA256, qualify_installation,
 )
 
 
@@ -36,6 +36,8 @@ def _installation(wheels, wheel, sources):
     with zipfile.ZipFile(wheel) as archive:
         members = {name: hashlib.sha256(archive.read(name)).hexdigest()
                    for name in archive.namelist() if not name.endswith(("/", ".dist-info/RECORD"))}
+    if len(members) != PAYLOAD_MEMBERS or any(members.get(name) != pin for name, pin in TYPED_MODULES.items()):
+        raise ValueError("The published wheel lacks the expected typed modules")
     payload = json.dumps(members, sort_keys=True, separators=(",", ":")).encode()
     if hashlib.sha256(payload).hexdigest() != PAYLOAD_SHA256:
         raise ValueError("Review payload pin differed")
@@ -68,9 +70,19 @@ def _installation(wheels, wheel, sources):
     requirements = {"".join(req.split()).replace('"', "'") for req in metadata.requires("code-sensei") or []}
     if f"review-sensei=={VERSION};extra=='review'" not in requirements:
         raise ValueError("Code's declared Review dependency is not the published shared wheel")
-    # Code proves its own wheel at the CLI boundary in both installed pilots.
+    # Cross-check the launcher selected by the adapter against the one
+    # audited above. Code independently checks it at its own CLI boundary.
+    entries = [(base / item[key]).resolve() for item in qualified_tools.values()
+               for key, base in (("entry", Path(sys.prefix)), ("module", site))]
+    if len(set(entries)) != len(entries):
+        raise ValueError("Each entry point and module must be distinct")
+    tool = executable("review-sensei")
+    selected = qualified_tools["review-sensei"]
+    if (Path(tool["path"]) != Path(sys.prefix).resolve() / selected["entry"]
+            or tool["sha256"] != selected["launcher_sha256"]):
+        raise ValueError("The installed reviewer launcher changed during audit")
     for typed in (False, True):
-        qualify_installation(executable("review-sensei"), typed=typed)
+        qualify_installation(tool, typed=typed)
     report = {"platform": [platform.system(), platform.machine()], "python": sys.version.split()[0], "distributions": qualified_tools, "sources": {}}
     for name, source in sources.items():
         report["sources"][name] = subprocess.check_output(

@@ -92,13 +92,13 @@ jobs:
           code=("$wheels"/code_sensei-*.whl)
           python -m pip install "${code[0]}[review]" "$wheels"/manager_sensei-*.whl "$wheels"/qa_sensei-*.whl "$review"
           python -m pip check
-          python -I "$tests/qualify_installation.py" "$wheels" "$lock" "$GITHUB_WORKSPACE" "$src/code" "$src/qa" | tee "$evidence/installation.json"
+          python -I "$tests/qualify_installation.py" "$wheels" "$lock" "$GITHUB_WORKSPACE" "$src/code" "$src/qa" > "$RUNNER_TEMP/pilot-installation.json"
           python -I - "$tests" "$src/qa/tests" <<'PY'
           import sys
           import unittest
 
           for root, pattern, minimum in (
-              (sys.argv[1], "test*.py", 130),
+              (sys.argv[1], "test*.py", 131),
               (sys.argv[1], "qualify_transfer.py", 5),
               (sys.argv[1], "qualify_remediation.py", 3),
               (sys.argv[1], "qualify_ownership.py", 3),
@@ -111,6 +111,12 @@ jobs:
               if result.testsRun < minimum or result.skipped or not result.wasSuccessful():
                   raise SystemExit(f"Missing or unsuccessful installed controls in {pattern}")
           PY
+          for journal in "$MANAGER_PILOT_OUT/journal.db" "$MANAGER_PILOT_OUT-typed/journal.db"; do
+            if [[ ! -s "$journal" ]]; then
+              echo "Both ordinary and typed pilot journals are mandatory." >&2
+              exit 1
+            fi
+          done
           for suffix in '' -typed; do
             producer="$MANAGER_PILOT_OUT$suffix"
             journal="$RUNNER_TEMP/qa-replay$suffix.db"
@@ -118,6 +124,7 @@ jobs:
             mv "$producer" "$producer-offline"
             python -I "$src/qa/tests/qualify_manager.py" "$journal" > "$evidence/qa-replay$suffix.json"
           done
+          mv "$RUNNER_TEMP/pilot-installation.json" "$evidence/installation.json"
           cp "$lock" "$evidence/"
       - name: Reject private imports and run each wheel without its peers
         env:

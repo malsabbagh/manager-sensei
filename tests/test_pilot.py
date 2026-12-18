@@ -407,6 +407,9 @@ class InstalledPilot(CLI):
         qualification = h["native"]["review_qualification"]
         expected = provenance(typed=typed)
         self.assertEqual({k: qualification[k] for k in expected}, expected)
+        if typed:
+            self.assertEqual(qualification["launcher_sha256"], sha(self.reviewer.read_bytes()))
+            self.assertEqual(qualification["qualification"], "typed-v1-offline")
         self.assertEqual(qualification["diff_sha256"], h["candidate"]["diff_sha256"])
         self.assertEqual(qualification["policy"]["model"], "fixture-v1")
         self.assertEqual(h["native"]["tool"]["path"], str(self.reviewer.resolve()))

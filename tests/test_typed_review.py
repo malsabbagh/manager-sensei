@@ -54,6 +54,7 @@ class TypedReviewTests(TestCase):
         policy = {"provider": "fixture", "model": "fixture-v1", "profile": None, "inference_location": "local"}
         qualification = {
             **provenance(typed=True),
+            "launcher_sha256": "2" * 64,
             "policy": policy,
             "diff_sha256": digest(self.patch),
             "inventory_sha256": digest(wire(self.inv) + b"\n"),
@@ -326,6 +327,7 @@ class TypedReviewTests(TestCase):
             {"settings": native["settings"] | {"config_sha256": "d" * 64}},
             {"review_qualification": native["review_qualification"] | {"inventory_sha256": "e" * 64}},
             {"review_qualification": native["review_qualification"] | {"lock_sha256": "f" * 64}},
+            {"review_qualification": native["review_qualification"] | {"launcher_sha256": "f" * 64}},
             {"review_qualification": native["review_qualification"] | {"wheel_sha256":
                 "22cdce4c28e4ba2a0b8bf092cd08908b5a39a935cda9b68972005a254df9d377"}},
         ):

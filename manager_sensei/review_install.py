@@ -17,6 +17,13 @@ WHEEL_SHA256 = "c3c32333d2b601dc58c45f4123a0400b887cf2e407b8ddca1fa9447bad907e62
 # Compact sorted JSON of archive member names to SHA-256, excluding rewritten RECORD.
 PAYLOAD_SHA256 = "9d38f3157929d7d3f9d7c6cd582a8d1333d157ee09c3913dd0b4d1f6b1b927d0"
 LOCK_SHA256 = "c9af2bb4dbd59167f0922e33833227e7650dbb669c0c08e2e80fb8498cd469a7"
+# The published core has 179 regular members apart from RECORD. Recompute
+# this count and both capability pins together with the release lock.
+PAYLOAD_MEMBERS = 179
+TYPED_MODULES = {
+    "review_sensei/typed_review.py": "e456013049c9370b38529df934a2fc9bc82f605021d920b4e0f1bc1e6b2fda21",
+    "review_sensei/cli/review_evidence.py": "4102cdb994cbba8d62bcec659cfca42a0532240ef994b0c4c97541081db6aba8",
+}
 DIST_INFO = f"review_sensei-{VERSION}.dist-info"
 METADATA = ("METADATA", "WHEEL", "entry_points.txt", "licenses/LICENSE", "top_level.txt")
 INVENTORY_FILES = {"review_sensei/diff_inventory.py", "review_sensei/schemas/diff-inventory.schema.json"}
@@ -47,12 +54,13 @@ def payload(site, *, typed=False):
         expect(not path.is_symlink())
         if not path.is_dir() and not (path.parent.name == "__pycache__" and path.suffix == ".pyc"):
             paths.append(path)
-            expect(len(paths) <= 179)
+            expect(len(paths) <= PAYLOAD_MEMBERS)
     hashes = {p.relative_to(site).as_posix(): digest(read(p)) for p in paths}
     if not INVENTORY_FILES <= hashes.keys():
         raise Refusal("review_inventory_unavailable", "The pinned Review inventory operation is missing.", 3)
+    expect(len(hashes) == PAYLOAD_MEMBERS)
     if typed:
-        expect({"review_sensei/typed_review.py", "review_sensei/cli/review_evidence.py"} <= hashes.keys())
+        expect(all(hashes.get(name) == pin for name, pin in TYPED_MODULES.items()))
     expect(digest(json.dumps(hashes, sort_keys=True, separators=(",", ":")).encode()) == PAYLOAD_SHA256)
 
 
@@ -96,6 +104,7 @@ def qualify_installation(tool, *, typed=False):
 
 
 def provenance(*, typed=False):
+    """Both routes require the same release lock. Typed is an offline capability of this core."""
     identity = {"version": VERSION, "wheel_sha256": WHEEL_SHA256,
                 "payload_sha256": PAYLOAD_SHA256, "lock_sha256": LOCK_SHA256}
     return identity | {"qualification": "typed-v1-offline"} if typed else identity

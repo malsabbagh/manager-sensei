@@ -1,8 +1,9 @@
 # Running each product without its peers
 
-The [standalone controls](../tests/qualify_independence.py) use the four
-archives from the [installed pilot](native-pilot.md#qualification).
-Each test environment gets one archive and its ordinary dependencies.
+The [installed pilot](native-pilot.md#qualification) first tests all
+four distributions together. The [standalone controls](../tests/qualify_independence.py)
+then reuse the same wheel files. Each fresh environment gets one of those
+archives and its ordinary dependencies.
 The test probes actual import resolution, runs `pip check` and invokes
 the installed executable with its own disposable home and work directory.
 Neither a source checkout nor another Sensei install is on its search path.

@@ -249,7 +249,11 @@ Verify the lock SHA-256 `c9af2bb4dbd59167f0922e33833227e7650dbb669c0c08e2e80fb84
 and the wheel SHA-256 `c3c32333d2b601dc58c45f4123a0400b887cf2e407b8ddca1fa9447bad907e62`.
 The payload digest is `9d38f3157929d7d3f9d7c6cd582a8d1333d157ee09c3913dd0b4d1f6b1b927d0`
 over the sorted compact JSON map of member names to SHA-256, excluding
-the installer-rewritten `RECORD`. The retired 0.9.4 archives are only for
+the installer-rewritten `RECORD`. Both routes use all 179 hashes. Typed
+qualification checks the two typed module hashes separately and binds the
+launcher SHA-256 into the original request. It describes a capability of
+the same archive. Code checks the launcher's installed identity before
+import. The retired 0.9.4 archives are only for
 historical inspection. Use original tools to read old workflows. A previous
 typed capture cannot authorize new settlement.
 
@@ -285,7 +289,9 @@ extra and both Review installation checks. Code's actual CLI receipts
 supply independent evidence of the same reviewer. The tests compare the
 original reviewer executable and wheel digests across consumers.
 
-Each `shared-review-qualification-<os>` artifact includes the release lock,
+Missing either journal fails the job. Only after both replays pass does
+the job stage the installation record for upload. Each
+`shared-review-qualification-<os>` artifact includes the release lock,
 source SHAs, wheel and launcher hashes, versions and both redacted QA
 replay summaries (`qa-replay.json` and `qa-replay-typed.json`). No journal
 or provider output is uploaded. In the ordinary control each consumer

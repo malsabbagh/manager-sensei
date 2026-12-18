@@ -104,6 +104,7 @@ def original_review(journal, h, freeze_sha, freeze_revision):
     # Never relabel an earlier capture with the currently installed pin.
     qualification = n.get("review_qualification")
     check(type(qualification) is dict
+          and qualification.get("launcher_sha256") == n["tool"]["sha256"]
           and all(qualification.get(k) == v for k, v in provenance(typed=True).items()),
           "Transfer requires the original qualified typed Review wheel.")
     check(receipt["candidate"] == settings["candidate"]
