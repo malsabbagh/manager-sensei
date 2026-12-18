@@ -366,6 +366,33 @@ attempt and requires all three journals. These are deterministic controls.
 Live provider qualification and hosted approval require independent
 evidence. Repeat the controls after any build change.
 
+### Compare the installed Review declarations
+
+Export `MANAGER_SOURCE` and the [three fixture roots](native-catalog.md#reproduce)
+as absolute paths to their respective checkouts. With the four-wheel
+environment active, run these commands outside the source trees.
+
+```sh
+review-sensei --version
+manager-sensei capabilities --json
+code-sensei manager-handoff-policy --json
+python -I -m unittest discover -s "$MANAGER_SOURCE/tests" -p qualify_catalog.py -k test_published_inventory -v
+```
+
+Review prints `0.9.5`. In Manager's `data.qualified_review_versions`,
+`independent` and `code_sensei_fixture` both match the lock's `core.version`.
+Compare `data.review_wheel` and `data.typed_fixture_wheel` with Code's
+`data.review`. All three report the same `version`, `wheel_sha256` (the
+lock's `core.sha256`) and `payload_sha256`. Both Manager records include
+`lock_sha256` over the original lock bytes. Only the typed record adds
+`"qualification": "typed-v1-offline"`.
+
+The test checks these declarations and compares the installed inventory
+reader's output for the [ordinary text fixture](https://github.com/malsabbagh/review-sensei/blob/12054803528f7e9853c3a06096bffa485bcec90a/tests/fixtures/diff-inventory/ordinary-text.json)
+with the locked example. Expect five paths, six hunks and unchanged patch
+bytes. The [installation audit](../tests/qualify_installation.py) separately
+compares the installed files with the wheel. No provider is called.
+
 ### Import a retained experimental Muse proposal
 
 Select `cli:code-sensei:muse-receipt` in a new native workflow and add

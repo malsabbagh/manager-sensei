@@ -91,6 +91,10 @@ the two QA exports after removal of the producer workspace. Earlier
 milestones below describe historical builds. This proof uses synthetic
 inputs and grants no live trial or delivery authority.
 
+The [installed inventory check](docs/native-pilot.md#compare-the-installed-review-declarations)
+compares both Manager capability labels and wheel records with Code's
+declared Review build, the installed Review version and the published lock.
+
 ## Original keyed Code run and typed Review (offline)
 
 The [installed transfer control](docs/keyed-review.md) exercises the
