@@ -68,8 +68,12 @@ passes the 487-byte diff between the two commits to
 with QA's candidate on the diff SHA-256 and with each other on a single
 hunk in `invoice.py`.
 
-With the [pilot environment below](#reproduce) and `MANAGER_SOURCE` set
-to the Manager source root, run just this comparison and its readback.
+Use Python 3.11 or newer in the [POSIX pilot](native-pilot.md#current-workflow).
+Set the [fixture roots](#reproduce) and export `MANAGER_SOURCE` as the
+absolute Manager source root. Put the pilot's `bin` directory first on
+`PATH`. The test finds Git and the installed CLIs through absolute `PATH`
+entries. Python's `-I` excludes user site packages. Run the comparison
+and its readback from outside the checkouts.
 
 ```sh
 python -I -m unittest discover -s "$MANAGER_SOURCE/tests" -p qualify_catalog.py -k test_installed_qa_verification_and_manager_observation -v

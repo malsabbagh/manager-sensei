@@ -495,7 +495,8 @@ class NativeCatalog(unittest.TestCase):
         baseline, first_plan = verified["baseline"]
         pins = {row["path"]: row["sha256"] for row in first_plan["candidate"]["manifest"]}
         fixtures = self.roots["qa"] / "fixtures"
-        for path in (".gitignore", "cart.json", "check_invoice.py", "invoice.py", "wait_for_interrupt.py"):
+        files = (".gitignore", "cart.json", "check_invoice.py", "invoice.py", "wait_for_interrupt.py")
+        for path in files:
             source = "manager-m1/v1" if path == "check_invoice.py" else "invoice-v1/product"
             (product / path).write_bytes(pinned(fixtures / source / path, pins[path]))
 
@@ -524,7 +525,7 @@ class NativeCatalog(unittest.TestCase):
             return fresh
 
         git("init", "-q", "--object-format=sha1")
-        git("add", ".")
+        git("add", "--", *files)
         git("commit", "-qm", "Invoice fixture baseline")
         freeze("baseline")
         patch = root / "quantity.patch"
