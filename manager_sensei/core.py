@@ -434,6 +434,15 @@ class Journal:
         return json.loads(row["plan"]), row["revision"]
 
     @contextmanager
+    def _read_transaction(self):
+        self.db.execute("BEGIN")
+        try:
+            yield
+        finally:
+            # End this snapshot without persisting any incidental write.
+            self.db.rollback()
+
+    @contextmanager
     def _write_transaction(self):
         self.db.execute("BEGIN IMMEDIATE")
         try:
@@ -834,12 +843,16 @@ class Journal:
                 "operation_evidence_mismatch", "Preserve the original submission and its handoff.", 3)
         return saved
 
+    @staticmethod
+    def _command_id(value):
+        ident(value, "command or handoff ID")
+        require(not value.lower().startswith(("capture.", "receipt.")),
+                "reserved_operation", "Choose an ID outside the native evidence namespace.", 3)
+
     def reserve_submission(self, task_id, handoff_id, revision, settings, prepare, *, command_id, task_revision, raw):
         """Return a launchable handoff only to the caller committing a fresh submission."""
         for value in (command_id, handoff_id):
-            ident(value, "command or handoff ID")
-            require(not value.lower().startswith(("capture.", "receipt.")),
-                    "reserved_operation", "Choose an ID outside the native evidence namespace.", 3)
+            self._command_id(value)
         require(type(revision) is int and revision >= 0, "invalid_revision", "Revision must be nonnegative.")
         require(command_id != handoff_id, "operation_conflict", "Use separate command and handoff IDs.", 3)
         require(type(task_revision) is int and task_revision == 1,
@@ -848,13 +861,10 @@ class Journal:
         request = {"task_id": task_id, "task_revision": task_revision, "command_id": command_id,
                    "handoff_operation_id": handoff_id, "request_sha256": hashlib.sha256(raw).hexdigest()}
         # A replay needs one coherent read snapshot, even alongside a pending writer.
-        self.db.execute("BEGIN")
-        try:
+        with self._read_transaction():
             previous = self._prior_submission(request, settings, raw)
             if previous is not None:
                 return None, previous
-        finally:
-            self.db.execute("COMMIT")
         with self._write_transaction():
             # A competing writer may have committed between transactions.
             previous = self._prior_submission(request, settings, raw)
@@ -873,6 +883,84 @@ class Journal:
             command = {"kind": "native_submit.v1", "receipt": receipt}
             saved = self._mutate_locked(command_id, command, handoff["revision"], receipt.copy)
             return handoff, saved
+
+    def _submitted_handoff(self, submission_id, handoff_id):
+        saved = self.operation(submission_id, kind="native_submit.v1")
+        require(saved and saved["handoff_operation_id"] == handoff_id,
+                "handoff_mismatch", "Use the original submission and handoff.", 3)
+        raw = self.artifact(saved["request_sha256"])
+        request = {k: saved[k] for k in ("task_id", "task_revision", "command_id",
+                                         "handoff_operation_id", "request_sha256")}
+        self._prior_submission(request, parse(raw), raw)
+        handoff = self.operation(handoff_id, kind="dispatch.v1")
+        plan, revision = self._workflow()
+        rows = self._rows()
+        require(self._workflow_table() == "native_workflow", "route_mismatch", "Expected a native handoff.", 3)
+        self._check_native_snapshot(plan, revision, rows)
+        row = rows[saved["task_id"]]
+        require(row["active_operation"] == handoff_id and handoff["operation_id"] == handoff_id
+                and handoff["task_id"] == saved["task_id"] and handoff["workflow_id"] == plan["workflow_id"]
+                and handoff["attempt_id"] == saved["attempt_id"] and handoff["behavior_digest"] == behavior_digest(plan),
+                "handoff_mismatch", "The active handoff no longer matches its reservation.", 3)
+        return saved, handoff, row
+
+    def _followup_observation(self, request, saved, handoff, row):
+        native = handoff["native"]
+        receipt = replay_receipt(row, native=True)
+        if row["receipt"] is not None:
+            require(receipt and receipt["handoff_operation_id"] == handoff["operation_id"]
+                    and receipt["component_run_ref"] == native["run_ref"]
+                    and self.operation("receipt." + sha(receipt), kind="native_receipt.v1"),
+                    "operation_evidence_mismatch", "The retained receipt differs from its native record.", 3)
+        pending = receipt is None or self._unresolved(receipt)
+        # The QA bundle and Review directory are locators, never native run IDs.
+        run = native["settings"].get("run_id") if native["component"] == "code-sensei" else None
+        require(run is None or run == native["run_ref"], "handoff_mismatch", "The original Code run changed.", 3)
+        outcomes = {"observe": "observed", "cancel": "cancellation_unsupported",
+                    "reconcile": "reconciliation_requested" if pending else "already_recorded"}
+        return {**request, "schema": "sensei.manager.followup/1.0", "outcome": outcomes[request["action"]],
+                "task_id": saved["task_id"], "task_revision": saved["task_revision"],
+                "workflow_id": saved["workflow_id"], "attempt_id": saved["attempt_id"],
+                "request_sha256": saved["request_sha256"], "handoff_sha256": saved["handoff_sha256"],
+                "component": native["component"], "native_run_id": run, "unresolved": pending,
+                "effects": receipt["effects"] if receipt else "unknown", "cancellation_confirmed": False,
+                "receipt_sha256": sha(receipt) if receipt else None}
+
+    def _prior_followup(self, request):
+        command_id = request["command_id"]
+        row = self._operation_row(command_id)
+        if row is None:
+            return None
+        require(row["kind"] == "native_followup.v1", "operation_conflict", "Use a fresh command ID.", 3)
+        ack = self._acknowledgment(command_id, row, kind="native_followup.v1")
+        require(ack, "operation_evidence_mismatch", "Preserve the original command acknowledgement.", 3)
+        require(all(ack.get(k) == v for k, v in request.items()),
+                "operation_conflict", "The command already names another request.", 3)
+        self._submitted_handoff(request["submission_id"], request["handoff_operation_id"])
+        return ack
+
+    def handoff_command(self, command_id, submission_id, handoff_id, revision, action):
+        """Only a fresh reconcile command may ask for readback of the original operation."""
+        require(action in ("observe", "cancel", "reconcile"), "unsupported_action", "Unknown handoff action.")
+        self._command_id(command_id)
+        ident(submission_id, "submission ID")
+        ident(handoff_id, "handoff operation ID")
+        require(type(revision) is int and revision >= 0, "invalid_revision", "Revision must be nonnegative.")
+        request = {"command_id": command_id, "submission_id": submission_id,
+                   "handoff_operation_id": handoff_id, "action": action}
+        with self._read_transaction():
+            previous = self._prior_followup(request)
+            if previous is not None:
+                return previous, None
+        with self._write_transaction():
+            previous = self._prior_followup(request)
+            if previous is not None:
+                return previous, None
+            saved, handoff, row = self._submitted_handoff(submission_id, handoff_id)
+            observation = self._followup_observation(request, saved, handoff, row)
+            event = {"kind": "native_followup.v1", "receipt": observation}
+            ack = self._mutate_locked(command_id, event, revision, observation.copy)
+            return ack, handoff if ack["outcome"] == "reconciliation_requested" else None
 
     def _operation_row(self, operation_id):
         # A row missing its event still owns the operation ID. It is not a new claim.
@@ -905,6 +993,11 @@ class Journal:
                 original, projection = payload["operation"], payload["result"]
                 if (type(original) is not str or operation_id != "capture." + sha(original)
                         or type(projection) is not dict):
+                    return None
+            elif row["kind"] == "native_followup.v1":
+                projection = payload["receipt"]
+                if (type(projection) is not dict or projection["command_id"] != operation_id
+                        or projection["cancellation_confirmed"] is not False):
                     return None
             elif row["kind"] == "native_submit.v1":
                 projection = payload["receipt"]

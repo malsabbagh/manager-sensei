@@ -49,6 +49,13 @@ def parser():
     p.add_argument("--task-revision", required=True, type=int)
     p.add_argument("--expected-revision", required=True, type=int)
     p.add_argument("--input", required=True, help="Original trusted settings file. Replay the exact same bytes.")
+    p = command("handoff")
+    p.add_argument("--db", required=True)
+    p.add_argument("--action", choices=("observe", "cancel", "reconcile"), required=True)
+    p.add_argument("--command-id", required=True)
+    p.add_argument("--submission-id", required=True)
+    p.add_argument("--handoff-operation-id", required=True)
+    p.add_argument("--expected-revision", required=True, type=int)
     for name in ("record", "observe"):
         p = command(name); p.add_argument("--db", required=True); p.add_argument("--receipt", required=True)
         p.add_argument("--operation-id", required=True); p.add_argument("--expected-revision", type=int, required=True)
@@ -69,7 +76,7 @@ def capabilities():
             "qualified_review_versions": {"independent": REVIEW_VERSION, "code_sensei_fixture": REVIEW_VERSION},
             "review_wheel": review_provenance(),
             "typed_fixture_wheel": review_provenance(typed=True),
-            "operations": ["plan", "validate", "interview", "init", "claim", "dispatch", "submit", "record", "observe", "status", "resume", "report", "gate", "events", "export-artifact"],
+            "operations": ["plan", "validate", "interview", "init", "claim", "dispatch", "submit", "handoff", "record", "observe", "status", "resume", "report", "gate", "events", "export-artifact"],
             "schemas": ["sensei.manager.plan/1.0", "sensei.manager.handoff/1.0", "sensei.manager.receipt/1.0", "sensei.candidate/1.0"],
             "automatic_dispatch": True, "fixed_adapters": ["cli:qa-sensei", "cli:code-sensei", "cli:code-sensei:muse-receipt", "cli:code-sensei:keyed-typed:fixture", "cli:review-sensei:typed-v1:fixture", "cli:review-sensei:fixture", "cli:review-sensei:local-ollama", "cli:review-sensei:deep-verification", "cli:manager-sensei"], "native_status_reconciliation": True,
             "resume": "inspect the original native run or retained receipt for unresolved fixed-adapter handoffs",
@@ -103,6 +110,22 @@ def execute(args):
             submission = {"command_id": args.command_id, "task_revision": args.task_revision, "raw": raw}
             return dispatch(journal, args.task_id, args.handoff_operation_id, args.expected_revision,
                             parse(raw), submission=submission), 0
+        if cmd == "handoff":
+            from .native import collect
+            ack, pending = journal.handoff_command(args.command_id, args.submission_id,
+                                                   args.handoff_operation_id, args.expected_revision, args.action)
+            if pending is not None:
+                hint = ("Manager saved the reconciliation request. Repeat the identical command "
+                        "for its acknowledgement. Check status before requesting more work.")
+                try:
+                    collect(journal, pending, launch=False)
+                except Refusal as exc:
+                    raise Refusal(exc.code, hint + " " + exc.message, exc.exit_code) from exc
+                except (OSError, sqlite3.Error) as exc:
+                    raise Refusal("reconciliation_io_failed", hint + " Local I/O failed.", 4) from exc
+                except (ValueError, TypeError, KeyError, AttributeError, IndexError, RecursionError) as exc:
+                    raise Refusal("reconciliation_invalid", hint + " Check the original evidence.", 2) from exc
+            return ack, 3 if ack["outcome"] == "cancellation_unsupported" else 0
         if cmd == "dispatch":
             from .native import dispatch
             return dispatch(journal, args.task_id, args.operation_id, args.expected_revision, load(args.input)), 0
