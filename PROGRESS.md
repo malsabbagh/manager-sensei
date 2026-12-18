@@ -32,6 +32,11 @@ also binds the prepared wheel and launcher. It rechecks the installation
 on a fresh run, export and current candidate probe. Prior evidence keeps
 its original qualification scope.
 
+The [keyed transfer](docs/keyed-review.md#move-the-existing-run-forward)
+binds both approved digests before launch and recovers the original Code
+proposal by lookup after losing the reply. Replayed keys leave the
+synthetic submission count at one.
+
 ## Proposed protocol projections
 
 [Manager #8](https://github.com/malsabbagh/manager-sensei/issues/8)

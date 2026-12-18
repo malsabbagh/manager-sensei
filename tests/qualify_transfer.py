@@ -53,6 +53,29 @@ class TransferFixture(CLI):
         self.start()
         self.propose(finding=finding)
 
+    def run_owner(self, admission, req):
+        # A bounded correction shares the ledger with its failed predecessor.
+        prior = self.provider_calls.read_bytes() if self.provider_calls.exists() else b""
+        # Discard the entire launch reply. Only readback may recover this run.
+        flags = ("--provider", "codex", "--request", req, "--key", admission["command_id"],
+                 "--expected-plan-digest", admission["request_digest"],
+                 "--expected-configuration-digest", admission["configuration_digest"])
+        subprocess.run(["code-sensei", "--state-dir", self.state, "--json", "run", *flags],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=self.env, cwd=self.root,
+                       check=True, timeout=60)
+        observed = self.code("provider-operation", *flags)
+        self.assertEqual(observed["operation_key"], admission["command_id"])
+        self.assertEqual(observed["run_id"], observed["data"]["run_id"])
+        self.assertEqual(observed["disposition"], "observed")
+        self.assertEqual(observed["data"]["configuration_digest"], admission["configuration_digest"])
+        self.assertEqual(observed["data"]["controller_submissions"], 1)
+        self.assertEqual(observed, self.code("provider-operation", *flags))
+        replay = self.code("run", *flags)
+        self.assertEqual(replay, self.code("run", *flags))
+        self.assertEqual(replay["data"], observed["data"])
+        self.assertEqual(self.provider_calls.read_bytes(), prior + admission["request_digest"].encode() + b"\n")
+        return observed["data"]
+
     def start(self):
         self.make_product()
         # Match the mode Code observes in Git even under a restrictive umask.
@@ -126,11 +149,7 @@ class TransferFixture(CLI):
         self.red = self.read_qa_export(first, "qualify", baseline_file)
         self.assertEqual((self.repo / self.observation_log).read_text(), baseline + "\n")
         (self.repo / self.observation_log).rename(self.root / "baseline-observations")
-        # The configured owner executes exactly once. Neither Manager nor the importer reruns it.
-        args = ("run", "--provider", "codex", "--request", req, "--key", admission["command_id"])
-        reply = self.code(*args)
-        self.assertEqual(reply, self.code(*args))
-        run = reply["data"]
+        run = self.run_owner(admission, req)
         self.assertEqual(run["state"], "proposal_ready")
         self.assertFalse(run["acceptance_allowed"])
         self.run = run["run_id"]

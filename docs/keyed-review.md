@@ -44,10 +44,28 @@ These are deterministic content checks, **not** behavioral QA.
 ## Move the existing run forward
 
 1. Dispatch baseline QA. Only after qualification, use the configured
-   synthetic Code owner once (`run --provider codex --request REQUEST
-   --key addition-proposal`). Inspect and apply its exact proposal in the
-   disposable checkout, commit it and freeze the QASensei candidate.
-   A proposal is not acceptance. Manager does not call the provider.
+   synthetic Code owner once. Use the approved plan and configuration
+   values, the original State and the same key for launch and lookup.
+
+   ```sh
+   set -- --provider codex --request "$request" --key addition-proposal \
+       --expected-plan-digest "$request_digest" \
+       --expected-configuration-digest "$configuration_digest"
+   code-sensei --state-dir "$state" --json run "$@"
+   code-sensei --state-dir "$state" --json provider-operation "$@"
+   ```
+
+   The second command only observes a reservation. If the launch reply is
+   lost, use that lookup and require the original key, run and proposal.
+   An absent or uncertain observation requires reconciliation. Keep the
+   original allowance and do not launch a replacement. The installed test
+   discards the entire launch response. After observing a completed
+   proposal, it exercises identical keyed replays as a duplicate check
+   and counts one synthetic submission.
+
+   Inspect and apply the exact patch in the disposable checkout, commit
+   it and freeze the QASensei candidate. A proposal still needs independent
+   acceptance. In this procedure the operator invokes the configured owner.
 2. Dispatch `implement` with settings `state_dir` (canonical Code state
    path), `run_id` (original run), `admission` (object above) and `candidate`
    (complete native candidate object). The inventory-only probe does not
