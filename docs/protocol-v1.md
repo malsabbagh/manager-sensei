@@ -45,7 +45,7 @@ The journal still reports `operator_attestations` and `gate` exits 3.
 
 The [two invoice results](../examples/protocol-v1/projections.json) each
 reference seven retained files. The [installed test](../tests/qualify_catalog.py)
-moves the input copy aside and restores those files in a fresh directory.
+removes the input copy and restores those files in a fresh directory.
 It looks up bytes by SHA-256, checks each length and binds the projected
 `qa-sensei` producer to the QA revision in the [native catalog](native-catalog.md).
 Each case in the [QA vectors](https://github.com/malsabbagh/qa-sensei/blob/976dbd95b3963a77de3453be0dc24b854b9c8b9d/fixtures/manager-m1/v1/vectors.json)

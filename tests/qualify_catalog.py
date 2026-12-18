@@ -394,7 +394,7 @@ class NativeCatalog(unittest.TestCase):
                             qa_example(receipt, evidence, changed, self.catalog["producer_revisions"]["qa"])
 
                 # Rebuild from the published references without the original staging paths.
-                root.rename(root.with_name("offline"))
+                shutil.rmtree(root)
                 self.assertFalse(root.exists())
                 self.assert_qa_readback(name, vectors, files["candidate.json"], captured.blobs,
                                         handoff["native"]["tool"])
@@ -424,10 +424,17 @@ class NativeCatalog(unittest.TestCase):
         original = restore("qa_export", root / "export.json", pins["export.json"])
         manifest = restore("qa_bundle_manifest", bundle / "manifest.json", pins["bundle/manifest.json"])
         restore("qa_complete_marker", bundle / "COMPLETE", pins["bundle/COMPLETE"])
-        for index, leaf in enumerate(parse(manifest)["artifacts"]):
-            path = leaf["path"]
-            self.assertRegex(path, r"\A(?:plan\.json|receipt\.json|evidence/[0-9a-f]{64}\.(?:stdout|stderr)\.log)\Z")
-            raw = restore(f"indexed.{index}", bundle / path, leaf["sha256"])
+        leaves = parse(manifest)["artifacts"]
+        paths = [leaf["path"] for leaf in leaves]
+        streams = {}
+        for stream in ("stdout", "stderr"):
+            pattern = rf"evidence/[0-9a-f]{{64}}\.{stream}\.log"
+            matches = [path for path in paths if re.fullmatch(pattern, path)]
+            self.assertEqual(len(matches), 1, (stream, paths))
+            streams[stream] = matches[0]
+        self.assertCountEqual(paths, ["plan.json", "receipt.json", *streams.values()])
+        for index, leaf in enumerate(leaves):
+            raw = restore(f"indexed.{index}", bundle / leaf["path"], leaf["sha256"])
             self.assertEqual(len(raw), leaf["size"])
         self.assertEqual(refs, {})
         self.assertEqual(digest(candidate), pins["candidate.json"])
@@ -439,7 +446,7 @@ class NativeCatalog(unittest.TestCase):
                   "--plan-sha256", pins["bundle/plan.json"], "--task-id", vectors["task_id"],
                   "--suite", vectors["suite"]]
         # QA requires the stderr file even when the check wrote zero bytes.
-        stderr, = (bundle / "evidence").glob("*.stderr.log")
+        stderr = bundle / streams["stderr"]
         self.assertEqual(stderr.read_bytes(), b"")
         stderr.rename(root / "withheld.log")
         code, raw = invoke(tool, verify, root)
