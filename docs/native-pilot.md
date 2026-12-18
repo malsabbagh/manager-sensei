@@ -354,12 +354,15 @@ candidate changes are held; the checks are not rerun. A separate 32-check
 case exercises all 66 entries. Older retained data keeps its read semantics.
 The 16 operator artifact slots are separate from native retention.
 
-Set `MANAGER_PILOT_OUT` to a new private absolute directory to preserve the
-disposable candidate, native evidence, command counts and final journal.
-The typed control adds `-typed` to this path. The keyed transfer saves only
-its closed `journal.db` in a new private sibling ending in `-keyed`. These
-are deterministic controls. Live provider qualification and hosted approval
-require independent evidence. Repeat the controls after any build change.
+Set `MANAGER_PILOT_OUT` to a new absolute path under an existing private
+directory to preserve the disposable candidate, native evidence, command
+counts and final journal. The typed control adds `-typed` to this path.
+The keyed transfer saves only its closed `journal.db` in a new private
+sibling ending in `-keyed`. Choose a fresh path for each run to avoid
+overwriting evidence. CI creates a private temporary parent for every
+attempt and requires all three journals. These are deterministic controls.
+Live provider qualification and hosted approval require independent
+evidence. Repeat the controls after any build change.
 
 ### Import a retained experimental Muse proposal
 

@@ -241,11 +241,7 @@ class InstalledTransfer(TransferFixture):
         self.assert_journal_qa("qa", self.qa, self.candidate, green, entry_count=4)
         if os.environ.get("MANAGER_PILOT_OUT"):
             # Only the closed journal leaves this test's temporary directory.
-            retained = Path(os.environ["MANAGER_PILOT_OUT"] + "-keyed").resolve()
-            retained.mkdir(mode=0o700, parents=False, exist_ok=False)
-            for suffix in ("-wal", "-journal"):
-                self.assertFalse(Path(str(self.db) + suffix).exists())
-            shutil.copyfile(self.db, retained / "journal.db")
+            retain_keyed(self.db, Path(os.environ["MANAGER_PILOT_OUT"]))
 
     def assert_once(self):
         calls = [json.loads(s) for s in self.calls.read_text().splitlines()]
@@ -396,3 +392,49 @@ class InstalledInventory(unittest.TestCase):
         journal.operation.return_value = capture | {"revision": 4, "typed": digest(changed)}
         self.assertFalse(typed_review.matches(h, journal, receipt))
         self.assertEqual(journal._capture_review.call_args_list, [recorded])
+
+
+def retain_keyed(source, base):
+    """Called only after all producers and journal readers have exited."""
+    if not base.is_absolute() or not base.name or not base.parent.is_dir():
+        raise ValueError("MANAGER_PILOT_OUT needs an absolute path under an existing directory")
+    if not source.is_file() or not source.stat().st_size or any(
+        Path(str(source) + suffix).exists() for suffix in ("-wal", "-journal", "-shm")
+    ):
+        raise ValueError("Expected a closed, nonempty keyed journal without SQLite side files")
+    retained = base.with_name(base.name + "-keyed")
+    try:
+        retained.mkdir(mode=0o700)
+    except FileExistsError as exc:
+        raise FileExistsError("Keyed output exists; choose a new MANAGER_PILOT_OUT") from exc
+    shutil.copyfile(source, retained / "journal.db")
+
+
+class RetainedJournal(unittest.TestCase):
+    def test_only_a_closed_journal_in_a_new_private_directory(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            source = root / "source.db"
+            target = root / "run-keyed"
+            with self.assertRaises(ValueError):
+                retain_keyed(source, root / "run")
+            with closing(sqlite3.connect(source)) as db:
+                db.execute("CREATE TABLE sample (id INTEGER)")
+                db.commit()
+            for invalid in (Path("relative"), root / "absent" / "run"):
+                with self.subTest(path=invalid), self.assertRaises(ValueError):
+                    retain_keyed(source, invalid)
+            for suffix in ("-wal", "-journal", "-shm"):
+                side = Path(str(source) + suffix)
+                side.touch()
+                with self.subTest(side=suffix), self.assertRaises(ValueError):
+                    retain_keyed(source, root / "run")
+                side.unlink()
+                self.assertFalse(target.exists())
+            retain_keyed(source, root / "run")
+            self.assertEqual(target.stat().st_mode & 0o777, 0o700)
+            original = source.read_bytes()
+            source.write_bytes(b"changed")
+            with self.assertRaisesRegex(FileExistsError, "new MANAGER_PILOT_OUT"):
+                retain_keyed(source, root / "run")
+            self.assertEqual((target / "journal.db").read_bytes(), original)
