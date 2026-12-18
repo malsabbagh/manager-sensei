@@ -31,12 +31,6 @@ class InstalledPilot(CLI):
                           "MANAGER_CLI, and all four Sensei CLIs on PATH")
             self.skipTest("needs four pinned installed CLIs and the published Code Sensei fixture worker")
         super().setUp()
-        if os.environ.get("MANAGER_PILOT_OUT"):
-            # An explicitly selected new output preserves the complete disposable
-            # pilot for inspection; ordinary unittest runs clean up their fixtures.
-            self.root = Path(os.environ["MANAGER_PILOT_OUT"]).resolve()
-            self.root.mkdir(mode=0o700, parents=False, exist_ok=False)
-            self.db = self.root / "journal.db"
 
     def code_cli(self, *args):
         return json.loads(self.call(["code-sensei", "--state-dir", self.root / "state", "--json", *map(str, args)]))["data"]
@@ -160,6 +154,8 @@ class InstalledPilot(CLI):
             "        origin = json.loads(raw)\n"
             "        origin['archive_info'] = {'hashes': {'sha256': '0' * 64}}\n"
             "        return json.dumps(origin).encode()\n"
+            "    if path.name == 'review_evidence.py' and os.environ.get('PILOT_REVIEW_FAULT') == 'typed-payload':\n"
+            "        return raw + b'\\n'\n"
             "    if path.name == 'top_level.txt' and os.environ.get('PILOT_REVIEW_FAULT') == 'payload':\n"
             "        return raw + b'\\n'\n"
             "    return raw\n"
@@ -223,6 +219,19 @@ class InstalledPilot(CLI):
         self.assertEqual(self.calls.read_bytes(), calls)
 
     def test_candidate_across_installed_components(self):
+        self.run_pilot(typed=False)
+
+    def test_typed_candidate_across_installed_components(self):
+        self.run_pilot(typed=True)
+
+    def run_pilot(self, *, typed):
+        if os.environ.get("MANAGER_PILOT_OUT"):
+            # An explicitly selected new output preserves the complete disposable
+            # pilot for inspection; ordinary unittest runs clean up their fixtures.
+            self.root = Path(os.environ["MANAGER_PILOT_OUT"] + ("-typed" if typed else "")).resolve()
+            self.root.mkdir(mode=0o700, parents=False, exist_ok=False)
+            self.db = self.root / "journal.db"
+
         self.assert_native_inventory_framing()
         self.make_product()
         self.config = self.root / "review.yml"
@@ -232,8 +241,6 @@ class InstalledPilot(CLI):
         original = pilot(str(self.repo), self.base)
         request = {k: original[k] for k in ("workflow_id", "behavior", "source", "routes", "limits")}
         request.update(schema="sensei.manager.request/1.0", write_paths=["arithmetic.py"])
-        typed_python = os.environ.get("MANAGER_TYPED_PYTHON")
-        typed = bool(typed_python)
         if typed:
             request["routes"]["review"]["profile_ref"] = TYPED_REVIEW_PROFILE
         planned = self.call([*self.manager, "plan", "--native", "--input", save(self.root / "request.json", request),
@@ -294,17 +301,6 @@ class InstalledPilot(CLI):
             save(response, {"summary": "Checked the arithmetic correction.", "candidates": []})
         review_settings = {"config": str(self.config), "config_sha256": sha(self.config.read_bytes()),
                            "fixture_response": str(response), "fixture_sha256": sha(response.read_bytes())}
-        published_path = self.env["PATH"]
-        independent = self.reviewer
-        if typed:
-            # Same version number but not the evidence build: no claim, no process.
-            before_calls = self.calls.read_bytes()
-            denied = self.dispatch("review", review_settings, expected=3)
-            self.assertEqual(denied["error"]["code"], "unqualified_review_cli")
-            self.assertEqual(self.calls.read_bytes(), before_calls)
-            self.manager[0] = typed_python
-            independent = Path(typed_python).with_name("review-sensei")
-            self.env["PATH"] = str(independent.parent) + os.pathsep + published_path
         # Refuse missing inventory and same-version artifact substitutions
         # before changing the journal or starting Review. No foreign command
         # receives the candidate and no inference is performed.
@@ -312,6 +308,7 @@ class InstalledPilot(CLI):
         events = self.cli("events")["data"]
         refusal_probes = (("wheel", "unqualified_review_cli", []),
                           ("payload", "unqualified_review_cli", []),
+                          ("typed-payload", "unqualified_review_cli", []),
                           ("inventory-io", "review_inventory_unavailable", ["--version", "plan"]),
                           ("inventory", "review_inventory_unavailable", ["--version", "plan"]),
                           ("before-commit", "unqualified_review_cli", ["--version", "plan", "plan"]))
@@ -412,7 +409,7 @@ class InstalledPilot(CLI):
         self.assertEqual({k: qualification[k] for k in expected}, expected)
         self.assertEqual(qualification["diff_sha256"], h["candidate"]["diff_sha256"])
         self.assertEqual(qualification["policy"]["model"], "fixture-v1")
-        self.assertEqual(h["native"]["tool"]["path"], str(independent.resolve()))
+        self.assertEqual(h["native"]["tool"]["path"], str(self.reviewer.resolve()))
         with closing(Journal(self.db)) as journal:
             exported = next(a for a in artifacts if a["kind"] == "developer_tests")
             code_export = json.loads(journal.artifact(exported["sha256"]))
@@ -429,11 +426,9 @@ class InstalledPilot(CLI):
             self.assertEqual(code_receipt["wheel_sha256"], provenance()["wheel_sha256"])
             self.assertEqual(code_receipt["version"], qualification["version"])
             self.assertEqual(code_receipt["executable_sha256"], sha(self.reviewer.read_bytes()))
-            if typed:
-                self.assertNotEqual(code_receipt["wheel_sha256"], qualification["wheel_sha256"])
-            else:
-                self.assertEqual(code_receipt["wheel_sha256"], qualification["wheel_sha256"])
-                self.assertEqual(code_receipt["executable_sha256"], h["native"]["tool"]["sha256"])
+            self.assertEqual(code_receipt["wheel_sha256"], qualification["wheel_sha256"])
+            self.assertEqual(code_receipt["executable_sha256"], h["native"]["tool"]["sha256"])
+            self.assertEqual(qualification["lock_sha256"], provenance()["lock_sha256"])
             kind = "native_capture.v2" if typed else "native_capture.v1"
             checkpoint = journal.operation("capture." + document_sha("op-review"), kind=kind)
             original = {k: v for k, v in checkpoint.items() if k != "revision"}
@@ -455,13 +450,11 @@ class InstalledPilot(CLI):
             self.assertEqual(refused.exception.code, "operation_conflict")
             self.assertEqual(journal.report()["revision"], checkpoint["revision"])
         shutil.rmtree(h["native"]["root"])
-        if typed:
-            # Restore the published-only venv before recovery. The evidence
-            # CLI and all its producer files are now unavailable to Manager.
-            self.manager[0] = sys.executable
-            self.env["PATH"] = published_path
+        # Recover the captured observation without a discoverable reviewer.
         recovery_calls = self.calls.read_bytes()
-        review = self.cli("resume")["data"]
+        with patch.dict(self.env, PATH=str(self.root / "no-tools")):
+            self.assertIsNone(shutil.which("review-sensei", path=self.env["PATH"]))
+            review = self.cli("resume")["data"]
         self.assertEqual(self.calls.read_bytes(), recovery_calls)
         if typed:
             refs = {a["kind"]: a["sha256"] for a in self.task(review, "review")["receipt"]["artifacts"]}

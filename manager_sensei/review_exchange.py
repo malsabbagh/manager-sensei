@@ -10,7 +10,7 @@ from .core import (
     path_scope, replay_receipt, require_typed_capture_fields, sha, validate_candidate,
 )
 from .native import check
-from .review_install import TYPED_WHEEL
+from .review_install import provenance
 from .typed_review import admission, expected_inventory
 
 
@@ -101,6 +101,11 @@ def original_review(journal, h, freeze_sha, freeze_revision):
     require_typed_capture_fields(capture, persisted=True)
     settlement = journal.operation("receipt." + sha(receipt), kind="native_receipt.v1")
     settings = h["native"]["settings"]
+    # Never relabel an earlier capture with the currently installed pin.
+    qualification = n.get("review_qualification")
+    check(type(qualification) is dict
+          and all(qualification.get(k) == v for k, v in provenance(typed=True).items()),
+          "Transfer requires the original qualified typed Review wheel.")
     check(receipt["candidate"] == settings["candidate"]
           and n["code_freeze_sha256"] == freeze_sha and n["tool"] == h["native"]["review_tool"]
           and n["typed"]["snapshot_sha256"] == h["native"]["snapshot_sha256"]
@@ -109,7 +114,7 @@ def original_review(journal, h, freeze_sha, freeze_revision):
           "The reviewer must inspect this exact frozen Code observation.")
     return {"operation_id": intent["operation_id"], "task_id": task["task_id"],
             "attempt_id": intent["attempt_id"], "admission": admission(intent),
-            "capture": capture, "receipt_sha256": sha(receipt), "wheel_sha256": TYPED_WHEEL,
+            "capture": capture, "receipt_sha256": sha(receipt), "wheel_sha256": qualification["wheel_sha256"],
             "launcher_sha256": n["tool"]["sha256"]}
 
 

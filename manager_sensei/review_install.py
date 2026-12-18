@@ -12,16 +12,11 @@ import sysconfig
 from .core import Refusal, parse
 from .native import digest, read
 
-VERSION = "0.9.4"
-WHEEL_SHA256 = "83f64f830198ebb7f708762f9f2c8500353d978ea6f011d202c4056c16f21264"
-# Canonical {archive member: SHA-256}, excluding the install-rewritten RECORD.
-# Both the archive hash and this independently derived payload hash must match.
-PAYLOAD_SHA256 = "196fbda5b9de0dab180be8c9065c632511e337b272579902e5f5670ecc866126"
-LOCK_SHA256 = "f07ec4e5a739269a5de10b16133d4863da1ae4e2b3b65de3ceea9a9cbaca6193"
-# Independent, unreleased qualification build. Never accept these bytes for
-# the published or default review routes, and never let a caller supply pins.
-TYPED_WHEEL = "22cdce4c28e4ba2a0b8bf092cd08908b5a39a935cda9b68972005a254df9d377"
-TYPED_PAYLOAD = "bf93beffd39c7885beee6f26236c4802716c9c0e33952f9f0f7709ab89249252"
+VERSION = "0.9.5"
+WHEEL_SHA256 = "c3c32333d2b601dc58c45f4123a0400b887cf2e407b8ddca1fa9447bad907e62"
+# Compact sorted JSON of archive member names to SHA-256, excluding rewritten RECORD.
+PAYLOAD_SHA256 = "9d38f3157929d7d3f9d7c6cd582a8d1333d157ee09c3913dd0b4d1f6b1b927d0"
+LOCK_SHA256 = "c9af2bb4dbd59167f0922e33833227e7650dbb669c0c08e2e80fb8498cd469a7"
 DIST_INFO = f"review_sensei-{VERSION}.dist-info"
 METADATA = ("METADATA", "WHEEL", "entry_points.txt", "licenses/LICENSE", "top_level.txt")
 INVENTORY_FILES = {"review_sensei/diff_inventory.py", "review_sensei/schemas/diff-inventory.schema.json"}
@@ -44,7 +39,7 @@ def payload(site, *, typed=False):
     expect(not any(p.is_symlink() for p in (site, meta, meta / "licenses", package)))
     origin = parse(read(meta / "direct_url.json"))
     archive = origin["archive_info"]
-    wheel = TYPED_WHEEL if typed else WHEEL_SHA256
+    wheel = WHEEL_SHA256
     expect(archive["hashes"]["sha256"] == wheel
            and archive.get("hash", "sha256=" + wheel) == "sha256=" + wheel)
     paths = [meta / name for name in METADATA]
@@ -52,12 +47,13 @@ def payload(site, *, typed=False):
         expect(not path.is_symlink())
         if not path.is_dir() and not (path.parent.name == "__pycache__" and path.suffix == ".pyc"):
             paths.append(path)
-            expect(len(paths) <= 197)
+            expect(len(paths) <= 179)
     hashes = {p.relative_to(site).as_posix(): digest(read(p)) for p in paths}
     if not INVENTORY_FILES <= hashes.keys():
         raise Refusal("review_inventory_unavailable", "The pinned Review inventory operation is missing.", 3)
-    expected = TYPED_PAYLOAD if typed else PAYLOAD_SHA256
-    expect(digest(json.dumps(hashes, sort_keys=True, separators=(",", ":")).encode()) == expected)
+    if typed:
+        expect({"review_sensei/typed_review.py", "review_sensei/cli/review_evidence.py"} <= hashes.keys())
+    expect(digest(json.dumps(hashes, sort_keys=True, separators=(",", ":")).encode()) == PAYLOAD_SHA256)
 
 
 def launcher(tool, python, site):
@@ -94,15 +90,12 @@ def qualify_installation(tool, *, typed=False):
             RuntimeError, ImportError, csv.Error) as exc:
         if isinstance(exc, Refusal) and exc.code == "review_inventory_unavailable":
             raise
-        expected = "typed qualification" if typed else "published"
         raise Refusal("unqualified_review_cli",
-                      f"Use the exact {expected} ReviewSensei {VERSION} wheel in Manager's environment. "
+                      f"Use the exact published ReviewSensei {VERSION} wheel in Manager's environment. "
                       "No review was started.", 3) from exc
 
 
 def provenance(*, typed=False):
-    if typed:
-        return {"version": VERSION, "wheel_sha256": TYPED_WHEEL,
-                "payload_sha256": TYPED_PAYLOAD, "qualification": "typed-v1-offline"}
-    return {"version": VERSION, "wheel_sha256": WHEEL_SHA256,
-            "payload_sha256": PAYLOAD_SHA256, "lock_sha256": LOCK_SHA256}
+    identity = {"version": VERSION, "wheel_sha256": WHEEL_SHA256,
+                "payload_sha256": PAYLOAD_SHA256, "lock_sha256": LOCK_SHA256}
+    return identity | {"qualification": "typed-v1-offline"} if typed else identity

@@ -81,16 +81,14 @@ not create a second path for satisfying the original handoff.
 
 ## Reproduce and roll back
 
-The `keyed-typed-transfer` job in [CI](../.github/workflows/ci.yml) builds
-four wheels from pinned sources into a new environment. Both consumers
-use **one** unpublished typed Review wheel from `40916777ed71`, SHA-256
-`22cdce4c28e4ba2a0b8bf092cd08908b5a39a935cda9b68972005a254df9d377`.
-The ordinary published wheel has the same version but is not a substitute.
-The job checks origin, payload and dependencies and saves a redacted
-installation record; do not upload the private journals.
+Use the [shared published installation](native-pilot.md#qualification).
+Both CI jobs exercise this transfer as well as the ordinary workflow.
+The earlier 0.9.4 development build and a source rebuild cannot
+substitute for the locked 0.9.5 archive. Only redacted installation and QA
+records belong in the CI artifact. Keep private journals local.
 
-Follow that job's build and installation commands, then run
-[the four installed controls](../tests/qualify_transfer.py) outside the
+Follow the linked build and installation commands, then run
+[the transfer controls](../tests/qualify_transfer.py) outside the
 source trees with `MANAGER_CLI` set and the venv first on `PATH`.
 The tests cover lost acknowledgment, concurrent recovery, changed or
 substituted evidence, missing output, a required finding, call counts and

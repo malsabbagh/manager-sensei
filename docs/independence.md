@@ -1,7 +1,7 @@
 # Running each product without its peers
 
 The [standalone controls](../tests/qualify_independence.py) use the four
-archives from the [keyed transfer](keyed-review.md#reproduce-and-roll-back).
+archives from the [installed pilot](native-pilot.md#qualification).
 Each test environment gets one archive and its ordinary dependencies.
 The test probes actual import resolution, runs `pip check` and invokes
 the installed executable with its own disposable home and work directory.
@@ -27,7 +27,7 @@ symbol on the exception and an import outside the allowed module must
 all fail. This is a dependency regression test. It cannot exclude arbitrary
 runtime loading or prove that a process never writes another owner's files.
 
-For local reproduction, set `SENSEI_QUALIFICATION_WHEELS` to the keyed transfer
+For local reproduction, set `SENSEI_QUALIFICATION_WHEELS` to the shared pilot
 wheel directory and `QA_SENSEI_FIXTURE_SOURCE` to the pinned QA checkout.
 The script requires one ordinary wheel per product and checks the QA vector
 digest before copying either fixture. The host pip installs directly into
@@ -37,7 +37,7 @@ From outside the sources, use a Python environment with pip supporting
 `--python` and run `python -I "$MANAGER_SOURCE/tests/qualify_independence.py"`.
 To run offline, set `PIP_NO_INDEX=1` and point `PIP_FIND_LINKS` to a
 wheelhouse containing the ordinary dependencies. The [CI workflow](../.github/workflows/ci.yml)
-records the source and archive identities in the matching `typed-installation.json` from
+records the source and archive identities in the matching `installation.json` from
 the same CI run. The current fixture reviewer cannot qualify a live route
 or select a production provider.
 

@@ -11,6 +11,15 @@ December 16, 2026. The native pilot and the original operator workflow are alpha
 - Fresh-process resume/report and a fail-closed acceptance gate.
 - Portable source, deterministic controls, MIT packaging and initial CI configuration.
 
+## Shared published Review wheel
+
+The [installed pilot](docs/native-pilot.md#qualification) uses the
+provenance-verified published ReviewSensei 0.9.5 archive for ordinary and
+typed operations, including the original keyed Code handoff. The same
+environment runs both workflows and both journal-only QA replays. Earlier
+milestones below describe historical builds. This proof uses synthetic
+inputs and grants no live trial or delivery authority.
+
 ## Original keyed Code run and typed Review (offline)
 
 The [installed transfer control](docs/keyed-review.md) exercises the
@@ -69,7 +78,7 @@ blocked. A committed full capture recovers in another Manager process
 without the producer files or another Review invocation. Only complete
 coverage plus an explicitly empty collection qualifies this offline step.
 The merged Review producer (40916777) rebuilt byte-for-byte against both
-experimental pins on macOS. The hosted ordinary pilot retains published
+experimental pins on macOS. The earlier hosted ordinary pilot used published
 Review 0.9.4. Neither proof qualifies external import by Code, a live
 provider or App approval.
 

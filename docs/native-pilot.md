@@ -12,8 +12,8 @@ For older journals, read [Retired native journals](#retired-native-journals)
 before using the workflow or recovery commands.
 
 For the separate operator-driven, synthetic keyed Code profile, see
-[settling the original run with one typed review](keyed-review.md). Use its
-isolated four-wheel environment, not the published setup below.
+[settling the original run with one typed review](keyed-review.md).
+Use the same [published installation](#qualification) for that handoff.
 
 ## Create the workflow
 
@@ -56,12 +56,12 @@ manager-sensei dispatch --db workflow.db --task-id qualify --operation-id baseli
 | `qualify` and `qa`, `cli:qa-sensei` | Supply `plan`, exact file `plan_sha256`, `suite` and `expected_verdict`. Manager freezes the plan, probes the published interface, calls `candidate` then `run` once, and verifies `export` against both `verify-export` and `gate`. A baseline can expect `failed` only when the check ran and observed the wrong product value. Candidate QA expects `passed`. |
 | Retained QA bundle | Supply `bundle`, `export`, exact `export_sha256`, `plan_sha256`, `suite` and `expected_verdict`. Manager reads fixed files under the supplied bundle, verifies the native gate and checks the export against the retained receipt. New reservations require `verify-export` and exact original bytes. Historical ArtifactRef paths remain provenance on the producer host. |
 | `implement`, `cli:code-sensei` | Supply `state_dir`, existing `run_id`, observed `run_revision`, the original JSON `register-repository` response in `registration` and its `registration_sha256`, `spec`, exact file `spec_sha256`, native `spec_digest` and the absolute `candidate` path. Manager binds the native repository registration, spec and scope before calling `code-sensei --state-dir STATE --json start RUN --key OP --expected-revision N` once. This adapter supports one admitted Code Sensei v1 unit, zero publication, and the native v2.2 result view. The Code Sensei operator prepares the run and its existing authority. |
-| `review`, `cli:review-sensei:fixture` or `cli:review-sensei:local-ollama` | Supply `config` and `config_sha256`. Only the fixture route also takes `fixture_response` and `fixture_sha256`. Manager reviews the retained Git diff using the published ReviewSensei 0.9.4 wheel. It binds the selected provider, model, base/head, JSON output, run outcome and review exit semantics. Every path and hunk in an ordinary text modification must be reviewed. Findings awaiting disposition prevent a clean pass. |
+| `review`, `cli:review-sensei:fixture` or `cli:review-sensei:local-ollama` | Supply `config` and `config_sha256`. Only the fixture route also takes `fixture_response` and `fixture_sha256`. Manager reviews the retained Git diff using the published ReviewSensei 0.9.5 wheel. It binds the selected provider, model, base/head, JSON output, run outcome and review exit semantics. Every path and hunk in an ordinary text modification must be reviewed. Findings awaiting disposition prevent a clean pass. |
 | `continuity`, `cli:manager-sensei` | Supply `{}`. A fresh installed `manager-sensei report` must recover the exact candidate, independent passed results, and only the continuity operation itself outstanding. Its exact stdout is retained. |
 
 For an already authorized Ollama Cloud review, select
 `cli:review-sensei:deep-verification` in the reviewed plan and supply `config`
-and `config_sha256`. The installed ReviewSensei 0.9.4 named profile selects the
+and `config_sha256`. The installed ReviewSensei 0.9.5 named profile selects the
 Ollama Cloud endpoint and its configured credential. Manager pins
 `deepseek-v4.1-flash:cloud` on invocation and verifies the adapter and model in
 the retained result. The operator supplies the allowance and source disclosure
@@ -234,7 +234,7 @@ There is no in-place migration or carry-forward of approvals.
 ## Qualification
 
 The installed pilot uses one new POSIX Python environment, with all four
-console scripts and modules resolved from that environment rather than the
+console scripts and modules resolved in the same environment, outside the
 source checkouts. The [native-pilot CI job](../.github/workflows/ci.yml)
 records the Manager commit under test and the exact QA, Code and Review pins:
 
@@ -242,11 +242,18 @@ records the Manager commit under test and the exact QA, Code and Review pins:
 | --- | --- |
 | Manager Sensei 0.1.0a1 | The exact tested Manager checkout, from its built wheel on top of [the v1 gate controls](https://github.com/malsabbagh/manager-sensei/pull/26). |
 | QA Sensei 0.1.0a2 | [Merged QA `b8392d9`](https://github.com/malsabbagh/qa-sensei/commit/b8392d9fe8a99eb2f841d75fcfa80b1b7b0a8903), including the native export replay control. |
-| Code Sensei 0.1.0a1 | [Merged Code `0a6f86d`](https://github.com/malsabbagh/code-sensei/commit/0a6f86d4ee2e5d01a1ce08742dbc5737f1bce1b0), including the `code-sensei[review]` dependency from [Code #88](https://github.com/malsabbagh/code-sensei/pull/88). |
-| ReviewSensei 0.9.4, shared by Code and Manager | The published core wheel in the [approved immutable lock](https://github.com/malsabbagh/review-sensei/blob/1dd6fb80fe80f581e7719abb09ef64bf299e9421/docs/validation/review-0.9.4.lock.json). Its core wheel SHA-256 is `83f64f830198ebb7f708762f9f2c8500353d978ea6f011d202c4056c16f21264`. The hosted release in that lock is not installed for this local control. |
+| Code Sensei 0.1.0a1 | [Code `f4a47d67`](https://github.com/malsabbagh/code-sensei/commit/f4a47d6753ae105fa1b7b78fcd7e3b9f8a440e4b), including the pin on the published reviewer in `code-sensei[review]` from [Code #91](https://github.com/malsabbagh/code-sensei/pull/91). |
+| ReviewSensei 0.9.5 | [Published wheel lock](https://github.com/malsabbagh/review-sensei/blob/12054803528f7e9853c3a06096bffa485bcec90a/docs/validation/review-0.9.5.lock.json) at Review `12054803`. The publisher used [`22f452ee`](https://github.com/malsabbagh/review-sensei/commit/22f452ee1e934cd95a8ac61278a4f54dbf48da32). Only the core is installed. |
 
-Install the Review wheel from the verified local archive rather than from an
-index name. The positional wheel install preserves its archive digest in
+Verify the lock SHA-256 `c9af2bb4dbd59167f0922e33833227e7650dbb669c0c08e2e80fb8498cd469a7`
+and the wheel SHA-256 `c3c32333d2b601dc58c45f4123a0400b887cf2e407b8ddca1fa9447bad907e62`.
+The payload digest is `9d38f3157929d7d3f9d7c6cd582a8d1333d157ee09c3913dd0b4d1f6b1b927d0`
+over the sorted compact JSON map of member names to SHA-256, excluding
+the installer-rewritten `RECORD`. The retired 0.9.4 archives are only for
+historical inspection. Use original tools to read old workflows. A previous
+typed capture cannot authorize new settlement.
+
+Install the Review wheel using its verified local archive path. The positional wheel install preserves its archive digest in
 `direct_url.json`. Both consumers also check the installed package payload,
 so a version string, repacked wheel or locally substituted payload is not
 sufficient. Use a short venv path with a standard pip POSIX launcher. The
@@ -266,13 +273,24 @@ paths together including Code's Review extra, and run `pip check`. Set
 `tests/fixtures/fake_codex.py`. Use `python -I` for the installed controls
 with `MANAGER_CLI` set to the installed entry point and
 `MANAGER_REQUIRE_PILOT=1`. The installed job fails on any skip. Ordinary
-source-only discovery can skip installed controls. There is no second venv.
+source-only discovery can skip installed controls. Both routes use the
+same installation. Subsequent [standalone checks](independence.md) use
+fresh environments to test each archive in isolation.
 
-The CI artifact `shared-review-qualification` includes the release lock,
-source SHAs, wheel and launcher hashes, versions, and the redacted QA replay
-summary. No journal or provider outputs are uploaded. The fixture uses the
-same installed reviewer in Code's acceptance and Manager's independent
-review, each bound to its own original result. In the loss control, Manager
+Both Linux and macOS run ordinary, typed and keyed transfers and the
+[manual correction controls](remediation.md) in one fresh environment per
+runner. The installed audit runs outside the source trees. It checks all
+four direct archive origins, launcher and module locations, the exact Code
+extra and both Review installation checks. Code's actual CLI receipts
+supply independent evidence of the same reviewer. The tests compare the
+original reviewer executable and wheel digests across consumers.
+
+Each `shared-review-qualification-<os>` artifact includes the release lock,
+source SHAs, wheel and launcher hashes, versions and both redacted QA
+replay summaries (`qa-replay.json` and `qa-replay-typed.json`). No journal
+or provider output is uploaded. In the ordinary control each consumer
+keeps its own original result. In the keyed control Manager supplies its
+single independent result for Code to verify. In the loss control, Manager
 does not turn a missing one-shot exit into success or launch another review.
 
 The baseline QA result (expected failure) and candidate QA result (expected
@@ -286,8 +304,8 @@ The 16 operator artifact slots are separate from native retention.
 
 Set `MANAGER_PILOT_OUT` to a new private absolute directory to preserve the
 disposable candidate, native evidence, command counts and final journal. These
-are deterministic controls, not a live provider run, a native pre-acceptance
-adapter, or a hosted approval. Re-run them when any of the four builds changes.
+are deterministic controls. Live provider qualification and hosted approval
+require independent evidence. Repeat the controls after any build change.
 
 ### Import a retained experimental Muse proposal
 

@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import Mock
 
 from manager_sensei.core import Journal, TYPED_REVIEW_PROFILE, behavior_digest, sha as hash_json
-from manager_sensei.review_install import TYPED_WHEEL
+from manager_sensei.review_install import WHEEL_SHA256
 from test_native import CLI, pilot, save, sha
 import test_pilot
 import test_review_inventory
@@ -203,7 +203,7 @@ class InstalledTransfer(TransferFixture):
         self.assertIsNone(accepted["publication"])
         self.assertEqual(accepted["run_id"], self.run)
         self.assertEqual(accepted["frozen_sha256"], hash_json(observation))
-        self.assertEqual(accepted["review"]["wheel_sha256"], TYPED_WHEEL)
+        self.assertEqual(accepted["review"]["wheel_sha256"], WHEEL_SHA256)
         self.assertEqual(self.code("manager-handoff", "settle", *self.handle)["data"], accepted)
         self.assertEqual(self.code("manager-handoff", "freeze", *self.handle)["data"], observation)
         recovered = self.cli("resume")["data"]

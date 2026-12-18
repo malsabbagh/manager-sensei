@@ -27,86 +27,15 @@ jobs:
           cd "$RUNNER_TEMP"
           manager-sensei capabilities --json
   native-pilot:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.14"
-      - uses: actions/checkout@v4
-        with:
-          repository: malsabbagh/qa-sensei
-          ref: b8392d9fe8a99eb2f841d75fcfa80b1b7b0a8903
-          path: component-src/qa
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: malsabbagh/code-sensei
-          ref: 0a6f86d4ee2e5d01a1ce08742dbc5737f1bce1b0
-          path: component-src/code
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: malsabbagh/review-sensei
-          ref: 1dd6fb80fe80f581e7719abb09ef64bf299e9421
-          path: component-src/review-lock
-          persist-credentials: false
-      - name: Install one published Review wheel and qualify all four CLIs
-        env:
-          SOURCE_DATE_EPOCH: '1700000000'
-        run: |
-          python -m venv "$RUNNER_TEMP/pilot"
-          export PATH="$RUNNER_TEMP/pilot/bin:$PATH"
-          export MANAGER_CLI="$RUNNER_TEMP/pilot/bin/manager-sensei"
-          export CODE_SENSEI_FIXTURE_SOURCE="$GITHUB_WORKSPACE/component-src/code"
-          export MANAGER_REQUIRE_PILOT=1
-          export MANAGER_PILOT_OUT="$RUNNER_TEMP/manager-shared-review-run"
-          wheels="$RUNNER_TEMP/qualification-wheels"
-          evidence="$RUNNER_TEMP/shared-review-evidence"
-          mkdir -p "$wheels" "$evidence"
-          lock=component-src/review-lock/docs/validation/review-0.9.4.lock.json
-          printf '%s  %s\n' f07ec4e5a739269a5de10b16133d4863da1ae4e2b3b65de3ceea9a9cbaca6193 "$lock" | sha256sum -c -
-          # The next build uses these exact build tools in this environment.
-          python -m pip install 'setuptools==84.0.0' 'wheel==0.48.0'
-          python -m pip wheel --no-deps --no-build-isolation --wheel-dir "$wheels" . ./component-src/code ./component-src/qa
-          python -m pip download --no-deps --only-binary=:all: --dest "$wheels" 'review-sensei==0.9.4'
-          review="$wheels/review_sensei-0.9.4-py3-none-any.whl"
-          printf '%s  %s\n' 83f64f830198ebb7f708762f9f2c8500353d978ea6f011d202c4056c16f21264 "$review" | sha256sum -c -
-          code=("$wheels"/code_sensei-*.whl)
-          python -m pip install "${code[0]}[review]" "$wheels"/manager_sensei-*.whl "$wheels"/qa_sensei-*.whl "$review"
-          python -m pip check
-          python -I tests/qualify_installation.py "$wheels" "$lock" . component-src/code component-src/qa | tee "$evidence/installation.json"
-          python -I - <<'PY'
-          import unittest
-
-          suite = unittest.defaultTestLoader.discover("tests")
-          result = unittest.TextTestRunner(verbosity=2).run(suite)
-          if not result.testsRun or result.skipped or not result.wasSuccessful():
-              raise SystemExit("The installed pilot requires a complete run without skips")
-          PY
-          # Replay with the actual QA consumer, not a copy of Manager's assertions.
-          cp "$MANAGER_PILOT_OUT/journal.db" "$RUNNER_TEMP/qa-replay.db"
-          mv "$MANAGER_PILOT_OUT" "$MANAGER_PILOT_OUT-offline"
-          python -I component-src/qa/tests/qualify_manager.py "$RUNNER_TEMP/qa-replay.db" > "$evidence/qa-replay.json"
-          python -I - <<'PY'
-          import unittest
-
-          suite = unittest.defaultTestLoader.discover("component-src/qa/tests", pattern="qualify_manager_bounds.py")
-          result = unittest.TextTestRunner(verbosity=2).run(suite)
-          if not result.testsRun or result.skipped or not result.wasSuccessful():
-              raise SystemExit("QA retained-replay controls did not all pass")
-          PY
-          cp "$lock" "$evidence/review-0.9.4.lock.json"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: shared-review-qualification
-          path: ${{ runner.temp }}/shared-review-evidence/
-          if-no-files-found: error
-  keyed-typed-transfer:
-    # Isolated from the ordinary published-wheel pilot: one exact unreleased
-    # Review build shared by both consumers in a single clean environment.
-    runs-on: macos-15
-    timeout-minutes: 15
+    name: ${{ matrix.control }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-latest, control: native-pilot}
+          - {os: macos-15, control: keyed-typed-transfer}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
         with:
@@ -116,65 +45,83 @@ jobs:
           python-version: '3.14.6'
       - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
         with:
+          repository: malsabbagh/qa-sensei
+          ref: b8392d9fe8a99eb2f841d75fcfa80b1b7b0a8903
+          path: component-src/qa
+          persist-credentials: false
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
           repository: malsabbagh/code-sensei
-          ref: b06b5346c3e35eb5aeec1dbdaa26847f95fff9fb
+          ref: f4a47d6753ae105fa1b7b78fcd7e3b9f8a440e4b
           path: component-src/code
           persist-credentials: false
       - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
         with:
           repository: malsabbagh/review-sensei
-          ref: 40916777ed718767f8afc06a51efb42d455f888a
-          path: component-src/review
+          ref: 12054803528f7e9853c3a06096bffa485bcec90a
+          path: component-src/review-lock
           persist-credentials: false
-      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
-        with:
-          repository: malsabbagh/qa-sensei
-          ref: b8392d9fe8a99eb2f841d75fcfa80b1b7b0a8903
-          path: component-src/qa
-          persist-credentials: false
-      - name: Verify the shared typed build, recover the original run and reject held evidence
+      - name: Qualify both handoffs and journal-only QA with one published reviewer
         shell: bash
         env:
           SOURCE_DATE_EPOCH: '1700000000'
         run: |
-          python -m pip install 'build==1.6.1' 'setuptools==84.0.0' 'wheel==0.48.0' 'packaging==26.4' 'jsonschema==4.26.0'
-          wheels="$RUNNER_TEMP/typed-wheels"
-          for src in . component-src/code component-src/qa component-src/review; do
-            python -m build --no-isolation --wheel --outdir "$wheels" "$src"
-          done
-          review="$wheels/review_sensei-0.9.4-py3-none-any.whl"
-          printf '%s  %s\n' 22cdce4c28e4ba2a0b8bf092cd08908b5a39a935cda9b68972005a254df9d377 "$review" | shasum -a 256 -c -
-          python -m venv "$RUNNER_TEMP/typed"
-          export PATH="$RUNNER_TEMP/typed/bin:$PATH" MANAGER_CLI="$RUNNER_TEMP/typed/bin/manager-sensei"
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          src="$GITHUB_WORKSPACE/component-src"
+          tests="$GITHUB_WORKSPACE/tests"
+          test "$(git -C "$src/code" rev-parse HEAD)" = "f4a47d6753ae105fa1b7b78fcd7e3b9f8a440e4b"
+          test "$(git -C "$src/qa" rev-parse HEAD)" = "b8392d9fe8a99eb2f841d75fcfa80b1b7b0a8903"
+          test "$(git -C "$src/review-lock" rev-parse HEAD)" = "12054803528f7e9853c3a06096bffa485bcec90a"
+          lock="$src/review-lock/docs/validation/review-0.9.5.lock.json"
+          printf '%s  %s\n' c9af2bb4dbd59167f0922e33833227e7650dbb669c0c08e2e80fb8498cd469a7 "$lock" | shasum -a 256 -c -
+          wheels="$RUNNER_TEMP/qualification-wheels"
+          evidence="$RUNNER_TEMP/shared-review-evidence"
+          mkdir "$wheels" "$evidence"
+          python -m pip install 'setuptools==84.0.0' 'wheel==0.48.0' 'packaging==26.4'
+          python -m pip wheel --no-deps --no-build-isolation --wheel-dir "$wheels" . "$src/code" "$src/qa"
+          python -m pip download --no-deps --only-binary=:all: --dest "$wheels" 'review-sensei==0.9.5'
+          review="$wheels/review_sensei-0.9.5-py3-none-any.whl"
+          printf '%s  %s\n' c3c32333d2b601dc58c45f4123a0400b887cf2e407b8ddca1fa9447bad907e62 "$review" | shasum -a 256 -c -
+          cd "$RUNNER_TEMP"
+          python -m venv pilot
+          export PATH="$RUNNER_TEMP/pilot/bin:$PATH"
+          export MANAGER_CLI="$RUNNER_TEMP/pilot/bin/manager-sensei" MANAGER_REQUIRE_PILOT=1
+          export CODE_SENSEI_FIXTURE_SOURCE="$src/code"
+          export MANAGER_PILOT_OUT="$RUNNER_TEMP/manager-shared-review-run"
           code=("$wheels"/code_sensei-*.whl)
           python -m pip install "${code[0]}[review]" "$wheels"/manager_sensei-*.whl "$wheels"/qa_sensei-*.whl "$review"
           python -m pip check
-          tests="$GITHUB_WORKSPACE/tests"
-          src="$GITHUB_WORKSPACE/component-src"
-          cd "$RUNNER_TEMP"
-          python -I "$tests/qualify_installation.py" --typed "$wheels" "$src/review" "$GITHUB_WORKSPACE" "$src/code" "$src/qa" | tee typed-installation.json
-          python -I - "$tests" <<'PY'
+          python -I "$tests/qualify_installation.py" "$wheels" "$lock" "$GITHUB_WORKSPACE" "$src/code" "$src/qa" | tee "$evidence/installation.json"
+          python -I - "$tests" "$src/qa/tests" <<'PY'
           import sys
           import unittest
 
-          suite = unittest.TestSuite()
-          required = {
-              "qualify_transfer.py": 5, "qualify_remediation.py": 3,
-              "qualify_ownership.py": 3, "qualify_decision.py": 2,
-              "qualify_submission.py": 9,
-          }
-          for name, minimum in required.items():
-              controls = unittest.TestLoader().discover(sys.argv[1], pattern=name)
-              if controls.countTestCases() < minimum:
-                  raise SystemExit(f"Missing installed controls in {name}")
-              suite.addTests(controls)
-          result = unittest.TextTestRunner(verbosity=2).run(suite)
-          if result.testsRun < sum(required.values()) or result.skipped or not result.wasSuccessful():
-              raise SystemExit("Every installed transfer control is mandatory")
+          for root, pattern, minimum in (
+              (sys.argv[1], "test*.py", 130),
+              (sys.argv[1], "qualify_transfer.py", 5),
+              (sys.argv[1], "qualify_remediation.py", 3),
+              (sys.argv[1], "qualify_ownership.py", 3),
+              (sys.argv[1], "qualify_decision.py", 2),
+              (sys.argv[1], "qualify_submission.py", 9),
+              (sys.argv[2], "qualify_manager_bounds.py", 1),
+          ):
+              suite = unittest.TestLoader().discover(root, pattern=pattern)
+              result = unittest.TextTestRunner(verbosity=2).run(suite)
+              if result.testsRun < minimum or result.skipped or not result.wasSuccessful():
+                  raise SystemExit(f"Missing or unsuccessful installed controls in {pattern}")
           PY
+          for suffix in '' -typed; do
+            producer="$MANAGER_PILOT_OUT$suffix"
+            journal="$RUNNER_TEMP/qa-replay$suffix.db"
+            cp "$producer/journal.db" "$journal"
+            mv "$producer" "$producer-offline"
+            python -I "$src/qa/tests/qualify_manager.py" "$journal" > "$evidence/qa-replay$suffix.json"
+          done
+          cp "$lock" "$evidence/"
       - name: Reject private imports and run each wheel without its peers
         env:
-          SENSEI_QUALIFICATION_WHEELS: ${{ runner.temp }}/typed-wheels
+          SENSEI_QUALIFICATION_WHEELS: ${{ runner.temp }}/qualification-wheels
           QA_SENSEI_FIXTURE_SOURCE: ${{ github.workspace }}/component-src/qa
         shell: bash
         run: |
@@ -183,6 +130,6 @@ jobs:
           python -I "$GITHUB_WORKSPACE/tests/qualify_independence.py"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: keyed-typed-installation
-          path: ${{ runner.temp }}/typed-installation.json
+          name: shared-review-qualification-${{ matrix.os }}
+          path: ${{ runner.temp }}/shared-review-evidence/
           if-no-files-found: error

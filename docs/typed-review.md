@@ -1,15 +1,13 @@
 # Opt-in Review evidence: offline qualification
 
 Use the explicit native plan profile `cli:review-sensei:typed-v1:fixture`
-for a single independent review of a frozen candidate. Keep the ordinary
-fixture, local and cloud profiles on the exact published Review wheel. A
-feature build is not interchangeable with that wheel even at the same
-version. Code's own Reviewer stays on its existing published pin. The
-[separate keyed handoff](keyed-review.md) uses the same typed build as
-Manager for independent evidence instead of invoking another reviewer.
+for a single independent review of a frozen candidate. Manager and Code share
+the [published 0.9.5 wheel and lock](native-pilot.md#qualification).
+The [keyed handoff](keyed-review.md) returns the original evidence to
+Code. No second invocation supplies that decision. The original typed
+development build is ineligible for fresh dispatch or settlement.
 
-The new profile uses a separately pinned build of ReviewSensei. Before
-dispatch Manager checks its executable, full payload and origin, the native
+Before dispatch, Manager checks its executable, full payload and origin, the native
 inventory and provider plan. Manager reads bounded postimages from the
 admitted Git commit (not working files), and pins the request under the
 original workflow, operation, candidate, policy and plan. The CLI sends its
@@ -73,55 +71,17 @@ prerequisite, not a signature or a cross-host trust mechanism.
 
 ## Reproduce the installed proof
 
-1. Use the [published pilot setup](native-pilot.md#qualification) with
-   the Manager wheel from this branch, the exact published Review wheel,
-   Code at `0a6f86d4ee2e5d01a1ce08742dbc5737f1bce1b0` and QA at
-   `b8392d9fe8a99eb2f841d75fcfa80b1b7b0a8903`. Confirm that the
-   ordinary installed suite passes first. Do not replace its Review wheel.
-2. Build the independent wheel from the clean [merged Review source at
-   40916777](https://github.com/malsabbagh/review-sensei/commit/40916777ed718767f8afc06a51efb42d455f888a).
-   [Review #765](https://github.com/malsabbagh/review-sensei/pull/765)
-   was approved on [aace9cee](https://github.com/malsabbagh/review-sensei/commit/aace9cee7cd76dce67917d90157bff95342f0a20).
-   Both commits have tree `8183c1cb4e46187095793fdf7bc451365fef8388`.
-   The clean rebuild from the merged commit matched the approved wheel.
-   The qualification build used macOS arm64, CPython 3.14.6, build 1.6.1,
-   setuptools 84.0.0, wheel 0.48.0 and packaging 26.4. With a fresh output
-   directory and those tools installed:
+Use the [published pilot setup](native-pilot.md#qualification). Run both
+`test_candidate_across_installed_components` and
+`test_typed_candidate_across_installed_components` in that environment.
+The test harness saves the typed journal in a sibling directory named by
+appending `-typed` to `MANAGER_PILOT_OUT`. Both directories must be new.
 
-   ```sh
-   SOURCE_DATE_EPOCH=1700000000 python -m build --no-isolation --wheel \
-       --outdir "$OUTPUT" "$REVIEW_SOURCE"
-   ```
-
-   The archive SHA-256 must equal
-   `22cdce4c28e4ba2a0b8bf092cd08908b5a39a935cda9b68972005a254df9d377`.
-   Manager separately checks the installed payload SHA-256
-   `bf93beffd39c7885beee6f26236c4802716c9c0e33952f9f0f7709ab89249252`
-   (canonical map of member names to SHA-256 except RECORD). Different
-   build/compression settings may produce different bytes; a mismatch
-   is a refusal, not a reason to widen the published allowlist.
-3. Create a second fresh venv `TYPED` using the same Python version as the
-   ordinary `PILOT` runtime. Install the same Manager wheel there, plus
-   the independent Review wheel and its approved runtime dependencies.
-   Install using pip with direct local wheel paths to preserve origin.
-   Do not use editable packages. Run outside both checkouts using
-   absolute directories:
-
-   ```sh
-   export PATH="$PILOT/bin:$PATH"
-   export MANAGER_CLI="$PILOT/bin/manager-sensei"
-   export CODE_SENSEI_FIXTURE_SOURCE="$CODE_SOURCE"
-   export MANAGER_REQUIRE_PILOT=1
-   export MANAGER_TYPED_PYTHON="$TYPED/bin/python"
-   "$PILOT/bin/python" -I -m unittest discover -s "$MANAGER_SOURCE/tests" -v
-   ```
-
-   No skips are expected. This test-only environment variable changes
-   the test plan, **not** Manager defaults. The test switches to the
-   second installed environment only for independent Review, then switches
-   back for resume. Code's own internal Review retains its published pin.
-   The missing-output, interrupted and complete examples run against
-   separate journal copies. Neither incomplete case is retried. Only the
-   full capture settles after its producer files are removed.
-   A QA pass and a separate continuity check are still required. The final
-   report remains `deterministic_fixture`, never live acceptance.
+The same Review launcher and archive digest must appear in Code's receipt
+and Manager's original reservation. Changing the typed module while
+retaining the version fails preflight. Missing output and a lost exit
+remain held. A complete capture can be recovered from the journal without
+producer files or a reviewer on `PATH`. QA must replay both baseline and
+candidate exports for both journals. The final report remains
+`deterministic_fixture`. Keep the original tools for historical journals
+and never relabel an old capture with a new wheel digest.
