@@ -19,6 +19,11 @@ before a fresh reservation, then again before selecting the candidate,
 running checks and exporting the result. Changed evidence leaves the
 original reservation visible. Provider qualification remains separate.
 
+The [keyed QA package check](docs/qa-admission.md#qa-package-for-a-new-keyed-pilot)
+also binds the prepared wheel and launcher. It rechecks the installation
+on a fresh run, export and current candidate probe. Prior evidence keeps
+its original qualification scope.
+
 ## Proposed protocol projections
 
 [Manager #8](https://github.com/malsabbagh/manager-sensei/issues/8)

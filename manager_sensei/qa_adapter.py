@@ -6,9 +6,10 @@ from pathlib import Path
 import tempfile
 
 from .core import (
-    HEX, Refusal, behavior_digest, canonical, closed, ident, parse, qa_manifest_entries,
+    HEX, KEYED_CODE_PROFILE, Refusal, behavior_digest, canonical, closed, ident, parse, qa_manifest_entries,
     require, sha, validate_candidate,
 )
+from .qa_install import qualified_build, qualify_installation
 from .native import check, digest, fields, file_digest, freeze, invoke, read
 
 COMPONENT = "qa-sensei"
@@ -191,6 +192,35 @@ def approved_plan(h, journal):
     return plan
 
 
+LEGACY_ADMISSION = "sensei.manager.qa-admission/1.0"
+PINNED_ADMISSION = "sensei.manager.qa-admission/1.1"
+
+
+def required_installation(h, journal):
+    """Select the runtime requirement from the approved plan, even on old journals."""
+    n = h["native"]
+    if "bundle" in n["settings"]:
+        return None
+    plan = approved_plan(h, journal)
+    if plan["routes"]["code"]["profile_ref"] != KEYED_CODE_PROFILE:
+        return None
+    expected = qualified_build()
+    if "qa_admission" in n:
+        saved = n["qa_admission"]
+        check(type(saved) is dict, "Damaged QA admission record.")
+        if saved.get("schema") == LEGACY_ADMISSION:
+            check("installation" not in saved, "Damaged legacy QA admission contains installation evidence.")
+        else:
+            check(saved.get("schema") == PINNED_ADMISSION, "Unsupported QA admission schema.")
+            check(saved.get("installation") == expected, "QA installation evidence is missing or changed.")
+    return expected
+
+
+def check_installation(native, expected):
+    if expected is not None:
+        check(qualify_installation(native["tool"]) == expected, "The QA installation changed.")
+
+
 def admit(h, journal):
     """Qualify a new local QA run. Never execute a product or export a bundle here."""
     n, task = h["native"], h["task"]
@@ -198,6 +228,8 @@ def admit(h, journal):
             and set(task["permitted_effects"]) == {"read_source", "local_test"},
             "qa_scope", "QA requires read_source and local_test without write authority.", 3)
     plan = approved_plan(h, journal)
+    installation = required_installation(h, journal)
+    check_installation(n, installation)
     offered = capabilities(h, qualify=True)
     limits = offered["limits"]
     raw = read(Path(n["root"]) / "plan.json")
@@ -209,8 +241,12 @@ def admit(h, journal):
         and 1 <= item["timeout_seconds"] <= limits["timeout_seconds_per_check"] for item in checks
     ), "A required QA timeout exceeds the qualified limit.")
     check(file_digest(n["tool"]["path"]) == n["tool"]["sha256"], "The QA launcher changed during admission.")
+    check_installation(n, installation)
+    identity = {"schema": LEGACY_ADMISSION}
+    if installation is not None:
+        identity = {"schema": PINNED_ADMISSION, "installation": installation}
     check(canonical(approved_plan(h, journal)) == canonical(plan), "QA authority changed during admission.")
-    return {"schema": "sensei.manager.qa-admission/1.0", "status": "supported", "role": "qa",
+    return {**identity, "status": "supported", "role": "qa",
             "operation": task["required_capabilities"][0], "destination": "trusted_local_process_group",
             "launcher_sha256": n["tool"]["sha256"], "plan_sha256": digest(raw),
             "capabilities_sha256": sha(offered), "schemas_sha256": SCHEMA_SHA.copy(),
@@ -254,8 +290,16 @@ def observe(h, journal, evidence):
         check(digest(raw) == settings["export_sha256"], "The retained native export changed.")
     # Recheck before export even when resuming a completed producer. Older
     # reservations without the requirement retain their original read path.
+    installation = required_installation(h, journal)
+    check_installation(n, installation)
     if not imported and "qa_admission" in n:
-        check(admit(h, journal) == n["qa_admission"], "QA admission changed before export.")
+        current = admit(h, journal)
+        if installation is not None and n["qa_admission"]["schema"] == LEGACY_ADMISSION:
+            # Compare only the old fields after checking today's build. The
+            # original reservation cannot acquire historical package evidence.
+            current.pop("installation")
+            current["schema"] = LEGACY_ADMISSION
+        check(current == n["qa_admission"], "QA admission changed before export.")
         verify_export = True  # The qualified inventory requires native verification.
     else:
         operations = capabilities(h) if imported or n.get("require_verify_export") is True else ()
@@ -272,11 +316,14 @@ def observe(h, journal, evidence):
             target, original = directory / "expected.json", directory / "original.json"
             target.write_bytes(canonical(expected))
             original.write_bytes(raw)
+            check_installation(n, installation)
             code, verified = invoke(n["tool"], ["verify-export", "--bundle", bundle, "--export", original,
                 "--export-sha256", digest(raw), "--plan-sha256", settings["plan_sha256"],
                 "--candidate", target, "--suite", settings["suite"], "--task-id", h["task_id"]], root)
         check(code == 0 and verified == raw, "QASensei could not reproduce the pinned native export bytes.")
+    check_installation(n, installation)
     gate_code, gate_raw = invoke(n["tool"], ["gate", "--bundle", bundle], root)
+    check_installation(n, installation)
     gate = parse(gate_raw)
     data = parse(raw)
     closed(data, EXPORT_FIELDS, "sensei.qa/1.0 export")

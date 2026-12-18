@@ -9,13 +9,15 @@ from tempfile import TemporaryDirectory
 
 from .core import Journal, MUSE_CODE_PROFILE, Refusal, closed, parse, qa_manifest_entries, sha, validate_candidate
 from .native import check, digest, file_digest, invoke, read
-from .qa_adapter import COMPONENT, frozen_plan
+from .qa_adapter import COMPONENT, frozen_plan, required_installation
+from .qa_install import qualify_installation
 
 
 @dataclass(frozen=True)
 class QAProof:
     tool: dict
     plan_bytes: bytes
+    installation: dict | None = None
 
 
 def retained_qa_proof(journal, report):
@@ -62,7 +64,7 @@ def retained_qa_proof(journal, report):
               and plan["spec"]["candidate_commit"] == plan["candidate"]["commit"] == candidate["commit"]
               and plan["candidate"]["tree"] == candidate["tree"],
               "The retained QA plan names another candidate.")
-        proofs.append(QAProof(tool, raw))
+        proofs.append(QAProof(tool, raw, required_installation(h, journal)))
     check(len(proofs) == 1, "A unique passing native candidate QA proof is required.")
     return proofs[0]
 
@@ -100,6 +102,8 @@ def observe_candidate(proof, expected):
         tool = proof.tool
         check(Path(tool["path"]).resolve(strict=True) == Path(tool["path"]),
               "The reserved QA executable path changed.")
+        if proof.installation is not None:
+            check(qualify_installation(tool) == proof.installation, "The retained QA installation changed.")
         # Native invocation caps stdout at 1 MiB and checks the saved executable
         # digest before each call. These are inspection-only QA commands.
         code, response = invoke(tool, ["capabilities", "--json"], root, timeout=5)
@@ -112,6 +116,8 @@ def observe_candidate(proof, expected):
               and "sensei.candidate/1.0" in capabilities["schemas"]
               and "candidate" in capabilities["operations"],
               "The retained QA executable lacks the qualified candidate interface.")
+        if proof.installation is not None:
+            check(qualify_installation(tool) == proof.installation, "The retained QA installation changed.")
         plan_path, output = root / "plan.json", root / "candidate.json"
         plan_path.write_bytes(proof.plan_bytes)
         code, response = invoke(tool, ["candidate", "--plan", plan_path, "--base-commit",
@@ -127,6 +133,8 @@ def observe_candidate(proof, expected):
             "sha256": digest(raw),
         }, "The native candidate document conflicts with its command receipt.")
         check(file_digest(tool["path"]) == tool["sha256"], "The QA executable changed during verification.")
+        if proof.installation is not None:
+            check(qualify_installation(tool) == proof.installation, "The retained QA installation changed.")
         if observed != expected:
             return "candidate_mismatch"
         checkout_after = repository.stat()
