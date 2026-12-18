@@ -1,22 +1,19 @@
 """Test-only, one-way projections of the exact offline catalog. Never dispatch."""
-from functools import wraps
-
 from manager_sensei.core import Refusal, canonical, parse, qa_manifest_entries, sha, validate_receipt
 from manager_sensei.native import check, digest, fields
 
 from code_handoff_example import assess
 
 
-def guarded(reader):
-    """Keep missing fields and type errors at this fixture boundary explicit."""
-    @wraps(reader)
-    def read(*args, **kwargs):
-        try:
-            return reader(*args, **kwargs)
-        except (LookupError, TypeError, ValueError, AttributeError, RecursionError, OverflowError) as exc:
-            raise Refusal("invalid_projection", "Incomplete fixture observation or evidence.", 3) from exc
-
-    return read
+def document(raw):
+    """Validate fixture bytes before accessing the decoded structure."""
+    check(type(raw) is bytes, "Expected retained bytes.")
+    try:
+        value = parse(raw)
+        canonical(value)  # Also rejects numeric overflow and unpaired surrogates.
+    except (ValueError, RecursionError, OverflowError) as exc:
+        raise Refusal("invalid_projection", "Invalid retained JSON.", 3) from exc
+    return value
 
 
 def native_effect(value):
@@ -31,15 +28,27 @@ def artifact(role, revision, kind, raw, expected):
             "producer_revision": revision, "sha256": expected, "bytes": len(raw)}
 
 
-@guarded
 def code_examples(inputs, revisions):
-    # The three public examples have already been pinned by the test.
-    observation = parse(inputs["manager"]["examples/code-handoff/observations.json"])
-    raw = inputs["code"]["tests/fixtures/code-handoff/frozen.json"]
-    check(raw == inputs["manager"]["examples/code-handoff/frozen.json"], "Unmatched Code checkpoint.")
-    frozen = parse(raw)
+    # These inputs have already passed the native catalog's raw byte pins.
+    fields(inputs, ("manager", "code"), "code catalog")
+    fields(revisions, ("code",), "code revision")
+    obs_path = "examples/code-handoff/observations.json"
+    copy_path = "examples/code-handoff/frozen.json"
+    source_path = "tests/fixtures/code-handoff/frozen.json"
+    local = fields(inputs["manager"], (obs_path, copy_path), "Manager examples")
+    raw = fields(inputs["code"], (source_path,), "Code example")[source_path]
+    check(raw == local[copy_path], "Unmatched Code checkpoint.")
+    frozen = fields(document(raw), ("candidate", "task_sha256", "effects"), "checkpoint")
+    observation = fields(document(local[obs_path]),
+                         ("task", "binding", "candidate_sha256", "developer_checks", "proposal", "git_diff"),
+                         "Code observations")
+    source = fields(observation["task"], ("intent", "role", "native_capability", "publication",
+                                         "criterion", "source", "check_ids"), "Code task")
+    origin = fields(source["source"], ("base_commit", "repository"), "Code source")
+    check(type(origin["base_commit"]) is str and type(source["check_ids"]) is list, "Invalid Code task.")
+    binding = fields(observation["binding"], ("workflow_id", "task_id", "task_revision", "command_id",
+                                             "handoff_operation_id", "component_run_ref"), "Code binding")
     state = assess(observation, raw)
-    source, binding = observation["task"], observation["binding"]
     subject = {k: binding[k] for k in ("workflow_id", "task_id", "task_revision")} | {"role": "code"}
     # In this example only, the exact request is canonical(observation["task"]).
     request = canonical(source)
@@ -55,7 +64,7 @@ def code_examples(inputs, revisions):
     operation.update(schema="sensei.operation/1.0", subject=subject, command="submit", request_sha256=digest(request),
                      effects=native_effect(frozen["effects"]))
     ref = artifact("code", revisions["code"], "checkpoint", raw,
-                   digest(inputs["manager"]["examples/code-handoff/frozen.json"]))
+                   digest(local[copy_path]))
     # The proposal operation finished. Independent assessment is still pending.
     result = {"schema": "sensei.result/1.0", "subject": subject, "candidate_sha256": sha(frozen["candidate"]),
               "execution": "completed", "assessment": "pending", "effects": operation["effects"],
@@ -69,7 +78,6 @@ def code_examples(inputs, revisions):
     return {"task": task, "context": context, "operation": operation, "artifact": ref, "result": result, "gate": gate}
 
 
-@guarded
 def qa_example(receipt, captured, case, revision):
     """Use only the completed Manager observation of QA's own verified export."""
     validate_receipt(receipt)
@@ -79,30 +87,35 @@ def qa_example(receipt, captured, case, revision):
     required = {"export.json", "bundle/manifest.json", "bundle/receipt.json", "bundle/COMPLETE"}
     check(type(pins) is dict and required <= pins.keys(), "Missing QA evidence pin.")
 
-    def original(kind, key):
-        check(type(key) is str and type(blobs.get(key)) is bytes, "Missing retained QA evidence.")
-        return artifact("qa", revision, kind, blobs[key], key)
+    def original(kind, expected):
+        # Evidence.add stores bytes by SHA-256. A lookup alone proves nothing.
+        check(type(expected) is str and type(revision) is str, "Invalid QA pin.")
+        raw = blobs.get(expected)
+        check(type(raw) is bytes, "Missing retained QA evidence.")
+        return artifact("qa", revision, kind, raw, expected)
 
     evidence = [original(kind, pins[path]) for kind, path in (
         ("qa_export", "export.json"), ("qa_bundle_manifest", "bundle/manifest.json"),
         ("qa_complete_marker", "bundle/COMPLETE"))]
     # The catalog pins vectors.json, which pins the entire manifest.
     # Every leaf digest comes from that exact manifest, including the logs.
-    manifest = parse(blobs[pins["bundle/manifest.json"]])
+    manifest = document(blobs[pins["bundle/manifest.json"]])
     entries = qa_manifest_entries(manifest)
     paths = {item["path"]: item["sha256"] for item in entries}
-    check(len(paths) == len(entries) and paths.get("receipt.json") == pins["bundle/receipt.json"],
+    check(len(paths) == len(entries) and type(pins["bundle/receipt.json"]) is str
+          and paths.get("receipt.json") == pins["bundle/receipt.json"],
           "Missing or conflicting QA receipt in the verified manifest.")
     for index, item in enumerate(entries):
         ref = original(f"indexed.{index}", item["sha256"])
         check(ref["bytes"] == item["size"], "Incorrect QA evidence length.")
         evidence.append(ref)
-    data = fields(parse(blobs[pins["export.json"]]),
+    data = fields(document(blobs[pins["export.json"]]),
                   ("checks", "manifest", "native_receipt", "execution_status", "verdict",
                    "candidate", "task_id", "workflow_id"), "QA export")
     check(type(data["checks"]) is list and 1 <= len(data["checks"]) <= 32, "Invalid QA check count.")
     for row in data["checks"]:
         fields(row, ("id", "outcome", "evidence_refs"), "QA check")
+        check(type(row["id"]) is str, "Invalid QA check ID.")
     for name, path in (("manifest", "bundle/manifest.json"), ("native_receipt", "bundle/receipt.json")):
         ref = fields(data[name], ("producer", "sha256", "bytes"), "QA evidence reference")
         check(ref["producer"] == "qasensei" and ref["sha256"] == pins[path]

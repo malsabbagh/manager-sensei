@@ -139,7 +139,12 @@ class NativeCatalog(unittest.TestCase):
         self.assertEqual(set(tags), {obj["schema"] for obj in self.examples.values()})
         self.assertFalse(self.validator.is_valid({k: v for k, v in result.items() if k != "schema"}))
         # The Python regex end anchor can match before a final newline.
-        self.assertFalse(self.validator.is_valid(self.examples["artifact"] | {"kind": "checkpoint\n"}))
+        artifact = self.examples["artifact"]
+        for key in ("kind", "producer_revision", "sha256"):
+            changed = artifact | {key: artifact[key] + "\n"}
+            with self.subTest(newline=key):
+                self.assertEqual(parse(canonical(changed)), changed)
+                self.assertFalse(self.validator.is_valid(changed))
         raw = canonical(result)
         for altered in (
             result | {"schema": "sensei.result/2.0"}, result | {"usage": 0},
@@ -262,6 +267,14 @@ class NativeCatalog(unittest.TestCase):
                 del missing.blobs[first_leaf["sha256"]]
                 with self.assertRaises(Refusal):
                     qa_example(receipt, missing, case, self.catalog["producer_revisions"]["qa"])
+                # The evidence store is content-addressed. Replacing bytes
+                # under an unchanged key must fail the digest check itself.
+                for key in (case["sha256"]["export.json"], case["sha256"]["bundle/manifest.json"],
+                            case["sha256"]["bundle/COMPLETE"], first_leaf["sha256"]):
+                    changed = Evidence(handoff)
+                    changed.blobs = captured.blobs | {key: captured.blobs[key] + b" "}
+                    with self.subTest(wrong_bytes=key), self.assertRaisesRegex(Refusal, "Artifact bytes differ"):
+                        qa_example(receipt, changed, case, producer)
                 # A repinned manifest with the wrong shape must fail before
                 # any indexed leaf is used, even when its export also changes.
                 for artifacts in ({}, [None], None):
