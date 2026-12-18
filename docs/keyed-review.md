@@ -32,10 +32,14 @@ one `fixture` response from `fixture-v1` and zero retries or model calls.
 `reader_sha256` covers the canonical requirements. This read makes zero
 model submissions. No candidate or cost was observed.
 
-The second command requires a live settlement reader. With the current
-pins it exits 3 with `keyed_live_unsupported`. Other errors include
-a missing or changed installation and an incompatible policy. In every
-case `dispatch_authorized` is false or no successful policy is returned.
+The second command requires a live settlement reader. Both commands
+check the installed payloads and launchers, then the returned contract.
+An installation error or `keyed_reader_mismatch` takes precedence over
+the live requirement. Only a matching fixture policy reaches the
+`keyed_live_unsupported` refusal (exit 3). Neither command grants
+dispatch. Use a stable trusted environment throughout the read.
+The two observations cannot detect an intervening change restored
+before the second check.
 An available standalone local reviewer cannot establish a keyed live
 route. These commands establish no account, enforcement of a spending
 limit, task authority, checkout identity or approval. Continue to require

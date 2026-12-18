@@ -92,10 +92,11 @@ def capabilities():
 def execute(args):
     cmd = args.command
     if cmd == "capabilities":
-        if args.keyed:
+        require_live = getattr(args, "require_live", False)
+        if getattr(args, "keyed", False):
             from .keyed_policy import inspect_pair
-            return inspect_pair(require_live=args.require_live), 0
-        require(not args.require_live, "invalid_cli", "Use --require-live with --keyed.")
+            return inspect_pair(require_live=require_live), 0
+        require(not require_live, "invalid_cli", "Use --require-live with --keyed.")
         return capabilities(), 0
     if cmd == "plan":
         plan = build_plan(load(args.input), native=args.native)

@@ -45,8 +45,9 @@ def inspect_pair(*, require_live=False):
                "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPYCACHEPREFIX": str(Path(root) / "cache")}
         status, raw = invoke(tools["code"], ["manager-handoff-policy", "--json"], root,
                              env=env, timeout=15, max_stdout_bytes=16384)
-    require((tools, builds) == _installed(), "keyed_installation_changed",
-            "The selected installations changed during the policy read.", 3)
+        current_tools, current_builds = _installed()
+        require(tools == current_tools and builds == current_builds, "keyed_installation_changed",
+                "The selected installations changed during the policy read.", 3)
     require(status == 0, "keyed_reader_unavailable", "The Code reader could not report its requirements.", 3)
     msg = command_result(raw, "manager-handoff-policy")
     expected = {"command": "manager-handoff-policy", "kind": "command_result", "schema_version": "1.0",
@@ -60,5 +61,5 @@ def inspect_pair(*, require_live=False):
     return {"schema": "sensei.manager.keyed-policy/1.0", "version": __version__,
             "scope": "installed_readers_only", "live_supported": False, "dispatch_authorized": False,
             "profiles": {"code": KEYED_CODE_PROFILE, "review": TYPED_REVIEW_PROFILE, "qa": "cli:qa-sensei"},
-            "installations": builds, "reader": msg["data"], "reader_sha256": sha(msg["data"]),
+            "installations": current_builds, "reader": msg["data"], "reader_sha256": sha(msg["data"]),
             "candidate": None, "model_submissions": 0, "cost": None}
