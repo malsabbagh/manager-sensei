@@ -280,7 +280,7 @@ records the Manager commit under test and the exact QA, Code and Review pins:
 | Component | Installed source |
 | --- | --- |
 | Manager Sensei 0.1.0a1 | The exact tested Manager checkout, from its built wheel on top of [the v1 gate controls](https://github.com/malsabbagh/manager-sensei/pull/26). |
-| QA Sensei 0.1.0a2 | [Merged QA `b8392d9`](https://github.com/malsabbagh/qa-sensei/commit/b8392d9fe8a99eb2f841d75fcfa80b1b7b0a8903), including the native export replay control. |
+| QA Sensei 0.1.0a2 | [Merged QA `8e81258c`](https://github.com/malsabbagh/qa-sensei/commit/8e81258c45ecf58872321c43bb0cb746b710c0c6), including [keyed replay](https://github.com/malsabbagh/qa-sensei/blob/8e81258c45ecf58872321c43bb0cb746b710c0c6/docs/keyed-replay.md). |
 | Code Sensei 0.1.0a1 | [Code `f4a47d67`](https://github.com/malsabbagh/code-sensei/commit/f4a47d6753ae105fa1b7b78fcd7e3b9f8a440e4b), including the pin on the published reviewer in `code-sensei[review]` from [Code #91](https://github.com/malsabbagh/code-sensei/pull/91). |
 | ReviewSensei 0.9.5 | [Published wheel lock](https://github.com/malsabbagh/review-sensei/blob/12054803528f7e9853c3a06096bffa485bcec90a/docs/validation/review-0.9.5.lock.json) at Review `12054803`. The publisher used [`22f452ee`](https://github.com/malsabbagh/review-sensei/commit/22f452ee1e934cd95a8ac61278a4f54dbf48da32). Only the core is installed. |
 
@@ -332,12 +332,15 @@ extra and both Review installation checks. Code's actual CLI receipts
 supply independent evidence of the same reviewer. The tests compare the
 original reviewer executable and wheel digests across consumers.
 
-Missing either journal fails the job. Only after both replays pass does
-the job stage the installation record for upload. Each
-`shared-review-qualification-<os>` artifact includes the release lock,
-source SHAs, wheel and launcher hashes, versions and both redacted QA
-replay summaries (`qa-replay.json` and `qa-replay-typed.json`). No journal
-or provider output is uploaded. In the ordinary control each consumer
+Each runner must replay three closed journals before staging its installation
+record. The `shared-review-qualification-<os>` artifact includes the release
+lock, source SHAs, wheel and launcher hashes, versions and three redacted
+summaries. The ordinary and typed controls produce `qa-replay.json` and
+`qa-replay-typed.json`. The keyed transfer produces `qa-replay-keyed.json`.
+The latter requires QA's `--require-keyed` check of the original Code
+checkpoint, independent Review receipt, settlement and full QA candidate.
+The job compares each replayed journal with its original. No journal or
+provider output is uploaded. In the ordinary control each consumer
 keeps its own original result. In the keyed control Manager supplies its
 single independent result for Code to verify. In the loss control, Manager
 does not turn a missing one-shot exit into success or launch another review.
@@ -351,10 +354,15 @@ candidate changes are held; the checks are not rerun. A separate 32-check
 case exercises all 66 entries. Older retained data keeps its read semantics.
 The 16 operator artifact slots are separate from native retention.
 
-Set `MANAGER_PILOT_OUT` to a new private absolute directory to preserve the
-disposable candidate, native evidence, command counts and final journal. These
-are deterministic controls. Live provider qualification and hosted approval
-require independent evidence. Repeat the controls after any build change.
+Set `MANAGER_PILOT_OUT` to a new absolute path under an existing private
+directory to preserve the disposable candidate, native evidence, command
+counts and final journal. The typed control adds `-typed` to this path.
+The keyed transfer saves only its closed `journal.db` in a new private
+sibling ending in `-keyed`. Choose a fresh path for each run to avoid
+overwriting evidence. CI creates a private temporary parent for every
+attempt and requires all three journals. These are deterministic controls.
+Live provider qualification and hosted approval require independent
+evidence. Repeat the controls after any build change.
 
 ### Import a retained experimental Muse proposal
 
