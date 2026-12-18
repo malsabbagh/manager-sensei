@@ -83,6 +83,14 @@ observation led to one linked correction within nine total handoffs. The
 original gate still failed after the successor passed. One trusted operator
 owns cross-journal reservations. No live charge or retry policy was tested.
 
+## One reservation across submission retries
+
+[Manager #18](https://github.com/malsabbagh/manager-sensei/issues/18)
+adds [native submission receipts](docs/native-submit.md). An exact retry
+returns the original reservation after a lost response. The new operation
+shares the regular fixed CLI dispatch boundary. A durable claim alone
+cannot authorize a second launch or establish that an effect stopped.
+
 ## Reproducible local gate decisions
 
 [Manager #19](https://github.com/malsabbagh/manager-sensei/issues/19)

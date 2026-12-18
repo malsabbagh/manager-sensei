@@ -179,8 +179,9 @@ def adapter(role, profile=None):
     raise Refusal("unsupported_adapter", "This role has no fixed native CLI adapter.", 3)
 
 
-def dispatch(journal, task_id, operation_id, revision, settings):
+def dispatch(journal, task_id, operation_id, revision, settings, *, submission=None):
     root = None
+    receipt = None
 
     def prepare(h):
         nonlocal root
@@ -215,7 +216,11 @@ def dispatch(journal, task_id, operation_id, revision, settings):
         return intent
 
     try:
-        h, launch = journal.dispatch_intent(task_id, operation_id, revision, settings, prepare)
+        if submission is None:
+            h, launch = journal.dispatch_intent(task_id, operation_id, revision, settings, prepare)
+        else:
+            h, receipt = journal.reserve_submission(task_id, operation_id, revision, settings, prepare, **submission)
+            launch = h is not None
     except BaseException:
         if root is not None:
             # If the transaction outcome is uncertain, keep inputs for the
@@ -224,9 +229,11 @@ def dispatch(journal, task_id, operation_id, revision, settings):
             if not intent or intent["native"]["root"] != str(root):
                 shutil.rmtree(root)
         raise
+    if submission is not None:
+        check(receipt is not None, "Missing native submission acknowledgement.")
     if launch:
         collect(journal, h, launch=True)
-    return journal.report()
+    return journal.report() if submission is None else receipt
 
 
 def collect(journal, handoff, *, launch=False):

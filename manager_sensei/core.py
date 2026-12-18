@@ -82,10 +82,15 @@ def _pairs(pairs):
     return result
 
 
-def load(path):
+def load_bytes(path):
     with Path(path).open("rb") as stream:
         raw = stream.read(MAX_BYTES + 1)
-    return parse(raw)
+    require(len(raw) <= MAX_BYTES, "input_too_large", "Input exceeds the 1 MiB local transport bound.")
+    return raw
+
+
+def load(path):
+    return parse(load_bytes(path))
 
 
 def parse(raw):
@@ -792,21 +797,82 @@ class Journal:
         return self._mutate(operation_id, {"kind": "claim", "task_id": task_id}, expected_revision,
                             lambda: self._reserve(task_id, operation_id, native=False))
 
+    def _prepare_intent(self, task_id, operation_id, prepare):
+        handoff = self._reserve(task_id, operation_id, native=True)
+        intent = prepare(handoff)
+        return handoff | {"dispatch": "intent_committed", "native": intent,
+                          "next_action": "reconcile_native_evidence"}
+
     def dispatch_intent(self, task_id, operation_id, revision, settings, prepare):
         # Only the process that committed a new reservation receives launch=True.
         launch = False
 
         def action():
             nonlocal launch
-            handoff = self._reserve(task_id, operation_id, native=True)
-            intent = prepare(handoff)
+            handoff = self._prepare_intent(task_id, operation_id, prepare)
             launch = True
-            return handoff | {"dispatch": "intent_committed", "native": intent,
-                              "next_action": "reconcile_native_evidence"}
+            return handoff
 
         payload = {"kind": "dispatch.v1", "task_id": task_id, "settings": settings}
         handoff = self._mutate(operation_id, payload, revision, action)
         return handoff, launch
+
+    def _prior_submission(self, request, settings, raw):
+        command_id, handoff_id = request["command_id"], request["handoff_operation_id"]
+        row = self._operation_row(command_id)
+        if row is None:
+            return None
+        saved = self._acknowledgment(command_id, row, kind="native_submit.v1")
+        require(saved is not None and all(saved.get(k) == v for k, v in request.items()),
+                "operation_conflict", "The command ID already names another submission.", 3)
+        original = self.operation(handoff_id, kind="dispatch.v1")
+        # artifact() verifies the digest. Also require byte identity, including whitespace.
+        require(original is not None and sha(original) == saved["handoff_sha256"]
+                and self.artifact(request["request_sha256"]) == raw
+                and self._recorded(handoff_id, saved["handoff_revision"], "dispatch.v1",
+                                   task_id=request["task_id"], settings=settings),
+                "operation_evidence_mismatch", "Preserve the original submission and its handoff.", 3)
+        return saved
+
+    def reserve_submission(self, task_id, handoff_id, revision, settings, prepare, *, command_id, task_revision, raw):
+        """Return a launchable handoff only to the caller committing a fresh submission."""
+        for value in (command_id, handoff_id):
+            ident(value, "command or handoff ID")
+            require(not value.lower().startswith(("capture.", "receipt.")),
+                    "reserved_operation", "Choose an ID outside the native evidence namespace.", 3)
+        require(type(revision) is int and revision >= 0, "invalid_revision", "Revision must be nonnegative.")
+        require(command_id != handoff_id, "operation_conflict", "Use separate command and handoff IDs.", 3)
+        require(type(task_revision) is int and task_revision == 1,
+                "task_revision_conflict", "The v1 plan binds immutable task revision 1.", 3)
+        require(canonical(parse(raw)) == canonical(settings), "invalid_contract", "Settings differ from submitted bytes.")
+        request = {"task_id": task_id, "task_revision": task_revision, "command_id": command_id,
+                   "handoff_operation_id": handoff_id, "request_sha256": hashlib.sha256(raw).hexdigest()}
+        # A replay needs one coherent read snapshot, even alongside a pending writer.
+        self.db.execute("BEGIN")
+        try:
+            previous = self._prior_submission(request, settings, raw)
+            if previous is not None:
+                return None, previous
+        finally:
+            self.db.execute("COMMIT")
+        with self._write_transaction():
+            # A competing writer may have committed between transactions.
+            previous = self._prior_submission(request, settings, raw)
+            if previous is not None:
+                return None, previous
+            require(self._operation_row(handoff_id) is None, "handoff_conflict",
+                    "Use the original command to observe this handoff.", 3)
+            intent = {"kind": "dispatch.v1", "task_id": task_id, "settings": settings}
+            handoff = self._mutate_locked(handoff_id, intent, revision,
+                                          lambda: self._prepare_intent(task_id, handoff_id, prepare))
+            self._store_blob(request["request_sha256"], raw)
+            receipt = {**request, "schema": "sensei.manager.submission/1.0", "acknowledgement": "reserved",
+                       "handoff_sha256": sha(handoff), "workflow_id": handoff["workflow_id"],
+                       "attempt_id": handoff["attempt_id"], "handoff_revision": handoff["revision"],
+                       "behavior_digest": handoff["behavior_digest"]}
+            command = {"kind": "native_submit.v1", "receipt": receipt}
+            saved = self._mutate_locked(command_id, command, handoff["revision"], receipt.copy)
+            return handoff, saved
 
     def _operation_row(self, operation_id):
         # A row missing its event still owns the operation ID. It is not a new claim.
@@ -839,6 +905,11 @@ class Journal:
                 original, projection = payload["operation"], payload["result"]
                 if (type(original) is not str or operation_id != "capture." + sha(original)
                         or type(projection) is not dict):
+                    return None
+            elif row["kind"] == "native_submit.v1":
+                projection = payload["receipt"]
+                if (type(projection) is not dict or projection["command_id"] != operation_id
+                        or projection["handoff_revision"] != row["seq"] - 1):
                     return None
             elif row["kind"] in {"record", "observe_external", "native_receipt.v1"}:
                 receipt = payload["receipt"]
