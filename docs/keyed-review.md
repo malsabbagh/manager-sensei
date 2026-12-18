@@ -45,6 +45,10 @@ route. These commands establish no account, enforcement of a spending
 limit, task authority, checkout identity or approval. Continue to require
 the original inputs and checks below for any fixture operation.
 
+For an isolated [configured proposal preflight](proposal-admission.md),
+bind the optional owner record before approval. Keep the manual request
+below unchanged when using the operator procedure.
+
 ## Bind the request before implementation
 
 Use the [native workflow](native-pilot.md) with a fresh canonical journal

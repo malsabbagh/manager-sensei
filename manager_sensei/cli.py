@@ -27,6 +27,11 @@ def parser():
     p = command("capabilities")
     p.add_argument("--keyed", action="store_true", help="Read installed keyed settlement requirements.")
     p.add_argument("--require-live", action="store_true", help="Require a live settlement reader with --keyed.")
+    p = command("proposal-owner")
+    p.add_argument("--repository", required=True)
+    p.add_argument("--state-dir", required=True)
+    p.add_argument("--handoff-operation-id", required=True)
+    p.add_argument("--command-id", required=True)
     p = command("plan"); p.add_argument("--input", required=True)
     p.add_argument("--native", action="store_true", help="Build the fixed native CLI pilot for a bounded bug.")
     p.add_argument("--behavior-authority-ref"); p.add_argument("--implementation-authority-ref")
@@ -43,14 +48,15 @@ def parser():
     p.add_argument("--operation-id", required=True)
     p.add_argument("--expected-revision", required=True, type=int)
     p.add_argument("--input", required=True, help="Trusted adapter settings JSON for this task's fixed CLI.")
-    p = command("submit")
-    p.add_argument("--db", required=True)
-    p.add_argument("--command-id", required=True)
-    p.add_argument("--handoff-operation-id", required=True)
-    p.add_argument("--task-id", required=True)
-    p.add_argument("--task-revision", required=True, type=int)
-    p.add_argument("--expected-revision", required=True, type=int)
-    p.add_argument("--input", required=True, help="Original trusted settings file. Replay the exact same bytes.")
+    for name in ("submit", "qualify-proposal"):
+        p = command(name)
+        p.add_argument("--db", required=True)
+        p.add_argument("--command-id", required=True)
+        p.add_argument("--handoff-operation-id", required=True)
+        p.add_argument("--task-id", required=True)
+        p.add_argument("--task-revision", required=True, type=int)
+        p.add_argument("--expected-revision", required=True, type=int)
+        p.add_argument("--input", required=True, help="Original trusted settings file. Replay the exact same bytes.")
     p = command("handoff")
     p.add_argument("--db", required=True)
     p.add_argument("--action", choices=("observe", "cancel", "reconcile"), required=True)
@@ -78,7 +84,7 @@ def capabilities():
             "qualified_review_versions": {"independent": REVIEW_VERSION, "code_sensei_fixture": REVIEW_VERSION},
             "review_wheel": review_provenance(),
             "typed_fixture_wheel": review_provenance(typed=True),
-            "operations": ["plan", "validate", "interview", "init", "claim", "dispatch", "submit", "handoff", "record", "observe", "status", "resume", "report", "gate", "events", "export-artifact"],
+            "operations": ["plan", "validate", "interview", "init", "claim", "dispatch", "submit", "proposal-owner", "qualify-proposal", "handoff", "record", "observe", "status", "resume", "report", "gate", "events", "export-artifact"],
             "schemas": ["sensei.manager.plan/1.0", "sensei.manager.handoff/1.0", "sensei.manager.receipt/1.0", "sensei.candidate/1.0"],
             "automatic_dispatch": True, "fixed_adapters": ["cli:qa-sensei", "cli:code-sensei", "cli:code-sensei:muse-receipt", "cli:code-sensei:keyed-typed:fixture", "cli:review-sensei:typed-v1:fixture", "cli:review-sensei:fixture", "cli:review-sensei:local-ollama", "cli:review-sensei:deep-verification", "cli:manager-sensei"], "native_status_reconciliation": True,
             "resume": "inspect the original native run or retained receipt for unresolved fixed-adapter handoffs",
@@ -98,6 +104,9 @@ def execute(args):
             return inspect_pair(require_live=require_live), 0
         require(not require_live, "invalid_cli", "Use --require-live with --keyed.")
         return capabilities(), 0
+    if cmd == "proposal-owner":
+        from .proposal_admission import identity, owner_record
+        return owner_record(identity(args.state_dir, args.repository), args.command_id, args.handoff_operation_id), 0
     if cmd == "plan":
         plan = build_plan(load(args.input), native=args.native)
         for kind in ("behavior", "implementation"):
@@ -111,6 +120,11 @@ def execute(args):
     try:
         if cmd == "init": return journal.init(load(args.plan), args.operation_id, args.expected_revision, native=args.native), 0
         if cmd == "claim": return journal.claim(args.task_id, args.operation_id, args.expected_revision), 0
+        if cmd == "qualify-proposal":
+            from .core import load_bytes
+            from .proposal_admission import inspect_proposal
+            return inspect_proposal(journal, args.task_id, args.handoff_operation_id, args.command_id,
+                                    args.task_revision, args.expected_revision, load_bytes(args.input)), 0
         if cmd == "submit":
             from .core import load_bytes, parse
             from .native import dispatch

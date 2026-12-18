@@ -50,6 +50,10 @@ compares the pinned peers with the Code settlement reader before any workflow.
 The current reader supports synthetic fixtures only. A live requirement
 returns a refusal without opening State or launching a provider.
 
+The [configured proposal check](docs/proposal-admission.md) reads a
+specifically approved synthetic profile, an existing Code State, the
+baseline and the current settlement policy without claiming work.
+
 ## Proposed protocol projections
 
 [Manager #8](https://github.com/malsabbagh/manager-sensei/issues/8)
