@@ -61,6 +61,15 @@ class InstalledQualification(ProposalFixture):
             self.assertEqual(reply["errors"][0]["code"], "provider_operation_unobserved")
             return {p.relative_to(self.state): sha(p.read_bytes()) for p in self.state.rglob("*") if p.is_file()}
 
+        def rows():
+            import sqlite3
+            from contextlib import closing
+
+            with closing(sqlite3.connect(self.db)) as db:
+                return [db.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
+                        for table in ("task", "operation", "event", "artifact", "native_workflow")]
+
+        retained = rows()
         original = contents()
         raw = self.inspect_proposal()
         report = json.loads(raw)["data"]
@@ -77,6 +86,7 @@ class InstalledQualification(ProposalFixture):
         self.assertNotIn(str(self.root), json.dumps(report))
         self.assertEqual(self.inspect_proposal(), raw)
         self.assertEqual(contents(), original)
+        self.assertEqual(rows(), retained)
         self.assertFalse(self.provider_calls.exists())
         self.assertEqual(self.cli("status"), before)
         self.assertEqual(self.cli("events"), events)
@@ -106,7 +116,16 @@ class InstalledQualification(ProposalFixture):
         with patch.object(self, "state", self.root / "other-state"):
             other = self.code("configure-provider", "codex", "--config", self.root / "profile")["data"]
             self.assertEqual(other["configuration_digest"], original["admission"]["configuration_digest"])
+        owner = original["admission"]["proposal_owner"]
+        for field, value in (("handoff_operation_id", "op-other"), ("identity_sha256", "a" * 64),
+                             ("reader_policy_sha256", "a" * 64), ("destination", "different"),
+                             ("max_controller_submissions", True)):
+            with self.subTest(owner=field):
+                admission = original["admission"] | {"proposal_owner": owner | {field: value}}
+                save(Path(self.payload), original | {"admission": admission})
+                self.inspect_proposal(expected=3)
         for changed in ({"admission": original["admission"] | {"command_id": "new-key"}},
+                        {"request": request | {"repository": str(self.root)}},
                         {"request": request | {"task": "Different task."}},
                         {"request": request | {"writable_paths": ["check.py"]}},
                         {"request": request | {"base_commit": "a" * 40}},
@@ -159,8 +178,8 @@ class InstalledQualification(ProposalFixture):
         raw = Path(self.payload).read_bytes()
         original = reader.call
 
-        def conflict(tool, settings, command, **kwargs):
-            code, out = original(tool, settings, command, **kwargs)
+        def conflict(bound, settings, command, **kwargs):
+            code, out = original(bound, settings, command, **kwargs)
             if command == "provider-operation":
                 self.assertEqual(code, 4)
                 data = json.loads(out)
@@ -187,8 +206,8 @@ class InstalledQualification(ProposalFixture):
         raw = Path(self.payload).read_bytes()
         original = reader.call
 
-        def changed(tool, settings, command, **kwargs):
-            code, out = original(tool, settings, command, **kwargs)
+        def changed(bound, settings, command, **kwargs):
+            code, out = original(bound, settings, command, **kwargs)
             if command == target:
                 self.assertEqual(code, 0)
                 msg = json.loads(out)
@@ -205,6 +224,41 @@ class InstalledQualification(ProposalFixture):
                     reader.inspect_proposal(journal, "implement", "op-implement",
                                             "propose-addition", 1, self.revision, raw)
         self.assertEqual(self.cli("events"), before)
+        self.assertFalse(self.provider_calls.exists())
+
+    def test_peer_can_commit_during_a_probe_and_stale_preflight_refuses(self):
+        from contextlib import closing
+        from manager_sensei import proposal_admission as reader
+        from manager_sensei.core import Journal, Refusal
+
+        def baseline(task, settings):
+            self.assertEqual(task, "qualify")
+            self.cli("submit", "--task-id", task, "--task-revision", 1, "--command-id", "baseline",
+                     "--handoff-operation-id", "op-qualify", "--expected-revision", 1,
+                     "--input", save(self.root / "submit.json", settings))
+            return self.cli("status")
+
+        with patch.object(self, "dispatch", side_effect=baseline):
+            self.capture_baseline()
+        original = reader.call
+        changes = []
+
+        def racing(bound, settings, command, **kwargs):
+            result = original(bound, settings, command, **kwargs)
+            if command == "providers":
+                change = self.cli("handoff", "--action", "observe", "--command-id", "observe-baseline",
+                                  "--submission-id", "baseline", "--handoff-operation-id", "op-qualify",
+                                  "--expected-revision", self.revision)
+                changes.append(change["data"]["revision"])
+            return result
+
+        with closing(Journal(self.db)) as journal, patch.dict(os.environ, self.env):
+            self.assertEqual(journal.db.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+            with patch.object(reader, "call", side_effect=racing), self.assertRaisesRegex(Refusal, "revision"):
+                reader.inspect_proposal(journal, "implement", "op-implement", "propose-addition",
+                                        1, self.revision, Path(self.payload).read_bytes())
+        self.assertEqual(changes, [self.revision + 1])
+        self.assertTrue(json.loads(self.inspect_proposal(revision=changes[0]))["ok"])
         self.assertFalse(self.provider_calls.exists())
 
     def test_manual_plan_never_authorizes_a_manager_provider_launch(self):

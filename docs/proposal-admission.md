@@ -64,7 +64,10 @@ inclusion carries no isolation guarantee. Token and hard cost caps are
 unsupported. Unobserved cost remains `null`.
 
 The check reads the current journal and calls only public inspection
-commands. Both the configuration and the plan must be successful
+commands between two short snapshots. It rechecks both directory
+identities around each State probe and refuses a changed workflow
+revision or owner. Keep these directories stable throughout the check.
+Both the configuration and the plan must be successful
 observations with no associated run, warning or recovery action.
 SQLite readers can leave temporary log and shared-memory files.
 There is no reservation, journal event, patch, model submission, frozen

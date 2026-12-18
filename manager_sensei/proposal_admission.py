@@ -117,7 +117,15 @@ def _invoke(tool, args, root, timeout):
     return invoke(tool, args, root, timeout=timeout, env=env)
 
 
-def call(tool, settings, command, *, handoff=None):
+def _check_paths(bound, settings):
+    check(settings["state_dir"] == bound["state_dir"]
+          and settings["request"]["repository"] == bound["repository"]
+          and directory_identity(Path(bound["state_dir"]), label="Code state") == bound["state_identity"]
+          and directory_identity(Path(bound["repository"]), label="checkout") == bound["checkout_identity"],
+          "Restore the original Code state and checkout.")
+
+
+def call(bound, settings, command, *, handoff=None):
     with TemporaryDirectory() as temp:
         root = Path(temp)
         check(command in {"providers", "prepare-provider-task", "provider-operation"},
@@ -137,11 +145,14 @@ def call(tool, settings, command, *, handoff=None):
                              "--expected-plan-digest", pin["request_digest"],
                              "--expected-configuration-digest", pin["configuration_digest"],
                              "--handoff-digest", handoff])
-        return _invoke(tool, args, root, timeout=15)
+        _check_paths(bound, settings)
+        result = _invoke(bound["tool"], args, root, timeout=15)
+        _check_paths(bound, settings)
+        return result
 
 
-def admit(journal, task_id, handoff_id, command_id, settings):
-    binding = subject(journal, task_id, handoff_id, settings)
+def admit(binding, handoff_id, command_id, settings):
+    """Probe peers outside a journal transaction. The caller rechecks the subject."""
     original = identity(settings["state_dir"], settings["request"]["repository"])
     check(canonical(settings["admission"].get("proposal_owner"))
           == canonical(owner_record(original, command_id, handoff_id)),
@@ -153,7 +164,7 @@ def admit(journal, task_id, handoff_id, command_id, settings):
         check(status == 0 and all(flag in help_text.split() for flag in (
             b"--handoff-digest", b"--expected-plan-digest", b"--expected-configuration-digest", b"--key")),
             "Install the qualified Code CLI with keyed approval and readback.")
-    status, raw = call(tool, settings, "providers")
+    status, raw = call(original, settings, "providers")
     check(status == 0, "Could not inspect the configured Code provider.")
     providers = _observation(raw, "providers")
     closed(providers, ("providers",), "Code providers")
@@ -161,7 +172,7 @@ def admit(journal, task_id, handoff_id, command_id, settings):
     check(type(rows) is list, "Expected the installed provider inventory.")
     check(canonical([r for r in rows if r["provider"] == "codex"]) == canonical([expected]),
           "Code profile, capabilities or limits changed.")
-    status, raw = call(tool, settings, "prepare-provider-task")
+    status, raw = call(original, settings, "prepare-provider-task")
     check(status == 0, "Could not prepare the original Code task.")
     plan = _observation(raw, "prepare-provider-task")
     request = settings["request"]
@@ -177,7 +188,7 @@ def admit(journal, task_id, handoff_id, command_id, settings):
           "The prepared Code task differs from the approval.")
     # The approved first submission is a separate decision. Missing evidence
     # never authorizes a retry of an existing Manager reservation.
-    status, raw = call(tool, settings, "provider-operation", handoff=sha(binding))
+    status, raw = call(original, settings, "provider-operation", handoff=sha(binding))
     msg = parse(raw)
     missing = {"kind": "command_result", "schema_version": "1.0", "command": "provider-operation",
                "ok": False, "disposition": "rejected", "operation_key": settings["admission"]["command_id"],
@@ -191,24 +202,32 @@ def admit(journal, task_id, handoff_id, command_id, settings):
                                                   "effect_outcome": "uncertain", "retryable": False, "recovery": []}),
           "An existing or conflicting Code key cannot start a new proposal.")
     check(original == identity(settings["state_dir"], settings["request"]["repository"])
-          and expected == _profile(settings)
-          and binding == subject(journal, task_id, handoff_id, settings),
+          and expected == _profile(settings),
           "The original authority or installation changed during qualification.")
     return binding, original
 
 
+def _inspectable(journal, task_id, handoff_id, command_id, task_revision, revision):
+    check(type(revision) is int and revision == journal._workflow()[1]
+          and type(task_revision) is int and task_revision == 1, "Refresh the task and workflow revisions.")
+    for key in (command_id, handoff_id):
+        journal._command_id(key)
+        check(journal._operation_row(key) is None, "Inspect the existing operation instead.")
+    check(command_id != handoff_id, "Use separate proposal and handoff identifiers.")
+    plan, _, _ = journal._claimable(task_id, native=True)
+    return plan
+
+
 def inspect_proposal(journal, task_id, handoff_id, command_id, task_revision, revision, raw):
     """Report a synthetic route observation. Never allocate a claim or authorize a launch."""
+    settings = parse(raw)
     with journal._read_transaction():
-        check(type(revision) is int and revision == journal._workflow()[1]
-              and type(task_revision) is int and task_revision == 1, "Refresh the task and workflow revisions.")
-        for key in (command_id, handoff_id):
-            journal._command_id(key)
-            check(journal._operation_row(key) is None, "Inspect the existing operation instead.")
-        check(command_id != handoff_id, "Use separate proposal and handoff identifiers.")
-        plan, _, _ = journal._claimable(task_id, native=True)
-        settings = parse(raw)
-        binding, original = admit(journal, task_id, handoff_id, command_id, settings)
+        _inspectable(journal, task_id, handoff_id, command_id, task_revision, revision)
+        binding = subject(journal, task_id, handoff_id, settings)
+    binding, original = admit(binding, handoff_id, command_id, settings)
+    with journal._read_transaction():
+        plan = _inspectable(journal, task_id, handoff_id, command_id, task_revision, revision)
+        check(binding == subject(journal, task_id, handoff_id, settings), "Refresh the approved proposal.")
         pin = settings["admission"]
         return {"schema": "sensei.manager.proposal-preflight/1.0", "scope": "configured_synthetic_fixture",
                 "dispatch_authorized": False, "live_supported": False, "controller_submissions": 0,
