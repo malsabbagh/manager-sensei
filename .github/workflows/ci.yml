@@ -103,8 +103,8 @@ jobs:
 
           for root, pattern, minimum in (
               (sys.argv[1], "test*.py", 131),
-              # Five native checks plus three projection checks. Reject skipped tests below.
-              (sys.argv[1], "qualify_catalog.py", 8),
+              # Five native checks, three projection checks and the installed checkpoint round trip.
+              (sys.argv[1], "qualify_catalog.py", 9),
               (sys.argv[1], "qualify_transfer.py", 6),
               (sys.argv[1], "qualify_remediation.py", 3),
               (sys.argv[1], "qualify_ownership.py", 3),

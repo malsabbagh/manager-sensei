@@ -20,6 +20,27 @@ that expects its own closed input.
 | [`sensei.review/1.0`](https://github.com/malsabbagh/review-sensei/blob/12054803528f7e9853c3a06096bffa485bcec90a/docs/protocol/review/v1/review.schema.json) | The original result, outcome and invocation. The finding example also binds its candidate finding and verification. | Manager checks both historical envelopes. A held finding with exit 0 still blocks. Neither example grants App approval. |
 | `sensei.gate/1.0` | The trusted fixture policy and the Code result leave all four roles outstanding after freeze. | Manager reconstructs a blocked decision. Delivery is always unauthorized. The three product examples must never be pooled into a passing workflow. |
 
+## Code checkpoint round trip
+
+The [installed catalog test](../tests/qualify_catalog.py) uses an operator
+journal for the [addition example](code-handoff-examples.md). Two synthetic
+observations precede the pinned Code checkpoint. Only Manager runs during
+this test. No command submits work to Code.
+
+| Manager input | Effect on readback | Handoffs used | What remains open |
+| --- | --- | --- | --- |
+| `observe` a preflight decision | `not_sent` | 0 | No operation to reconcile. The preflight label identifies no Code run. |
+| `observe` the original handoff with an uncertain outcome | `unknown` | 1 | Reconcile that handoff without submitting another. |
+| `record` the frozen checkpoint for that handoff | `confirmed` | 1 | Assessment stays `pending`. Code, Review, QA and continuity remain outstanding. |
+
+At `record` time, Manager must be able to read the file at the artifact
+path in the receipt. It refuses a reserialized copy with the same JSON value
+and length under the original digest. After the test removes the checkpoint,
+plan and receipt files, `export-artifact` must return the producer's exact
+bytes, including the final newline. The adapter rebuilds
+all six Code example records from those bytes and the pinned Manager inputs.
+The journal still reports `operator_attestations` and `gate` exits 3.
+
 ## Evidence and refusal rules
 
 - Map native effects `confirmed`, `not_sent` and `unknown` without conversion.
