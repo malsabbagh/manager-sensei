@@ -75,8 +75,10 @@ normalized digests and inherit no verdict. Neither the product nor the
 checker runs.
 
 For a second comparison, the test checks out each archived commit in its
-own local clone. It runs `qa-sensei plan` with the archived specification's
-original commit and local paths. It also runs `qa-sensei candidate` on a
+own local clone. Before calling QA, it reads each clone's Git commit,
+tree and blobs again and compares them with the archived candidate and
+plan. It runs `qa-sensei plan` with the archived specification's original
+commit and local paths. It also runs `qa-sensei candidate` on a
 copy of the verified plan using the freshly measured Git subject. Only
 the two repository labels may differ from the original plan.
 The archived environment remains metadata. Restoring the original repository

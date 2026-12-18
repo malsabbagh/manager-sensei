@@ -503,6 +503,21 @@ class NativeCatalog(unittest.TestCase):
 
         return git, qa
 
+    def invoice_subject(self, git, product):
+        """Measure the current Git checkout before giving a specification to QA."""
+        head, tree = git("rev-parse", "HEAD", "HEAD^{tree}").decode("ascii").splitlines()
+        blobs = []
+        for entry in git("ls-tree", "-r", "HEAD").decode("ascii").splitlines():
+            metadata, path = entry.split("\t", 1)
+            mode, kind, oid = metadata.split()
+            self.assertEqual((mode, kind), ("100644", "blob"), path)
+            raw = git("cat-file", "blob", oid)
+            self.assertEqual(raw, read(product / path), path)
+            blobs.append({"path": path, "size": len(raw), "sha256": digest(raw)})
+        # QA hashes its manifest JSON with a final LF.
+        return {"repository": str(product), "commit": head, "tree": tree, "manifest": blobs,
+                "manifest_sha256": digest(canonical(blobs) + b"\n")}
+
     def reproduce_invoice(self):
         """Rebuild from the five public source files and one patch without executing the invoice check."""
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -520,30 +535,14 @@ class NativeCatalog(unittest.TestCase):
             "wait_for_interrupt.py": inputs["fixtures/invoice-v1/product/wait_for_interrupt.py"],
         }
 
-        def file_record(path, raw):
-            return {"path": path, "size": len(raw), "sha256": digest(raw)}
-
         def commit(message, staged_paths):
             git("add", "--", *staged_paths)
             staged = git("write-tree").decode("ascii").strip()
             git("commit", "-qm", message)
-            head, tree = git("rev-parse", "HEAD", "HEAD^{tree}").decode("ascii").splitlines()
-            self.assertEqual(tree, staged)
-
-            # Read each blob by the object ID recorded in the new commit, after staging and committing.
-            blobs = []
-            for entry in git("ls-tree", "-r", "HEAD").decode("ascii").splitlines():
-                metadata, path = entry.split("\t", 1)
-                mode, kind, oid = metadata.split()
-                self.assertEqual((mode, kind), ("100644", "blob"), path)
-                raw = git("cat-file", "blob", oid)
-                blobs.append(file_record(path, raw))
-            self.assertEqual([row["path"] for row in blobs], sorted(files))
-            worktree = [file_record(path, read(product / path)) for path in sorted(files)]
-            self.assertEqual(canonical(blobs), canonical(worktree), head)
-            # QA hashes its manifest JSON with a final LF.
-            return {"repository": str(product), "commit": head, "tree": tree, "manifest": blobs,
-                    "manifest_sha256": digest(canonical(blobs) + b"\n")}
+            committed = self.invoice_subject(git, product)
+            self.assertEqual(committed["tree"], staged)
+            self.assertEqual([row["path"] for row in committed["manifest"]], sorted(files))
+            return committed
 
         def freeze(name, committed, base, change):
             # Build the public 725-cent check from scratch. No archived paths or plans enter either CLI.
@@ -560,8 +559,8 @@ class NativeCatalog(unittest.TestCase):
             self.assertEqual(canonical(current["spec"]), canonical(spec), name)
             self.assertEqual(canonical(current["candidate"]), canonical(committed), name)
             # Relative fixture paths refer to the product, even though QA runs from its parent.
-            expected_files = [file_record(path, read(product / path)) for path in check["fixtures"]]
-            self.assertEqual(current["checks"][0]["fixtures"], expected_files)
+            by_path = {row["path"]: row for row in committed["manifest"]}
+            self.assertEqual(current["checks"][0]["fixtures"], [by_path[path] for path in check["fixtures"]])
 
             reply = parse(qa("candidate", "--plan", plan_path, "--base-commit", base, "--out", subject))
             fresh = parse(pinned(subject, reply["sha256"]))
@@ -647,13 +646,17 @@ class NativeCatalog(unittest.TestCase):
         git("clone", "--quiet", "--local", "--no-hardlinks", "--no-tags", "--no-checkout", source, ".")
         git("checkout", "--quiet", "--detach", archived["commit"])
         checkout = {"repository": str(product)}
+        measured = self.invoice_subject(git, product)
+        self.assertEqual(measured["commit"], archived["commit"])
+        self.assertEqual(measured["tree"], archived["tree"])
+        self.assertEqual(canonical(measured), canonical(plan["candidate"] | checkout))
 
         # Plan again from the archived specification, retaining its original candidate_commit.
         spec_path, fresh_path = root / "spec.json", root / "fresh.json"
         spec_path.write_bytes(canonical(plan["spec"] | checkout | {"checks": [local_check]}))
         reply = parse(qa("plan", "--spec", spec_path, "--out", fresh_path))
         fresh_plan = parse(pinned(fresh_path, reply["plan_sha256"]))
-        self.assertEqual(canonical(fresh_plan["candidate"]), canonical(plan["candidate"] | checkout))
+        self.assertEqual(canonical(fresh_plan["candidate"]), canonical(measured))
 
         # Use the newly measured subject. Retain the archive's original environment as metadata.
         local = plan | {"spec": plan["spec"] | checkout, "candidate": fresh_plan["candidate"]}
