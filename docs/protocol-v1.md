@@ -1,0 +1,60 @@
+# Sensei Protocol v1 qualification examples
+
+The [native catalog](native-catalog.md) preserves the original bytes.
+The [Draft 2020-12 schema](../schemas/protocol-v1.schema.json) defines
+six closed projections. Review owns the two existing schemas linked below.
+All eight are **offline examples**. They authorize no implementation,
+inference, retry, publication or delivery. None is passed to a native CLI
+that expects its own closed input.
+
+## Mapping and support
+
+| Record | Source of truth | Tested reader and limits |
+| --- | --- | --- |
+| `sensei.task/1.0` | The [Code example](../examples/code-handoff/observations.json) binds the immutable task, role, revision, base and criterion. Only its scoped `propose_patch` maps to `implement`. The fixture requires Code, Review, QA and continuity. | Manager's example adapter compares the exact checkpoint and original task hash. The approved write scope and developer check IDs stay in those bytes. |
+| `sensei.context/1.0` | Fixture policy requests the task for a local fixture. Observed inclusion and exclusion are unknown (`null`). | Manager checks the destination and digest. A request cannot establish what a provider actually received. |
+| `sensei.operation/1.0` | The original proposal binding supplies distinct command, handoff and component IDs. Here the exact request is the canonical task object in the Code example. | This example tests `submit` only. Other command names are proposed vocabulary. A missing run ID conveys no certainty about effects. |
+| `sensei.artifact/1.0` | The pinned producer revision, logical kind, byte length and original SHA-256 replace transport paths. A QA evidence index refers to the same ordinal in the verified manifest. | Manager compares the two copies of the Code checkpoint. For QA it verifies the export, manifest, completion marker and each indexed leaf. Keep the original bytes for every reference. |
+| `sensei.result/1.0` | The Code operation completed but assessment is pending. The QA CLI and Manager agree on a completed failure and a completed success with the same criterion. Each result names its own full candidate digest. | Manager compares exact role, revision, outcome, evidence, obligations and effects. The fixture permits readback only. Token and cost usage are unknown. |
+| [`sensei.review.request/1.0`](https://github.com/malsabbagh/review-sensei/blob/12054803528f7e9853c3a06096bffa485bcec90a/docs/protocol/review/v1/request.schema.json) | Review's pinned historical request, candidate, raw diff, inventory, configuration, context and snapshot. | Manager verifies original and normalized digests. The published Review inventory command and Manager agree on the patch. |
+| [`sensei.review/1.0`](https://github.com/malsabbagh/review-sensei/blob/12054803528f7e9853c3a06096bffa485bcec90a/docs/protocol/review/v1/review.schema.json) | The original result, outcome and invocation. The finding example also binds its candidate finding and verification. | Manager checks both historical envelopes. A held finding with exit 0 still blocks. Neither example grants App approval. |
+| `sensei.gate/1.0` | The trusted fixture policy and the Code result leave all four roles outstanding after freeze. | Manager reconstructs a blocked decision. Delivery is always unauthorized. The three product examples must never be pooled into a passing workflow. |
+
+## Evidence and refusal rules
+
+- Map native effects `confirmed`, `not_sent` and `unknown` without conversion.
+  `pending` may describe an unfinished assessment or operation. A publication
+  that was never requested is `not_requested`. Refuse either as a native effect.
+  A confirmed observation can still describe a failed check.
+- The catalog defines commit, byte and evidence bounds. QA can have 66
+  indexed entries plus the export, manifest and original completion marker.
+  Resolve original paths only inside the reader's verified copy. Do not
+  infer a producer from a filename or a caller-supplied name.
+- SHA-256 of canonical JSON binds each proposed record separately. Policy
+  is the object with `required` in order (`code`, `review`, `qa`, `continuity`),
+  `publication` set to `not_requested` and `source_task_sha256` set to the
+  operation's request digest. A gate hashes the full projected result.
+  Original artifacts always use their raw byte digests.
+- [Installed tests](../tests/qualify_catalog.py) first pin the files, then
+  [rebuild each record](../tests/protocol_examples.py) from the verified
+  catalog and trusted fixture policy. They require strict JSON, a supported
+  schema and exact agreement. Even a schema-valid substitution of an
+  outcome, role, identity, leaf, criterion or policy fails this check.
+
+## Reproduce the comparison
+
+Follow the [installed instructions](native-catalog.md#reproduce). The
+[lock](../examples/protocol-v1/projection-lock.json) pins the schema,
+[examples](../examples/protocol-v1/projections.json) and every normalized
+record. Its SHA-256 is
+`62f8dee0bc4ab3c5f0565fc3f855f2ef9930ff7f723892ee9b2325ad369bce24`.
+The separate native catalog retains Review's own schema and example digests.
+Reproduce the entire comparison after changing a producer or reader.
+
+To update a proposed field, review the original inputs first. Rebuild
+the examples and hash each normalized record independently. Update
+the two raw file digests and the normalized entries in the lock, then
+compare `shasum -a 256 examples/protocol-v1/projection-lock.json` with
+the test constant, archived copy check and documentation. The installed
+suite verifies the underlying schema and examples before comparing
+individual records. A lock change alone cannot establish compatibility.

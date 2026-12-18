@@ -11,13 +11,22 @@ December 16, 2026. The native pilot and the original operator workflow are alpha
 - Fresh-process resume/report and a fail-closed acceptance gate.
 - Portable source, deterministic controls, MIT packaging and initial CI configuration.
 
+## Proposed protocol projections
+
+[Manager #8](https://github.com/malsabbagh/manager-sensei/issues/8)
+includes [six projections and the two existing Review envelopes](docs/protocol-v1.md).
+Installed checks rebuild the examples from the native catalog. Separate
+policy, execution, outcome, effects and recovery keep both the unaccepted
+Code example and the failed QA observation visible. No runtime command
+accepts a proposed document as delivery evidence.
+
 ## Native compatibility catalog
 
 The [offline catalog](docs/native-catalog.md) for
 [Manager #8](https://github.com/malsabbagh/manager-sensei/issues/8)
 checks the original Code handoff, both archived QA exports and the two
 Review envelopes in the installed pilot. Publication and delivery remain
-outside these controls. The integration schemas are a separate milestone.
+outside these controls. See the proposed projections above for the schema checks.
 
 ## Shared published Review wheel
 

@@ -233,6 +233,45 @@ There is no in-place migration or carry-forward of approvals.
 
 ## Qualification
 
+### Reproducible four-wheel snapshot
+
+[Merged pilot #37](https://github.com/malsabbagh/manager-sensei/pull/37)
+ran on [main, attempt 1](https://github.com/malsabbagh/manager-sensei/actions/runs/50272687800/attempts/1).
+The [Linux qualification](https://github.com/malsabbagh/manager-sensei/actions/runs/50272687800/job/155058768886)
+and [macOS qualification](https://github.com/malsabbagh/manager-sensei/actions/runs/50272687800/job/155058768644)
+used CPython 3.14.6. The two installation reports agree on these archives.
+
+| Distribution | Source commit | Wheel SHA-256 |
+| --- | --- | --- |
+| `manager-sensei==0.1.0a1` | [`2834c9d26`](https://github.com/malsabbagh/manager-sensei/commit/2834c9d26de5c5425e52712e0d3e9c4b701f805a) | `ab88c5afd3b9a04b9024449f73b4bf677b29ba724d2bf96876643e363b907c03` |
+| `code-sensei==0.1.0a1` | [`f4a47d675`](https://github.com/malsabbagh/code-sensei/commit/f4a47d6753ae105fa1b7b78fcd7e3b9f8a440e4b) | `dd9bdcae587f2b671911bbcf485b414322364795aeb00cdddba9f9f802dee5e8` |
+| `qa-sensei==0.1.0a2` | [`b8392d9fe`](https://github.com/malsabbagh/qa-sensei/commit/b8392d9fe8a99eb2f841d75fcfa80b1b7b0a8903) | `e8d7156748a7abdbc224933de78f3ae9ca98c2551817730ef65f4885f5081976` |
+| `review-sensei==0.9.5` | [`22f452ee1`](https://github.com/malsabbagh/review-sensei/commit/22f452ee1e934cd95a8ac61278a4f54dbf48da32) | `c3c32333d2b601dc58c45f4123a0400b887cf2e407b8ddca1fa9447bad907e62` |
+
+The [Ubuntu evidence](https://github.com/malsabbagh/manager-sensei/actions/runs/50272687800/artifacts/17215837630)
+and [macOS evidence](https://github.com/malsabbagh/manager-sensei/actions/runs/50272687800/artifacts/17214849138)
+include the release lock, installation report and ordinary and typed QA
+replays. Each recovered the original failing baseline (−1, gate 1) and
+passing candidate (5, gate 0) from the journal after removing the original
+run directory from service. A pass here concerns the synthetic controls.
+Independent live review and delivery still require their own evidence.
+
+Use clean source checkouts with ordinary Git file modes (umask `022`)
+in a private parent directory and `SOURCE_DATE_EPOCH=1700000000`.
+Wheel ZIP permissions affect the hash even with identical file contents.
+The two typed module hashes in `TYPED_MODULES`, the full `PAYLOAD_SHA256`
+and `PAYLOAD_MEMBERS` in [review_install.py](../manager_sensei/review_install.py)
+are all checked against the same locked archive. Requalify any new build
+on its own commit. Actions artifacts expire, so retain the reports and
+compare their hashes before relying on a downloaded copy.
+
+| Runner | `installation.json` SHA-256 | Artifact archive SHA-256 |
+| --- | --- | --- |
+| Linux x86-64 | `7c953fd546b480bb59aa1cd3951952fce29c302419b625c30aecdecb3cbef81e` | `c4635acb83acbf336b1bcfba4b1741a2ae41b3021db092ed92a7b29671930c1c` |
+| macOS arm64 | `7bc30ccf2fddf35b26f033bfe7a2af853f0a76e178a9de2b6441c3eeeb37b3c8` | `50e244c56fe22962ecd8a03ac7828366df3fd5b1c0de80f007f168daf3797222` |
+
+### Current workflow
+
 The installed pilot uses one new POSIX Python environment, with all four
 console scripts and modules resolved in the same environment, outside the
 source checkouts. The [native-pilot CI job](../.github/workflows/ci.yml)

@@ -42,6 +42,10 @@ schemas and fixtures is [12054803](https://github.com/malsabbagh/review-sensei/c
   quoted UTF-8 paths. [Scope and refusals](typed-review.md#what-is-checked)
   also apply to the historical corpus.
 
+[Proposed protocol projections](protocol-v1.md) bind each supported
+example to the original bytes. Their independent lock covers the Draft
+2020-12 schema, examples and normalized digests.
+
 ## Reproduce
 
 The catalog intentionally pins Manager's own examples alongside the
