@@ -2,7 +2,7 @@
 
 [Manager #8](https://github.com/malsabbagh/manager-sensei/issues/8) starts with
 [these native fixtures](../examples/protocol-v1/catalog.json). The SHA-256
-of that file is `f7457db36d222c099e3cf92d6af76359161e9a399499579f91610bf56f155754`.
+of that file is `357ce83fe01e72ff1ceee6ab56798fb62e7fdfcf652c31a33878643373e2f6c5`.
 The [installed controls](../tests/qualify_catalog.py) pin this root before
 reading its child digests. Only fixture data and schemas cross repositories.
 These samples describe **three distinct candidates**. No reader can combine
@@ -45,6 +45,35 @@ schemas and fixtures is [12054803](https://github.com/malsabbagh/review-sensei/c
 [Proposed protocol projections](protocol-v1.md) bind each supported
 example to the original bytes. Their independent lock covers the Draft
 2020-12 schema, examples and normalized digests.
+
+## Reproduce the invoice diff
+
+After `qa-sensei verify-export` returns both original exports, the test
+rebuilds the [two invoice commits](https://github.com/malsabbagh/qa-sensei/tree/976dbd95b3963a77de3453be0dc24b854b9c8b9d/fixtures/manager-m1/v1)
+in a temporary Git repository. It checks each baseline file against the
+archived plan, including the archived checker. It applies the pinned
+[quantity.patch](https://github.com/malsabbagh/qa-sensei/blob/976dbd95b3963a77de3453be0dc24b854b9c8b9d/fixtures/invoice-v1/quantity.patch)
+to `invoice.py` and commits that edit alone.
+
+At each revision, installed `qa-sensei plan` and `qa-sensei candidate` must
+reproduce the archived manifest, commit, tree, fixture and diff digests.
+Only the local repository path and environment digest may differ in the
+candidate. The test uses the local interpreter in the plan. The fresh
+candidates have distinct normalized digests and inherit no verdict.
+Neither the product nor the checker runs.
+
+The edit file and the committed Git diff have different bytes. The test
+passes the 487-byte diff between the two commits to
+`review-sensei plan --diff-inventory-only`. Review and Manager must agree
+with QA's candidate on the diff SHA-256 and with each other on a single
+hunk in `invoice.py`.
+
+With the [pilot environment below](#reproduce) and `MANAGER_SOURCE` set
+to the Manager source root, run just this comparison and its readback.
+
+```sh
+python -I -m unittest discover -s "$MANAGER_SOURCE/tests" -p qualify_catalog.py -k test_installed_qa_verification_and_manager_observation -v
+```
 
 ## Reproduce
 

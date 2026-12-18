@@ -13,6 +13,7 @@
       "examples/code-handoff/observations.json": "533cb93b038848914d40007e2d6a610253278c80fec4521feb72de0feba5b5e5"
     },
     "qa": {
+      "fixtures/invoice-v1/quantity.patch": "df38d1f41e8d9ffd1e914e7f8bd6e400152ef3d2a2faaa656e7fb400eff1c666",
       "fixtures/manager-m1/v1/evidence-limits.json": "448c6f99bb6894a1ba1f28c8892955a8f966fe3198f7616c6fb4cd0c9fa15db3",
       "fixtures/manager-m1/v1/vectors.json": "54a18bac36941877a3fdb22d589640827ea2bef7bd31d48a5ba9b75da7ff92d5"
     },

@@ -3,6 +3,7 @@ import os
 import re
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 import unittest
 
@@ -19,7 +20,7 @@ from manager_sensei.typed_review import wire
 
 ROOT = Path(__file__).resolve().parents[1]
 PROJECTION_LOCK_SHA256 = "62f8dee0bc4ab3c5f0565fc3f855f2ef9930ff7f723892ee9b2325ad369bce24"
-CATALOG_SHA256 = "f7457db36d222c099e3cf92d6af76359161e9a399499579f91610bf56f155754"
+CATALOG_SHA256 = "357ce83fe01e72ff1ceee6ab56798fb62e7fdfcf652c31a33878643373e2f6c5"
 
 
 def pinned(path, expected):
@@ -288,6 +289,7 @@ class NativeCatalog(unittest.TestCase):
         self.assertEqual(set(vectors["cases"]), {"baseline", "candidate"})
         original = vectors["cases"]["baseline"]["sha256"]["candidate.json"]
         baseline = parse(pinned(self.roots["qa"] / prefix / "baseline/candidate.json", original))
+        verified = {}
         for name, case in vectors["cases"].items():
             with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp).resolve() / name
@@ -400,8 +402,11 @@ class NativeCatalog(unittest.TestCase):
                 # Rebuild from the published references without the original staging paths.
                 shutil.rmtree(root)
                 self.assertFalse(root.exists())
-                self.assert_qa_readback(name, vectors, files["candidate.json"], captured.blobs,
-                                        handoff["native"]["tool"])
+                verified[name] = self.assert_qa_readback(
+                    name, vectors, files["candidate.json"], captured.blobs, handoff["native"]["tool"])
+
+        self.assertEqual(verified.keys(), vectors["cases"].keys())
+        self.assert_invoice_inventory(verified)
 
     def assert_qa_readback(self, name, vectors, candidate, blobs, tool):
         """Give the native verifier only reconstructed files and the separately pinned candidate."""
@@ -459,11 +464,86 @@ class NativeCatalog(unittest.TestCase):
         self.assertEqual((refused["status"], refused["verdict"]), ("blocked", "blocked"))
         self.assertIn(stderr.name, refused["error"])
         (root / "withheld.log").rename(stderr)
-        self.assertEqual(invoke(tool, verify, root), (case["verify_exit"], original))
+        code, verified = invoke(tool, verify, root)
+        self.assertEqual((code, verified), (case["verify_exit"], original))
         code, raw = invoke(tool, ["gate", "--bundle", bundle], root)
         gate = parse(raw)
         self.assertEqual((code, gate["verdict"]), (case["gate_exit"], result["assessment"]))
         self.assertEqual(gate["evidence_integrity"], "passed")
+        return parse(verified)["candidate"], parse(pinned(bundle / "plan.json", pins["bundle/plan.json"]))
+
+    def assert_invoice_inventory(self, verified):
+        """Recreate QA's two Git revisions without running the invoice product or checker."""
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        product = root / "product"
+        product.mkdir()
+        env = {"PATH": os.environ["PATH"], "HOME": str(root), "PYTHONNOUSERSITE": "1",
+               "PYTHONDONTWRITEBYTECODE": "1", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+               "GIT_AUTHOR_DATE": "2025-01-01T00:00:00Z", "GIT_COMMITTER_DATE": "2025-01-01T00:00:00Z"}
+        git_tool, qa_tool = executable("git"), executable("qa-sensei")
+
+        def run(tool, directory, *args):
+            code, raw = invoke(tool, args, directory, env=env, timeout=30)
+            self.assertEqual(code, 0, (args, raw))
+            return raw
+
+        def git(*args):
+            return run(git_tool, product, "-c", "core.hooksPath=/dev/null", "-c", "user.name=QA Fixture",
+                       "-c", "user.email=qa@example.invalid", *args)
+
+        # The archived oracle differs from the current product's checker.
+        baseline, first_plan = verified["baseline"]
+        pins = {row["path"]: row["sha256"] for row in first_plan["candidate"]["manifest"]}
+        fixtures = self.roots["qa"] / "fixtures"
+        for path in (".gitignore", "cart.json", "check_invoice.py", "invoice.py", "wait_for_interrupt.py"):
+            source = "manager-m1/v1" if path == "check_invoice.py" else "invoice-v1/product"
+            (product / path).write_bytes(pinned(fixtures / source / path, pins[path]))
+
+        def freeze(name):
+            archived, plan = verified[name]
+            revision = git("rev-parse", "HEAD", "HEAD^{tree}").decode("ascii").splitlines()
+            self.assertEqual(revision, [archived["commit"], archived["tree"]])
+
+            # Freeze local paths and environment with the installed QA CLI. Keep archived evidence intact.
+            check, = plan["spec"]["checks"]
+            local = check | {"argv": [sys.executable, *check["argv"][1:]]}
+            spec = plan["spec"] | {"repository": str(product), "checks": [local]}
+            spec_path, plan_path, subject = (root / f"{name}.{kind}.json" for kind in ("spec", "plan", "candidate"))
+            spec_path.write_bytes(canonical(spec))
+            frozen = parse(run(qa_tool, root, "plan", "--spec", spec_path, "--out", plan_path))
+            current = parse(pinned(plan_path, frozen["plan_sha256"]))
+            manifest = plan["candidate"] | {"repository": str(product)}
+            self.assertEqual(canonical(current["candidate"]), canonical(manifest))
+            reply = parse(run(qa_tool, root, "candidate", "--plan", plan_path, "--base-commit", baseline["commit"],
+                              "--out", subject))
+            fresh = parse(pinned(subject, reply["sha256"]))
+            self.assertEqual(canonical(fresh), canonical(reply["candidate"]))
+            expected = archived | {"repository": str(product), "environment_sha256": sha(current["environment"])}
+            self.assertEqual(canonical(fresh), canonical(expected))
+            self.assertNotEqual(sha(fresh), self.examples["qa_" + name]["candidate_sha256"])
+            return fresh
+
+        git("init", "-q", "--object-format=sha1")
+        git("add", ".")
+        git("commit", "-qm", "Invoice fixture baseline")
+        freeze("baseline")
+        patch = root / "quantity.patch"
+        patch.write_bytes(self.inputs["qa"]["fixtures/invoice-v1/quantity.patch"])
+        git("apply", "--include=invoice.py", patch)
+        git("commit", "-qm", "Multiply each unit price by quantity", "--", "invoice.py")
+        fresh = freeze("candidate")
+
+        # The patch used to apply the edit and the resulting Git diff have different byte identities.
+        diff = root / "invoice.patch"
+        change = git("diff", "--no-ext-diff", "--no-textconv", "--binary",
+                     fresh["base_commit"], fresh["commit"], "--")
+        self.assertEqual(digest(change), fresh["diff_sha256"])
+        self.assertNotEqual(digest(change), digest(patch.read_bytes()))
+        diff.write_bytes(change)
+        inventory = {"schema_version": "1.0", "diff_sha256": fresh["diff_sha256"],
+                     "paths": ["invoice.py"], "hunks": [{"index": 1, "path": "invoice.py"}]}
+        self.assert_inventory(diff, canonical(inventory))
+        self.assertEqual(git("status", "--porcelain", "--ignored"), b"")
 
     def assert_inventory(self, diff, golden):
         tool = executable("review-sensei")

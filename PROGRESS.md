@@ -81,7 +81,10 @@ patch. Only the advisory retains an unresolved finding.
 The [offline catalog](docs/native-catalog.md) for
 [Manager #8](https://github.com/malsabbagh/manager-sensei/issues/8)
 checks the original Code handoff, both archived QA exports and the two
-Review envelopes in the installed pilot. Publication and delivery remain
+Review envelopes in the installed pilot. The [invoice comparison](docs/native-catalog.md#reproduce-the-invoice-diff)
+rebuilds both Git commits and compares fresh QA candidates with the archived
+subjects. Manager and installed Review check the committed diff against QA's
+digest without executing the invoice check. Publication and delivery remain
 outside these controls. See the proposed projections above for the schema checks.
 
 ## Shared published Review wheel
