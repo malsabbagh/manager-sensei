@@ -73,6 +73,16 @@ experimental pins on macOS. The hosted ordinary pilot retains published
 Review 0.9.4. Neither proof qualifies external import by Code, a live
 provider or App approval.
 
+## Manual correction after rejection
+
+On December 18, 2026 the [installed controls](docs/remediation.md) for
+[Manager #20](https://github.com/malsabbagh/manager-sensei/issues/20)
+exercised two synthetic decisions on macOS with Python 3.14.6. A confirmed
+high Review finding retained both open operations. A separate failed QA
+observation led to one linked correction within nine total handoffs. The
+original gate still failed after the successor passed. One trusted operator
+owns cross-journal reservations. No live charge or retry policy was tested.
+
 ## Original operator workflow validation
 
 Local macOS / Python 3.14.6: 20 deterministic controls passed (10.458 seconds).

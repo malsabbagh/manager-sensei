@@ -23,24 +23,34 @@ packet = json.loads(sys.stdin.buffer.read().splitlines()[-1])
 with Path(sys.argv[1]).open("a") as ledger:
     ledger.write(packet["bundle_digest"]+"\n")
 result = Path(sys.argv[sys.argv.index("--output-last-message")+1])
+output = "def add(a, b):\n    return a + b\n"
+if packet["request"]["task"] == "Exercise the developer-only example.":
+    output = "def add(a, b):\n    return b + 1\n"
 result.write_text(json.dumps({"bundle_digest": packet["bundle_digest"],
-                              "changes": {"arithmetic.py": "def add(a, b):\n    return a + b\n"}}))
+                              "changes": {"arithmetic.py": output}}))
 result.chmod(0o600)
 print('{"type":"thread.started","thread_id":"addition-fixture"}')
 print('{"type":"turn.completed","usage":{"input_tokens":3}}')
 """
 
 
-class InstalledTransfer(CLI):
+class TransferFixture(CLI):
     instrument = test_pilot.InstalledPilot.instrument
     read_qa_export = test_pilot.InstalledPilot.read_qa_export
 
     def code(self, *args, expected=0):
-        return json.loads(self.call(["code-sensei", "--state-dir", self.root / "state", "--json", *args],
+        return json.loads(self.call(["code-sensei", "--state-dir", self.state, "--json", *args],
                                     expected=expected))
 
     def prepare(self, *, finding=False):
+        self.start()
+        self.propose(finding=finding)
+
+    def start(self):
         self.make_product()
+        # Match the mode Code observes in Git even under a restrictive umask.
+        (self.repo / "arithmetic.py").chmod(0o644)
+        self.state = self.root / "state"
         self.assertEqual(Path(shutil.which("code-sensei")).parent, Path(sys.executable).parent)
         self.assertEqual(Path(shutil.which("manager-sensei")).parent, Path(sys.executable).parent)
         self.instrument()
@@ -58,8 +68,14 @@ class InstalledTransfer(CLI):
                              "max_record_bytes": 1048576, "max_proposal_bytes": 65536,
                              "max_controller_submissions": 1}}
         cfg = self.code("configure-provider", "codex", "--config", save(self.root / "profile", config))["data"]
+        self.configuration_digest = cfg["configuration_digest"]
+
+    def propose(self, *, finding=False, task="Implement addition.", postimage=AFTER,
+                command_id="addition-proposal", workflow_id="addition-pilot", baseline="-1",
+                authority="fixture:owner",
+                patch_sha="66fef5cb76f2e5716f987a40c43216d2960d115d3be6635faa72b701f89ba0e8"):
         request = {"repository": str(self.repo), "base_commit": self.base, "writable_paths": ["arithmetic.py"],
-                   "artifact_format": "file-replacements/1", "task": "Implement addition."}
+                   "artifact_format": "file-replacements/1", "task": task}
         req = save(self.root / "request", request)
         native = self.code("prepare-provider-task", "codex", "--request", req)["data"]
         config_file = self.root / "review.yml"
@@ -77,10 +93,11 @@ class InstalledTransfer(CLI):
         save(fixture, {"summary": "Checked the arithmetic correction.", "candidates": candidates})
         self.review = {"config": str(config_file), "config_sha256": sha(config_file.read_bytes()),
                        "fixture_response": str(fixture), "fixture_sha256": sha(fixture.read_bytes())}
-        admission = {"command_id": "addition-proposal", "request_digest": native["digest"],
-                     "configuration_digest": cfg["configuration_digest"], "fixture_sha256": self.review["fixture_sha256"],
-                     "expectations": [{"criterion": "sum", "path": "arithmetic.py", "sha256": sha(AFTER.encode())}]}
+        admission = {"command_id": command_id, "request_digest": native["digest"],
+                     "configuration_digest": self.configuration_digest, "fixture_sha256": self.review["fixture_sha256"],
+                     "expectations": [{"criterion": "sum", "path": "arithmetic.py", "sha256": sha(postimage.encode())}]}
         plan = pilot(str(self.repo), self.base)
+        plan["workflow_id"] = workflow_id
         plan["routes"]["code"]["profile_ref"] = "cli:code-sensei:keyed-typed:fixture"
         plan["routes"]["review"]["profile_ref"] = TYPED_REVIEW_PROFILE
         request = {k: plan[k] for k in ("workflow_id", "source", "behavior", "routes", "limits")}
@@ -88,11 +105,11 @@ class InstalledTransfer(CLI):
                        code_admission_sha256=hash_json(admission))
         plan = json.loads(self.call([*self.manager, "plan", "--native", "--input",
                                      save(self.root / "plan-input.json", request),
-                                     "--behavior-authority-ref", "fixture:owner",
-                                     "--implementation-authority-ref", "fixture:owner"]))["data"]
+                                     "--behavior-authority-ref", authority,
+                                     "--implementation-authority-ref", authority]))["data"]
         self.assertEqual(plan["approvals"]["implementation"]["digest"], behavior_digest(plan))
         self.init(plan)
-        self.baseline = self.freeze_qa("baseline")
+        self.baseline = self.freeze_qa("baseline", workflow_id=workflow_id)
         baseline_file = self.root / "baseline-candidate.json"
         self.call(["qa-sensei", "candidate", "--plan", self.baseline["plan"], "--base-commit", self.base,
                    "--out", baseline_file])
@@ -100,7 +117,7 @@ class InstalledTransfer(CLI):
         first = self.dispatch("qualify", self.baseline)["data"]
         self.assertEqual(self.task(first, "qualify")["state"], "passed")
         self.red = self.read_qa_export(first, "qualify", baseline_file)
-        self.assertEqual((self.repo / ".qa-observations").read_text(), "-1\n")
+        self.assertEqual((self.repo / ".qa-observations").read_text(), baseline + "\n")
         (self.repo / ".qa-observations").rename(self.root / "baseline-observations")
         # The configured owner executes exactly once. Neither Manager nor the importer reruns it.
         args = ("run", "--provider", "codex", "--request", req, "--key", admission["command_id"])
@@ -112,19 +129,21 @@ class InstalledTransfer(CLI):
         self.run = run["run_id"]
         self.assertEqual(run["request_digest"], native["digest"])
         patch = Path(run["proposal_path"])
-        self.assertEqual(sha(patch.read_bytes()), "66fef5cb76f2e5716f987a40c43216d2960d115d3be6635faa72b701f89ba0e8")
+        self.assertEqual(sha(patch.read_bytes()), patch_sha)
         self.git("apply", "--index", str(patch))
         (self.repo / "arithmetic.py").chmod(0o644)
         self.git("commit", "-qm", "Manually inspected fixture")
         self.call([sys.executable, "-B", self.repo / "check.py"])
-        self.qa = self.freeze_qa("candidate")
+        self.qa = self.freeze_qa("candidate", workflow_id=workflow_id)
         self.path = self.root / "candidate.json"
         self.call(["qa-sensei", "candidate", "--plan", self.qa["plan"], "--base-commit", self.base, "--out", self.path])
         self.candidate = json.loads(self.path.read_bytes())
-        self.settings = {"state_dir": str(self.root / "state"), "run_id": self.run,
+        self.settings = {"state_dir": str(self.state), "run_id": self.run,
                          "candidate": self.candidate, "admission": admission}
         self.handle = ("--journal", self.db, "--operation-id", "op-implement", "--run-id", self.run)
 
+
+class InstalledTransfer(TransferFixture):
     def test_original_review_settles_only_the_original_run(self):
         self.prepare()
         initial = self.cli("status")["data"]

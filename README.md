@@ -103,8 +103,10 @@ Local baseline QA qualification does not wait for the later G34 product-behavior
 decision: that evidence is needed to make the decision. It still requires an
 available local route and a resolved handoff limit. Product implementation and
 candidate assessment require the exact behavior and implementation references.
-Repair is intentionally unsupported here; preserve history and negotiate the
-next bounded plan with the parent rather than inventing a repair budget.
+For a failed Review or QA decision, follow the
+[manual correction procedure](docs/remediation.md). It keeps the failed
+journal, reconciles open operations and requires explicit remaining allowance
+before a successor plan. Manager never issues an automatic repair.
 
 `record` takes `sensei.manager.receipt/1.0`. It includes workflow/task/handoff
 identity, the native `component_run_ref`, state, full `candidate`, effect
