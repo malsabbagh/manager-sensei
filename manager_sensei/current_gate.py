@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 
 from .core import Journal, MUSE_CODE_PROFILE, Refusal, closed, parse, qa_manifest_entries, sha, validate_candidate
 from .native import check, digest, file_digest, invoke, read
-from .qa_adapter import COMPONENT, frozen_plan
+from .qa_adapter import COMPONENT, frozen_plan, required_installation
 from .qa_install import qualify_installation
 
 
@@ -64,11 +64,7 @@ def retained_qa_proof(journal, report):
               and plan["spec"]["candidate_commit"] == plan["candidate"]["commit"] == candidate["commit"]
               and plan["candidate"]["tree"] == candidate["tree"],
               "The retained QA plan names another candidate.")
-        admission = native.get("qa_admission", {})
-        identity = admission.get("installation")
-        if "installation" in admission:
-            check(isinstance(identity, dict), "Invalid retained QA installation.")
-        proofs.append(QAProof(tool, raw, identity))
+        proofs.append(QAProof(tool, raw, required_installation(h, journal)))
     check(len(proofs) == 1, "A unique passing native candidate QA proof is required.")
     return proofs[0]
 
