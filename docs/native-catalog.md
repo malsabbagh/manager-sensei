@@ -2,7 +2,7 @@
 
 [Manager #8](https://github.com/malsabbagh/manager-sensei/issues/8) starts with
 [these native fixtures](../examples/protocol-v1/catalog.json). The SHA-256
-of that file is `357ce83fe01e72ff1ceee6ab56798fb62e7fdfcf652c31a33878643373e2f6c5`.
+of that file is `b28b8686af4e6a72ea0c2da32138b6dd5d49cd02c162f0cca478598816bd7f2a`.
 The [installed controls](../tests/qualify_catalog.py) pin this root before
 reading its child digests. Only fixture data and schemas cross repositories.
 These samples describe **three distinct candidates**. No reader can combine
@@ -50,8 +50,9 @@ example to the original bytes. Their independent lock covers the Draft
 
 After `qa-sensei verify-export` returns both original exports, the test
 rebuilds the [two invoice commits](https://github.com/malsabbagh/qa-sensei/tree/976dbd95b3963a77de3453be0dc24b854b9c8b9d/fixtures/manager-m1/v1)
-in a temporary Git repository. It checks each baseline file against the
-archived plan, including the archived checker. It applies the pinned
+in a temporary Git repository. The catalog pins all five baseline files,
+including the archived checker, separately from the plans. It applies the
+pinned
 [quantity.patch](https://github.com/malsabbagh/qa-sensei/blob/976dbd95b3963a77de3453be0dc24b854b9c8b9d/fixtures/invoice-v1/quantity.patch)
 to `invoice.py` and commits that edit alone.
 
@@ -60,15 +61,18 @@ archived manifest and compares `git write-tree` with the archived tree ID.
 It then reads the committed blobs with `git cat-file` and rebuilds the
 sorted manifest, including the final newline in QA's digest. The archived
 plan and installed `qa-sensei plan` must both match that revision's files.
-Only `invoice.py` changes. Installed `qa-sensei candidate` must reproduce
-the archived commit, tree, fixture and diff digests.
-Only the local repository path and environment digest may differ in the
-candidate. The test uses the local interpreter in the plan. The fresh
-candidates have distinct normalized digests and inherit no verdict.
-Neither the product nor the checker runs.
+The test builds a fresh 725-cent specification from the Git commit and
+the public invoice example. It compares the complete specification with
+the archived one after substituting the local repository and interpreter.
+
+Installed `qa-sensei candidate` must reproduce the archived commit, tree,
+fixture and diff digests. Only the local repository path and environment
+digest may differ in the candidate. The fresh candidates have distinct
+normalized digests and inherit no verdict. Neither the product nor the
+checker runs.
 
 The edit file and the committed Git diff have different bytes. The test
-passes the Git diff between the two commits to
+checks the raw Git diff against `INVOICE_DIFF_SHA256` and passes it to
 `review-sensei plan --diff-inventory-only`. Review and Manager must agree
 with QA's candidate on the diff SHA-256 and with each other on a single
 hunk in `invoice.py`.

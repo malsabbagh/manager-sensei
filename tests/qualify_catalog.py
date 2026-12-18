@@ -20,7 +20,8 @@ from manager_sensei.typed_review import wire
 
 ROOT = Path(__file__).resolve().parents[1]
 PROJECTION_LOCK_SHA256 = "62f8dee0bc4ab3c5f0565fc3f855f2ef9930ff7f723892ee9b2325ad369bce24"
-CATALOG_SHA256 = "357ce83fe01e72ff1ceee6ab56798fb62e7fdfcf652c31a33878643373e2f6c5"
+CATALOG_SHA256 = "b28b8686af4e6a72ea0c2da32138b6dd5d49cd02c162f0cca478598816bd7f2a"
+INVOICE_DIFF_SHA256 = "2cbc294b1510b23eb24c2486a2b7e363e09bb1104521547288141327ca650b16"
 
 
 def pinned(path, expected):
@@ -494,35 +495,27 @@ class NativeCatalog(unittest.TestCase):
             return run(git_tool, product, "-c", "core.hooksPath=/dev/null", "-c", "user.name=QA Fixture",
                        "-c", "user.email=qa@example.invalid", *args)
 
-        baseline, baseline_plan = verified["baseline"]
-        candidate, candidate_plan = verified["candidate"]
-        baseline_manifest = baseline_plan["candidate"]["manifest"]
-        candidate_manifest = candidate_plan["candidate"]["manifest"]
-        self.assertNotEqual(baseline_manifest, candidate_manifest, "The two archived invoice plans must differ")
-
-        # The archived checker replaces the current product's checker.
-        fixtures = self.roots["qa"] / "fixtures"
-        original = fixtures / "invoice-v1/product"
+        # The catalog pins these input bytes separately from the two historical plans.
+        inputs = self.inputs["qa"]
         files = {
-            ".gitignore": original / ".gitignore",
-            "cart.json": original / "cart.json",
-            "check_invoice.py": fixtures / "manager-m1/v1/check_invoice.py",
-            "invoice.py": original / "invoice.py",
-            "wait_for_interrupt.py": original / "wait_for_interrupt.py",
+            ".gitignore": inputs["fixtures/invoice-v1/product/.gitignore"],
+            "cart.json": inputs["fixtures/invoice-v1/product/cart.json"],
+            "check_invoice.py": inputs["fixtures/manager-m1/v1/check_invoice.py"],
+            "invoice.py": inputs["fixtures/invoice-v1/product/invoice.py"],
+            "wait_for_interrupt.py": inputs["fixtures/invoice-v1/product/wait_for_interrupt.py"],
         }
-        for rows in (baseline_manifest, candidate_manifest):
-            self.assertCountEqual([row["path"] for row in rows], files.keys(), "Unexpected invoice fixture paths")
-        for row in baseline_manifest:
-            path = row["path"]
-            raw = pinned(files[path], row["sha256"])
-            self.assertEqual(len(raw), row["size"], path)
-            (product / path).write_bytes(raw)
 
-        def commit(archived, expected_manifest, message, paths):
-            # Check the worktree and staged tree before committing this revision.
-            for row in expected_manifest:
-                raw = pinned(product / row["path"], row["sha256"])
-                self.assertEqual(len(raw), row["size"], row["path"])
+        def manifest(read_file):
+            rows = []
+            for path in sorted(files):
+                raw = read_file(path)
+                rows.append({"path": path, "size": len(raw), "sha256": digest(raw)})
+            return rows
+
+        def commit(name, message, paths):
+            archived, plan = verified[name]
+            worktree = manifest(lambda path: read(product / path))
+            self.assertEqual(canonical(worktree), canonical(plan["candidate"]["manifest"]), name)
             git("add", "--", *paths)
             staged = git("write-tree").decode("ascii").strip()
             self.assertEqual(staged, archived["tree"])
@@ -531,66 +524,83 @@ class NativeCatalog(unittest.TestCase):
             self.assertEqual(head, archived["commit"])
             self.assertEqual(tree, archived["tree"])
 
-            # Rebuild each manifest from committed blobs, independently of the worktree and QA.
-            manifest = []
             names = git("ls-tree", "-r", "--name-only", head).decode("ascii").splitlines()
             self.assertEqual(names, sorted(files))
-            for path in names:
-                raw = git("cat-file", "blob", f"{head}:{path}")
-                manifest.append({"path": path, "size": len(raw), "sha256": digest(raw)})
-            self.assertEqual(canonical(manifest), canonical(expected_manifest))
+            blobs = manifest(lambda path: git("cat-file", "blob", f"{head}:{path}"))
+            self.assertEqual(canonical(blobs), canonical(worktree), name)
+            self.assertEqual(canonical(blobs), canonical(plan["candidate"]["manifest"]), name)
             # QA hashes its manifest JSON with a final LF.
-            return {"repository": str(product), "commit": head, "tree": tree, "manifest": manifest,
-                    "manifest_sha256": digest(canonical(manifest) + b"\n")}
+            return {"repository": str(product), "commit": head, "tree": tree, "manifest": blobs,
+                    "manifest_sha256": digest(canonical(blobs) + b"\n")}
 
-        def freeze(name, archived, archived_spec, committed):
-            # Freeze local paths and environment with the installed QA CLI. Keep archived evidence intact.
-            checks = archived_spec["checks"]
-            self.assertEqual(len(checks), 1, f"Expected one invoice check in the archived {name} plan")
-            check = checks[0]
-            local = check | {"argv": [sys.executable, *check["argv"][1:]]}
-            spec = archived_spec | {"repository": str(product), "checks": [local]}
+        def freeze(name, committed, base, change):
+            # Build the public 725-cent check from scratch. No archived paths or plans enter either CLI.
+            check = {"id": "invoice-total", "required": True, "timeout_seconds": 10,
+                     "argv": [sys.executable, "check_invoice.py"], "fixtures": ["check_invoice.py", "cart.json"],
+                     "expected": {"invoices_added": 1, "preserved_previous_invoices": True,
+                                  "printed_total_cents": 725, "stored_total_cents": 725}}
+            spec = {"version": 1, "workflow_id": "cart-pilot", "repository": str(product),
+                    "candidate_commit": committed["commit"], "checks": [check]}
             spec_path, plan_path, subject = (root / f"{name}.{kind}.json" for kind in ("spec", "plan", "candidate"))
             spec_path.write_bytes(canonical(spec))
             frozen = parse(run(qa_tool, root, "plan", "--spec", spec_path, "--out", plan_path))
             current = parse(pinned(plan_path, frozen["plan_sha256"]))
+            self.assertEqual(canonical(current["spec"]), canonical(spec), name)
             self.assertEqual(canonical(current["candidate"]), canonical(committed), name)
-            reply = parse(run(qa_tool, root, "candidate", "--plan", plan_path, "--base-commit", baseline["commit"],
-                              "--out", subject))
+
+            reply = parse(run(qa_tool, root, "candidate", "--plan", plan_path,
+                              "--base-commit", base, "--out", subject))
             fresh = parse(pinned(subject, reply["sha256"]))
             self.assertEqual(canonical(fresh), canonical(reply["candidate"]))
-            expected = archived | {"repository": str(product), "environment_sha256": sha(current["environment"])}
-            self.assertEqual(canonical(fresh), canonical(expected))
-            self.assertNotEqual(sha(fresh), self.examples["qa_" + name]["candidate_sha256"])
-            return fresh, current["candidate"]
+            self.assertEqual(fresh["base_commit"], base)
+            self.assertEqual(fresh["commit"], committed["commit"])
+            self.assertEqual(fresh["tree"], committed["tree"])
+            self.assertEqual(fresh["diff_sha256"], digest(change))
+            self.assertEqual(fresh["fixture_sha256"], sha({path: digest(files[path]) for path in check["fixtures"]}))
+            self.assertEqual(fresh["environment_sha256"], sha(current["environment"]))
+            return current, fresh
 
-        # Independently compare each installed QA plan to the archive for that exact revision.
-        checkout = {"repository": str(product)}
         git("init", "-q", "--object-format=sha1")
-        first = commit(baseline, baseline_manifest, "Invoice fixture baseline", files.keys())
-        _, before = freeze("baseline", baseline, baseline_plan["spec"], first)
-        self.assertEqual(canonical(before), canonical(baseline_plan["candidate"] | checkout))
+        for path, raw in files.items():
+            (product / path).write_bytes(raw)
+        first = commit("baseline", "Invoice fixture baseline", files.keys())
+        before = freeze("baseline", first, first["commit"], b"")
+        self.assert_invoice_archive("baseline", verified["baseline"], before)
 
         patch = root / "quantity.patch"
-        patch.write_bytes(self.inputs["qa"]["fixtures/invoice-v1/quantity.patch"])
+        patch.write_bytes(inputs["fixtures/invoice-v1/quantity.patch"])
         git("apply", "--include=invoice.py", patch)
-        second = commit(candidate, candidate_manifest, "Multiply each unit price by quantity", ["invoice.py"])
-        fresh, after = freeze("candidate", candidate, candidate_plan["spec"], second)
-        self.assertEqual(canonical(after), canonical(candidate_plan["candidate"] | checkout))
-        changed = [row["path"] for row in after["manifest"] if row not in before["manifest"]]
-        self.assertEqual(changed, ["invoice.py"])
-
-        # The patch used to apply the edit and the resulting Git diff have different byte identities.
-        diff = root / "invoice.patch"
-        change = git("diff", "--no-ext-diff", "--no-textconv", "--binary",
-                     fresh["base_commit"], fresh["commit"], "--")
-        self.assertEqual(digest(change), fresh["diff_sha256"])
+        second = commit("candidate", "Multiply each unit price by quantity", ["invoice.py"])
+        change = git("diff", "--no-ext-diff", "--no-textconv", "--binary", first["commit"], second["commit"], "--")
+        self.assertEqual(digest(change), INVOICE_DIFF_SHA256)
         self.assertNotEqual(digest(change), digest(patch.read_bytes()))
+        after = freeze("candidate", second, first["commit"], change)
+        self.assert_invoice_archive("candidate", verified["candidate"], after)
+        self.assertNotEqual(verified["baseline"][1]["candidate"]["manifest"],
+                            verified["candidate"][1]["candidate"]["manifest"])
+        old_rows, new_rows = before[0]["candidate"]["manifest"], after[0]["candidate"]["manifest"]
+        self.assertEqual([row["path"] for row in new_rows if row not in old_rows], ["invoice.py"])
+
+        diff = root / "invoice.patch"
         diff.write_bytes(change)
-        inventory = {"schema_version": "1.0", "diff_sha256": fresh["diff_sha256"],
+        inventory = {"schema_version": "1.0", "diff_sha256": INVOICE_DIFF_SHA256,
                      "paths": ["invoice.py"], "hunks": [{"index": 1, "path": "invoice.py"}]}
         self.assert_inventory(diff, canonical(inventory))
         self.assertEqual(git("status", "--porcelain", "--ignored"), b"")
+
+    def assert_invoice_archive(self, name, verified, installed):
+        """Compare the independent run to one archive with just the local paths and environment rebound."""
+        archived, plan = verified
+        current, fresh = installed
+        checkout = {"repository": current["spec"]["repository"]}
+        checks = plan["spec"]["checks"]
+        self.assertEqual(len(checks), 1, f"Expected one invoice check in the archived {name} plan")
+        local_check = checks[0] | {"argv": [sys.executable, *checks[0]["argv"][1:]]}
+        self.assertEqual(canonical(current["spec"]), canonical(plan["spec"] | checkout | {"checks": [local_check]}))
+        self.assertEqual(canonical(current["candidate"]), canonical(plan["candidate"] | checkout))
+        expected = archived | checkout | {"environment_sha256": sha(current["environment"])}
+        self.assertEqual(canonical(fresh), canonical(expected))
+        self.assertNotEqual(sha(fresh), self.examples["qa_" + name]["candidate_sha256"])
 
     def assert_inventory(self, diff, golden):
         tool = executable("review-sensei")
