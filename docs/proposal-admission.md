@@ -140,7 +140,11 @@ preserve the evidence if either trust assumption fails.
 Manager requires Code's `extensions["code-sensei:reservation-v1"]`.
 The record joins the original key, request and output selection, approved
 plan, configuration, handoff and run ID. Both the envelope and the native
-event must agree with that run. The deadline records the original bound.
+event must agree with that run. On this pinned profile the reported
+default output must be `<state>/provider-output/<run_id>`. Manager checks
+its `control` directory and `proposed.patch` names as strings only. It
+does not open those locations. Code reopens its original reservation and
+event independently at freeze. The deadline records the original bound.
 It never authorizes another submission. The freeze must identify this
 same Code record by `reservation_sha256`, separately from the Manager
 acknowledgement.

@@ -177,6 +177,17 @@ class InstalledTransfer(TransferFixture):
     def test_original_review_settles_only_the_original_run(self):
         self.prepare()
         initial = self.cli("status")["data"]
+        # A manual dispatch must reserve its own attempt, even before prepare.
+        class Probe(Exception):
+            pass
+
+        prepare = Mock(side_effect=Probe)
+        with (closing(Journal(self.db)) as journal,
+              patch("manager_sensei.proposal.freeze", side_effect=AssertionError("unexpected lookup")),
+              self.assertRaises(Probe)):
+            journal.dispatch_intent("implement", "op-implement", initial["revision"], self.settings, prepare)
+        prepare.assert_called_once()
+        self.assertEqual(self.cli("status")["data"], initial)
         for fault in ("wheel", "payload", "inventory"):
             self.env["PILOT_REVIEW_FAULT"] = fault
             with self.subTest(fault=fault):

@@ -1,4 +1,5 @@
 """One original configured Code proposal, followed only by observation."""
+from pathlib import Path
 from uuid import UUID
 
 from . import proposal_admission as owner
@@ -127,6 +128,12 @@ def _observation(ack, settings, raw):
                  "run_revision", "state", "data", "errors", "warnings", "next_actions", "extensions"),
            "Code observation")
     reservation_digest = _reservation_record(ack, settings, msg)
+    # This pin always requests Code's default output. Check only the
+    # returned strings. Manager never opens a provider workspace or State.
+    output = Path(settings["state_dir"]) / "provider-output" / msg["run_id"]
+    check(run["output"] == str(output) and run["control_root"] == str(output / "control")
+          and run["proposal_path"] == str(output / "proposed.patch"),
+          "The proposal output does not belong to the original Code run.")
     proc, capture = run["process"], run["capture"]
     check(canonical(proc["receipt"]) == canonical(run["process_receipt"])
           and proc["root_exit_observed"] is True and type(proc["root_exit_code"]) is int

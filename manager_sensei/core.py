@@ -821,14 +821,16 @@ class Journal:
         return self._mutate(operation_id, {"kind": "claim", "task_id": task_id}, expected_revision,
                             lambda: self._reserve(task_id, operation_id, native=False))
 
-    def _prepare_intent(self, task_id, operation_id, prepare):
-        from . import proposal
-        prior = proposal.freeze(self, task_id, operation_id)
-        if prior is None:
+    def _prepare_intent(self, task_id, operation_id, settings, prepare):
+        pin = settings.get("admission") if type(settings) is dict else None
+        if type(pin) is not dict or "proposal_owner" not in pin:
             handoff = self._reserve(task_id, operation_id, native=True)
             intent = prepare(handoff)
         else:
-            ack, settings, observed, identity = prior
+            from . import proposal
+            prior = proposal.freeze(self, task_id, operation_id)
+            require(prior is not None, "proposal_mismatch", "Reserve the original managed proposal before freeze.", 3)
+            ack, original, observed, identity = prior
             plan, _ = self._workflow()
             task = next(t for t in plan["tasks"] if t["task_id"] == task_id)
             rows = self._rows()
@@ -839,8 +841,8 @@ class Journal:
             require(intent["run_ref"] == observed["run_id"] and intent["tool"] == identity["tool"]
                     and intent["state_identity"] == identity["state_identity"]
                     and intent["checkout_identity"] == identity["checkout_identity"]
-                    and intent["settings"]["state_dir"] == settings["state_dir"]
-                    and canonical(intent["settings"]["admission"]) == canonical(settings["admission"]),
+                    and intent["settings"]["state_dir"] == original["state_dir"]
+                    and canonical(intent["settings"]["admission"]) == canonical(original["admission"]),
                     "proposal_mismatch", "Freeze the original observed proposal.", 3)
             intent["proposal_sha256"] = sha(ack)
         return handoff | {"dispatch": "intent_committed", "native": intent,
@@ -852,7 +854,7 @@ class Journal:
 
         def action():
             nonlocal launch
-            handoff = self._prepare_intent(task_id, operation_id, prepare)
+            handoff = self._prepare_intent(task_id, operation_id, settings, prepare)
             launch = True
             return handoff
 
@@ -908,7 +910,7 @@ class Journal:
                     "Use the original command to observe this handoff.", 3)
             intent = {"kind": "dispatch.v1", "task_id": task_id, "settings": settings}
             handoff = self._mutate_locked(handoff_id, intent, revision,
-                                          lambda: self._prepare_intent(task_id, handoff_id, prepare))
+                                          lambda: self._prepare_intent(task_id, handoff_id, settings, prepare))
             self._store_blob(request["request_sha256"], raw)
             receipt = {**request, "schema": "sensei.manager.submission/1.0", "acknowledgement": "reserved",
                        "handoff_sha256": sha(handoff), "workflow_id": handoff["workflow_id"],

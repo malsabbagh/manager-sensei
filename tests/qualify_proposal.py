@@ -38,6 +38,9 @@ class InstalledProposal(ProposalFixture):
             "    if run and os.environ.get('PILOT_STOP_CODE') == 'before':\n"
             "        return 4, b''\n"
             "    result = invoke_code(tool, args, cwd, **bounds)\n"
+            "    if ('provider-operation' in args and '--key' in args and result[0] == 0\n"
+            "            and os.environ.get('PILOT_LOSE_ACK') == 'provider-operation'):\n"
+            "        os.kill(os.getpid(), signal.SIGKILL)\n"
             "    if run and os.environ.get('PILOT_LOSE_ACK') == 'code-sensei':\n"
             "        os.kill(os.getpid(), signal.SIGKILL)\n"
             "    return result\n"
@@ -201,6 +204,26 @@ class InstalledProposal(ProposalFixture):
                     if name == "code-sensei" and "run" in args and "--key" in args]
         self.assertEqual(len(launches), 1)
         self.assertFalse(self.provider_calls.exists())
+
+    def test_lost_successful_lookup_recovers_one_original_observation(self):
+        self.capture_baseline()
+        self.env["PILOT_LOSE_ACK"] = "provider-operation"
+        self.invoke_proposal(expected=-signal.SIGKILL)
+        self.env.pop("PILOT_LOSE_ACK")
+        self.assertEqual(self.provider_calls.read_text().splitlines(), [self.settings_before["admission"]["request_digest"]])
+        pending = self.cli("status")["data"]
+        self.assertEqual(self.task(pending, "implement")["next_action"], "read_existing_proposal")
+        ack = json.loads(self.invoke_proposal())["data"]
+        with closing(Journal(self.db)) as journal:
+            self.assertIsNone(proposal.observed(journal, ack))
+        recovered = self.cli("resume")["data"]
+        self.assertEqual(self.task(recovered, "implement")["next_action"], "awaiting_candidate_freeze")
+        self.assertEqual(recovered["revision"], pending["revision"] + 1)
+        self.assertEqual(self.cli("resume")["data"], recovered)
+        with closing(Journal(self.db)) as journal:
+            self.assertEqual(proposal.observed(journal, ack)["revision"], recovered["revision"])
+            self.assertEqual(sum(event["kind"] == proposal.OBSERVE for event in journal.events()), 1)
+        self.assertEqual(self.provider_calls.read_text().splitlines(), [self.settings_before["admission"]["request_digest"]])
 
     def test_two_starters_and_concurrent_resume_share_one_immutable_operation(self):
         self.capture_baseline()
@@ -372,6 +395,22 @@ class InstalledProposal(ProposalFixture):
                 proposal._observation(ack, settings, canonical(altered))
         record = message["extensions"]["code-sensei:reservation-v1"]
         self.assertEqual(record["digest"], observed["owner_reservation_sha256"])
+        # Changing all three IDs and resealing the two records must still
+        # disagree with the native output reported under the approved State.
+        for field in ("output", "control_root", "proposal_path"):
+            altered = deepcopy(message)
+            other = "cfec899b-e058-4bad-b437-b903f6d0a28c"
+            self.assertNotEqual(other, record["run_id"])
+            altered["run_id"] = other
+            native = altered["data"]
+            for path in ("output", "control_root", "proposal_path"):
+                if path != field:
+                    native[path] = native[path].replace(record["run_id"], other)
+            for doc in (altered["extensions"]["code-sensei:reservation-v1"], native):
+                doc["run_id"] = other
+                doc["digest"] = document_sha({k: v for k, v in doc.items() if k != "digest"})
+            with self.subTest(original_path=field), self.assertRaises(Refusal):
+                proposal._observation(ack, settings, canonical(altered))
         self.assertEqual(record["handoff_digest"], ack["handoff_digest"])
         self.assertEqual(record["operation_key"], settings["admission"]["command_id"])
         for key, value in (("operation_key", "other"), ("payload_digest", "b" * 64),
