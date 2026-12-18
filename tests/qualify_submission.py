@@ -47,6 +47,27 @@ class InstalledSubmission(CLI):
         self.assertEqual(self.cli("events"), history)
         self.assertEqual((self.repo / ".qa-observations").read_text(), "-1\n")
 
+    def test_valid_json_over_one_mib_is_rejected_before_reserving(self):
+        before = self.cli("status")
+        self.path.write_bytes(self.raw.ljust(1024 * 1024 + 1, b" "))
+        self.assertEqual(self.submit(expected=2)["error"]["code"], "input_too_large")
+        self.assertEqual(self.cli("status"), before)
+        self.assertFalse((self.repo / ".qa-observations").exists())
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM artifact").fetchone(), (0,))
+
+    def test_exact_replay_can_read_during_a_pending_write(self):
+        first = self.submit()
+        before = self.cli("events")
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                self.assertEqual(self.submit(), first)
+            finally:
+                db.rollback()
+        self.assertEqual(self.cli("events"), before)
+        self.assertEqual((self.repo / ".qa-observations").read_text(), "-1\n")
+
     def test_an_inconsistent_original_reservation_is_not_an_acknowledgement(self):
         self.submit()
         before = self.cli("events")
@@ -72,6 +93,8 @@ class InstalledSubmission(CLI):
             receipts = list(pool.map(lambda _: self.submit(), range(2)))
         self.assertEqual(receipts[0], receipts[1])
         after = self.cli("status")["data"]
+        # Vary exactly one identity at a time. An existing command must
+        # match its bytes and handoff even when its old revision is stale.
         self.path.write_bytes(self.raw + b"\n")
         self.assertEqual(self.submit(expected=3)["error"]["code"], "operation_conflict")
         self.path.write_bytes(self.raw)
@@ -87,13 +110,17 @@ class InstalledSubmission(CLI):
     def test_stale_command_syntax_and_native_ids_cannot_consume_the_reservation(self):
         before = self.cli("status")
         reserved = "capture." + hashlib.sha256(b'"qualify-once"').hexdigest()
-        for args in ({"command": reserved}, {"handoff": "receipt." + "a" * 64}):
+        for args in ({"command": reserved}, {"handoff": "receipt." + "a" * 64},
+                     {"command": "capture..bad"}, {"handoff": "Receipt." + "A" * 64}):
             with self.subTest(case=args):
                 self.assertEqual(self.submit(**args, expected=3)["error"]["code"], "reserved_operation")
                 self.assertEqual(self.cli("status"), before)
                 self.assertFalse((self.repo / ".qa-observations").exists())
         self.submit()
-        self.assertEqual(self.submit(revision=-1, expected=2)["error"]["code"], "invalid_revision")
+        before = self.cli("status")["data"]["revision"]
+        invalid_syntax_exit = 2
+        self.assertEqual(self.submit(revision=-1, expected=invalid_syntax_exit)["error"]["code"], "invalid_revision")
+        self.assertEqual(self.cli("status")["data"]["revision"], before)
         self.assertEqual((self.repo / ".qa-observations").read_text(), "-1\n")
 
     def test_failure_between_intent_and_receipt_rolls_back_both(self):

@@ -181,6 +181,7 @@ def adapter(role, profile=None):
 
 def dispatch(journal, task_id, operation_id, revision, settings, *, submission=None):
     root = None
+    receipt = None
 
     def prepare(h):
         nonlocal root
@@ -218,8 +219,7 @@ def dispatch(journal, task_id, operation_id, revision, settings, *, submission=N
         if submission is None:
             h, launch = journal.dispatch_intent(task_id, operation_id, revision, settings, prepare)
         else:
-            from .submission import reserve
-            h, receipt = reserve(journal, task_id, operation_id, revision, settings, prepare, **submission)
+            h, receipt = journal.reserve_submission(task_id, operation_id, revision, settings, prepare, **submission)
             launch = h is not None
     except BaseException:
         if root is not None:
@@ -229,6 +229,8 @@ def dispatch(journal, task_id, operation_id, revision, settings, *, submission=N
             if not intent or intent["native"]["root"] != str(root):
                 shutil.rmtree(root)
         raise
+    if submission is not None:
+        check(receipt is not None, "Missing native submission acknowledgement.")
     if launch:
         collect(journal, h, launch=True)
     return journal.report() if submission is None else receipt

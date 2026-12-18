@@ -33,8 +33,8 @@ Use `status` for the observed component reference and task state,
   behavior digest bind the plan. `request_sha256` covers the exact input
   bytes. `export-artifact` can recover those bytes to a new private file.
 - The command ID and handoff operation ID must be different and unused.
-  Names beginning with `receipt.` or `capture.` followed by exactly 64
-  lowercase hex digits are reserved for native evidence.
+  Prefixes `receipt.` and `capture.` are reserved for native evidence
+  regardless of case. The settings file can be at most 1 MiB.
   The handoff binds the original native intent. `handoff_sha256` covers
   the canonical Manager handoff including its original revision.
 - `handoff_revision` is the sequence of that intent. `revision` is the

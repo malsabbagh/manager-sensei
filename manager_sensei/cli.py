@@ -97,10 +97,9 @@ def execute(args):
         if cmd == "init": return journal.init(load(args.plan), args.operation_id, args.expected_revision, native=args.native), 0
         if cmd == "claim": return journal.claim(args.task_id, args.operation_id, args.expected_revision), 0
         if cmd == "submit":
-            from .core import parse
+            from .core import load_bytes, parse
             from .native import dispatch
-            with Path(args.input).open("rb") as stream:
-                raw = stream.read(MAX_BYTES + 1)
+            raw = load_bytes(args.input)
             submission = {"command_id": args.command_id, "task_revision": args.task_revision, "raw": raw}
             return dispatch(journal, args.task_id, args.handoff_operation_id, args.expected_revision,
                             parse(raw), submission=submission), 0
