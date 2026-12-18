@@ -393,6 +393,67 @@ class NativeCatalog(unittest.TestCase):
                         with self.assertRaises(Refusal):
                             qa_example(receipt, evidence, changed, self.catalog["producer_revisions"]["qa"])
 
+                # Rebuild from the published references without the original staging paths.
+                root.rename(root.with_name("offline"))
+                self.assertFalse(root.exists())
+                self.assert_qa_readback(name, vectors, files["candidate.json"], captured.blobs,
+                                        handoff["native"]["tool"])
+
+    def assert_qa_readback(self, name, vectors, candidate, blobs, tool):
+        """Give the native verifier only reconstructed files and the separately pinned candidate."""
+        result = self.examples["qa_" + name]
+        case = vectors["cases"][name]
+        pins = case["sha256"]
+        refs = {ref["kind"]: ref for ref in result["evidence"]}
+        self.assertEqual(len(refs), len(result["evidence"]))
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        bundle = root / "bundle"
+        (bundle / "evidence").mkdir(parents=True)
+
+        def restore(kind, target, expected):
+            self.assertIn(kind, refs)
+            ref = refs.pop(kind)
+            self.assertEqual((ref["producer"], ref["producer_revision"]), ("qa-sensei", vectors["producer_commit"]))
+            self.assertEqual(ref["sha256"], expected)
+            self.assertIn(ref["sha256"], blobs)
+            raw = blobs[ref["sha256"]]
+            self.assertEqual((digest(raw), len(raw)), (expected, ref["bytes"]))
+            target.write_bytes(raw)
+            return raw
+
+        original = restore("qa_export", root / "export.json", pins["export.json"])
+        manifest = restore("qa_bundle_manifest", bundle / "manifest.json", pins["bundle/manifest.json"])
+        restore("qa_complete_marker", bundle / "COMPLETE", pins["bundle/COMPLETE"])
+        for index, leaf in enumerate(parse(manifest)["artifacts"]):
+            path = leaf["path"]
+            self.assertRegex(path, r"\A(?:plan\.json|receipt\.json|evidence/[0-9a-f]{64}\.(?:stdout|stderr)\.log)\Z")
+            raw = restore(f"indexed.{index}", bundle / path, leaf["sha256"])
+            self.assertEqual(len(raw), leaf["size"])
+        self.assertEqual(refs, {})
+        self.assertEqual(digest(candidate), pins["candidate.json"])
+        self.assertEqual(sha(parse(candidate)), result["candidate_sha256"])
+        (root / "candidate.json").write_bytes(candidate)
+
+        verify = ["verify-export", "--bundle", bundle, "--candidate", root / "candidate.json",
+                  "--export", root / "export.json", "--export-sha256", pins["export.json"],
+                  "--plan-sha256", pins["bundle/plan.json"], "--task-id", vectors["task_id"],
+                  "--suite", vectors["suite"]]
+        # QA requires the stderr file even when the check wrote zero bytes.
+        stderr, = (bundle / "evidence").glob("*.stderr.log")
+        self.assertEqual(stderr.read_bytes(), b"")
+        stderr.rename(root / "withheld.log")
+        code, raw = invoke(tool, verify, root)
+        self.assertEqual(code, 2, raw)
+        refused = parse(raw)
+        self.assertEqual((refused["status"], refused["verdict"]), ("blocked", "blocked"))
+        self.assertIn(stderr.name, refused["error"])
+        (root / "withheld.log").rename(stderr)
+        self.assertEqual(invoke(tool, verify, root), (case["verify_exit"], original))
+        code, raw = invoke(tool, ["gate", "--bundle", bundle], root)
+        gate = parse(raw)
+        self.assertEqual((code, gate["verdict"]), (case["gate_exit"], result["assessment"]))
+        self.assertEqual(gate["evidence_integrity"], "passed")
+
     def assert_inventory(self, patch, golden):
         tool = executable("review-sensei")
         qualify_installation(tool, typed=True)

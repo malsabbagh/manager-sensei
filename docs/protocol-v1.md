@@ -41,6 +41,33 @@ bytes, including the final newline. The adapter rebuilds
 all six Code example records from those bytes and the pinned Manager inputs.
 The journal still reports `operator_attestations` and `gate` exits 3.
 
+## QA evidence round trip
+
+The [two invoice results](../examples/protocol-v1/projections.json) each
+reference seven retained files. The [installed test](../tests/qualify_catalog.py)
+moves the input copy aside and restores those files in a fresh directory.
+It looks up bytes by SHA-256, checks each length and binds the projected
+`qa-sensei` producer to the QA revision in the [native catalog](native-catalog.md).
+Each case in the [QA vectors](https://github.com/malsabbagh/qa-sensei/blob/976dbd95b3963a77de3453be0dc24b854b9c8b9d/fixtures/manager-m1/v1/vectors.json)
+pins the original files by relative path in its `sha256` map.
+
+| Evidence kind | Restored file | Source of the expected digest |
+| --- | --- | --- |
+| `qa_export` | `export.json` with the original `qasensei` labels and historical paths | QA case |
+| `qa_bundle_manifest` | `bundle/manifest.json` | QA case |
+| `qa_complete_marker` | `bundle/COMPLETE`, separate from the index | QA case |
+| `indexed.N` | The relative path at zero-based position `N` in the manifest, under `bundle/` | Verified manifest entry |
+
+The four indexed files here are stdout, stderr, the plan and the receipt.
+Keep the separately pinned `candidate.json` alongside the export. Its
+normalized digest must match the result's `candidate_sha256`. QA reads
+the restored native files and never needs the historical checkout.
+
+Withholding even the empty stderr log blocks `qa-sensei verify-export`
+with exit 2. Restoring it lets the verifier return each original export
+byte for byte with exit 0. The separate `qa-sensei gate` still fails the
+325-cent baseline (exit 1) and passes the 725-cent candidate (exit 0).
+
 ## Evidence and refusal rules
 
 - Map native effects `confirmed`, `not_sent` and `unknown` without conversion.

@@ -67,6 +67,10 @@ The [installed checkpoint round trip](docs/protocol-v1.md#code-checkpoint-round-
 checks all three effect values and recovers the original Code fixture from
 an operator journal. The confirmed checkpoint still leaves assessment pending.
 
+The [QA evidence round trip](docs/protocol-v1.md#qa-evidence-round-trip)
+restores both invoice bundles from the published references and retained
+bytes. The installed QA CLI reproduces both original exports and verdicts.
+
 ## Native compatibility catalog
 
 The [offline catalog](docs/native-catalog.md) for
