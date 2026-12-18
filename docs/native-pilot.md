@@ -283,7 +283,7 @@ records the Manager commit under test and the exact QA, Code and Review pins:
 | --- | --- |
 | Manager Sensei 0.1.0a1 | The exact tested Manager checkout, from its built wheel on top of [the v1 gate controls](https://github.com/malsabbagh/manager-sensei/pull/26). |
 | QA Sensei 0.1.0a2 | [Merged QA `8e81258c`](https://github.com/malsabbagh/qa-sensei/commit/8e81258c45ecf58872321c43bb0cb746b710c0c6), including [keyed replay](https://github.com/malsabbagh/qa-sensei/blob/8e81258c45ecf58872321c43bb0cb746b710c0c6/docs/keyed-replay.md). |
-| Code Sensei 0.1.0a1 | [Code `f4a47d67`](https://github.com/malsabbagh/code-sensei/commit/f4a47d6753ae105fa1b7b78fcd7e3b9f8a440e4b), including the pin on the published reviewer in `code-sensei[review]` from [Code #91](https://github.com/malsabbagh/code-sensei/pull/91). |
+| Code Sensei 0.1.0a1 | [Code `d86e6a4d`](https://github.com/malsabbagh/code-sensei/commit/d86e6a4d14e811b78d984cd99e2c94a445f171d3), including [approved keys](https://github.com/malsabbagh/code-sensei/pull/93), [readback](https://github.com/malsabbagh/code-sensei/pull/92) and the published Review pin in `code-sensei[review]`. |
 | ReviewSensei 0.9.5 | [Published wheel lock](https://github.com/malsabbagh/review-sensei/blob/12054803528f7e9853c3a06096bffa485bcec90a/docs/validation/review-0.9.5.lock.json) at Review `12054803`. The publisher used [`22f452ee`](https://github.com/malsabbagh/review-sensei/commit/22f452ee1e934cd95a8ac61278a4f54dbf48da32). Only the core is installed. |
 
 Verify the lock SHA-256 `c9af2bb4dbd59167f0922e33833227e7650dbb669c0c08e2e80fb8498cd469a7`
