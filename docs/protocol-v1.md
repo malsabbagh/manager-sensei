@@ -33,10 +33,11 @@ this test. No command submits work to Code.
 | `observe` the original handoff with an uncertain outcome | `unknown` | 1 | Reconcile that handoff without submitting another. |
 | `record` the frozen checkpoint for that handoff | `confirmed` | 1 | Assessment stays `pending`. Code, Review, QA and continuity remain outstanding. |
 
-The receipt carries the checkpoint as an artifact. Manager refuses a
-reserialized copy with the same JSON value and length under the original
-digest. After the test removes the input copy, `export-artifact` must return
-the producer's exact bytes, including the final newline. The adapter rebuilds
+At `record` time, Manager must be able to read the file at the artifact
+path in the receipt. It refuses a reserialized copy with the same JSON value
+and length under the original digest. After the test removes the checkpoint,
+plan and receipt files, `export-artifact` must return the producer's exact
+bytes, including the final newline. The adapter rebuilds
 all six Code example records from those bytes and the pinned Manager inputs.
 The journal still reports `operator_attestations` and `gate` exits 3.
 

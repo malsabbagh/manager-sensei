@@ -258,9 +258,12 @@ class NativeCatalog(unittest.TestCase):
         self.assertEqual(retain("record", checkpoint, 3, expected=3)["code"], "artifact_integrity")
         path.write_bytes(original)
         retain("record", checkpoint, 3)
-        path.unlink()
+        # Leave only the journal for the new processes, including during resume.
+        for staged in (path, root / "receipt.json", root / "plan.json"):
+            staged.unlink()
         held = readback(checkpoint, 1, outstanding)
         self.assertEqual(manager("gate", expected=3), held)
+        self.assertFalse(Path(checkpoint["artifacts"][0]["path"]).exists())
         expected = self.examples["artifact"]["sha256"]
         manager("export-artifact", "--sha256", expected, "--output", "restored.json")
         restored = pinned(root / "restored.json", expected)
