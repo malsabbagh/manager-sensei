@@ -70,6 +70,13 @@ def qa_example(receipt, captured, case, revision):
         check(ref["bytes"] == item["size"], "Incorrect QA evidence length.")
         evidence.append(ref)
     data = parse(captured.blobs[pins["export.json"]])
+    for name, path in (("manifest", "bundle/manifest.json"), ("native_receipt", "bundle/receipt.json")):
+        ref = data[name]
+        check(ref["producer"] == "qasensei" and ref["sha256"] == pins[path]
+              and type(ref["bytes"]) is int and ref["bytes"] == len(captured.blobs[pins[path]]),
+              "QA export refers to different evidence.")
+    check(all(row["evidence_refs"] == [pins["bundle/receipt.json"]] for row in data["checks"]),
+          "QA outcome refers to another native receipt.")
     outcomes = {row["id"]: row["outcome"] for row in data["checks"]}
     check(len(outcomes) == len(data["checks"]) and outcomes == receipt["criteria"]
           and data["execution_status"] == "completed" and data["verdict"] == receipt["state"]
@@ -87,7 +94,12 @@ def qa_example(receipt, captured, case, revision):
 
 
 def compare(raw, expected, validator):
-    """Schema conformance alone cannot prove agreement with an independently rebuilt record."""
+    """Require one UTF-8 document with unique keys and finite numbers.
+
+    parse rejects duplicates and nonstandard constants. canonical also
+    refuses overflow to infinity (e.g. 1e999). A schema match alone cannot
+    establish agreement with the independently rebuilt record.
+    """
     try:
         value = parse(raw)
         actual = canonical(value)

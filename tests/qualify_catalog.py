@@ -224,6 +224,28 @@ class NativeCatalog(unittest.TestCase):
                 self.assertEqual(projection["assessment"], case["verdict"])
                 self.assertEqual(projection["recovery"], "readback_only")
                 self.assert_projection("qa_" + name, projection)
+                # Isolate the projection adapter. Even if a new fixture pins a
+                # conflicting export verbatim, it must agree with the observation.
+                for fault in ("outcome", "manifest", "receipt", "length", "reference"):
+                    with self.subTest(conflict=fault):
+                        data = parse(files["export.json"])
+                        if fault == "outcome":
+                            data["checks"][0]["outcome"] = "passed" if name == "baseline" else "failed"
+                        elif fault == "manifest":
+                            data["manifest"]["sha256"] = case["sha256"]["bundle/receipt.json"]
+                        elif fault == "receipt":
+                            data["native_receipt"]["sha256"] = case["sha256"]["bundle/manifest.json"]
+                        elif fault == "reference":
+                            data["checks"][0]["evidence_refs"] = []
+                        else:
+                            data["manifest"]["bytes"] += 1
+                        altered = canonical(data)
+                        key = digest(altered)
+                        changed = case | {"sha256": case["sha256"] | {"export.json": key}}
+                        evidence = Evidence(handoff)
+                        evidence.blobs = captured.blobs | {key: altered}
+                        with self.assertRaises(Refusal):
+                            qa_example(receipt, evidence, changed, self.catalog["producer_revisions"]["qa"])
 
     def assert_inventory(self, patch, golden):
         tool = executable("review-sensei")
