@@ -109,13 +109,14 @@ class InstalledPilot(CLI):
         return self.call(["qa-sensei", "export", "--bundle", bundle, "--candidate", candidate_path,
                           "--task-id", task_id, "--suite", "addition"])
 
-    def instrument(self):
+    def instrument(self, *, keyed=False):
         # Kill only this test's Manager process after the real child CLI returns.
         # The production adapter has no crash switch or arbitrary command option.
         folder = self.root / "instrumented"
         folder.mkdir()
         self.calls = self.root / "calls.jsonl"
-        for name in ("code-sensei", "qa-sensei"):
+        wrappers = ("code-sensei",) if keyed else ("code-sensei", "qa-sensei")
+        for name in wrappers:
             actual = shutil.which(name)
             script = folder / name
             script.write_text("#!" + sys.executable + "\nimport json,os,signal,subprocess,sys\n"
@@ -130,6 +131,20 @@ class InstalledPilot(CLI):
         self.env["PATH"] = str(folder) + os.pathsep + self.env["PATH"]
         # Exercise the installed CLI's public main without replacing the
         # qualified Review launcher. Controls affect only this test process.
+        # A keyed transfer verifies the actual QA launcher. Observe the
+        # adapter call inside this test process instead of replacing the CLI.
+        qa_observer = (
+            "from manager_sensei import qa_adapter, current_gate\n"
+            "qa_call = qa_adapter.invoke\n"
+            "def observe_qa(tool, args, cwd, **bounds):\n"
+            f"    with open({str(self.calls)!r}, 'a') as stream:\n"
+            "        stream.write(json.dumps(['qa-sensei', list(map(str, args))]) + '\\n')\n"
+            "    result = qa_call(tool, args, cwd, **bounds)\n"
+            "    if args[0] == 'run' and os.environ.get('PILOT_LOSE_ACK') == 'qa-sensei':\n"
+            "        os.kill(os.getpid(), signal.SIGKILL)\n"
+            "    return result\n"
+            "qa_adapter.invoke = current_gate.invoke = observe_qa\n"
+        ) if keyed else ""
         hook = self.root / "manager_control.py"
         hook.write_text(
             "import json, os, signal, sys\n"
@@ -174,7 +189,7 @@ class InstalledPilot(CLI):
             "    return result\n"
             "review_install.read = observe_read\n"
             "review_adapter.isolated_call = observe_call\n"
-            "raise SystemExit(main())\n")
+            + qa_observer + "raise SystemExit(main())\n")
         self.manager = [sys.executable, "-I", hook]
 
     def interrupted(self, task, settings, binary):

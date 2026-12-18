@@ -40,8 +40,10 @@ print('{"type":"turn.completed","usage":{"input_tokens":3}}')
 
 
 class TransferFixture(CLI):
-    instrument = test_pilot.InstalledPilot.instrument
     read_qa_export = test_pilot.InstalledPilot.read_qa_export
+
+    def instrument(self):
+        test_pilot.InstalledPilot.instrument(self, keyed=True)
 
     def code(self, *args, expected=0):
         return json.loads(self.call(["code-sensei", "--state-dir", self.state, "--json", *args],

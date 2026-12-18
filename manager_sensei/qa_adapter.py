@@ -6,9 +6,10 @@ from pathlib import Path
 import tempfile
 
 from .core import (
-    HEX, Refusal, behavior_digest, canonical, closed, ident, parse, qa_manifest_entries,
+    HEX, KEYED_CODE_PROFILE, Refusal, behavior_digest, canonical, closed, ident, parse, qa_manifest_entries,
     require, sha, validate_candidate,
 )
+from .qa_install import qualify_installation
 from .native import check, digest, fields, file_digest, freeze, invoke, read
 
 COMPONENT = "qa-sensei"
@@ -198,6 +199,11 @@ def admit(h, journal):
             and set(task["permitted_effects"]) == {"read_source", "local_test"},
             "qa_scope", "QA requires read_source and local_test without write authority.", 3)
     plan = approved_plan(h, journal)
+    keyed = plan["routes"]["code"]["profile_ref"] == KEYED_CODE_PROFILE
+    # Existing admissions predate this record. Never add evidence on replay.
+    first = "qa_admission" not in n
+    pin = keyed and (first or "installation" in n["qa_admission"])
+    installation = qualify_installation(n["tool"]) if pin else None
     offered = capabilities(h, qualify=True)
     limits = offered["limits"]
     raw = read(Path(n["root"]) / "plan.json")
@@ -209,8 +215,11 @@ def admit(h, journal):
         and 1 <= item["timeout_seconds"] <= limits["timeout_seconds_per_check"] for item in checks
     ), "A required QA timeout exceeds the qualified limit.")
     check(file_digest(n["tool"]["path"]) == n["tool"]["sha256"], "The QA launcher changed during admission.")
+    if pin:
+        check(qualify_installation(n["tool"]) == installation, "QA installation changed during admission.")
+    identity = {"installation": installation} if pin else {}
     check(canonical(approved_plan(h, journal)) == canonical(plan), "QA authority changed during admission.")
-    return {"schema": "sensei.manager.qa-admission/1.0", "status": "supported", "role": "qa",
+    return {**identity, "schema": "sensei.manager.qa-admission/1.0", "status": "supported", "role": "qa",
             "operation": task["required_capabilities"][0], "destination": "trusted_local_process_group",
             "launcher_sha256": n["tool"]["sha256"], "plan_sha256": digest(raw),
             "capabilities_sha256": sha(offered), "schemas_sha256": SCHEMA_SHA.copy(),
@@ -239,6 +248,13 @@ def launch(h, journal):
     check(admit(h, journal) == n["qa_admission"], "QA admission changed before execution.")
     invoke(n["tool"], ["run", "--plan", root / "plan.json", "--plan-sha256", settings["plan_sha256"],
                        "--out", n["run_ref"]], root, timeout=2010)
+
+
+def check_installation(native):
+    admission = native.get("qa_admission", {})
+    if "installation" in admission:
+        check(qualify_installation(native["tool"]) == admission["installation"],
+              "The QA installation differs from its admission.")
 
 
 def observe(h, journal, evidence):
@@ -272,11 +288,14 @@ def observe(h, journal, evidence):
             target, original = directory / "expected.json", directory / "original.json"
             target.write_bytes(canonical(expected))
             original.write_bytes(raw)
+            check_installation(n)
             code, verified = invoke(n["tool"], ["verify-export", "--bundle", bundle, "--export", original,
                 "--export-sha256", digest(raw), "--plan-sha256", settings["plan_sha256"],
                 "--candidate", target, "--suite", settings["suite"], "--task-id", h["task_id"]], root)
         check(code == 0 and verified == raw, "QASensei could not reproduce the pinned native export bytes.")
+    check_installation(n)
     gate_code, gate_raw = invoke(n["tool"], ["gate", "--bundle", bundle], root)
+    check_installation(n)
     gate = parse(gate_raw)
     data = parse(raw)
     closed(data, EXPORT_FIELDS, "sensei.qa/1.0 export")
