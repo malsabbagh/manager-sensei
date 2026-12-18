@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
-from manager_sensei.core import Journal, TYPED_REVIEW_PROFILE, behavior_digest, sha as hash_json
+from manager_sensei.core import Journal, Refusal, TYPED_REVIEW_PROFILE, behavior_digest, sha as hash_json
 from manager_sensei.review_install import WHEEL_SHA256
 from test_native import CLI, pilot, save, sha
 import test_pilot
@@ -186,6 +186,13 @@ class InstalledTransfer(TransferFixture):
               patch("manager_sensei.proposal.freeze", side_effect=AssertionError("unexpected lookup")),
               self.assertRaises(Probe)):
             journal.dispatch_intent("implement", "op-implement", initial["revision"], self.settings, prepare)
+        prepare.assert_called_once()
+        manual = self.settings["admission"]
+        unapproved = self.settings | {"admission": manual | {"proposal_owner": {}}}
+        with (closing(Journal(self.db)) as journal,
+              patch("manager_sensei.proposal.freeze", side_effect=AssertionError("unapproved lookup")),
+              self.assertRaises(Refusal)):
+            journal.dispatch_intent("implement", "op-implement", initial["revision"], unapproved, prepare)
         prepare.assert_called_once()
         self.assertEqual(self.cli("status")["data"], initial)
         for fault in ("wheel", "payload", "inventory"):

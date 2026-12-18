@@ -137,6 +137,15 @@ approved owner and retains the original response. A replacement reader
 or a rewritten State is outside this trusted local fixture. Stop and
 preserve the evidence if either trust assumption fails.
 
+Before retaining a completed proposal Manager also runs the same keyed
+read without `--include-reservation`. Both invocations use only the
+approved settings and original handoff, never an ID from a reply.
+The plain result must match the complete extended result after removing
+the extension. A disagreement or failed confirmation leaves the original
+reservation in place. Both reads are local and cannot submit work.
+This checks consistency across separate reads of one trusted Code store.
+It cannot authenticate a replacement owner.
+
 Manager requires Code's `extensions["code-sensei:reservation-v1"]`.
 The record joins the original key, request and output selection, approved
 plan, configuration, handoff and run ID. Both the envelope and the native

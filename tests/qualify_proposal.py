@@ -192,6 +192,12 @@ class InstalledProposal(ProposalFixture):
         self.invoke_proposal(handoff="other-handoff", expected=3)
         self.invoke_proposal(command="new-command", handoff="other-handoff", expected=3)
         with closing(Journal(self.db)) as journal, patch.object(proposal_admission, "call") as call:
+            # Only the exact, still-reserved ID is unavailable to another
+            # command. An unrelated ID reaches the normal route check.
+            for op, reason in (("op-implement", "handoff_conflict"), ("unrelated", "route_mismatch")):
+                with self.subTest(op=op), self.assertRaises(Refusal) as refusal:
+                    journal.claim("implement", op, first["revision"])
+                self.assertEqual(refusal.exception.code, reason)
             proposal.recover(journal, "other-handoff")
             call.assert_not_called()
             self.assertEqual(journal.events(), before)
@@ -215,6 +221,28 @@ class InstalledProposal(ProposalFixture):
         self.assertEqual(self.task(pending, "implement")["next_action"], "read_existing_proposal")
         ack = json.loads(self.invoke_proposal())["data"]
         with closing(Journal(self.db)) as journal:
+            self.assertIsNone(proposal.observed(journal, ack))
+            before = journal.events()
+            original = proposal_admission.call
+            reads = []
+
+            def disagree(*args, **kwargs):
+                self.assertFalse(journal.db.in_transaction)
+                self.assertEqual(args[2], "provider-operation")
+                self.assertEqual(kwargs["handoff"], ack["handoff_digest"])
+                status, raw = original(*args, **kwargs)
+                self.assertEqual(status, 0)
+                msg = json.loads(raw)
+                reads.append(bool(msg["extensions"]))
+                if msg["extensions"]:
+                    self.replace_native_run(msg, replace_paths=True)
+                return status, json.dumps(msg).encode()
+
+            with (patch.dict(os.environ, self.env), patch.object(proposal_admission, "call", side_effect=disagree),
+                  self.assertRaises(Refusal)):
+                proposal.recover(journal, "op-implement")
+            self.assertEqual(reads, [True, False])
+            self.assertEqual(journal.events(), before)
             self.assertIsNone(proposal.observed(journal, ack))
         recovered = self.cli("resume")["data"]
         self.assertEqual(self.task(recovered, "implement")["next_action"], "awaiting_candidate_freeze")
@@ -332,6 +360,21 @@ class InstalledProposal(ProposalFixture):
         self.assertEqual(self.cli("events"), before)
         self.assertEqual(self.provider_calls.read_text().splitlines(), [pin["request_digest"]])
 
+    def replace_native_run(self, msg, *, replace_paths):
+        from manager_sensei.core import sha as document_sha
+        from uuid import uuid4
+
+        record = msg["extensions"]["code-sensei:reservation-v1"]
+        old, other = record["run_id"], str(uuid4())
+        self.assertNotEqual(old, other)
+        run = msg["data"]
+        if replace_paths:
+            for name in ("output", "control_root", "proposal_path"):
+                run[name] = run[name].replace(old, other)
+        msg["run_id"] = run["run_id"] = record["run_id"] = other
+        for doc in (record, run["proposal"], run):
+            doc["digest"] = document_sha({k: v for k, v in doc.items() if k != "digest"})
+
     def test_rehashed_reply_must_still_match_the_exact_approval_and_native_event(self):
         from copy import deepcopy
         from manager_sensei.core import canonical, parse, sha as document_sha
@@ -395,6 +438,10 @@ class InstalledProposal(ProposalFixture):
                 proposal._observation(ack, settings, canonical(altered))
         record = message["extensions"]["code-sensei:reservation-v1"]
         self.assertEqual(record["digest"], observed["owner_reservation_sha256"])
+        changed_ids = deepcopy(message)
+        self.replace_native_run(changed_ids, replace_paths=False)
+        with self.assertRaises(Refusal):
+            proposal._observation(ack, settings, canonical(changed_ids))
         # Changing all three IDs and resealing the two records must still
         # disagree with the native output reported under the approved State.
         for field in ("output", "control_root", "proposal_path"):

@@ -125,7 +125,7 @@ def _check_paths(bound, settings):
           "Restore the original Code state and checkout.")
 
 
-def call(bound, settings, command, *, handoff=None, reservation=None):
+def call(bound, settings, command, *, handoff=None, reservation=None, include_reservation=True):
     if command == "run":
         # Only propose's winner may submit. A readback or a preflight
         # lacks the committed Manager acknowledgement.
@@ -155,7 +155,7 @@ def call(bound, settings, command, *, handoff=None, reservation=None):
                              "--expected-plan-digest", pin["request_digest"],
                              "--expected-configuration-digest", pin["configuration_digest"],
                              "--handoff-digest", handoff])
-                if command == "provider-operation":
+                if command == "provider-operation" and include_reservation:
                     args.append("--include-reservation")
         _check_paths(bound, settings)
         result = _invoke(bound["tool"], args, root, timeout=75 if command == "run" else 15)

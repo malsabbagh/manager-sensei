@@ -471,6 +471,9 @@ class Journal:
             return result
         row = self.db.execute(f"SELECT plan,revision FROM {table} WHERE id=1").fetchone()
         if table == "native_workflow" and row is not None:
+            # A proposal holds its handoff ID before the dispatch intent
+            # exists. No other new command can consume that exact ID.
+            # Unrelated IDs proceed, and committed replays returned above.
             if payload["kind"] != "dispatch.v1":
                 require(self.db.execute("SELECT 1 FROM task WHERE active_operation=?", (operation_id,)).fetchone() is None,
                         "handoff_conflict", "That operation ID belongs to an active task.", 3)
@@ -827,12 +830,18 @@ class Journal:
             handoff = self._reserve(task_id, operation_id, native=True)
             intent = prepare(handoff)
         else:
+            from .review_exchange import validate_admission
+
+            plan, _ = self._workflow()
+            task = next((t for t in plan["tasks"] if t["task_id"] == task_id), None)
+            require(task and task["role"] == "code" and plan["routes"]["code"]["profile_ref"] == KEYED_CODE_PROFILE,
+                    "proposal_mismatch", "Use the approved keyed Code task.", 3)
+            validate_admission(task, pin, managed=True)
             from . import proposal
+
             prior = proposal.freeze(self, task_id, operation_id)
             require(prior is not None, "proposal_mismatch", "Reserve the original managed proposal before freeze.", 3)
             ack, original, observed, identity = prior
-            plan, _ = self._workflow()
-            task = next(t for t in plan["tasks"] if t["task_id"] == task_id)
             rows = self._rows()
             handoff = self._handoff(plan, task, rows, operation_id, rows[task_id]["attempts"])
             require(handoff["attempt_id"] == ack["attempt_id"], "proposal_mismatch",

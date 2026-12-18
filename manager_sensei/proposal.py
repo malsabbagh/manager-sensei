@@ -216,6 +216,19 @@ def _existing(journal, ack):
     return settings, identity
 
 
+def _confirmed_observation(ack, settings, identity, raw):
+    # Read the original key again through Code's plain public reader. No
+    # fields from the extended reply select the run or the second lookup.
+    status, plain = owner.call(identity, settings, "provider-operation",
+                               handoff=ack["handoff_digest"], include_reservation=False)
+    check(status == 0, "Code could not confirm the original completed proposal.")
+    original = command_result(plain, "provider-operation")
+    extended = command_result(raw, "provider-operation")
+    check(canonical(original) == canonical(extended | {"extensions": {}}),
+          "The reservation and original Code operation disagree. Preserve the existing handoff.")
+    return _observation(ack, settings, raw)
+
+
 def recover(journal, handoff_id):
     """Never submit here. A missing or indeterminate native operation is still owned."""
     with journal._read_transaction():
@@ -226,7 +239,7 @@ def recover(journal, handoff_id):
     status, raw = owner.call(identity, settings, "provider-operation", handoff=ack["handoff_digest"])
     if status != 0:
         return
-    data = _observation(ack, settings, raw)
+    data = _confirmed_observation(ack, settings, identity, raw)
     with journal._write_transaction():
         if observed(journal, ack):
             return
