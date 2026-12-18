@@ -29,6 +29,10 @@ runtime loading or prove that a process never writes another owner's files.
 
 For local reproduction, set `SENSEI_QUALIFICATION_WHEELS` to the keyed transfer
 wheel directory and `QA_SENSEI_FIXTURE_SOURCE` to the pinned QA checkout.
+The script requires one ordinary wheel per product and checks the QA vector
+digest before copying either fixture. The host pip installs directly into
+each separate environment with `--python`. The child environments have no
+bundled pip.
 From outside the sources, use a Python environment with pip supporting
 `--python` and run `python -I "$MANAGER_SOURCE/tests/qualify_independence.py"`.
 To run offline, set `PIP_NO_INDEX=1` and point `PIP_FIND_LINKS` to a

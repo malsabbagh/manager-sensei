@@ -3,15 +3,15 @@ import ast
 import hashlib
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
 import unittest
+import uuid
 import venv
 import zipfile
-
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 MODULES = {
     "manager-sensei": ("manager_sensei",),
@@ -34,13 +34,23 @@ def peer_imports(owner, member, raw):
                     and [a.name for a in node.names] == ["read_handoff_v1"]):
                 continue
             modules = [node.module]
-        elif isinstance(node, ast.Call) and node.args and isinstance(node.args[0], ast.Constant):
-            if (isinstance(node.func, ast.Name) and node.func.id in {"__import__", "import_module"}
-                    or isinstance(node.func, ast.Attribute) and node.func.attr == "import_module"):
-                modules = [node.args[0].value]
+        elif (isinstance(node, ast.Call) and node.args and isinstance(node.args[0], ast.Constant)
+              and ((isinstance(node.func, ast.Name) and node.func.id in {"__import__", "import_module"})
+                   or (isinstance(node.func, ast.Attribute) and node.func.attr == "import_module"))):
+            modules = [node.args[0].value]
         for module in modules:
             if isinstance(module, str) and PACKAGES.get(module.partition(".")[0], owner) != owner:
                 yield member, node.lineno, module
+
+
+def directory(key):
+    value = os.environ.get(key)
+    if not value:
+        raise AssertionError(f"Set {key} to the pinned input directory.")
+    root = Path(value).resolve()
+    if not root.is_dir():
+        raise AssertionError(f"Missing {key} directory: {root}")
+    return root
 
 
 def inventory(root):
@@ -58,6 +68,8 @@ class IndependentProducts(unittest.TestCase):
             (member, "import qasensei as qa"),
             (member, "importlib.import_module('review_sensei.engine')"),
             (member, allowed + ", _private"),
+            (member, "from manager_sensei.review_exchange import _private"),
+            (member, "from manager_sensei.review_exchange._private import read_handoff_v1"),
             ("code_sensei/other.py", allowed),
         ):
             with self.subTest(path=path, code=code):
@@ -65,11 +77,18 @@ class IndependentProducts(unittest.TestCase):
 
     def test_installed_products_in_isolation(self):
         self.assertEqual(set(MODULES), {"manager-sensei", "code-sensei", "review-sensei", "qa-sensei"})
-        wheels = Path(os.environ["SENSEI_QUALIFICATION_WHEELS"]).resolve()
+        wheels = directory("SENSEI_QUALIFICATION_WHEELS")
+        # The host pip installs into clean environments without bundling a
+        # second installer or adding it to a product's dependency set.
+        subprocess.run([sys.executable, "-I", "-m", "pip", "--version"], check=True, timeout=30)
         for name, modules in MODULES.items():
             with self.subTest(name=name), TemporaryDirectory() as tmp:
                 root = Path(tmp).resolve()
-                (wheel,) = wheels.glob(name.replace("-", "_") + "-*.whl")
+                candidates = sorted(wheels.glob(name.replace("-", "_") + "-*.whl"))
+                self.assertEqual(len(candidates), 1,
+                                 f"Expected one wheel for {name} in {wheels}, found {candidates}")
+                wheel = candidates[0]
+                self.assertTrue(wheel.is_file() and not wheel.is_symlink(), wheel)
                 with zipfile.ZipFile(wheel) as archive:
                     members = [p for p in archive.namelist() if p.endswith(".py")]
                     self.assertTrue(members)
@@ -92,15 +111,18 @@ class IndependentProducts(unittest.TestCase):
                 self.assertEqual(set(found), set(modules))
                 self.assertTrue(all(Path(path).resolve().is_relative_to(prefix) for path in found.values()))
 
-                def cli(*args, expected=0):
-                    env = {"PATH": str(prefix / "bin") + os.pathsep + os.defpath, "HOME": str(work),
-                           "PYTHONNOUSERSITE": "1", "PYTHONSAFEPATH": "1", "GIT_CONFIG_NOSYSTEM": "1"}
-                    result = subprocess.run([prefix / "bin" / name, *args], cwd=work, env=env,
-                                            capture_output=True, timeout=30)
-                    self.assertEqual(result.returncode, expected, (name, result.stderr[:300], result.stdout[:300]))
-                    return json.loads(result.stdout) if result.stdout.strip() else None
+                getattr(self, name.split("-")[0])(self.command(prefix, name, work), work)
 
-                getattr(self, name.split("-")[0])(cli, work)
+    def command(self, prefix, name, work):
+        def cli(*args, expected=0):
+            env = {"PATH": str(prefix / "bin") + os.pathsep + os.defpath, "HOME": str(work), "TMPDIR": str(work),
+                   "PYTHONNOUSERSITE": "1", "PYTHONSAFEPATH": "1", "GIT_CONFIG_NOSYSTEM": "1"}
+            result = subprocess.run([prefix / "bin" / name, *args], cwd=work, env=env, check=False,
+                                    capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, expected, (name, result.stderr[:300], result.stdout[:300]))
+            return json.loads(result.stdout) if result.stdout.strip() else None
+
+        return cli
 
     def manager(self, cli, work):
         request = Path(__file__).resolve().parents[1] / "examples/g34-request.json"
@@ -119,7 +141,7 @@ class IndependentProducts(unittest.TestCase):
         self.assertTrue(cli(*args, "providers")["ok"])
         # Manager is optional. Requesting the absent capability must stop here.
         source = work / "never-created.db"
-        result = cli(*args, "manager-handoff", "freeze", "--run-id", "2af97bd9-2852-42cc-bc8b-ae68191f0efa",
+        result = cli(*args, "manager-handoff", "freeze", "--run-id", str(uuid.uuid4()),
                      "--journal", source, "--operation-id", "trial", expected=3)
         self.assertEqual(result["errors"][0]["code"], "manager_exchange_unavailable")
         self.assertEqual(result["errors"][0]["effect_outcome"], "not_sent")
@@ -152,11 +174,23 @@ class IndependentProducts(unittest.TestCase):
         self.assertIsNone(cli("plan", "--diff", "invalid.diff", "--json", "--diff-inventory-only", expected=2))
 
     def qa(self, cli, work):
-        source = Path(os.environ["QA_SENSEI_FIXTURE_SOURCE"]) / "fixtures/manager-m1/v1"
-        cases = json.loads((source / "vectors.json").read_bytes())["cases"]
+        source = directory("QA_SENSEI_FIXTURE_SOURCE")
+        for child in ("fixtures", "manager-m1", "v1"):
+            source = source / child
+            self.assertTrue(source.is_dir() and not source.is_symlink(), source)
+        vectors = source / "vectors.json"
+        self.assertTrue(vectors.is_file() and not vectors.is_symlink(), vectors)
+        raw = vectors.read_bytes()
+        self.assertEqual(hashlib.sha256(raw).hexdigest(),
+                         "54a18bac36941877a3fdb22d589640827ea2bef7bd31d48a5ba9b75da7ff92d5")
+        cases = json.loads(raw)["cases"]
         for name, gate in (("baseline", 1), ("candidate", 0)):
             root = work / name
-            shutil.copytree(source / name, root)
+            origin = source / name
+            self.assertTrue(origin.is_dir() and not origin.is_symlink(), origin)
+            for entry in origin.rglob("*"):
+                self.assertTrue(not entry.is_symlink() and (entry.is_file() or entry.is_dir()), entry)
+            shutil.copytree(origin, root)
             before = inventory(root)
             pin = cases[name]["sha256"]
             result = cli("verify-export", "--bundle", root / "bundle", "--candidate", root / "candidate.json",
@@ -176,6 +210,7 @@ class IndependentProducts(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    result = unittest.main(verbosity=2, exit=False).result
+    suite = unittest.TestLoader().loadTestsFromTestCase(IndependentProducts)
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
     if result.testsRun < 2 or result.skipped or not result.wasSuccessful():
         raise SystemExit("Standalone checks must run without skips.")
