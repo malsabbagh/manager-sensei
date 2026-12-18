@@ -11,6 +11,14 @@ December 16, 2026. The native pilot and the original operator workflow are alpha
 - Fresh-process resume/report and a fail-closed acceptance gate.
 - Portable source, deterministic controls, MIT packaging and initial CI configuration.
 
+## Admission for local QA
+
+[Manager #17](https://github.com/malsabbagh/manager-sensei/issues/17)
+checks the [QA public interface, authority and limits](docs/qa-admission.md)
+before a fresh reservation, then again before selecting the candidate,
+running checks and exporting the result. Changed evidence leaves the
+original reservation visible. Provider qualification remains separate.
+
 ## Proposed protocol projections
 
 [Manager #8](https://github.com/malsabbagh/manager-sensei/issues/8)

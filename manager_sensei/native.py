@@ -203,6 +203,8 @@ def dispatch(journal, task_id, operation_id, revision, settings, *, submission=N
         details = impl.prepare(h, settings, root, journal)
         intent = {"component": impl.COMPONENT, "tool": tool, "root": str(root),
                   "created_at": now(), "settings": settings, **details}
+        if h["task"]["role"] == "qa" and "bundle" not in settings:
+            intent["qa_admission"] = impl.admit(h | {"native": intent}, journal)
         if h["task"]["role"] == "review":
             provider = fields(details, ("provider",), "Review preparation")["provider"]
             intent.update(impl.qualify(tool, root=root, provider=provider, candidate=h["candidate"], typed=typed))
