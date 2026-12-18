@@ -5,7 +5,7 @@ from pathlib import Path
 import tempfile
 from urllib.parse import urlsplit
 
-from .core import HEX, TYPED_REVIEW_PROFILE, Refusal, closed, parse, require, sha
+from .core import HEX, TYPED_REVIEW_PROFILE, Refusal, ReviewWithheld, closed, parse, require, sha
 from .native import check, digest, fields, file_digest, freeze, invoke, read
 from .review_inventory import inventory
 from .review_install import VERSION, provenance, qualify_installation
@@ -192,18 +192,18 @@ def launch(h, journal):
         args.extend(["--fixture-response", root / "fixture.json"])
     outputs = ["result", "outcome"]
     if typed:
-        from .native import ReviewWithheld
         from .review_authority import authorize
         from .typed_review import launch_args
         try:
-            args.extend(launch_args(h))
-            outputs.append("typed")
+            request_args = launch_args(h)
             authorize(h, journal)
         except Refusal as exc:
             reason = "Typed Review withheld before analysis."
             if exc.code in {"review_authority", "review_scope"}:
-                reason += " " + exc.message
+                reason += " " + str(exc)
             raise ReviewWithheld("review_withheld", reason, 3) from exc
+        args.extend(request_args)
+        outputs.append("typed")
     # Outside the pre-launch handler. A failed call or capture has unknown effects.
     code, _ = isolated_call(n["tool"], args, root)
     blobs = {}

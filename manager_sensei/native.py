@@ -11,11 +11,10 @@ import stat
 import subprocess
 import tempfile
 
-from .core import MAX_BYTES, KEYED_CODE_PROFILE, MUSE_CODE_PROFILE, TYPED_REVIEW_PROFILE, Refusal, closed, now, require, sha
-
-
-class ReviewWithheld(Refusal):
-    """Manager rejected final typed authority before starting the review."""
+from .core import (
+    MAX_BYTES, KEYED_CODE_PROFILE, MUSE_CODE_PROFILE, TYPED_REVIEW_PROFILE,
+    Refusal, ReviewWithheld, closed, now, require, sha,
+)
 
 
 def check(condition, message):
@@ -191,8 +190,9 @@ def dispatch(journal, task_id, operation_id, revision, settings, *, submission=N
         nonlocal root
         impl = adapter(h["task"]["role"], h["profile_ref"])
         tool = executable(impl.COMPONENT)
-        # This runs only for a fresh, still uncommitted reservation. The
-        # fixed adapter's compatibility probe must not start component work.
+        # Journal._prepare_intent invokes this after _reserve, inside
+        # BEGIN IMMEDIATE for both dispatch and submit. Refusal rolls
+        # the reservation back before any compatibility probe.
         preflight = getattr(impl, "preflight", None)
         typed = h["task"]["role"] == "review" and h["profile_ref"] == TYPED_REVIEW_PROFILE
         if typed:
@@ -219,7 +219,7 @@ def dispatch(journal, task_id, operation_id, revision, settings, *, submission=N
                 from .keyed_adapter import bind_review
                 bind_review(journal, intent)
                 intent["review_authority"] = authority
-                intent["typed"] = admit(h | {"native": intent})
+                intent["typed"] = admit(h | {"native": intent}, journal)
         if h["profile_ref"] == MUSE_CODE_PROFILE:
             intent["verified_code_receipt_sha256"] = impl.pin_code_receipt(h | {"native": intent}, root)
         return intent
@@ -259,7 +259,7 @@ def collect(journal, handoff, *, launch=False):
     except ReviewWithheld as exc:
         # No analysis invocation occurred. Keep the handoff and charge. This
         # is distinct from losing a one-shot response after process start.
-        receipt = evidence.receipt("blocked", exc.message, effects="not_sent")
+        receipt = evidence.receipt("blocked", str(exc), effects="not_sent")
     except (OSError, Refusal, TypeError, ValueError, KeyError, IndexError, AttributeError) as exc:
         if handoff["profile_ref"] == KEYED_CODE_PROFILE and any(
                 t["task_id"] == handoff["task_id"] and t["next_action"] in

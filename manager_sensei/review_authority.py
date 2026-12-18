@@ -1,8 +1,13 @@
 """Admission for Manager's single local typed fixture review."""
 
-from .core import MAX_BYTES, TYPED_REVIEW_PROFILE, behavior_digest, canonical, closed, require, sha
+from .core import KEYED_CODE_PROFILE, MAX_BYTES, TYPED_REVIEW_PROFILE, behavior_digest, canonical, closed, require, sha
 from .review_install import WHEEL_SHA256
-from .typed_review import AUTHORITY, CONFIG, POLICY_SHA, STAGE
+from .native import digest
+
+AUTHORITY = "sensei.manager.review-authority/1.0"
+STAGE = "typed-correctness-v1"
+POLICY_SHA = "2020dafacc81c79e02f134fc66d5b0f2c64a5e9c53cff1e5e66d364d3d7b3e9f"
+CONFIG = digest(b"schema: 1\n")
 
 
 def _check(condition, message):
@@ -12,9 +17,12 @@ def _check(condition, message):
 def decision(h, journal, tool, settings):
     """Use the caller's transaction. These reads share one snapshot.
 
-    Admission runs in the reservation write transaction. Only the process
-    that won it obtains a new read snapshot before analysis.
+    The preparation callback checks before probing and again before
+    writing the request, in the same reservation transaction. Only its
+    winner opens a fresh snapshot for the pre-launch comparison. These
+    Journal reads never begin or end a transaction themselves.
     """
+    _check(journal.db.in_transaction, "Typed Review requires a journal snapshot.")
     closed(settings, ("config", "config_sha256", "fixture_response", "fixture_sha256"), "typed Review settings")
     task = h["task"]
     effects = set(task["permitted_effects"])
@@ -37,6 +45,8 @@ def decision(h, journal, tool, settings):
           and h["candidate"] and canonical(h["candidate"]) == canonical(journal._candidate(rows, plan)),
           "The approved typed Review task, authority or frozen candidate changed.")
     _check(settings["config_sha256"] == CONFIG, "The typed fixture requires its approved configuration.")
+    # The workflow budget counts handoffs across all roles. It grants
+    # no model calls. The fixed fixture policy applies to this task alone.
     return {"schema": AUTHORITY, "role": "review", "operation": "review_candidate",
             "destination": "local_fixture", "stage": STAGE, "policy_sha256": POLICY_SHA,
             "profile_sha256": sha(route), "authority_sha256": sha(plan["approvals"]),
@@ -61,9 +71,14 @@ def authorize(h, journal):
         _check(n["provider"] == "fixture" and n["component"] == "review-sensei"
               and canonical(n["review_authority"]) == canonical(decision(h, journal, n["tool"], n["settings"])),
               "The original typed Review authority changed.")
-        # A keyed Code review also needs the original, still-frozen handoff.
+        plan, _ = journal._workflow()
+        if plan["routes"]["code"]["profile_ref"] != KEYED_CODE_PROFILE:
+            _check("code_freeze_sha256" not in n, "Unexpected keyed Code freeze.")
+            return
+        # Read the keyed adapter's original journal evidence, without
+        # invoking Code or changing the committed handoff.
         from .keyed_adapter import bind_review
         observed = {"tool": n["tool"], "settings": n["settings"]}
         bind_review(journal, observed)
-        _check(observed.get("code_freeze_sha256") == n.get("code_freeze_sha256"),
+        _check(observed.get("code_freeze_sha256") and observed["code_freeze_sha256"] == n.get("code_freeze_sha256"),
               "The original Code freeze changed before Review.")

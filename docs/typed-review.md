@@ -37,7 +37,9 @@ retain their existing policies.
 Manager records `sensei.manager.review-authority/1.0` in the private
 handoff and includes it in the invocation ID. It binds the original approvals,
 task, profile, candidate, wheel, launcher, configuration, fixture and policy
-by digest. The plan limits cover the whole workflow. This one-shot task
+by digest. It compares the complete decision again before reading the
+request inputs. The plan's `max_handoffs` spans all roles and `repair_limit`
+is zero. Neither grants provider calls. This one-shot task
 has a separate ceiling of one CLI review, one fixture response and zero
 model submissions. Cost is unknown (`null`). The earlier read-only
 inventory and plan calls do not run analysis.

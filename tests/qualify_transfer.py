@@ -348,8 +348,8 @@ class InstalledInventory(unittest.TestCase):
 
     def test_review_covers_deleted_hunks_without_opening_deleted_files(self):
         from manager_sensei import review_adapter, typed_review
-        from manager_sensei.core import Refusal
-        from manager_sensei.native import Evidence, ReviewWithheld, digest, executable
+        from manager_sensei.core import Refusal, ReviewWithheld
+        from manager_sensei.native import Evidence, digest, executable
 
         change = test_review_inventory.make_change(Path(self.enterContext(TemporaryDirectory())).resolve())
         root = change.root / "review"
@@ -371,7 +371,7 @@ class InstalledInventory(unittest.TestCase):
         # The standalone reviewer gets a CLI request built directly from
         # the external inventory. No Manager dispatch or approved task exists.
         with self.assertRaises(Refusal):
-            typed_review.admit(h)
+            typed_review.admit(h, Mock())
         self.assertFalse((root / "request.json").exists())
         files = typed_review.snapshot(h, root, change.diff)
         self.assertEqual(files, change.files)

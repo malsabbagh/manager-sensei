@@ -6,7 +6,7 @@ import os
 from unittest.mock import patch
 
 from manager_sensei import keyed_adapter, native, review_adapter, review_authority, typed_review
-from manager_sensei.core import Journal, Refusal, behavior_digest, sha
+from manager_sensei.core import Journal, Refusal, ReviewWithheld, behavior_digest, sha
 from manager_sensei.native import dispatch
 from qualify_transfer import TransferFixture
 from test_native import save
@@ -108,7 +108,7 @@ class ReviewAuthority(TransferFixture):
             with (patch.object(journal, "_workflow", return_value=(plan, revision)),
                   patch.object(review_authority, "decision", wraps=review_authority.decision) as decide,
                   patch.object(keyed_adapter, "bind_review", wraps=keyed_adapter.bind_review) as freeze):
-                with self.assertRaises(native.ReviewWithheld) as withheld:
+                with self.assertRaises(ReviewWithheld) as withheld:
                     original(handoff, journal)
                 decide.assert_called_once_with(handoff, journal, handoff["native"]["tool"],
                                                handoff["native"]["settings"])
@@ -188,3 +188,30 @@ class ReviewAuthority(TransferFixture):
         self.assertEqual(self.cli("resume")["data"], recovered)
         self.assertEqual(self.dispatch("review", self.review)["data"], recovered)
         self.assertEqual(self.calls.read_bytes(), trace)
+
+    def test_every_authority_field_checked_before_reading_or_writing_the_request(self):
+        status = self.ready()
+        original = typed_review.admit
+
+        def changed(h, transaction):
+            n = h["native"]
+            decision = n["review_authority"]
+            self.assertTrue({"profile_sha256", "authority_sha256", "policy_sha256", "wheel_sha256",
+                             "launcher_sha256", "config_sha256", "max_model_submissions"} <= decision.keys())
+            variants = [(field, decision | {field: "changed"}) for field in decision]
+            variants += [("extra", decision | {"other": True}),
+                         ("missing", {k: v for k, v in decision.items() if k != "max_cli_reviews"}),
+                         ("type", decision | {"max_model_submissions": False})]
+            with patch.object(typed_review, "read", side_effect=AssertionError("read before full admission")):
+                for field, variant in variants:
+                    other = h | {"native": n | {"review_authority": variant}}
+                    with self.subTest(field=field), self.assertRaisesRegex(Refusal, "authority"):
+                        original(other, transaction)
+            self.assertFalse(os.path.exists(os.path.join(n["root"], "request.json")))
+            return original(h, transaction)
+
+        with closing(Journal(self.db)) as journal, patch.dict(os.environ, self.env):
+            with patch.object(typed_review, "admit", side_effect=changed) as admit:
+                final = dispatch(journal, "review", "op-review", status["revision"], self.review)
+                admit.assert_called_once()
+                self.assertEqual(self.task(final, "review")["state"], "passed")
