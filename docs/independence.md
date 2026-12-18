@@ -46,8 +46,10 @@ or select a production provider.
 
 ## Inspect a blocked G34 draft
 
-Install only the Manager wheel and set `MANAGER_SOURCE` to the absolute
-path of the checkout containing the [public request](../examples/g34-request.json).
+Install only the Manager wheel in a fresh Python 3.11+ environment.
+Activate it so `manager-sensei` and `python3` are on `PATH`. Set
+`MANAGER_SOURCE` to the absolute path of the checkout containing the
+[public request](../examples/g34-request.json).
 This example creates a temporary work directory. Save the plan from the
 command envelope's `data` field. After initialization the journal is enough.
 
