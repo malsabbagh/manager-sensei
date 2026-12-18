@@ -9,6 +9,7 @@ import unittest
 from jsonschema import Draft202012Validator
 
 from code_handoff_example import assess
+from protocol_examples import code_examples, compare, native_effect, qa_example
 from manager_sensei import qa_adapter, review_adapter
 from manager_sensei.core import Refusal, canonical, parse, sha, validate_candidate, validate_receipt
 from manager_sensei.native import Evidence, digest, executable, read
@@ -17,6 +18,7 @@ from manager_sensei.typed_review import wire
 
 
 ROOT = Path(__file__).resolve().parents[1]
+PROJECTION_LOCK_SHA256 = "62f8dee0bc4ab3c5f0565fc3f855f2ef9930ff7f723892ee9b2325ad369bce24"
 CATALOG_SHA256 = "f7457db36d222c099e3cf92d6af76359161e9a399499579f91610bf56f155754"
 
 
@@ -54,6 +56,83 @@ class NativeCatalog(unittest.TestCase):
         cls.catalog = parse(pinned(ROOT / "examples/protocol-v1/catalog.json", CATALOG_SHA256))
         cls.inputs = {role: {name: pinned(cls.roots[role] / name, key) for name, key in files.items()}
                       for role, files in cls.catalog["inputs"].items()}
+
+    def setUp(self):
+        base = ROOT / "examples/protocol-v1"
+        lock = parse(pinned(base / "projection-lock.json", PROJECTION_LOCK_SHA256))
+        raw = pinned(ROOT / "schemas/protocol-v1.schema.json", lock["schema_sha256"])
+        schema = parse(raw)
+        Draft202012Validator.check_schema(schema)
+        self.validator = Draft202012Validator(schema)
+        self.examples = parse(pinned(base / "projections.json", lock["examples_sha256"]))
+        self.normalized = lock["normalized_sha256"]
+        self.assertEqual(set(self.examples), set(self.normalized))
+
+    def assert_projection(self, name, expected):
+        actual = compare(canonical(self.examples[name]), expected, self.validator)
+        self.assertEqual(actual, self.normalized[name])
+
+    def test_proposed_records_cannot_authorize_delivery(self):
+        self.assertIn(PROJECTION_LOCK_SHA256, (ROOT / "docs/protocol-v1.md").read_text(encoding="utf-8"))
+        records = code_examples(self.inputs, self.catalog["producer_revisions"])
+        self.assertEqual(set(records) | {"qa_baseline", "qa_candidate"}, set(self.examples))
+        for name, expected in records.items():
+            with self.subTest(example=name):
+                self.assert_projection(name, expected)
+        self.assertEqual(records["result"]["assessment"], "pending")
+        self.assertEqual(records["result"]["recovery"], "readback_only")
+        self.assertFalse(records["gate"]["delivery_authorized"])
+        self.assertEqual(records["gate"]["decision"], "blocked")
+        self.assertEqual(records["operation"]["effects"], "confirmed")
+        self.assertIsNone(records["context"]["included"])
+        self.assertIsNone(records["context"]["excluded"])
+
+    def test_schema_alone_does_not_establish_provenance(self):
+        e = self.examples
+        qa, code = e["qa_candidate"], e["result"]
+        changes = (
+            ("task", {"base_commit": "0" * 40}), ("task", {"criteria": ["other"]}),
+            ("task", {"context_sha256": "0" * 64}), ("task", {"policy_sha256": "f" * 64}),
+            ("operation", {"component_run_ref": None}), ("operation", {"effects": "pending"}),
+            ("operation", {"request_sha256": "f" * 64}), ("context", {"included": ["task"]}),
+            ("artifact", {"producer": "review-sensei"}), ("artifact", {"producer_revision": "e" * 40}),
+            ("result", {"criteria": [code["criteria"][0] | {"role": "qa"}]}),
+            ("result", {"assessment": "passed"}), ("result", {"obligations": []}),
+            ("qa_candidate", {"criteria": [qa["criteria"][0] | {"role": "review"}]}),
+            ("qa_candidate", {"subject": qa["subject"] | {"task_revision": 2}}),
+            ("qa_candidate", {"evidence": qa["evidence"][:-1]}),
+            ("qa_candidate", {"candidate_sha256": e["qa_baseline"]["candidate_sha256"]}),
+            ("qa_candidate", e["qa_baseline"]), ("gate", {"decision": "passed"}),
+        )
+        for name, delta in changes:
+            with self.subTest(example=name, fields=tuple(delta)):
+                altered = e[name] | delta
+                self.validator.validate(altered)
+                with self.assertRaises(Refusal):
+                    compare(canonical(altered), e[name], self.validator)
+
+    def test_unsupported_state_or_ambiguous_bytes_cannot_be_imported(self):
+        for value in ("confirmed", "not_sent", "unknown"):
+            self.assertEqual(native_effect(value), value)
+        for value in ("pending", "not_requested", None, "succeeded", True):
+            with self.subTest(effect=value), self.assertRaises(Refusal):
+                native_effect(value)
+        result = self.examples["result"]
+        raw = canonical(result)
+        for altered in (
+            result | {"schema": "sensei.result/2.0"}, result | {"usage": 0},
+            result | {"effects": "not_requested"}, result | {"assessment": "success"},
+            result | {"criteria": result["criteria"] * 2}, result | {"evidence": []},
+            result | {"recovery": "retry"}, result | {"publication": "confirmed"},
+            result | {"unexpected": "ignored"},
+        ):
+            with self.subTest(fields=tuple(altered)):
+                self.assertFalse(self.validator.is_valid(altered))
+        for doc in (b'{"usage":null,' + raw[1:], raw + raw, b"\xff",
+                    *(raw.replace(b'"usage":null', b'"usage":' + token)
+                      for token in (b"NaN", b"Infinity", b"-Infinity", b"1e999"))):
+            with self.subTest(size=len(doc)), self.assertRaises(Refusal):
+                compare(doc, result, self.validator)
 
     def test_raw_identity_and_subject_are_not_interchangeable(self):
         path = ROOT / "examples/code-handoff/frozen.json"
@@ -141,6 +220,11 @@ class NativeCatalog(unittest.TestCase):
                     self.assertEqual(captured.blobs[leaf["sha256"]],
                                      qa_adapter.bundle_bytes(root / "bundle", leaf["path"]))
 
+                projection = qa_example(receipt, captured, case, self.catalog["producer_revisions"]["qa"])
+                self.assertEqual(projection["assessment"], case["verdict"])
+                self.assertEqual(projection["recovery"], "readback_only")
+                self.assert_projection("qa_" + name, projection)
+
     def assert_inventory(self, patch, golden):
         tool = executable("review-sensei")
         qualify_installation(tool, typed=True)
@@ -203,6 +287,7 @@ class NativeCatalog(unittest.TestCase):
         self.assertEqual(target["diff_sha256"], digest(native["candidate.patch"]))
         self.assert_inventory(native["candidate.patch"], native["inventory.json"])
 
+        self.assertEqual(set(catalog["examples"]), {"clean", "finding"})
         for name, expected in catalog["examples"].items():
             clean = name == "clean"
             result = native["result.json"] if clean else read(samples / "finding/result.json")

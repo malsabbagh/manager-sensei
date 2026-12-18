@@ -1,0 +1,275 @@
+{
+  "artifact": {
+    "bytes": 1308,
+    "kind": "checkpoint",
+    "producer": "code-sensei",
+    "producer_revision": "6fed53af34399e035937297629edb52eb0a8decb",
+    "schema": "sensei.artifact/1.0",
+    "sha256": "6020e63dd7a115152d46f7d39738274542d48cea7221ff77a43175edcdaffe77"
+  },
+  "context": {
+    "destination": "local_fixture",
+    "excluded": null,
+    "included": null,
+    "requested": [
+      "task"
+    ],
+    "schema": "sensei.context/1.0",
+    "subject": {
+      "role": "code",
+      "task_id": "implement",
+      "task_revision": 1,
+      "workflow_id": "addition-pilot"
+    }
+  },
+  "gate": {
+    "candidate_sha256": "53b2c6a9b83abae3f5a9850669d6119a8bb9e86584b32d67f2f8547769613977",
+    "decision": "blocked",
+    "delivery_authorized": false,
+    "evidence_sha256": "71ee3dec1f197f2fc050763cfeea6f4130ab088c2f1fdcc7ffe2bb5b10bab765",
+    "obligations": [
+      "code",
+      "continuity",
+      "qa",
+      "review"
+    ],
+    "policy_sha256": "c6a0133a888fc1246190f9973c0d878d1a63d1241be92349e43c3cf2c6e9ec80",
+    "schema": "sensei.gate/1.0",
+    "workflow_id": "addition-pilot"
+  },
+  "operation": {
+    "command": "submit",
+    "command_id": "proposal-1",
+    "component_run_ref": "2af97bd9-2852-42cc-bc8b-ae68191f0efa",
+    "effects": "confirmed",
+    "handoff_operation_id": "op-implement",
+    "request_sha256": "a1c672f54b57e8f9263d029a3daa80c30d8788050e5a810e653953a46c821725",
+    "schema": "sensei.operation/1.0",
+    "subject": {
+      "role": "code",
+      "task_id": "implement",
+      "task_revision": 1,
+      "workflow_id": "addition-pilot"
+    }
+  },
+  "qa_baseline": {
+    "assessment": "failed",
+    "candidate_sha256": "068895c58f7d0debfbb1be5aa4969aca00ac715bc5efdce85e212ed71409c7e9",
+    "criteria": [
+      {
+        "id": "invoice-total",
+        "outcome": "failed",
+        "role": "qa"
+      }
+    ],
+    "effects": "confirmed",
+    "evidence": [
+      {
+        "bytes": 2124,
+        "kind": "qa_export",
+        "producer": "qa-sensei",
+        "producer_revision": "83d1d97878b07d700a66c823648a5f0be4040b87",
+        "schema": "sensei.artifact/1.0",
+        "sha256": "bd714e088be5269cd43833e945d8c5e25d7b30f75f6bdc607d50dc3ac6618c59"
+      },
+      {
+        "bytes": 806,
+        "kind": "qa_bundle_manifest",
+        "producer": "qa-sensei",
+        "producer_revision": "83d1d97878b07d700a66c823648a5f0be4040b87",
+        "schema": "sensei.artifact/1.0",
+        "sha256": "66a88a8482867191b61ec012eac403aa284c88c56f3785a867f003541e8a13a7"
+      },
+      {
+        "bytes": 137,
+        "kind": "qa_complete_marker",
+        "producer": "qa-sensei",
+        "producer_revision": "83d1d97878b07d700a66c823648a5f0be4040b87",
+        "schema": "sensei.artifact/1.0",
+        "sha256": "196b32c2beb720163d386bd9365f49dce26f3eb3a4de614f07906783c9df0b60"
+      },
+      {
+        "bytes": 215,
+        "kind": "indexed.0",
+        "producer": "qa-sensei",
+        "producer_revision": "83d1d97878b07d700a66c823648a5f0be4040b87",
+        "schema": "sensei.artifact/1.0",
+        "sha256": "5128e9053455e71ca99770c18e87d9a943e33d873e2b81f1174732ec6a91d7a0"
+      },
+      {
+        "bytes": 0,
+        "kind": "indexed.1",
+        "producer": "qa-sensei",
+        "producer_revision": "83d1d97878b07d700a66c823648a5f0be4040b87",
+        "schema": "sensei.artifact/1.0",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "bytes": 2296,
+        "kind": "indexed.2",
+        "producer": "qa-sensei",
+        "producer_revision": "83d1d97878b07d700a66c823648a5f0be4040b87",
+        "schema": "sensei.artifact/1.0",
+        "sha256": "5349c0a51a645f5dc494cec981c46dff3bc0700083d8ba8b78e956130e866541"
+      },
+      {
+        "bytes": 3359,
+        "kind": "indexed.3",
+        "producer": "qa-sensei",
+        "producer_revision": "83d1d97878b07d700a66c823648a5f0be4040b87",
+        "schema": "sensei.artifact/1.0",
+        "sha256": "a1ad348dbfcf3d027626370ac420ee718fdaba6274bf667da4cb6e2897e8f819"
+      }
+    ],
+    "execution": "completed",
+    "obligations": [],
+    "publication": "not_requested",
+    "recovery": "readback_only",
+    "schema": "sensei.result/1.0",
+    "subject": {
+      "role": "qa",
+      "task_id": "qa",
+      "task_revision": 1,
+      "workflow_id": "cart-pilot"
+    },
+    "usage": null
+  },
+  "qa_candidate": {
+    "assessment": "passed",
+    "candidate_sha256": "f2c78c08552a70fa77ebcbf444e83925cd5dfe776dc799bb42fff934693203a9",
+    "criteria": [
+      {
+        "id": "invoice-total",
+        "outcome": "passed",
+        "role": "qa"
+      }
+    ],
+    "effects": "confirmed",
+    "evidence": [
+      {
+        "bytes": 2126,
+        "kind": "qa_export",
+        "producer": "qa-sensei",
+        "producer_revision": "83d1d97878b07d700a66c823648a5f0be4040b87",
+        "schema": "sensei.artifact/1.0",
+        "sha256": "a5f572467ed185a4102ca7caa0dca651895097df5575819a12fddfe33e3fc603"
+      },
+      {
+        "bytes": 806,
+        "kind": "qa_bundle_manifest",
+        "producer": "qa-sensei",
+        "producer_revision": "83d1d97878b07d700a66c823648a5f0be4040b87",
+        "schema": "sensei.artifact/1.0",
+        "sha256": "1f60ce88515f93919e85a3bcbb86560e0cf6d59b9794b6d1d36c86dd843bca0c"
+      },
+      {
+        "bytes": 137,
+        "kind": "qa_complete_marker",
+        "producer": "qa-sensei",
+        "producer_revision": "83d1d97878b07d700a66c823648a5f0be4040b87",
+        "schema": "sensei.artifact/1.0",
+        "sha256": "3de4e6dd07de3e3aae1f845d4cdc830bc5e0a76bf3b9249365650ddd9181556d"
+      },
+      {
+        "bytes": 215,
+        "kind": "indexed.0",
+        "producer": "qa-sensei",
+        "producer_revision": "83d1d97878b07d700a66c823648a5f0be4040b87",
+        "schema": "sensei.artifact/1.0",
+        "sha256": "89069f253068d75412e2f52b7b4494aa60d288fad0fc971c24d3255d9ac43b85"
+      },
+      {
+        "bytes": 0,
+        "kind": "indexed.1",
+        "producer": "qa-sensei",
+        "producer_revision": "83d1d97878b07d700a66c823648a5f0be4040b87",
+        "schema": "sensei.artifact/1.0",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "bytes": 2296,
+        "kind": "indexed.2",
+        "producer": "qa-sensei",
+        "producer_revision": "83d1d97878b07d700a66c823648a5f0be4040b87",
+        "schema": "sensei.artifact/1.0",
+        "sha256": "c035d22aab10b221b23153328a3067514f89b4ab46dc542981450457d85f459e"
+      },
+      {
+        "bytes": 3343,
+        "kind": "indexed.3",
+        "producer": "qa-sensei",
+        "producer_revision": "83d1d97878b07d700a66c823648a5f0be4040b87",
+        "schema": "sensei.artifact/1.0",
+        "sha256": "3468e196c74b5ca90697328fe64aa12cd05d1e0027b6cd91274e12c9a994220a"
+      }
+    ],
+    "execution": "completed",
+    "obligations": [],
+    "publication": "not_requested",
+    "recovery": "readback_only",
+    "schema": "sensei.result/1.0",
+    "subject": {
+      "role": "qa",
+      "task_id": "qa",
+      "task_revision": 1,
+      "workflow_id": "cart-pilot"
+    },
+    "usage": null
+  },
+  "result": {
+    "assessment": "pending",
+    "candidate_sha256": "53b2c6a9b83abae3f5a9850669d6119a8bb9e86584b32d67f2f8547769613977",
+    "criteria": [
+      {
+        "id": "sum",
+        "outcome": "not_run",
+        "role": "code"
+      }
+    ],
+    "effects": "confirmed",
+    "evidence": [
+      {
+        "bytes": 1308,
+        "kind": "checkpoint",
+        "producer": "code-sensei",
+        "producer_revision": "6fed53af34399e035937297629edb52eb0a8decb",
+        "schema": "sensei.artifact/1.0",
+        "sha256": "6020e63dd7a115152d46f7d39738274542d48cea7221ff77a43175edcdaffe77"
+      }
+    ],
+    "execution": "completed",
+    "obligations": [
+      "code",
+      "continuity",
+      "qa",
+      "review"
+    ],
+    "publication": "not_requested",
+    "recovery": "readback_only",
+    "schema": "sensei.result/1.0",
+    "subject": {
+      "role": "code",
+      "task_id": "implement",
+      "task_revision": 1,
+      "workflow_id": "addition-pilot"
+    },
+    "usage": null
+  },
+  "task": {
+    "base_commit": "be961e42eabbae2202ef244d94e976e9d3408938",
+    "context_sha256": "207393dd63d6cfffac05c2a374783c21a744ff3c17e6ca517c9fa33719601467",
+    "criteria": [
+      "sum"
+    ],
+    "intent": "implement",
+    "policy_sha256": "c6a0133a888fc1246190f9973c0d878d1a63d1241be92349e43c3cf2c6e9ec80",
+    "publication": "not_requested",
+    "schema": "sensei.task/1.0",
+    "subject": {
+      "role": "code",
+      "task_id": "implement",
+      "task_revision": 1,
+      "workflow_id": "addition-pilot"
+    }
+  }
+}

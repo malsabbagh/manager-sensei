@@ -101,7 +101,7 @@ jobs:
 
           for root, pattern, minimum in (
               (sys.argv[1], "test*.py", 131),
-              (sys.argv[1], "qualify_catalog.py", 5),
+              (sys.argv[1], "qualify_catalog.py", 8),
               (sys.argv[1], "qualify_transfer.py", 5),
               (sys.argv[1], "qualify_remediation.py", 3),
               (sys.argv[1], "qualify_ownership.py", 3),
@@ -130,6 +130,7 @@ jobs:
           mv "$RUNNER_TEMP/pilot-installation.json" "$evidence/installation.json"
           cp "$lock" "$evidence/"
           cp "$GITHUB_WORKSPACE/examples/protocol-v1/catalog.json" "$evidence/"
+          cp "$GITHUB_WORKSPACE/examples/protocol-v1/projection-lock.json" "$evidence/"
       - name: Reject private imports and run each wheel without its peers
         env:
           SENSEI_QUALIFICATION_WHEELS: ${{ runner.temp }}/qualification-wheels

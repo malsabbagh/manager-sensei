@@ -1,0 +1,14 @@
+{
+  "examples_sha256": "bf7c73b37a04327f42a7bbc61a27a4404f72fb2d1174e1edfb11b8dfe1c1af06",
+  "normalized_sha256": {
+    "artifact": "65ad1436c43c917ffe0bb3620847f88d42a0978229c37352c71f78a819c5f9a2",
+    "context": "207393dd63d6cfffac05c2a374783c21a744ff3c17e6ca517c9fa33719601467",
+    "gate": "bc58e89bdb605a86b77f6d5bcb7f830fec1bed5a9f33ead8399c19a52e349c9e",
+    "operation": "5485f12fbe08d9bc62b94a3a4a585326646df1401b9f8cb7c86fd698387782a4",
+    "qa_baseline": "ab87c6d1fbf9a7b5a4ee6095e608993d152ef5ef323b399d0879369977664961",
+    "qa_candidate": "5a783b85b32921607461b87c9503be5cc5c7a9c1374ab73e0cce53bb08de3778",
+    "result": "71ee3dec1f197f2fc050763cfeea6f4130ab088c2f1fdcc7ffe2bb5b10bab765",
+    "task": "c4fbec1fe5ace698080d052b1e9b0fe149c61f2fd3feff0df30c03b75c00135d"
+  },
+  "schema_sha256": "95eb82faee1dc73dd8d8972fe00525ffc79ed1d8722ca33a5a221d8df591440f"
+}

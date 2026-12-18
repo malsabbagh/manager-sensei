@@ -1,0 +1,98 @@
+"""Test-only, one-way projections of the exact offline catalog. Never dispatch."""
+from manager_sensei.core import Refusal, canonical, parse, sha
+from manager_sensei.native import check, digest
+
+from code_handoff_example import assess
+
+
+def native_effect(value):
+    """Only these observations can occupy the native Manager effects field."""
+    check(value in ("confirmed", "not_sent", "unknown"), "Unrepresentable native effect.")
+    return value
+
+
+def artifact(role, revision, kind, raw, expected):
+    check(digest(raw) == expected, "Artifact bytes differ from the independent pin.")
+    return {"schema": "sensei.artifact/1.0", "kind": kind, "producer": role + "-sensei",
+            "producer_revision": revision, "sha256": expected, "bytes": len(raw)}
+
+
+def code_examples(inputs, revisions):
+    # The three public examples have already been pinned by the test.
+    observation = parse(inputs["manager"]["examples/code-handoff/observations.json"])
+    raw = inputs["code"]["tests/fixtures/code-handoff/frozen.json"]
+    check(raw == inputs["manager"]["examples/code-handoff/frozen.json"], "Unmatched Code checkpoint.")
+    frozen = parse(raw)
+    state = assess(observation, raw)
+    source, binding = observation["task"], observation["binding"]
+    subject = {k: binding[k] for k in ("workflow_id", "task_id", "task_revision")} | {"role": "code"}
+    # In this example only, the exact request is canonical(observation["task"]).
+    request = canonical(source)
+    check(digest(request) == frozen["task_sha256"], "Unexpected proposal request.")
+    policy = {"required": ["code", "review", "qa", "continuity"], "publication": "not_requested",
+              "source_task_sha256": digest(request)}
+    context = {"schema": "sensei.context/1.0", "subject": subject, "destination": "local_fixture",
+               "requested": ["task"], "included": None, "excluded": None}
+    task = {"schema": "sensei.task/1.0", "subject": subject, "intent": source["intent"],
+            "criteria": [source["criterion"]], "base_commit": source["source"]["base_commit"],
+            "policy_sha256": sha(policy), "context_sha256": sha(context), "publication": policy["publication"]}
+    operation = {k: binding[k] for k in ("command_id", "handoff_operation_id", "component_run_ref")}
+    operation.update(schema="sensei.operation/1.0", subject=subject, command="submit", request_sha256=digest(request),
+                     effects=native_effect(frozen["effects"]))
+    ref = artifact("code", revisions["code"], "checkpoint", raw,
+                   digest(inputs["manager"]["examples/code-handoff/frozen.json"]))
+    # The proposal operation finished. Independent assessment is still pending.
+    result = {"schema": "sensei.result/1.0", "subject": subject, "candidate_sha256": sha(frozen["candidate"]),
+              "execution": "completed", "assessment": "pending", "effects": operation["effects"],
+              "publication": policy["publication"], "recovery": "readback_only", "usage": None, "evidence": [ref],
+              "criteria": [{"role": "code", "id": source["criterion"], "outcome": "not_run"}],
+              "obligations": sorted(state.outstanding)}
+    gate = {"schema": "sensei.gate/1.0", "workflow_id": subject["workflow_id"],
+            "policy_sha256": sha(policy), "candidate_sha256": result["candidate_sha256"],
+            "evidence_sha256": sha(result), "obligations": sorted(state.outstanding),
+            "decision": "blocked", "delivery_authorized": False}
+    return {"task": task, "context": context, "operation": operation, "artifact": ref, "result": result, "gate": gate}
+
+
+def qa_example(receipt, captured, case, revision):
+    """Use only the completed Manager observation of QA's own verified export."""
+    pins = case["sha256"]
+
+    def original(kind, key):
+        return artifact("qa", revision, kind, captured.blobs[key], key)
+
+    evidence = [original(kind, pins[path]) for kind, path in (
+        ("qa_export", "export.json"), ("qa_bundle_manifest", "bundle/manifest.json"),
+        ("qa_complete_marker", "bundle/COMPLETE"))]
+    manifest = parse(captured.blobs[pins["bundle/manifest.json"]])
+    for index, item in enumerate(manifest["artifacts"]):
+        ref = original(f"indexed.{index}", item["sha256"])
+        check(ref["bytes"] == item["size"], "Incorrect QA evidence length.")
+        evidence.append(ref)
+    data = parse(captured.blobs[pins["export.json"]])
+    outcomes = {row["id"]: row["outcome"] for row in data["checks"]}
+    check(len(outcomes) == len(data["checks"]) and outcomes == receipt["criteria"]
+          and data["execution_status"] == "completed" and data["verdict"] == receipt["state"]
+          and data["candidate"] == receipt["candidate"] and data["task_id"] == receipt["task_id"]
+          and data["workflow_id"] == receipt["workflow_id"], "Inconsistent QA result.")
+    # Revision 1 and no publication are fixture policy, never claims by QA.
+    return {"schema": "sensei.result/1.0",
+            "subject": {"workflow_id": data["workflow_id"], "task_id": data["task_id"],
+                        "task_revision": 1, "role": "qa"},
+            "candidate_sha256": sha(data["candidate"]), "execution": data["execution_status"],
+            "assessment": data["verdict"], "effects": native_effect(receipt["effects"]),
+            "publication": "not_requested", "recovery": "readback_only", "usage": None, "evidence": evidence,
+            "criteria": [{"role": "qa", "id": key, "outcome": value} for key, value in outcomes.items()],
+            "obligations": receipt["obligations"]}
+
+
+def compare(raw, expected, validator):
+    """Schema conformance alone cannot prove agreement with an independently rebuilt record."""
+    try:
+        value = parse(raw)
+        actual = canonical(value)
+    except (TypeError, ValueError, OverflowError, RecursionError) as exc:
+        raise Refusal("invalid_projection", "Expected a finite UTF-8 document.", 3) from exc
+    check(validator.is_valid(value), "Unsupported or incomplete protocol projection.")
+    check(actual == canonical(expected), "Projection conflicts with native evidence or trusted policy.")
+    return digest(actual)
