@@ -55,15 +55,18 @@ archived plan, including the archived checker. It applies the pinned
 [quantity.patch](https://github.com/malsabbagh/qa-sensei/blob/976dbd95b3963a77de3453be0dc24b854b9c8b9d/fixtures/invoice-v1/quantity.patch)
 to `invoice.py` and commits that edit alone.
 
-At each revision, installed `qa-sensei plan` and `qa-sensei candidate` must
-reproduce the archived manifest, commit, tree, fixture and diff digests.
+At each revision, the test reads all five files and rebuilds the sorted
+manifest, including the final newline in QA's manifest digest. The archived
+plan and installed `qa-sensei plan` must both match that revision's files.
+Only `invoice.py` changes. Installed `qa-sensei candidate` must reproduce
+the archived commit, tree, fixture and diff digests.
 Only the local repository path and environment digest may differ in the
 candidate. The test uses the local interpreter in the plan. The fresh
 candidates have distinct normalized digests and inherit no verdict.
 Neither the product nor the checker runs.
 
 The edit file and the committed Git diff have different bytes. The test
-passes the 487-byte diff between the two commits to
+passes the Git diff between the two commits to
 `review-sensei plan --diff-inventory-only`. Review and Manager must agree
 with QA's candidate on the diff SHA-256 and with each other on a single
 hunk in `invoice.py`.
