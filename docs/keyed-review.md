@@ -73,6 +73,12 @@ These are deterministic content checks, **not** behavioral QA.
    available to check current state. Neither substitutes for GitHub CI or
    native ReviewSensei approval.
 
+## Independent operation
+
+After the integrated test, [standalone checks](independence.md) exercise
+each of the same archives without the other products installed. This does
+not create a second path for satisfying the original handoff.
+
 ## Reproduce and roll back
 
 The `keyed-typed-transfer` job in [CI](../.github/workflows/ci.yml) builds

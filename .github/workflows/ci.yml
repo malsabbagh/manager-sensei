@@ -168,6 +168,15 @@ jobs:
           if result.testsRun < sum(required.values()) or result.skipped or not result.wasSuccessful():
               raise SystemExit("Every installed transfer control is mandatory")
           PY
+      - name: Reject private imports and run each wheel without its peers
+        env:
+          SENSEI_QUALIFICATION_WHEELS: ${{ runner.temp }}/typed-wheels
+          QA_SENSEI_FIXTURE_SOURCE: ${{ github.workspace }}/component-src/qa
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          python -I "$GITHUB_WORKSPACE/tests/qualify_independence.py"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: keyed-typed-installation
