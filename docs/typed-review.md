@@ -35,9 +35,24 @@ the usual independent Review fixture settings. The fixture is a UTF-8
 JSON object such as `{"summary":"Checked the arithmetic.","candidates":[]}`
 and the config bytes are `schema: 1\n` with one LF. The plan requires an
 extra `typed_evidence` artifact. Keep the full authorized diff and all
-postimages within the existing transport limits. Only ordinary, unambiguous
-text paths with supported postimages qualify. A changed working file cannot
-supply or replace the committed Git blob.
+postimages within the existing transport limits. A changed working file
+cannot supply or replace the committed Git blob.
+
+For independent fixture review, additions, modifications and whole-file
+deletions use the original Git path and global hunk order. Spaces and
+Git's octal quoting of non-ASCII UTF-8 bytes are supported. Other Git
+escapes, including controls, backslashes, quotes and ASCII octals, are
+outside this path profile and cause a refusal. Only LF separates Git
+records, so a Unicode line separator inside source text remains data.
+A deleted file counts toward coverage and has no postimage. A missing
+retained file or a failed read of a required Git blob still blocks review.
+
+The [external Git control](../tests/qualify_transfer.py) exercises the
+installed typed CLI without granting Code a write or issuing a Code
+acceptance. The [keyed route](keyed-review.md) requires an approved
+postimage for every changed path and refuses deletions before reservation.
+Live routes retain their existing ordinary-modification scope. Rename,
+copy, mode-only, binary and ambiguous records are unsupported.
 
 The new capture uses `native_capture.v2`; ordinary journals retain their
 v1 format. The runner checks the installed wheel, launcher, complete

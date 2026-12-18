@@ -2,12 +2,12 @@
 import json
 import os
 from pathlib import Path
-import re
 import tempfile
 from urllib.parse import urlsplit
 
 from .core import HEX, TYPED_REVIEW_PROFILE, Refusal, closed, parse, require, sha
 from .native import check, digest, fields, file_digest, freeze, invoke, read
+from .review_inventory import inventory
 from .review_install import VERSION, provenance, qualify_installation
 
 COMPONENT = "review-sensei"
@@ -16,48 +16,6 @@ CLOUD_MODEL = "deepseek-v4.1-flash:cloud"
 VERSION_TIMEOUT_SECONDS = 5
 VERSION_OUTPUT_BYTES = 256
 PLAN_TIMEOUT_SECONDS = 15
-
-
-def inventory(patch, *, postimage=None):
-    """Count text hunks. Git's newline markers consume no lines; original patch bytes are retained."""
-    files, hunks = [], []
-    path = None
-    left = right = 0
-    header = False
-    for line in patch.decode("utf-8").split("\n"):
-        if left or right:
-            if line == r"\ No newline at end of file":
-                continue
-            check(line and line[0] in " +-", "Unsupported diff hunk.")
-            left -= line[0] in " -"
-            right -= line[0] in " +"
-            check(min(left, right) >= 0, "Inconsistent diff hunk lengths.")
-        elif line.endswith("\r"):
-            # Follow the released inventory's Git framing. CR is allowed
-            # inside source lines, but normalizing transport headers would
-            # change the bytes and path syntax the reviewer actually saw.
-            check(False, "Review requires LF-delimited Git diff headers; CRLF source lines are allowed.")
-        elif line.startswith("diff --git "):
-            match = re.fullmatch(r"diff --git a/([\w./-]+) b/\1", line)
-            check(match and match[1] not in files, "Review requires distinct ordinary text file modifications.")
-            path = match[1]
-            files.append(path)
-            header = False
-        elif line.startswith("+++ "):
-            check(path and line == "+++ b/" + path, "Unsupported review file identity.")
-            header = True
-        elif line.startswith("@@ "):
-            match = re.match(r"@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", line)
-            check(header and match, "Unsupported review hunk.")
-            left = int(match[1]) if match[1] is not None else 1
-            right = int(match[3]) if match[3] is not None else 1
-            hunks.append((len(hunks) + 1, path))
-            if postimage is not None and right:
-                start = int(match[2])
-                postimage.setdefault(path, []).append(range(start, start + right))
-    check(not left and not right and files and set(files) == {p for _, p in hunks},
-          "Every changed file must have a complete reviewable hunk.")
-    return files, hunks
 
 
 def _verify_install(tool, typed):
@@ -104,9 +62,12 @@ def provider_args(provider):
     return ["--provider", "local-ollama"]
 
 
-def validate_inventory(raw, patch):
+def validate_inventory(raw, patch, *, require_postimages=False):
     actual = parse(raw)
-    files, hunks = inventory(patch)
+    deleted = set()
+    files, hunks = inventory(patch, deletions=deleted)
+    if require_postimages:
+        check(not deleted, "Keyed Code requires a postimage for every path and cannot accept deletions.")
     expected = {"schema_version": "1.0", "diff_sha256": digest(patch), "paths": files,
                 "hunks": [{"index": index, "path": path} for index, path in hunks]}
     # Compare canonical JSON, not Python equality (True is not a hunk index).
@@ -173,7 +134,7 @@ def prepare(h, settings, root, journal):
     c = h["candidate"]
     check(c and c["dirty"] is False, "Review requires a frozen candidate.")
     patch = journal.artifact(c["diff_sha256"])
-    inventory(patch)
+    inventory(patch, ordinary=provider != "fixture")
     with (root / "input.diff").open("xb") as stream:
         stream.write(patch)
     return {"run_ref": str(root), "provider": provider}

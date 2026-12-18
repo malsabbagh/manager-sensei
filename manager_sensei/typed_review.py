@@ -93,10 +93,15 @@ def snapshot(h, root, patch):
         digest(patch) == c["diff_sha256"] and git_call(*diff_args) == (0, patch),
         "Git cannot confirm the frozen Review diff.",
     )
-    paths = expected_inventory(patch)["paths"]
+    deleted = set()
+    paths, _ = inventory(patch, deletions=deleted)
     files = {}
     size = 0
     for index, path in enumerate(paths, start=1):
+        if path in deleted:
+            # The bounded diff includes every deletion. Only retained blobs
+            # consume the separate postimage budget. Never mask a failed read.
+            continue
         code, blob = git_call("cat-file", "blob", head + ":" + path)
         size += len(blob)
         # Refer to the ordered inventory, not a private path or blob.
@@ -106,6 +111,8 @@ def snapshot(h, root, patch):
             files[path] = blob.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise Refusal("native_evidence", error, 3) from exc
+    check(set(files).isdisjoint(deleted) and set(files) | deleted == set(paths),
+          "The frozen inventory and postimage paths differ.")
     check(
         git_call(*diff_args) == (0, patch)
         and directory_identity(repo, label="candidate checkout") == binding

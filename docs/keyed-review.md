@@ -36,6 +36,9 @@ admission encoded with Python `json.dumps(admission, ensure_ascii=False,
 sort_keys=True, separators=(",", ":"), allow_nan=False)`. The compiled
 implementation task binds that digest into the approved plan. Expectations
 must exactly cover the scoped changed postimages and product criteria.
+The current keyed Code verifier checks regular postimages only. A file
+deletion is ineligible even when the read-only [independent inventory](typed-review.md#what-is-checked)
+can cover it.
 These are deterministic content checks, **not** behavioral QA.
 
 ## Move the existing run forward
