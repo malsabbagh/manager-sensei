@@ -208,6 +208,9 @@ now has [installed controls](docs/independence.md) for four standalone
 workflows, the opt-in Code to Manager read API and rejection of direct
 private imports. The test uses the same four wheel files as the keyed
 fixture transfer and installs them separately for this check only.
+With Manager installed alone, the test checks help and compares `--version`
+and `capabilities` with the installed package metadata. A missing subcommand
+must return a JSON error and exit 2.
 The [G34 draft](docs/independence.md#inspect-a-blocked-g34-draft) checks
 that a refused QA claim leaves the standalone Manager journal at revision 1
 with no handoffs. The incomplete gate still returns a readable report.

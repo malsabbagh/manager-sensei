@@ -42,10 +42,16 @@ is distinct from approval of an as-yet-unqualified G34 product behavior. Its
 `max_attempts=1` template ceiling is a conservative local handoff limit, not an
 inference or spending grant. The example makes no provider calls.
 
-All commands emit one JSON envelope on stdout (also without `--json`). Request
-files contain the raw `data` object rather than a prior command envelope. Exit 0
-means protocol retrieval/mutation succeeded, including reports of failed tasks;
-2 means invalid input; 3 means policy/state refusal; 4 means local I/O failed.
+`manager-sensei --help` and `manager-sensei --version` print plain text and
+exit 0. Subcommands emit one JSON envelope on stdout even without `--json`.
+For example, `manager-sensei capabilities` reports the installed version in
+`data.version`. Running `manager-sensei` without a subcommand or flags returns
+the JSON error `invalid_cli` and exits 2.
+
+When saving a plan for another command, write only the envelope's `data`
+object to the plan file. Exit 0 means the operation succeeded, including
+reports of failed tasks. Exit 2 means invalid input, 3 means policy or
+state refusal and 4 means local I/O failed.
 `gate` is the explicit CI mapping: exit 3 until every mandatory declared task is
 passed, retained evidence is intact, and no operation/effect obligation remains.
 

@@ -112,18 +112,46 @@ class IndependentProducts(unittest.TestCase):
                 self.assertEqual(set(found), set(modules))
                 self.assertTrue(all(Path(path).resolve().is_relative_to(prefix) for path in found.values()))
 
-                getattr(self, name.split("-")[0])(self.command(prefix, name, work), work)
+                cli = self.command(prefix, name, work)
+                if name == "manager-sensei":
+                    self.assert_manager_discovery(cli, python, work)
+                getattr(self, name.split("-")[0])(cli, work)
 
     def command(self, prefix, name, work):
-        def cli(*args, expected=0):
+        def cli(*args, expected=0, plain=False):
             env = {"PATH": str(prefix / "bin") + os.pathsep + os.defpath, "HOME": str(work), "TMPDIR": str(work),
                    "PYTHONNOUSERSITE": "1", "PYTHONSAFEPATH": "1", "GIT_CONFIG_NOSYSTEM": "1"}
             result = subprocess.run([prefix / "bin" / name, *args], cwd=work, env=env, check=False,
                                     capture_output=True, timeout=30)
             self.assertEqual(result.returncode, expected, (name, result.stderr[:300], result.stdout[:300]))
+            if plain:
+                return result.stdout.decode("utf-8")
             return json.loads(result.stdout) if result.stdout.strip() else None
 
         return cli
+
+    def assert_manager_discovery(self, cli, python, work):
+        # Read metadata with the isolated wheel's interpreter, outside the checkout.
+        probe = "from importlib.metadata import version; print(version('manager-sensei'))"
+        installed = subprocess.check_output([python, "-I", "-c", probe], cwd=work, text=True, timeout=10).strip()
+        self.assertTrue(installed)
+        self.assertEqual(cli("--version", plain=True).strip(), installed)
+        help_text = cli("--help", plain=True)
+        for token in ("manager-sensei", "--help", "--version", "--json", "capabilities"):
+            self.assertIn(token, help_text)
+
+        reply = cli("capabilities")
+        self.assertEqual(cli("capabilities", "--json"), reply)
+        self.assertEqual(reply["schema"], "sensei.manager.command/1.0")
+        self.assertEqual(reply["command"], "capabilities")
+        self.assertIs(reply["ok"], True)
+        self.assertEqual(reply["data"]["schema"], "sensei.manager.capabilities/1.0")
+        self.assertEqual(reply["data"]["version"], installed)
+
+        missing = cli(expected=2)
+        self.assertEqual(missing["schema"], reply["schema"])
+        self.assertIs(missing["ok"], False)
+        self.assertEqual(missing["error"]["code"], "invalid_cli")
 
     def manager(self, cli, work):
         request = Path(__file__).resolve().parents[1] / "examples/g34-request.json"
