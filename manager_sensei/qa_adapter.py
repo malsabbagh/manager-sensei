@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 
 from .core import (
-    HEX, KEYED_CODE_PROFILE, Refusal, behavior_digest, canonical, closed, ident, parse, qa_manifest_entries,
+    HEX, KEYED_CODE_PROFILE, Refusal, behavior_digest, canonical, closed, ident, parse, qa_manifest_entries, replay_receipt,
     require, sha, validate_candidate,
 )
 from .qa_install import qualified_build, qualify_installation
@@ -84,6 +84,34 @@ def witnessed_mismatch(check):
         or (check["reason"] == "nonzero_exit" and check["exit_code"] == 1))
 
 
+def _oracle(plan):
+    # Timestamps and the assessed Git revision vary between the two runs.
+    # A candidate digest alone omits check IDs, arguments and expected values.
+    return canonical([plan["spec"]["checks"], plan["checks"], plan["environment"]])
+
+
+def _check_keyed_oracle(h, journal, frozen):
+    plan = approved_plan(h, journal)
+    baselines = [t for t in plan["tasks"] if t["required_capabilities"] == ["qualify_route"]]
+    check(len(baselines) == 1 and plan["routes"]["code"]["profile_ref"] == KEYED_CODE_PROFILE,
+          "Restore the keyed QA qualification.")
+    baseline = baselines[0]
+    row = journal._rows()[baseline["task_id"]]
+    red = replay_receipt(row, native=True)
+    check(row["state"] == "passed" and red and not journal._evidence_blocker(red, baseline, plan, row),
+          "Restore the original baseline qualification.")
+    manifests = [a for a in red["artifacts"] if a["kind"] == "qa_bundle_manifest"]
+    check(len(manifests) == 1, "Restore the original QA manifest.")
+    manifest = parse(journal.artifact(manifests[0]["sha256"]))
+    operation = journal.operation(red["handoff_operation_id"], kind="dispatch.v1")
+    check(operation and manifest["plan_sha256"] == operation["native"]["settings"]["plan_sha256"],
+          "Restore the original QA plan.")
+    before = frozen_plan(journal.artifact(manifest["plan_sha256"]))
+    require(_oracle(before) == _oracle(frozen)
+            and all(red["candidate"][k] == h["candidate"][k] for k in ("fixture_sha256", "environment_sha256")),
+            "qa_oracle_changed", "Use the exact baseline checks, fixtures, runner and environment.", 3)
+
+
 def prepare(h, settings, root, journal):
     imported = "bundle" in settings
     fields = ["bundle", "export", "export_sha256"] if imported else ["plan"]
@@ -109,7 +137,9 @@ def prepare(h, settings, root, journal):
           and spec["candidate_commit"] == target, "The QA plan belongs to another workflow or candidate.")
     required = {c["id"] for c in spec["checks"] if c["required"] is True}
     check(set(h["task"]["acceptance"]) <= required, "Each QA criterion needs a required native check with its ID.")
-    if not baseline:
+    if not baseline and journal._workflow()[0]["routes"]["code"]["profile_ref"] == KEYED_CODE_PROFILE:
+        _check_keyed_oracle(h, journal, frozen)
+    elif not baseline:
         for previous in journal._rows().values():
             if previous["state"] != "passed":
                 continue
@@ -273,6 +303,13 @@ def launch(h, journal):
     else:
         check(shared["commit"] == h["source"]["base_commit"], "Qualification needs the frozen baseline.")
     check(admit(h, journal) == n["qa_admission"], "QA admission changed before execution.")
+    if "candidate" in h["task"]["inputs"] and n["qa_admission"]["schema"] == PINNED_ADMISSION:
+        # Recheck the retained authority after the external probes. Do not
+        # keep a transaction open across a candidate check or execution.
+        with journal._read_transaction():
+            raw = read(root / "plan.json")
+            check(digest(raw) == settings["plan_sha256"], "The frozen QA plan changed before execution.")
+            _check_keyed_oracle(h, journal, frozen_plan(raw))
     invoke(n["tool"], ["run", "--plan", root / "plan.json", "--plan-sha256", settings["plan_sha256"],
                        "--out", n["run_ref"]], root, timeout=2010)
 

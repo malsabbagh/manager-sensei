@@ -1,8 +1,16 @@
 """Exercise the decision on the original installed transfer with an open Code run."""
+from contextlib import closing
 import json
+import os
+import signal
 from pathlib import Path
+from unittest.mock import patch
 
+from manager_sensei import qa_adapter
+from manager_sensei.core import Journal, Refusal
+from manager_sensei.native import dispatch
 from qualify_transfer import TransferFixture
+from test_native import save, sha
 from test_gate_decision import digest
 
 
@@ -93,3 +101,148 @@ class InstalledDecision(TransferFixture):
         self.assertEqual(self.cli("gate", "--decision")["data"]["decision"], "passed")
         self.assertEqual(self.cli("events"), log)
         self.assertEqual(self.provider_calls.read_bytes(), calls)
+
+    def test_frozen_qa_decision_does_not_expand_the_baseline_check_set(self):
+        self.prepare()
+        first = self.dispatch("implement", self.settings)["data"]
+        original = self.cli("events")
+        frozen = json.loads(Path(self.qa["plan"]).read_bytes())
+        spec = frozen["spec"]
+        check, = spec["checks"]
+        # A second check can use the same interpreter and fixture, producing
+        # an identical candidate digest without being in the baseline plan.
+        for required in (True, False):
+            with self.subTest(required=required):
+                tag = "required" if required else "optional"
+                path = self.root / (tag + "-plan.json")
+                added = check | {"id": "additional", "required": required}
+                request = self.root / (tag + "-spec.json")
+                self.call(["qa-sensei", "plan", "--spec", save(request, spec | {"checks": [check, added]}),
+                           "--out", path])
+                manifest = self.root / (tag + "-candidate.json")
+                self.call(["qa-sensei", "candidate", "--plan", path, "--base-commit", self.base, "--out", manifest])
+                self.assertEqual(json.loads(manifest.read_bytes()), self.candidate)
+                changed = self.qa | {"plan": str(path), "plan_sha256": sha(path.read_bytes())}
+                if required:
+                    refused = self.dispatch("qa", changed, expected=3)
+                else:
+                    refused = self.cli("submit", "--task-id", "qa", "--task-revision", 1,
+                                       "--handoff-operation-id", "op-qa", "--command-id", "submit-qa",
+                                       "--expected-revision", first["revision"],
+                                       "--input", save(self.root / "settings.json", changed), expected=3)
+                self.assertEqual(refused["error"]["code"], "qa_oracle_changed")
+                self.assertEqual(self.cli("events"), original)
+                self.assertEqual(self.cli("status")["data"], first)
+                self.assertFalse((self.repo / self.observation_log).exists())
+        for field in ("environment", "executable", "timeout"):
+            with self.subTest(field=field):
+                altered = json.loads(Path(self.qa["plan"]).read_bytes())
+                if field == "environment":
+                    altered["environment"]["git_sha256"] = "a" * 64
+                elif field == "executable":
+                    altered["checks"][0]["executable"]["sha256"] = "b" * 64
+                else:
+                    altered["spec"]["checks"][0]["timeout_seconds"] += 1
+                path = self.root / "altered.json"
+                save(path, altered)
+                changed = self.qa | {"plan": str(path), "plan_sha256": sha(path.read_bytes())}
+                self.assertEqual(self.dispatch("qa", changed, expected=3)["error"]["code"], "qa_oracle_changed")
+        self.assertEqual(self.cli("events"), original)
+        self.assertEqual(self.cli("status")["data"], first)
+        self.assertFalse((self.repo / self.observation_log).exists())
+        calls = [json.loads(line) for line in self.calls.read_text().splitlines()]
+        self.assertEqual(sum(t == "qa-sensei" and a[0] == "run" for t, a in calls), 1)
+        self.assertEqual(self.task(self.dispatch("qa", self.qa)["data"], "qa")["state"], "passed")
+        self.assertEqual((self.repo / self.observation_log).read_text(), "5\n")
+
+    def test_missing_baseline_after_candidate_selection_holds_the_original_qa_attempt(self):
+        self.prepare()
+        first = self.dispatch("implement", self.settings)["data"]
+        probes = []
+        failures = []
+        invoke = qa_adapter.invoke
+
+        def witness(tool, args, cwd, **bounds):
+            result = invoke(tool, args, cwd, **bounds)
+            probes.append(args[0])
+            return result
+
+        with closing(Journal(self.db)) as journal, patch.dict(os.environ, self.env):
+            read = journal.artifact
+
+            def unavailable(key):
+                if (key == self.baseline["plan_sha256"] and "candidate" in probes
+                        and "run" not in probes and not failures):
+                    failures.append(key)
+                    raise Refusal("native_evidence", "Baseline unavailable.", 3)
+                return read(key)
+
+            with patch.object(qa_adapter, "invoke", side_effect=witness), patch.object(
+                journal, "artifact", side_effect=unavailable
+            ):
+                report = dispatch(journal, "qa", "op-qa", first["revision"], self.qa)
+        self.assertNotIn("run", probes)
+        self.assertEqual(failures, [self.baseline["plan_sha256"]])
+        self.assertEqual(report["handoffs_used"], first["handoffs_used"] + 1)
+        row = self.task(report, "qa")
+        self.assertEqual((row["state"], row["attempts"]), ("blocked", 1))
+        self.assertEqual(row["receipt"]["effects"], "unknown")
+        recovered = self.cli("resume")["data"]
+        self.assertEqual(self.task(recovered, "qa")["attempts"], 1)
+        self.assertEqual(self.task(recovered, "qa")["state"], "blocked")
+        self.assertFalse((self.repo / self.observation_log).exists())
+
+    def test_explicit_zero_exit_qa_failure_survives_reply_loss_and_missing_review(self):
+        self.start()
+        # Freeze a separate negative control before baseline. The candidate
+        # reports failure even though the sum and process exit both look good.
+        source = self.repo / "check_sum.py"
+        self.assertEqual(source.read_text().count("'status':'passed'"), 1)
+        source.write_text(source.read_text().replace(
+            "'status':'passed'", "'status': ('failed' if value == 5 else 'passed')"))
+        self.git("commit", "-qam", "Freeze the deliberate failure control")
+        self.base = self.git("rev-parse", "HEAD")
+        oracle = sha(source.read_bytes())
+        self.propose()
+        self.dispatch("implement", self.settings)
+        self.env["PILOT_REVIEW_FAULT"] = "missing-typed"
+        held = self.dispatch("review", self.review)["data"]
+        self.env.pop("PILOT_REVIEW_FAULT")
+        self.assertEqual(self.task(held, "review")["state"], "blocked")
+
+        args = ("submit", "--task-id", "qa", "--task-revision", "1", "--command-id", "submit-qa",
+                "--handoff-operation-id", "op-qa", "--expected-revision", str(held["revision"]),
+                "--input", save(self.root / "qa-request.json", self.qa))
+        self.env["PILOT_LOSE_ACK"] = "qa-sensei"
+        self.call([*self.manager, *args, "--db", self.db], expected=-signal.SIGKILL)
+        self.env.pop("PILOT_LOSE_ACK")
+        ack = self.cli(*args)
+        report = self.cli("resume")["data"]
+        qa = self.task(report, "qa")
+        self.assertEqual((qa["state"], qa["attempts"]), ("failed", 1))
+        self.assertEqual(qa["receipt"]["candidate"], self.candidate)
+        refs = {r["kind"]: r["sha256"] for r in qa["receipt"]["artifacts"]}
+        with closing(Journal(self.db)) as journal:
+            native, = json.loads(journal.artifact(refs["native_receipt"]))["checks"]
+            export = journal.artifact(refs["qa_export"])
+            self.assertTrue(journal.artifact(refs["qa_complete_marker"]))
+        self.assertEqual((native["exit_code"], native["reported_status"], native["reason"]),
+                         (0, "failed", "reported_failed"))
+        self.assertEqual(native["expected"], native["observed"])
+        self.assertEqual(native["observed"], {"sum": 5})
+        self.assertEqual(export, self.read_qa_export(report, "qa", self.path))
+        self.assertEqual(json.loads(export)["verdict"], "failed")
+        decision = self.cli("gate", "--decision", "--require-current", expected=3)["data"]
+        self.assertEqual(decision["decision"], "failed")
+        self.assertTrue(self.task(decision, "qa")["verified_failure"])
+        self.assertEqual({x["task_id"] for x in decision["unresolved_operations"]}, {"implement", "review"})
+        self.assertFalse(decision["delivery_authorized"])
+        self.assertEqual(self.cli(*args), ack)
+        self.assertEqual(self.cli("resume")["data"], report)
+        self.assertEqual(sha(source.read_bytes()), oracle)
+        self.assertEqual((self.root / "baseline-observations").read_text(), "-1\n")
+        self.assertEqual((self.repo / self.observation_log).read_text(), "5\n")
+        calls = [json.loads(line) for line in self.calls.read_text().splitlines()]
+        self.assertEqual(sum(t == "qa-sensei" and a[0] == "run" for t, a in calls), 2)
+        self.assertEqual(sum(t == "review-sensei" and "--outcome" in a for t, a in calls), 1)
+        self.assertEqual(self.provider_calls.read_text().splitlines(), [self.settings["admission"]["request_digest"]])
