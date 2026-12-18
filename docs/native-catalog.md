@@ -58,8 +58,9 @@ to `invoice.py` and commits that edit alone.
 
 Before each commit, the test checks all five files against that revision's
 archived manifest and compares `git write-tree` with the archived tree ID.
-It then reads the committed blobs with `git cat-file` and rebuilds the
-sorted manifest, including the final newline in QA's digest. The archived
+It then reads the file modes and blob IDs from `git ls-tree -r HEAD`,
+retrieves each blob by ID with `git cat-file` and rebuilds the sorted
+manifest, including the final newline in QA's digest. The archived
 plan and installed `qa-sensei plan` must both match that revision's files.
 The test builds a fresh 725-cent specification from the Git commit and
 the public invoice example. It compares the complete specification with
@@ -76,6 +77,12 @@ checks the raw Git diff against `INVOICE_DIFF_SHA256` and passes it to
 `review-sensei plan --diff-inventory-only`. Review and Manager must agree
 with QA's candidate on the diff SHA-256 and with each other on a single
 hunk in `invoice.py`.
+
+The digest covers the Git headers as well as the edit. The comparison
+uses seven-character blob IDs, the `a/` and `b/` prefixes, the Myers algorithm
+and three lines of context. A Git version that emits different bytes for
+the same edit cannot reproduce this archived candidate. Record
+`git --version` when investigating a mismatch.
 
 Use Python 3.11 or newer in the [POSIX pilot](native-pilot.md#current-workflow).
 Set the [fixture roots](#reproduce) and export `MANAGER_SOURCE` as the

@@ -21,6 +21,7 @@ from manager_sensei.typed_review import wire
 ROOT = Path(__file__).resolve().parents[1]
 PROJECTION_LOCK_SHA256 = "62f8dee0bc4ab3c5f0565fc3f855f2ef9930ff7f723892ee9b2325ad369bce24"
 CATALOG_SHA256 = "b28b8686af4e6a72ea0c2da32138b6dd5d49cd02c162f0cca478598816bd7f2a"
+# QA's archived text diff uses seven-character blob IDs in its index line.
 INVOICE_DIFF_SHA256 = "2cbc294b1510b23eb24c2486a2b7e363e09bb1104521547288141327ca650b16"
 
 
@@ -505,16 +506,12 @@ class NativeCatalog(unittest.TestCase):
             "wait_for_interrupt.py": inputs["fixtures/invoice-v1/product/wait_for_interrupt.py"],
         }
 
-        def manifest(read_file):
-            rows = []
-            for path in sorted(files):
-                raw = read_file(path)
-                rows.append({"path": path, "size": len(raw), "sha256": digest(raw)})
-            return rows
+        def file_record(path, raw):
+            return {"path": path, "size": len(raw), "sha256": digest(raw)}
 
         def commit(name, message, paths):
             archived, plan = verified[name]
-            worktree = manifest(lambda path: read(product / path))
+            worktree = [file_record(path, read(product / path)) for path in sorted(files)]
             self.assertEqual(canonical(worktree), canonical(plan["candidate"]["manifest"]), name)
             git("add", "--", *paths)
             staged = git("write-tree").decode("ascii").strip()
@@ -524,9 +521,15 @@ class NativeCatalog(unittest.TestCase):
             self.assertEqual(head, archived["commit"])
             self.assertEqual(tree, archived["tree"])
 
-            names = git("ls-tree", "-r", "--name-only", head).decode("ascii").splitlines()
-            self.assertEqual(names, sorted(files))
-            blobs = manifest(lambda path: git("cat-file", "blob", f"{head}:{path}"))
+            # Read each blob by the object ID recorded in the new commit, after staging and committing.
+            blobs = []
+            for entry in git("ls-tree", "-r", "HEAD").decode("ascii").splitlines():
+                metadata, path = entry.split("\t", 1)
+                mode, kind, oid = metadata.split()
+                self.assertEqual((mode, kind), ("100644", "blob"), path)
+                raw = git("cat-file", "blob", oid)
+                blobs.append(file_record(path, raw))
+            self.assertEqual([row["path"] for row in blobs], sorted(files))
             self.assertEqual(canonical(blobs), canonical(worktree), name)
             self.assertEqual(canonical(blobs), canonical(plan["candidate"]["manifest"]), name)
             # QA hashes its manifest JSON with a final LF.
@@ -557,7 +560,6 @@ class NativeCatalog(unittest.TestCase):
             self.assertEqual(fresh["tree"], committed["tree"])
             self.assertEqual(fresh["diff_sha256"], digest(change))
             self.assertEqual(fresh["fixture_sha256"], sha({path: digest(files[path]) for path in check["fixtures"]}))
-            self.assertEqual(fresh["environment_sha256"], sha(current["environment"]))
             return current, fresh
 
         git("init", "-q", "--object-format=sha1")
@@ -571,7 +573,9 @@ class NativeCatalog(unittest.TestCase):
         patch.write_bytes(inputs["fixtures/invoice-v1/quantity.patch"])
         git("apply", "--include=invoice.py", patch)
         second = commit("candidate", "Multiply each unit price by quantity", ["invoice.py"])
-        change = git("diff", "--no-ext-diff", "--no-textconv", "--binary", first["commit"], second["commit"], "--")
+        change = git("diff", "--no-ext-diff", "--no-textconv", "--binary", "--abbrev=7", "--no-color",
+                     "--diff-algorithm=myers", "--unified=3", "--src-prefix=a/", "--dst-prefix=b/",
+                     first["commit"], second["commit"], "--")
         self.assertEqual(digest(change), INVOICE_DIFF_SHA256)
         self.assertNotEqual(digest(change), digest(patch.read_bytes()))
         after = freeze("candidate", second, first["commit"], change)
@@ -597,9 +601,15 @@ class NativeCatalog(unittest.TestCase):
         self.assertEqual(len(checks), 1, f"Expected one invoice check in the archived {name} plan")
         local_check = checks[0] | {"argv": [sys.executable, *checks[0]["argv"][1:]]}
         self.assertEqual(canonical(current["spec"]), canonical(plan["spec"] | checkout | {"checks": [local_check]}))
-        self.assertEqual(canonical(current["candidate"]), canonical(plan["candidate"] | checkout))
-        expected = archived | checkout | {"environment_sha256": sha(current["environment"])}
-        self.assertEqual(canonical(fresh), canonical(expected))
+        self.assertEqual(current["candidate"].keys(), plan["candidate"].keys())
+        for key in sorted(plan["candidate"].keys() - {"repository"}):
+            self.assertEqual(canonical(current["candidate"][key]), canonical(plan["candidate"][key]), (name, key))
+        self.assertEqual(current["candidate"]["repository"], checkout["repository"])
+        self.assertEqual(fresh.keys(), archived.keys())
+        for key in sorted(archived.keys() - {"repository", "environment_sha256"}):
+            self.assertEqual(canonical(fresh[key]), canonical(archived[key]), (name, key))
+        self.assertEqual(fresh["repository"], checkout["repository"])
+        self.assertEqual(fresh["environment_sha256"], sha(current["environment"]))
         self.assertNotEqual(sha(fresh), self.examples["qa_" + name]["candidate_sha256"])
 
     def assert_inventory(self, diff, golden):
