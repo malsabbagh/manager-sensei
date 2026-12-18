@@ -63,6 +63,10 @@ policy, execution, outcome, effects and recovery keep both the unaccepted
 Code example and the failed QA observation visible. No runtime command
 accepts a proposed document as delivery evidence.
 
+The [installed checkpoint round trip](docs/protocol-v1.md#code-checkpoint-round-trip)
+checks all three effect values and recovers the original Code fixture from
+an operator journal. The confirmed checkpoint still leaves assessment pending.
+
 ## Native compatibility catalog
 
 The [offline catalog](docs/native-catalog.md) for

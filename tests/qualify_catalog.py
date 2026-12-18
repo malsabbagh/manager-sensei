@@ -11,8 +11,8 @@ from jsonschema import Draft202012Validator
 from code_handoff_example import assess
 from protocol_examples import code_examples, compare, native_effect, qa_example
 from manager_sensei import qa_adapter, review_adapter
-from manager_sensei.core import Refusal, canonical, parse, sha, validate_candidate, validate_receipt
-from manager_sensei.native import Evidence, digest, executable, read
+from manager_sensei.core import Refusal, build_plan, canonical, parse, sha, validate_candidate, validate_receipt
+from manager_sensei.native import Evidence, digest, executable, invoke, read
 from manager_sensei.review_install import LOCK_SHA256, WHEEL_SHA256, qualify_installation
 from manager_sensei.typed_review import wire
 
@@ -192,6 +192,82 @@ class NativeCatalog(unittest.TestCase):
                        accepted=examples["examples/code-handoff/accepted.json"])
         self.assertTrue(state.code_accepted)
         self.assertEqual(state.outstanding, {"continuity"})
+
+    def test_installed_manager_preserves_code_effects_and_checkpoint_bytes(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        tool = executable("manager-sensei")
+
+        def manager(*args, expected=0):
+            code, raw = invoke(tool, [*args, "--db", root / "journal.db"], root,
+                               env={"PATH": os.environ["PATH"], "HOME": str(root), "PYTHONNOUSERSITE": "1"})
+            self.assertEqual(code, expected, raw)
+            result = parse(raw)
+            self.assertEqual(result["command"], args[0])
+            return result["data"] if result["ok"] else result["error"]
+
+        # Use the addition task graph in an operator journal. No native dispatch.
+        source = "tests/fixtures/code-handoff/frozen.json"
+        original = self.inputs["code"][source]
+        frozen = parse(original)
+        observations = parse(self.inputs["manager"]["examples/code-handoff/observations.json"])
+        task = observations["task"]
+        request = parse(read(ROOT / "examples/addition-request.json"))
+        plan = build_plan(request | {"source": task["source"]}, native=True)
+        (root / "plan.json").write_bytes(canonical(plan))
+        manager("init", "--plan", "plan.json", "--operation-id", "init")
+        unknown = {key: frozen[key] for key in ("workflow_id", "task_id", "handoff_operation_id", "component_run_ref")}
+        unknown.update(schema="sensei.manager.receipt/1.0", state="blocked", effects="unknown", candidate=None,
+                       criteria={task["criterion"]: "not_run"}, obligations=[], artifacts=[], reason="Fixture readback")
+        before = unknown | {"handoff_operation_id": "preflight", "component_run_ref": "fixture:preflight",
+                            "effects": "not_sent", "state": "needs_decision"}
+
+        def retain(command, observation, revision, expected=0):
+            (root / "receipt.json").write_bytes(canonical(observation))
+            return manager(command, "--receipt", "receipt.json", "--operation-id", "retain-" + observation["effects"],
+                           "--expected-revision", str(revision), expected=expected)
+
+        def readback(observation, attempts, unresolved):
+            report = manager("resume")
+            code = next(t for t in report["tasks"] if t["task_id"] == frozen["task_id"])
+            self.assertEqual(code["receipt"], observation)
+            self.assertEqual(code["state"], observation["state"])
+            self.assertEqual(native_effect(code["receipt"]["effects"]), observation["effects"])
+            self.assertEqual(report["handoffs_used"], attempts)
+            self.assertEqual([op["operation_id"] for op in report["unresolved_operations"]], unresolved)
+            self.assertEqual(report["proof_scope"], "operator_attestations")
+            self.assertFalse(report["complete"])
+            return report
+
+        for effect in ("pending", "not_requested"):
+            self.assertEqual(retain("observe", before | {"effects": effect}, 1, expected=2)["code"], "invalid_effects")
+        retain("observe", before, 1)
+        readback(before, 0, [])
+        retain("observe", unknown, 2)
+        outstanding = [frozen["handoff_operation_id"]]
+        readback(unknown, 1, outstanding)
+
+        path = root / "checkpoint.json"
+        artifact = {"kind": "checkpoint", "producer": "code-sensei", "path": str(path),
+                    "bytes": len(original), "sha256": digest(original),
+                    "media_type": "application/json", "created_at": "fixture"}
+        checkpoint = unknown | {"effects": frozen["effects"], "candidate": frozen["candidate"],
+                                "obligations": sorted(assess(observations, original).outstanding),
+                                "artifacts": [artifact]}
+        # Same JSON value and length, different bytes. Only the raw digest distinguishes them.
+        path.write_bytes(canonical(frozen).ljust(len(original), b" "))
+        self.assertEqual(retain("record", checkpoint, 3, expected=3)["code"], "artifact_integrity")
+        path.write_bytes(original)
+        retain("record", checkpoint, 3)
+        path.unlink()
+        held = readback(checkpoint, 1, outstanding)
+        self.assertEqual(manager("gate", expected=3), held)
+        expected = self.examples["artifact"]["sha256"]
+        manager("export-artifact", "--sha256", expected, "--output", "restored.json")
+        restored = pinned(root / "restored.json", expected)
+        self.assertEqual(restored, original)
+        inputs = self.inputs | {"code": {source: restored}}
+        for name, record in code_examples(inputs, self.catalog["producer_revisions"]).items():
+            self.assert_projection(name, record)
 
     def test_installed_qa_verification_and_manager_observation(self):
         # Copy only this public fixture. The absolute producer paths in the
