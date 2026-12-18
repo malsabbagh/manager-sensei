@@ -1,13 +1,14 @@
 """Admission for Manager's single local typed fixture review."""
 
+import hashlib
+
 from .core import KEYED_CODE_PROFILE, MAX_BYTES, TYPED_REVIEW_PROFILE, behavior_digest, canonical, closed, require, sha
 from .review_install import WHEEL_SHA256
-from .native import digest
 
 AUTHORITY = "sensei.manager.review-authority/1.0"
 STAGE = "typed-correctness-v1"
 POLICY_SHA = "2020dafacc81c79e02f134fc66d5b0f2c64a5e9c53cff1e5e66d364d3d7b3e9f"
-CONFIG = digest(b"schema: 1\n")
+CONFIG = hashlib.sha256(b"schema: 1\n").hexdigest()
 
 
 def _check(condition, message):
@@ -22,7 +23,7 @@ def decision(h, journal, tool, settings):
     winner opens a fresh snapshot for the pre-launch comparison. These
     Journal reads never begin or end a transaction themselves.
     """
-    _check(journal.db.in_transaction, "Typed Review requires a journal snapshot.")
+    _check(journal.db.in_transaction is True, "Typed Review requires a journal snapshot.")
     closed(settings, ("config", "config_sha256", "fixture_response", "fixture_sha256"), "typed Review settings")
     task = h["task"]
     effects = set(task["permitted_effects"])
@@ -58,7 +59,11 @@ def decision(h, journal, tool, settings):
 
 
 def authorize(h, journal):
-    """Read the committed handoff again before the one-shot review."""
+    """Check the complete committed intent, including its original authority.
+
+    The caller has left the write transaction. One fresh read snapshot
+    covers the stored dispatch, approvals, candidate and any Code freeze.
+    """
     n = h["native"]
     _check(h.get("dispatch") == "intent_committed" and type(n.get("review_authority")) is dict,
           "Typed Review needs a committed dispatch with its original authority.")
@@ -77,8 +82,7 @@ def authorize(h, journal):
             return
         # Read the keyed adapter's original journal evidence, without
         # invoking Code or changing the committed handoff.
-        from .keyed_adapter import bind_review
-        observed = {"tool": n["tool"], "settings": n["settings"]}
-        bind_review(journal, observed)
-        _check(observed.get("code_freeze_sha256") and observed["code_freeze_sha256"] == n.get("code_freeze_sha256"),
+        from .keyed_adapter import review_freeze
+        frozen = review_freeze(journal, n["tool"], n["settings"]["fixture_sha256"])
+        _check(frozen and frozen == n.get("code_freeze_sha256"),
               "The original Code freeze changed before Review.")

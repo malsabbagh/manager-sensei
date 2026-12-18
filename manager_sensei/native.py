@@ -216,8 +216,10 @@ def dispatch(journal, task_id, operation_id, revision, settings, *, submission=N
             intent.update(impl.qualify(tool, root=root, provider=provider, candidate=h["candidate"], typed=typed))
             if typed:
                 from .typed_review import admit
-                from .keyed_adapter import bind_review
-                bind_review(journal, intent)
+                from .keyed_adapter import review_freeze
+                frozen = review_freeze(journal, tool, settings["fixture_sha256"])
+                if frozen is not None:
+                    intent["code_freeze_sha256"] = frozen
                 intent["review_authority"] = authority
                 intent["typed"] = admit(h | {"native": intent}, journal)
         if h["profile_ref"] == MUSE_CODE_PROFILE:

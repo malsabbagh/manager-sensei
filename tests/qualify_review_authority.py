@@ -107,7 +107,7 @@ class ReviewAuthority(TransferFixture):
             # the fresh authority decision itself to stop the launch first.
             with (patch.object(journal, "_workflow", return_value=(plan, revision)),
                   patch.object(review_authority, "decision", wraps=review_authority.decision) as decide,
-                  patch.object(keyed_adapter, "bind_review", wraps=keyed_adapter.bind_review) as freeze):
+                  patch.object(keyed_adapter, "review_freeze", wraps=keyed_adapter.review_freeze) as freeze):
                 with self.assertRaises(ReviewWithheld) as withheld:
                     original(handoff, journal)
                 decide.assert_called_once_with(handoff, journal, handoff["native"]["tool"],
@@ -215,3 +215,64 @@ class ReviewAuthority(TransferFixture):
                 final = dispatch(journal, "review", "op-review", status["revision"], self.review)
                 admit.assert_called_once()
                 self.assertEqual(self.task(final, "review")["state"], "passed")
+
+    def test_input_failure_before_analysis_is_not_sent(self):
+        status = self.ready()
+        isolation = review_adapter.isolated_call
+        reviews = []
+
+        def watch(tool, args, cwd, **kw):
+            if "--outcome" in args:
+                reviews.append(tuple(args))
+            return isolation(tool, args, cwd, **kw)
+
+        with closing(Journal(self.db)) as journal, patch.dict(os.environ, self.env):
+            with (patch.object(typed_review, "launch_args", side_effect=OSError("local path detail")) as read,
+                  patch.object(review_adapter, "isolated_call", side_effect=watch)):
+                held = dispatch(journal, "review", "op-review", status["revision"], self.review)
+            read.assert_called_once()
+            self.assertEqual(reviews, [])
+            self.assertIsNone(journal.operation("capture." + sha("op-review")))
+            review = self.task(held, "review")
+            self.assertEqual(review["state"], "blocked")
+            self.assertEqual(review["receipt"]["effects"], "not_sent")
+            self.assertNotIn("local path detail", json.dumps(held))
+        trace = self.calls.read_bytes()
+        self.assertEqual(self.cli("resume")["data"], held)
+        self.assertEqual(self.calls.read_bytes(), trace)
+
+    def test_real_reservation_checks_share_a_write_then_a_fresh_launch_read(self):
+        status = self.ready()
+        transitions = []
+        snapshots = []
+        original = review_authority.decision
+
+        def boundary(statement):
+            first = statement.split(maxsplit=1)[0]
+            if first in {"BEGIN", "COMMIT", "ROLLBACK"}:
+                transitions.append(statement)
+
+        def observe(h, journal, tool, settings):
+            current = original(h, journal, tool, settings)
+            snapshots.append((h["dispatch"], tuple(transitions), current))
+            return current
+
+        with closing(Journal(self.db)) as journal, patch.dict(os.environ, self.env):
+            journal.db.set_trace_callback(boundary)
+            with patch.object(review_authority, "decision", side_effect=observe):
+                final = dispatch(journal, "review", "op-review", status["revision"], self.review)
+            self.assertEqual(self.task(final, "review")["state"], "passed")
+            h = journal.operation("op-review", kind="dispatch.v1")
+            n = h["native"]
+            self.assertFalse(journal.db.in_transaction)
+            with self.assertRaisesRegex(Refusal, "snapshot"):
+                original(h, journal, n["tool"], n["settings"])
+        first, second, launch = snapshots
+        self.assertEqual(first, second)
+        self.assertEqual(first[0], "not_performed")
+        self.assertEqual(first[1][-1], "BEGIN IMMEDIATE")
+        self.assertEqual(launch[0], "intent_committed")
+        self.assertEqual(launch[1][:len(first[1]) + 1], (*first[1], "COMMIT"))
+        self.assertEqual(launch[1][-1], "BEGIN")
+        self.assertEqual(launch[2], n["review_authority"])
+        self.assertEqual(launch[2], first[2])
