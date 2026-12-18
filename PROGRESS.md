@@ -83,6 +83,15 @@ observation led to one linked correction within nine total handoffs. The
 original gate still failed after the successor passed. One trusted operator
 owns cross-journal reservations. No live charge or retry policy was tested.
 
+## External review inventory
+
+On December 18, 2026 the [fixture inventory](docs/typed-review.md#what-is-checked)
+for [#9](https://github.com/malsabbagh/manager-sensei/issues/9) matched the
+installed Review CLI on an external Git change. Coverage includes a deleted
+file. Its bytes are absent from the postimage set. A separate typed fixture
+run verified the captured result after removing its output directory from
+the original path. Neither control authorizes new Code paths or live work.
+
 ## Original operator workflow validation
 
 Local macOS / Python 3.14.6: 20 deterministic controls passed (10.458 seconds).

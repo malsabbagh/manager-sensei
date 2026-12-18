@@ -33,6 +33,8 @@ def prepare(h, settings, root, journal):
     check(status == 0, "The shared reviewer cannot inventory this patch.")
     inv = review_adapter.validate_inventory(raw, patch)
     files = snapshot(h | {"candidate": c}, root, patch)
+    # The current Code verifier accepts regular postimages only.
+    check(set(files) == set(inv["paths"]), "Keyed Code cannot attest a deleted postimage.")
     check({p: digest(text.encode()) for p, text in files.items()}
           == {r["path"]: r["sha256"] for r in settings["admission"]["expectations"]},
           "The frozen postimages differ from the approved developer checks.")

@@ -93,10 +93,14 @@ def snapshot(h, root, patch):
         digest(patch) == c["diff_sha256"] and git_call(*diff_args) == (0, patch),
         "Git cannot confirm the frozen Review diff.",
     )
-    paths = expected_inventory(patch)["paths"]
+    deleted = set()
+    paths, _ = inventory(patch, deletions=deleted)
     files = {}
     size = 0
     for index, path in enumerate(paths, start=1):
+        if path in deleted:
+            # The exact Git diff above proves deletion. Never mask a failed blob read.
+            continue
         code, blob = git_call("cat-file", "blob", head + ":" + path)
         size += len(blob)
         # Refer to the ordered inventory, not a private path or blob.
