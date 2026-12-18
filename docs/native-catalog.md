@@ -55,8 +55,10 @@ archived plan, including the archived checker. It applies the pinned
 [quantity.patch](https://github.com/malsabbagh/qa-sensei/blob/976dbd95b3963a77de3453be0dc24b854b9c8b9d/fixtures/invoice-v1/quantity.patch)
 to `invoice.py` and commits that edit alone.
 
-At each revision, the test reads all five files and rebuilds the sorted
-manifest, including the final newline in QA's manifest digest. The archived
+Before each commit, the test checks all five files against that revision's
+archived manifest and compares `git write-tree` with the archived tree ID.
+It then reads the committed blobs with `git cat-file` and rebuilds the
+sorted manifest, including the final newline in QA's digest. The archived
 plan and installed `qa-sensei plan` must both match that revision's files.
 Only `invoice.py` changes. Installed `qa-sensei candidate` must reproduce
 the archived commit, tree, fixture and diff digests.
