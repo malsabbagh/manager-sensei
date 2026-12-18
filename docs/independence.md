@@ -38,6 +38,25 @@ From outside the sources, use a Python environment with pip supporting
 To run offline, set `PIP_NO_INDEX=1` and point `PIP_FIND_LINKS` to a
 wheelhouse containing the ordinary dependencies. The [CI workflow](../.github/workflows/ci.yml)
 records the source and archive identities in the matching `typed-installation.json` from
-the same CI run. Separate controls must establish writer exclusion and
-checkout freshness. The current fixture reviewer cannot qualify a live
-route or select a production provider.
+the same CI run. The current fixture reviewer cannot qualify a live route
+or select a production provider.
+
+## Ownership during a transfer
+
+Use the integrated environment from the [keyed example](keyed-review.md).
+Set `MANAGER_CLI` to its installed `manager-sensei` on `PATH`. From outside
+the source trees, run `python -I -B -m unittest discover -s "$MANAGER_SOURCE/tests" -p qualify_ownership.py -v`.
+The [three controls](../tests/qualify_ownership.py) use real installed
+entry points, a disposable local proposal worker and a fixture reviewer.
+
+| Boundary | Accepted | Rejected |
+| --- | --- | --- |
+| Source | Code supplies a proposal, the operator applies it and both verifiers inspect the frozen commit. The QA check writes its observation to a separate temporary directory. | `validate` rejects a second Code writer on the same file and refuses a write grant to either verifier. |
+| State | Review and QA each get a fresh run directory. Their checks preserve Code state, previous run files, the original QA bundle, input fixtures and the proposal count. | Redirecting the run directory through a link to a second owner stops QA before reservation. No observation or output is created there. |
+| Freshness | `gate --require-current` checks the original candidate again after Code settlement and continuity. | A simulated verifier leaves an untracked file. The current gate exits 3, while the original decision stays readable. |
+
+These comparisons cover file bytes, modes and names, including ignored
+and untracked checkout files. They use the commit, tree and index for
+Git metadata. They provide before-and-after evidence for this fixture.
+They cannot detect a transient write that is undone, prevent concurrent
+writes from another process or provide an operating system sandbox.

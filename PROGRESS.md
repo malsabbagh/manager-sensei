@@ -90,7 +90,10 @@ now has [installed controls](docs/independence.md) for four standalone
 workflows, the opt-in Code to Manager read API and rejection of direct
 private imports. The test uses the same four wheel files as the keyed
 fixture transfer and installs them separately for this check only.
-Shared work and concurrent writer exclusion need distinct evidence.
+The [ownership controls](docs/independence.md#ownership-during-a-transfer)
+also check verifier isolation on the frozen checkout, peer state, the
+single-writer plan, refused output redirection and the current gate after
+an unexpected file appears. These are local fixture boundaries.
 
 ## External review inventory
 

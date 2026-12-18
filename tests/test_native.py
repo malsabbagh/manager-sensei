@@ -138,6 +138,8 @@ class CLI(unittest.TestCase):
         self.assertEqual(json.loads(gate)["verdict"], verdict)
         return bundle
 
+    observation_log = ".qa-observations"
+
     def make_product(self):
         self.repo = self.root / "product"
         self.repo.mkdir()
@@ -147,7 +149,7 @@ class CLI(unittest.TestCase):
         (self.repo / "check_sum.py").write_text(
             "import json,sys\nfrom pathlib import Path\nsys.dont_write_bytecode=True\n"
             "from arithmetic import add\nvalue=add(2,3)\n"
-            "with Path('.qa-observations').open('a') as ledger: ledger.write(str(value)+'\\n')\n"
+            f"with Path({self.observation_log!r}).open('a') as ledger: ledger.write(str(value)+'\\n')\n"
             "print(json.dumps({'version':1,'status':'passed','observed':{'sum':value},"
             "'effects':[{'kind':'observation','count':1}]}))\n")
         self.git("init", "-b", "main")

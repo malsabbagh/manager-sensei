@@ -121,8 +121,8 @@ class TransferFixture(CLI):
         first = self.dispatch("qualify", self.baseline)["data"]
         self.assertEqual(self.task(first, "qualify")["state"], "passed")
         self.red = self.read_qa_export(first, "qualify", baseline_file)
-        self.assertEqual((self.repo / ".qa-observations").read_text(), baseline + "\n")
-        (self.repo / ".qa-observations").rename(self.root / "baseline-observations")
+        self.assertEqual((self.repo / self.observation_log).read_text(), baseline + "\n")
+        (self.repo / self.observation_log).rename(self.root / "baseline-observations")
         # The configured owner executes exactly once. Neither Manager nor the importer reruns it.
         args = ("run", "--provider", "codex", "--request", req, "--key", admission["command_id"])
         reply = self.code(*args)
@@ -229,7 +229,7 @@ class InstalledTransfer(TransferFixture):
         self.assertEqual(sum(name == "review-sensei" and "--outcome" in args for name, args in calls), 1)
         self.assertEqual(sum(name == "qa-sensei" and args[0] == "run" for name, args in calls), 2)
         self.assertEqual(self.provider_calls.read_text().splitlines(), [self.settings["admission"]["request_digest"]])
-        self.assertEqual((self.repo / ".qa-observations").read_text(), "5\n")
+        self.assertEqual((self.repo / self.observation_log).read_text(), "5\n")
         self.repo.rename(self.root / "source-offline")
         (self.root / "state").rename(self.root / "state-offline")
         self.db.with_name(self.db.name + ".runs").rename(self.root / "runs-offline")
@@ -276,7 +276,7 @@ class InstalledTransfer(TransferFixture):
         self.assertEqual(self.task(after, "continuity")["state"], "blocked")
         self.assertFalse(self.cli("resume")["data"]["complete"])
         self.assertFalse(self.cli("resume")["data"]["complete"])
-        self.assertEqual((self.repo / ".qa-observations").read_text(), "5\n")
+        self.assertEqual((self.repo / self.observation_log).read_text(), "5\n")
         self.assert_once()
 
     def test_substitution_stale_source_and_racing_recovery(self):
