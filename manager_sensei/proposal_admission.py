@@ -125,7 +125,17 @@ def _check_paths(bound, settings):
           "Restore the original Code state and checkout.")
 
 
-def call(bound, settings, command, *, handoff=None):
+def call(bound, settings, command, *, handoff=None, reservation=None):
+    if command == "run":
+        # Only propose's winner may submit. A readback or a preflight
+        # lacks the committed Manager acknowledgement.
+        check(type(reservation) is dict and reservation.get("acknowledgement") == "reserved"
+              and reservation.get("schema") == "sensei.manager.proposal-reservation/1.0"
+              and reservation["handoff_digest"] == handoff and reservation["identity_sha256"] == sha(bound)
+              and reservation["executable_sha256"] == bound["tool"]["sha256"]
+              and canonical(owner_record(bound, reservation["command_id"], reservation["handoff_operation_id"]))
+                  == canonical(settings["admission"]["proposal_owner"]),
+              "Only the original reserved proposal may submit.")
     with TemporaryDirectory() as temp:
         root = Path(temp)
         check(command in {"providers", "prepare-provider-task", "provider-operation", "run"},
@@ -145,6 +155,8 @@ def call(bound, settings, command, *, handoff=None):
                              "--expected-plan-digest", pin["request_digest"],
                              "--expected-configuration-digest", pin["configuration_digest"],
                              "--handoff-digest", handoff])
+                if command == "provider-operation":
+                    args.append("--include-reservation")
         _check_paths(bound, settings)
         result = _invoke(bound["tool"], args, root, timeout=75 if command == "run" else 15)
         _check_paths(bound, settings)
@@ -161,9 +173,11 @@ def admit(binding, handoff_id, command_id, settings):
     for command in ("run", "provider-operation"):
         with TemporaryDirectory() as private:
             status, help_text = _invoke(tool, [command, "--help"], Path(private), timeout=10)
-        check(status == 0 and all(flag in help_text.split() for flag in (
-            b"--handoff-digest", b"--expected-plan-digest", b"--expected-configuration-digest", b"--key")),
-            "Install the qualified Code CLI with keyed approval and readback.")
+        required = {b"--handoff-digest", b"--expected-plan-digest", b"--expected-configuration-digest", b"--key"}
+        if command == "provider-operation":
+            required.add(b"--include-reservation")
+        check(status == 0 and required.issubset(help_text.split()),
+              "Install the qualified Code CLI with keyed approval and reservation readback.")
     status, raw = call(original, settings, "providers")
     check(status == 0, "Could not inspect the configured Code provider.")
     providers = _observation(raw, "providers")

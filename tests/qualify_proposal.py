@@ -183,8 +183,16 @@ class InstalledProposal(ProposalFixture):
         for _ in range(2):
             self.assertEqual(self.cli("resume")["data"], first)
             self.assertEqual(self.invoke_proposal(), original)
+        with closing(Journal(self.db)) as journal:
+            before = journal.events()
         self.invoke_proposal(command="new-command", expected=3)
         self.invoke_proposal(handoff="other-handoff", expected=3)
+        self.invoke_proposal(command="new-command", handoff="other-handoff", expected=3)
+        with closing(Journal(self.db)) as journal, patch.object(proposal_admission, "call") as call:
+            proposal.recover(journal, "other-handoff")
+            call.assert_not_called()
+            self.assertEqual(journal.events(), before)
+            self.assertEqual(proposal.reservation(journal), json.loads(original)["data"])
         self.dispatch("implement", {}, expected=3)
         self.assertEqual(self.cli("gate", expected=3)["data"], first)
         self.assertEqual(first["handoffs_used"], 2)
@@ -332,7 +340,9 @@ class InstalledProposal(ProposalFixture):
                     ("data.proposal.intent_digest", "a" * 64), ("data.proposal.base_commit", "f" * 40),
                     ("data.proposal.artifact_format", "other"), ("data.proposal.human_review_required", False),
                     ("data.proposal.acceptance_allowed", True), ("data.proposal.files.0.after.sha256", "1" * 64)]
-        variants.append(("run_id", "not-a-native-code-run"))
+        variants.extend([("run_id", "not-a-native-code-run"),
+                         ("run_id", "cfec899b-e058-4bad-b437-b903f6d0a28c"),
+                         ("extensions", {}), ("extensions", None)])
         for field, replacement in variants:
             altered = deepcopy(message)
             node = altered
@@ -346,7 +356,31 @@ class InstalledProposal(ProposalFixture):
                 doc["digest"] = document_sha({k: v for k, v in doc.items() if k != "digest"})
             with self.subTest(field=field), self.assertRaises(Refusal):
                 proposal._observation(ack, settings, canonical(altered))
+        record = message["extensions"]["code-sensei:reservation-v1"]
+        self.assertEqual(record["digest"], observed["owner_reservation_sha256"])
+        self.assertEqual(record["handoff_digest"], ack["handoff_digest"])
+        self.assertEqual(record["operation_key"], settings["admission"]["command_id"])
+        for key, value in (("operation_key", "other"), ("payload_digest", "b" * 64),
+                           ("run_id", "cfec899b-e058-4bad-b437-b903f6d0a28c"), ("plan_digest", "0" * 64),
+                           ("configuration_digest", "c" * 64), ("deadline_ms", True), ("deadline_ms", 0),
+                           ("handoff_digest", "d" * 64), ("unexpected", True), ("digest", "f" * 64)):
+            changed = record | {key: value}
+            if key != "digest":
+                changed["digest"] = document_sha({k: v for k, v in changed.items() if k != "digest"})
+            reply = message | {"extensions": {"code-sensei:reservation-v1": changed}}
+            with self.subTest(reservation=key), self.assertRaises(Refusal):
+                proposal._observation(ack, settings, canonical(reply))
         self.assertEqual(self.provider_calls.read_text().splitlines(), [settings["admission"]["request_digest"]])
+
+    def test_direct_run_helper_requires_the_reserved_authority(self):
+        self.capture_baseline()
+        settings = self.settings_before
+        identity = proposal_admission.identity(settings["state_dir"], settings["request"]["repository"])
+        with patch.object(proposal_admission, "_invoke", return_value=(4, b"")) as invoke:
+            with self.assertRaises(Refusal):
+                proposal_admission.call(identity, settings, "run", handoff="c" * 64)
+            invoke.assert_not_called()
+        self.assertFalse(self.provider_calls.exists())
 
     def test_public_freeze_reader_requires_the_original_proposal_history(self):
         from manager_sensei.review_exchange import read_handoff_v1
@@ -369,7 +403,15 @@ class InstalledProposal(ProposalFixture):
             event = parse(journal.artifact(observation["response_sha256"]))["data"]
             self.assertEqual(implementation["native_event_sha256"], document_sha(event))
             self.assertEqual(bind(journal, original, implementation=implementation), good["binding"])
-            for field in ("native_event_sha256", "proposal_digest", "patch_sha256"):
+            self.assertEqual(implementation["reservation_sha256"], observation["owner_reservation_sha256"])
+            for invalid in (None, [], "not-a-pin"):
+                native = original["native"]
+                malformed = native | {"settings": native["settings"] | {"admission": invalid}}
+                with self.subTest(admission=invalid), self.assertRaises(Refusal):
+                    proposal.check_history(journal, original | {"native": malformed}, good["binding"], 0, implementation)
+            with self.assertRaises(Refusal):
+                proposal.check_history(journal, original, good["binding"] | {"extra": True}, 0, implementation)
+            for field in ("reservation_sha256", "native_event_sha256", "proposal_digest", "patch_sha256"):
                 with self.subTest(field=field), self.assertRaises(Refusal):
                     bind(journal, original, implementation=implementation | {field: "b" * 64})
         self.assertLess(ack["revision"], observation["revision"])

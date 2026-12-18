@@ -125,8 +125,16 @@ code-sensei --state-dir "$state" --json provider-operation \
   --provider codex --request "$request" --key "$code_key" \
   --expected-plan-digest "$request_digest" \
   --expected-configuration-digest "$configuration_digest" \
-  --handoff-digest "$handoff_digest"
+  --handoff-digest "$handoff_digest" --include-reservation
 ```
+
+Manager requires Code's `extensions["code-sensei:reservation-v1"]`.
+The record joins the original key, request and output selection, approved
+plan, configuration, handoff and run ID. Both the envelope and the native
+event must agree with that run. The deadline records the original bound.
+It never authorizes another submission. The freeze must identify this
+same Code record by `reservation_sha256`, separately from the Manager
+acknowledgement.
 
 Match the run ID and patch digest. Inspect the patch at `proposal_path`,
 apply only the approved changes in the disposable repository, commit, run

@@ -139,10 +139,10 @@ These are deterministic content checks, **not** behavioral QA.
 
 Install the selected [Code revision](native-pilot.md#current-workflow)
 from its local pip wheel in the shared virtual environment. The archive
-SHA-256 is `29d4263a2110044430a5e716336e92e1cb76f026e1b14307ce240210f786bfcd`.
+SHA-256 is `0cbc668a87cf7369f52bb275bef8a9a28f5ae13b181b96766737863244e94015`.
 For the 218 original wheel members other than `RECORD`, the digest of the
 canonical path-to-SHA-256 map is
-`c5428e4e22d15a318f164bac71f1eb16b23c6fe11b8972ad0f62cc77a18001ab`.
+`25ba48aa756422ead6010b78ebd858d31e055ee5fb5631797cab8b440e3100a5`.
 Use the pinned build tools, source modes and timestamp. A version string
 or equivalent help output is insufficient.
 

@@ -831,7 +831,10 @@ class Journal:
             ack, settings, observed, identity = prior
             plan, _ = self._workflow()
             task = next(t for t in plan["tasks"] if t["task_id"] == task_id)
-            handoff = self._handoff(plan, task, self._rows(), operation_id, 1)
+            rows = self._rows()
+            handoff = self._handoff(plan, task, rows, operation_id, rows[task_id]["attempts"])
+            require(handoff["attempt_id"] == ack["attempt_id"], "proposal_mismatch",
+                    "Use the reserved attempt.", 3)
             intent = prepare(handoff)
             require(intent["run_ref"] == observed["run_id"] and intent["tool"] == identity["tool"]
                     and intent["state_identity"] == identity["state_identity"]

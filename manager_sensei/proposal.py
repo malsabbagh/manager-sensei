@@ -90,13 +90,34 @@ def _valid_run(run_id):
         return False
 
 
+def _reservation_record(ack, settings, msg):
+    """Bind the native run to Code's original reservation, independently of the event."""
+    pin = settings["admission"]
+    extensions = msg["extensions"]
+    closed(extensions, ("code-sensei:reservation-v1",), "Code reservation evidence")
+    record = extensions["code-sensei:reservation-v1"]
+    closed(record, ("operation_key", "payload_digest", "run_id", "configuration_digest",
+                    "plan_digest", "deadline_ms", "handoff_digest", "digest"), "Code reservation")
+    payload = {"provider": "codex", "request": settings["request"], "output": None}
+    check(record["digest"] == sha({k: v for k, v in record.items() if k != "digest"})
+          and record["payload_digest"] == sha(payload)
+          and record["operation_key"] == msg["operation_key"] == pin["command_id"]
+          and record["handoff_digest"] == ack["handoff_digest"]
+          and record["configuration_digest"] == pin["configuration_digest"]
+          and record["plan_digest"] == pin["request_digest"]
+          and type(record["deadline_ms"]) is int and record["deadline_ms"] > 0
+          and _valid_run(record["run_id"]) and record["run_id"] == msg["run_id"] == msg["data"]["run_id"],
+          "The Code reservation does not match the approved handoff and run.")
+    return record["digest"]
+
+
 def _observation(ack, settings, raw):
     msg = command_result(raw, "provider-operation")
     run, pin = msg["data"], settings["admission"]
     closed(msg, ("kind", "schema_version", "command", "operation_key", "ok", "disposition", "run_id",
                  "run_revision", "state", "data", "errors", "warnings", "next_actions", "extensions"),
            "Code observation")
-    check(_valid_run(run["run_id"]), "Missing original Code operation.")
+    reservation_digest = _reservation_record(ack, settings, msg)
     proc, capture = run["process"], run["capture"]
     check(canonical(proc["receipt"]) == canonical(run["process_receipt"])
           and proc["root_exit_observed"] is True and type(proc["root_exit_code"]) is int
@@ -108,7 +129,7 @@ def _observation(ack, settings, raw):
           "Incomplete Code process or capture.")
     observation = run["observation"]
     expected = settings["profile"]["adapter_configuration"]
-    check(msg["warnings"] == [] and msg["extensions"] == {} and msg["next_actions"] == []
+    check(msg["warnings"] == [] and msg["next_actions"] == []
           and msg["operation_key"] == pin["command_id"] and msg["disposition"] == "observed"
           and msg["run_id"] == run["run_id"] and msg["state"] == run["state"] == "proposal_ready"
           and type(msg["run_revision"]) is int and type(run["revision"]) is int
@@ -145,7 +166,7 @@ def _observation(ack, settings, raw):
               sorted((x["path"], x["sha256"]) for x in pin["expectations"]),
           "The proposal is outside its original approval.")
     return {"command_id": ack["command_id"], "reservation_sha256": sha(ack), "response_sha256": digest(raw),
-            "native_event_sha256": sha(run),
+            "owner_reservation_sha256": reservation_digest, "native_event_sha256": sha(run),
             "run_id": run["run_id"], "run_digest": run["digest"], "proposal_digest": patch["digest"],
             "patch_sha256": patch["patch_sha256"], "controller_submissions": 1}
 
@@ -223,7 +244,7 @@ def propose(journal, task_id, handoff_id, command_id, task_revision, revision, r
     # This process alone won the reservation. Neither the submission reply
     # nor its exit code is authority for a candidate. Read Code's own store.
     try:
-        owner.call(identity, settings, "run", handoff=ack["handoff_digest"])
+        owner.call(identity, settings, "run", handoff=ack["handoff_digest"], reservation=ack)
     except (OSError, Refusal):
         pass
     recover(journal, handoff_id)
@@ -231,6 +252,8 @@ def propose(journal, task_id, handoff_id, command_id, task_revision, revision, r
 
 
 def freeze(journal, task_id, handoff_id):
+    # _prepare_intent runs inside the same BEGIN IMMEDIATE as dispatch.
+    check(journal.db.in_transaction, "Freeze requires the original journal transaction.")
     ack = reservation(journal)
     if not ack or ack["task_id"] != task_id:
         return None
@@ -244,7 +267,8 @@ def freeze(journal, task_id, handoff_id):
 def check_history(journal, h, binding, baseline_revision, implementation):
     """Reconstruct the original subject without opening any component State."""
     n = h["native"]
-    pin = n["settings"]["admission"]
+    pin = n["settings"].get("admission")
+    check(type(pin) is dict, "Missing Code admission.")
     if "proposal_owner" not in pin:
         check("proposal_sha256" not in n, "Unexpected managed proposal.")
         return
@@ -255,7 +279,10 @@ def check_history(journal, h, binding, baseline_revision, implementation):
     identity = {k: n[k] for k in ("state_identity", "checkout_identity", "repository", "tool")}
     identity.update(state_dir=n["settings"]["state_dir"], installation=n["code_installation"],
                     reader_policy_sha256=pin["proposal_owner"]["reader_policy_sha256"])
-    subject = {k: v for k, v in binding.items() if k not in {"dispatch_sha256", "candidate_sha256"}}
+    earlier = ("workflow_id", "task_id", "attempt_id", "operation_id", "behavior_digest",
+               "approval_sha256", "baseline_sha256", "admission_sha256", "journal_sha256")
+    closed(binding, (*earlier, "dispatch_sha256", "candidate_sha256"), "Code handoff binding")
+    subject = {k: binding[k] for k in earlier}
     subject.update(schema="sensei.manager.proposal/1.0", task_revision=1)
     check(saved and baseline_revision < ack["revision"] < saved["revision"] < h["revision"]
           and h["operation_id"] == ack["handoff_operation_id"] and n["run_ref"] == saved["run_id"]
@@ -267,5 +294,6 @@ def check_history(journal, h, binding, baseline_revision, implementation):
           and sha(subject) == ack["handoff_digest"],
           "Use the observed proposal and the same original Code operation.")
     if implementation is not None:
-        check(all(implementation[k] == saved[k] for k in ("proposal_digest", "patch_sha256", "native_event_sha256")),
+        check(implementation.get("reservation_sha256") == saved["owner_reservation_sha256"]
+              and all(implementation[k] == saved[k] for k in ("proposal_digest", "patch_sha256", "native_event_sha256")),
               "The frozen implementation differs from its proposal.")

@@ -6,8 +6,8 @@ from .pilot_install import Wheel, qualify
 
 CODE = Wheel(
     "code-sensei", "0.1.0a1", "code_sensei.cli", ("code_sensei",),
-    "29d4263a2110044430a5e716336e92e1cb76f026e1b14307ce240210f786bfcd",
-    "c5428e4e22d15a318f164bac71f1eb16b23c6fe11b8972ad0f62cc77a18001ab",
+    "0cbc668a87cf7369f52bb275bef8a9a28f5ae13b181b96766737863244e94015",
+    "25ba48aa756422ead6010b78ebd858d31e055ee5fb5631797cab8b440e3100a5",
     218,
 )
 
