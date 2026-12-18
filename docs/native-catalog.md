@@ -77,14 +77,17 @@ checker runs.
 For a second comparison, the test checks out each archived commit in its
 own local clone. It runs `qa-sensei plan` with the archived specification's
 original commit and local paths. It also runs `qa-sensei candidate` on a
-copy of the verified plan with only its two repository labels relocated.
+copy of the verified plan using the freshly measured Git subject. Only
+the two repository labels may differ from the original plan.
 The archived environment remains metadata. Restoring the original repository
 label in the returned candidate must reproduce every byte of the published
 `candidate.json`, including its final newline. The original plans and
 exports stay untouched. The relocated copies are never used for a gate.
 
 The edit file and the committed Git diff have different bytes. The test
-checks the raw Git diff against `INVOICE_DIFF_SHA256` and passes it to
+checks the hunk header, the two additional blank context lines and the
+entire original edit body. It also checks the raw diff against
+`INVOICE_DIFF_SHA256` and passes it to
 `review-sensei plan --diff-inventory-only`. Review and Manager must agree
 with QA's candidate on the diff SHA-256 and with each other on a single
 hunk in `invoice.py`.

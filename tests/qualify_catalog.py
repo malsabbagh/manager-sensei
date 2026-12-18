@@ -523,8 +523,8 @@ class NativeCatalog(unittest.TestCase):
         def file_record(path, raw):
             return {"path": path, "size": len(raw), "sha256": digest(raw)}
 
-        def commit(message, paths):
-            git("add", "--", *paths)
+        def commit(message, staged_paths):
+            git("add", "--", *staged_paths)
             staged = git("write-tree").decode("ascii").strip()
             git("commit", "-qm", message)
             head, tree = git("rev-parse", "HEAD", "HEAD^{tree}").decode("ascii").splitlines()
@@ -559,6 +559,9 @@ class NativeCatalog(unittest.TestCase):
             current = parse(pinned(plan_path, frozen["plan_sha256"]))
             self.assertEqual(canonical(current["spec"]), canonical(spec), name)
             self.assertEqual(canonical(current["candidate"]), canonical(committed), name)
+            # Relative fixture paths refer to the product, even though QA runs from its parent.
+            expected_files = [file_record(path, read(product / path)) for path in check["fixtures"]]
+            self.assertEqual(current["checks"][0]["fixtures"], expected_files)
 
             reply = parse(qa("candidate", "--plan", plan_path, "--base-commit", base, "--out", subject))
             fresh = parse(pinned(subject, reply["sha256"]))
@@ -581,15 +584,21 @@ class NativeCatalog(unittest.TestCase):
         first = commit("Invoice fixture baseline", files.keys())
         before = freeze("baseline", first, first["commit"], b"")
 
+        edit = inputs["fixtures/invoice-v1/quantity.patch"]
         patch = root / "quantity.patch"
-        patch.write_bytes(inputs["fixtures/invoice-v1/quantity.patch"])
+        patch.write_bytes(edit)
         git("apply", "--include=invoice.py", patch)
         second = commit("Multiply each unit price by quantity", ["invoice.py"])
         change = git("diff", "--no-ext-diff", "--no-textconv", "--binary", "--abbrev=7", "--no-color",
                      "--diff-algorithm=myers", "--unified=3", "--src-prefix=a/", "--dst-prefix=b/",
                      first["commit"], second["commit"], "--")
         self.assertEqual(digest(change), INVOICE_DIFF_SHA256)
-        self.assertNotEqual(digest(change), digest(patch.read_bytes()))
+        self.assertNotEqual(digest(change), digest(edit))
+        # Git adds a function label and two blank context lines to the published edit.
+        _, header, body = edit.partition(b"@@ -7,5 +7,5 @@\n")
+        self.assertTrue(header and body)
+        hunk = change.partition(b"+++ b/invoice.py\n")[2]
+        self.assertEqual(hunk, b"@@ -5,7 +5,7 @@ import sys\n \n \n" + body)
         after = freeze("candidate", second, first["commit"], change)
         old_rows, new_rows = before[1]["candidate"]["manifest"], after[1]["candidate"]["manifest"]
         self.assertEqual([row["path"] for row in new_rows if row not in old_rows], ["invoice.py"])
@@ -646,15 +655,20 @@ class NativeCatalog(unittest.TestCase):
         fresh_plan = parse(pinned(fresh_path, reply["plan_sha256"]))
         self.assertEqual(canonical(fresh_plan["candidate"]), canonical(plan["candidate"] | checkout))
 
-        # Candidate reads the archived environment as metadata. Only the two repository labels move.
-        local = plan | {"spec": plan["spec"] | checkout, "candidate": plan["candidate"] | checkout}
+        # Use the newly measured subject. Retain the archive's original environment as metadata.
+        local = plan | {"spec": plan["spec"] | checkout, "candidate": fresh_plan["candidate"]}
+        original_path = {"repository": archived["repository"]}
+        restored_plan = local | {"spec": local["spec"] | original_path,
+                                 "candidate": local["candidate"] | original_path}
+        self.assertEqual(canonical(restored_plan), canonical(plan))
         plan_path, output = root / "relocated.json", root / "candidate.json"
         plan_path.write_bytes(canonical(local) + b"\n")
         reply = parse(qa("candidate", "--plan", plan_path, "--base-commit", archived["base_commit"], "--out", output))
         raw = pinned(output, reply["sha256"])
         self.assertEqual(raw, canonical(reply["candidate"]) + b"\n")
-        self.assertEqual(raw, canonical(archived | checkout) + b"\n")
-        restored = parse(raw) | {"repository": archived["repository"]}
+        replayed = parse(raw)
+        self.assertEqual(replayed["repository"], str(product))
+        restored = replayed | original_path
         self.assertEqual(canonical(restored) + b"\n", original)
         self.assertEqual(git("status", "--porcelain", "--ignored"), b"")
 
