@@ -51,10 +51,31 @@ class Remediation(TransferFixture):
         return "reserved"
 
     def counts(self):
-        calls = [json.loads(line) for line in self.calls.read_text().splitlines()]
+        calls = []
+        for index, line in enumerate(self.calls.read_text().splitlines(), 1):
+            try:
+                record = json.loads(line)
+            except ValueError:
+                self.fail(f"Invalid CLI call JSON at line {index}")
+            if (not isinstance(record, list) or len(record) != 2
+                    or record[0] not in ("code-sensei", "review-sensei", "qa-sensei")
+                    or not isinstance(record[1], list) or not all(isinstance(arg, str) for arg in record[1])):
+                self.fail(f"Invalid CLI call record at line {index}")
+            calls.append(record)
         return (len(self.provider_calls.read_text().splitlines()),
                 sum(name == "review-sensei" and "--outcome" in args for name, args in calls),
-                sum(name == "qa-sensei" and args[0] == "run" for name, args in calls))
+                sum(name == "qa-sensei" and args[:1] == ["run"] for name, args in calls))
+
+    def test_counts_ignore_empty_arguments_and_refuse_damaged_logs(self):
+        self.calls = self.root / "calls.jsonl"
+        self.provider_calls = self.root / "provider-calls"
+        self.provider_calls.touch()
+        self.calls.write_text('["qa-sensei", []]\n["qa-sensei", ["run"]]\n')
+        self.assertEqual(self.counts(), (0, 0, 1))
+        for bad in ("invalid", "[]", '["qa-sensei", "run"]'):
+            self.calls.write_text('["code-sensei", ["--version"]]\n' + bad)
+            with self.subTest(record=bad), self.assertRaisesRegex(AssertionError, "Invalid CLI call .*line 2"):
+                self.counts()
 
     def test_verified_review_finding_holds_the_original_candidate(self):
         self.prepare(finding=True)
