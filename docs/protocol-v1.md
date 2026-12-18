@@ -68,6 +68,38 @@ with exit 2. Restoring it lets the verifier return each original export
 byte for byte with exit 0. The separate `qa-sensei gate` still fails the
 325-cent baseline (exit 1) and passes the 725-cent candidate (exit 0).
 
+## Review evidence round trip
+
+The [installed catalog test](../tests/qualify_catalog.py) imports the
+[clean and advisory examples](https://github.com/malsabbagh/review-sensei/tree/12054803528f7e9853c3a06096bffa485bcec90a/tests/fixtures/review-protocol/v1)
+into separate Manager operator journals. Each `observe` records one existing
+operation. Both examples have exit 0, confirmed execution and publication
+`not_requested`. The original Review 0.9.4 envelopes remain artifacts.
+
+After removing the staged inputs, the test runs `manager-sensei resume`
+and `export-artifact` in fresh processes. It compares the original bytes of
+the request, review, candidate, patch, inventory, configuration, context,
+snapshot, result and outcome. The advisory also retains the finding and
+verification files.
+
+| Example | Files restored | Outstanding Review work on resume |
+| --- | --- | --- |
+| Clean | 10 | None |
+| Advisory | 12 | `review.finding.1` requires reconciliation of the original operation |
+
+Review 0.9.5 reads the exported patch with `plan --diff-inventory-only`.
+Its output must match all 269 bytes of the historical inventory. The test
+compares the ordered paths and hunks with the recovered coverage and checks
+the normalized coverage and verdict digests against the review envelope.
+Both Manager gates exit 3. Neither example starts a review or grants approval.
+
+From the [installed catalog environment](native-catalog.md#reproduce), run
+this check outside the source trees.
+
+```sh
+python -I -m unittest discover -s "$MANAGER_SOURCE/tests" -p qualify_catalog.py -k test_installed_review_round_trip -v
+```
+
 ## Evidence and refusal rules
 
 - Map native effects `confirmed`, `not_sent` and `unknown` without conversion.

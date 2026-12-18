@@ -193,7 +193,7 @@ class NativeCatalog(unittest.TestCase):
         self.assertTrue(state.code_accepted)
         self.assertEqual(state.outstanding, {"continuity"})
 
-    def test_installed_manager_preserves_code_effects_and_checkpoint_bytes(self):
+    def operator_journal(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         tool = executable("manager-sensei")
 
@@ -205,6 +205,10 @@ class NativeCatalog(unittest.TestCase):
             self.assertEqual(result["command"], args[0])
             return result["data"] if result["ok"] else result["error"]
 
+        return root, manager
+
+    def test_installed_manager_preserves_code_effects_and_checkpoint_bytes(self):
+        root, manager = self.operator_journal()
         # Use the addition task graph in an operator journal. No native dispatch.
         source = "tests/fixtures/code-handoff/frozen.json"
         original = self.inputs["code"][source]
@@ -461,18 +465,18 @@ class NativeCatalog(unittest.TestCase):
         self.assertEqual((code, gate["verdict"]), (case["gate_exit"], result["assessment"]))
         self.assertEqual(gate["evidence_integrity"], "passed")
 
-    def assert_inventory(self, patch, golden):
+    def assert_inventory(self, diff, golden):
         tool = executable("review-sensei")
         qualify_installation(tool, typed=True)
+        patch = diff.read_bytes()
         with tempfile.TemporaryDirectory() as tmp:
-            diff = Path(tmp) / "input.patch"
-            diff.write_bytes(patch)
             code, raw = review_adapter.isolated_call(tool, ["plan", "--diff", diff, "--json", "--diff-inventory-only"],
                                                      Path(tmp), timeout=15)
             self.assertEqual(code, 0)
             self.assertEqual(canonical(review_adapter.validate_inventory(raw, patch)), canonical(parse(golden)))
             # Inventory is read-only. Compare all input bytes directly.
             self.assertEqual(diff.read_bytes(), patch)
+            return raw
 
     def assert_review_capabilities(self, core):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -512,10 +516,62 @@ class NativeCatalog(unittest.TestCase):
         patch = parse(inputs["tests/fixtures/diff-inventory/ordinary-text.json"])["diff_utf8"].encode()
         self.assertEqual(digest(patch), hashes["ordinary-text.patch"])
         golden = self.roots["review"] / "tests/fixtures/schemas/golden/diff-inventory.json"
-        self.assert_inventory(patch, pinned(golden, hashes["diff-inventory.json"]))
+        diff = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve() / "input.patch"
+        diff.write_bytes(patch)
+        self.assert_inventory(diff, pinned(golden, hashes["diff-inventory.json"]))
         self.assert_review_capabilities(release["core"])
 
-    def test_historical_envelopes_keep_their_own_producer(self):
+    def review_readback(self, request, review, files):
+        """Keep each historical example in a separate operator journal."""
+        root, manager = self.operator_journal()
+        draft = parse(read(ROOT / "examples/g34-request.json"))
+        source = {key: request["candidate"][key] for key in ("repository", "base_commit")}
+        plan = build_plan(draft | {"source": source})
+        with tempfile.TemporaryDirectory(dir=root) as tmp:
+            stage = Path(tmp)
+            (stage / "plan.json").write_bytes(canonical(plan))
+            manager("init", "--plan", stage / "plan.json", "--operation-id", "init")
+            artifacts = []
+            types = {".patch": "text/x-diff", ".yml": "application/yaml", ".json": "application/json"}
+            for name, raw in files.items():
+                path = stage / name
+                path.write_bytes(raw)
+                artifacts.append({"kind": name, "producer": request["producer"]["name"], "path": str(path),
+                                  "sha256": digest(raw), "bytes": len(raw), "media_type": types[path.suffix],
+                                  "created_at": "fixture"})
+            observation = {
+                "schema": "sensei.manager.receipt/1.0", "workflow_id": plan["workflow_id"], "task_id": "review",
+                "handoff_operation_id": request["operation_id"], "component_run_ref": review["invocation_id"],
+                "state": "blocked", "candidate": request["candidate"],
+                "effects": native_effect(review["execution_effect"]), "obligations": review["obligations"],
+                "criteria": {"result-retained": "passed", "candidate-aligned": "not_run"},
+                "artifacts": artifacts, "reason": "Historical Review qualification only",
+            }
+            (stage / "observation.json").write_bytes(canonical(observation))
+            manager("observe", "--receipt", stage / "observation.json", "--operation-id", "retain",
+                    "--expected-revision", "1")
+
+        self.assertFalse(stage.exists())
+        report = manager("resume")
+        task = next(t for t in report["tasks"] if t["task_id"] == "review")
+        self.assertEqual(task["receipt"], observation)
+        self.assertEqual(task["state"], "blocked")
+        self.assertEqual(report["proof_scope"], "operator_attestations")
+        self.assertFalse(report["complete"])
+        self.assertEqual(report["handoffs_used"], 1)
+        pending = [request["operation_id"]] if review["obligations"] else []
+        self.assertEqual([op["operation_id"] for op in report["unresolved_operations"]], pending)
+        self.assertEqual(task["next_action"], "reconcile_existing_component" if pending else "none")
+        self.assertEqual(manager("gate", expected=3), report)
+        restored = root / "restored"
+        restored.mkdir()
+        for ref in task["receipt"]["artifacts"]:
+            target = restored / ref["kind"]
+            manager("export-artifact", "--sha256", ref["sha256"], "--output", target)
+            self.assertEqual(pinned(target, ref["sha256"]), files[ref["kind"]])
+        return restored
+
+    def test_installed_review_round_trip_preserves_producer_and_obligations(self):
         review = self.roots["review"]
         samples = review / "tests/fixtures/review-protocol/v1"
         catalog = parse(self.inputs["review"]["tests/fixtures/review-protocol/v1/catalog.json"])
@@ -530,13 +586,13 @@ class NativeCatalog(unittest.TestCase):
             value = parse(raw)
             schemas[kind + ".schema.json"].validate(value)
             self.assertEqual(digest(wire(value)), pin["normalized_sha256"])
-            return value
+            return raw, value
 
         native = {name: pinned(review / "tests/fixtures/review-correspondence/v1" / name, key)
                   for name, key in catalog["native_sha256"].items()}
         old = parse(pinned(review / "docs/validation/review-0.9.4.lock.json", catalog["producer_lock_sha256"]))["core"]
         self.assertEqual(old["commit"], self.catalog["producer_revisions"]["review"])
-        request = document(samples / "request.json", catalog["request"], "request")
+        native["request.json"], request = document(samples / "request.json", catalog["request"], "request")
         self.assertEqual(request["producer"], {"name": old["name"], "version": old["version"],
                          "wheel_sha256": old["sha256"], "inventory_capability": "diff-inventory/1.0"})
         self.assertEqual(request["purpose"], "qualification")
@@ -545,29 +601,48 @@ class NativeCatalog(unittest.TestCase):
             self.assertEqual(request[key + "_sha256"], digest(raw))
             self.assertEqual(canonical(request[key]), canonical(parse(raw)))
         for key, path in (("config", "config.yml"), ("context", "context.json"), ("snapshot", "snapshot.json")):
-            pinned(samples / path, request[key + "_sha256"])
+            native[path] = pinned(samples / path, request[key + "_sha256"])
         native_candidate = parse(native["candidate.json"])
         target = clean_subject(request["candidate"], {"base_commit": request["merge_base_sha"],
                                                            "repository": native_candidate["repository"]})
         self.assertEqual(target["commit"], parse(native["outcome.json"])["head_sha"])
         self.assertEqual(target["diff_sha256"], digest(native["candidate.patch"]))
-        self.assert_inventory(native["candidate.patch"], native["inventory.json"])
 
         self.assertEqual(set(catalog["examples"]), {"clean", "finding"})
         for name, expected in catalog["examples"].items():
             clean = name == "clean"
             result = native["result.json"] if clean else read(samples / "finding/result.json")
-            receipt = document(samples / ("review.json" if clean else "finding/review.json"), expected, "review")
+            review_path = samples / ("review.json" if clean else "finding/review.json")
+            review_bytes, receipt = document(review_path, expected, "review")
+            files = native | {"review.json": review_bytes, "result.json": result}
             self.assertEqual(receipt["request_sha256"], catalog["request"]["sha256"])
             self.assertEqual(receipt["invocation_id"], request["invocation_id"])
             self.assertEqual(receipt["result_sha256"], digest(result))
             self.assertEqual(receipt["outcome_sha256"], digest(native["outcome.json"]))
             self.assertEqual(parse(native["outcome.json"])["provider_calls"], 0)
-            self.assertEqual(receipt["publication"], "not_requested")
+            self.assertEqual((receipt["exit_code"], receipt["execution_effect"], receipt["publication"]),
+                             (0, "confirmed", "not_requested"))
             self.assertEqual(bool(receipt["findings"]), not clean)
-            self.assertEqual(bool(receipt["obligations"]), not clean)
+            self.assertEqual(receipt["obligations"], [] if clean else ["review.finding.1"])
             self.assertEqual(expected["status"], "consistent" if clean else "held")
             if not clean:
                 (finding,) = receipt["findings"]
-                pinned(samples / "finding/finding-1.json", finding["candidate_finding_sha256"])
-                pinned(samples / "finding/verification-1.json", finding["verification_result_sha256"])
+                for path, key in (("finding-1.json", "candidate_finding_sha256"),
+                                  ("verification-1.json", "verification_result_sha256")):
+                    files[path] = pinned(samples / "finding" / path, finding[key])
+
+            with self.subTest(example=name):
+                self.assertEqual(len(files), 10 if clean else 12)
+                restored = self.review_readback(request, receipt, files)
+                # Feed Manager's exported patch directly to the current inventory reader.
+                original = read(restored / "inventory.json")
+                raw = self.assert_inventory(restored / "candidate.patch", original)
+                self.assertEqual(raw, original)
+                inventory = parse(raw)
+                assessment = parse(read(restored / "review.json"))
+                result_doc = parse(read(restored / "result.json"))
+                coverage = result_doc["coverage"]
+                self.assertEqual(digest(wire(coverage)), assessment["coverage_sha256"])
+                self.assertEqual(digest(wire(result_doc["review_verdict"])), assessment["verdict_sha256"])
+                self.assertEqual(coverage["enumerated_paths"], inventory["paths"])
+                self.assertEqual(coverage["hunks"], [h | {"outcome": "reviewed"} for h in inventory["hunks"]])
