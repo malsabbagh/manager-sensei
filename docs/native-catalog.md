@@ -1,0 +1,65 @@
+# Offline compatibility catalog
+
+[Manager #8](https://github.com/malsabbagh/manager-sensei/issues/8) starts with
+[these native fixtures](../examples/protocol-v1/catalog.json). The SHA-256
+of that file is `f7457db36d222c099e3cf92d6af76359161e9a399499579f91610bf56f155754`.
+The [installed controls](../tests/qualify_catalog.py) pin this root before
+reading its child digests. Only fixture data and schemas cross repositories.
+These samples describe **three distinct candidates**. No reader can combine
+them into one delivery.
+
+## Producers and readers
+
+| Input | Checked by Manager and an independent reader | Meaning |
+| --- | --- | --- |
+| [Code checkpoint](https://github.com/malsabbagh/code-sensei/blob/6fed53af34399e035937297629edb52eb0a8decb/tests/fixtures/code-handoff/frozen.json) and [Manager observations](../examples/code-handoff/observations.json) | The Code fixture and the [Manager comparison](code-handoff-examples.md) agree byte for byte on `frozen.json`. The approved proposal and committed Git patch have different SHA-256 values. | This is a proposed projection. `propose_patch` represents `implement` for this scoped task. The checkpoint permits inspection. A verified independent receipt and a matching Code settlement still leave separate QA and continuity requirements. |
+| [QA vectors](https://github.com/malsabbagh/qa-sensei/blob/976dbd95b3963a77de3453be0dc24b854b9c8b9d/fixtures/manager-m1/v1/vectors.json) | Manager reads `sensei.qa/1.0` with the original `sensei.candidate/1.0`. The installed QA CLI must return identical bytes from `verify-export` and a consistent native `gate`. | Both checks exit 0. The invoice baseline prints 325 cents and fails its gate (1). The fixed candidate prints 725 and passes (0). An intact failed export remains a failure. No product executes during readback. |
+| [Review request and assessment](https://github.com/malsabbagh/review-sensei/tree/86cc3295595fbba37d18b9fd8a12204860c15f36/docs/protocol/review/v1) | Manager validates `sensei.review.request/1.0` and `sensei.review/1.0` against both pinned Draft 2020-12 schemas. Manager and `review-sensei plan --diff-inventory-only` independently recompute the ordered paths, global hunk IDs and raw patch digest. | The original 0.9.4 example stays a qualification record. One finding with exit 0 still has an obligation. A consistent clean example grants no approval. Running the 0.9.5 inventory reader does not change the historical producer. |
+
+`producer_revisions` identifies the original product builds or the commit
+that supplied the example. `fixture_revisions` identifies later publications
+of the QA vectors and Review envelopes. The [installed pilot](native-pilot.md#qualification)
+and its `installation.json` identify the exact **reader** revisions, release
+lock, wheels and launchers for a given run. The Review checkout used for
+schemas and fixtures is [12054803](https://github.com/malsabbagh/review-sensei/commit/12054803528f7e9853c3a06096bffa485bcec90a).
+
+## Byte and identity rules
+
+- Hash raw bytes first, including whitespace and the final newline if present.
+  Verify the original file before parsing. Manager's normalized JSON is UTF-8
+  with sorted keys, compact separators and literal Unicode. Review's normalized
+  JSON uses ASCII escapes. Neither representation replaces native bytes.
+- Keep the full clean candidate. Match the exact repository identity, base,
+  head, tree, diff, untracked, fixture and environment digests. V1 here uses
+  40-hex Git IDs. Reject mixed identities even when head commits match.
+- Treat historical absolute paths as labels only. Resolve copied evidence
+  within its own bundle. The QA profile permits 32 checks, 66 indexed entries,
+  1 MiB per indexed file and per check's combined streams, and a 256 KiB plan.
+  Count the original export, manifest and `COMPLETE` separately. The Manager
+  receipt limit of 16 direct references does not reduce the QA leaf budget.
+- For Review, retain LF framing, including U+2028 as source content. Require
+  the exact positions of additions, modifications, deleted files, spaces and
+  quoted UTF-8 paths. [Scope and refusals](typed-review.md#what-is-checked)
+  also apply to the historical corpus.
+
+## Reproduce
+
+The catalog intentionally pins Manager's own examples alongside the
+other three producers. To refresh it, review the changed source revision
+and input bytes first. Update the affected entries, then run
+`shasum -a 256 examples/protocol-v1/catalog.json` from the repository root.
+Update `CATALOG_SHA256` and the digest above together. The installed
+control checks both. A new digest alone cannot qualify changed examples.
+
+Use the four-wheel pilot environment outside the checkouts. Set
+`CODE_SENSEI_FIXTURE_SOURCE`, `QA_SENSEI_FIXTURE_SOURCE` and
+`REVIEW_SENSEI_FIXTURE_SOURCE` to the corresponding pinned source roots.
+This explicit suite fails if a required checkout is missing. Default
+`test*.py` discovery excludes it. Both invoice subjects are evaluated
+against the same delivery requirement. Using an expected failure instead
+would test whether the baseline was qualified by a witnessed mismatch.
+
+Run `python -I -m unittest discover -s "$MANAGER_SOURCE/tests" -p qualify_catalog.py -v`.
+The schema validator comes from the installed products. Manager gains no
+runtime dependency or dispatch command. Re-run after any reader or corpus
+change.

@@ -11,6 +11,14 @@ December 16, 2026. The native pilot and the original operator workflow are alpha
 - Fresh-process resume/report and a fail-closed acceptance gate.
 - Portable source, deterministic controls, MIT packaging and initial CI configuration.
 
+## Native compatibility catalog
+
+The [offline catalog](docs/native-catalog.md) for
+[Manager #8](https://github.com/malsabbagh/manager-sensei/issues/8)
+checks the original Code handoff, both archived QA exports and the two
+Review envelopes in the installed pilot. Publication and delivery remain
+outside these controls. The integration schemas are a separate milestone.
+
 ## Shared published Review wheel
 
 The [installed pilot](docs/native-pilot.md#qualification) uses the

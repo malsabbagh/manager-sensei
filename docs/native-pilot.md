@@ -281,6 +281,10 @@ source-only discovery can skip installed controls. Both routes use the
 same installation. Subsequent [standalone checks](independence.md) use
 fresh environments to test each archive in isolation.
 
+The installed [native catalog](native-catalog.md) compares the archived
+QA bytes and independent diff inventories. Its public root travels with
+the lock. No private journal or producer bundle belongs in that artifact.
+
 Both Linux and macOS run ordinary, typed and keyed transfers and the
 [manual correction controls](remediation.md) in one fresh environment per
 runner. The installed audit runs outside the source trees. It checks all

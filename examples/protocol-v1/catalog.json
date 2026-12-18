@@ -1,0 +1,34 @@
+{
+  "fixture_revisions": {
+    "qa_vectors": "976dbd95b3963a77de3453be0dc24b854b9c8b9d",
+    "review_protocol": "86cc3295595fbba37d18b9fd8a12204860c15f36"
+  },
+  "inputs": {
+    "code": {
+      "tests/fixtures/code-handoff/frozen.json": "6020e63dd7a115152d46f7d39738274542d48cea7221ff77a43175edcdaffe77"
+    },
+    "manager": {
+      "examples/code-handoff/accepted.json": "13b4237930ea0c26ad78a2aec1181968b567051ec27a7f774daa0d10cd0d8a56",
+      "examples/code-handoff/frozen.json": "6020e63dd7a115152d46f7d39738274542d48cea7221ff77a43175edcdaffe77",
+      "examples/code-handoff/observations.json": "533cb93b038848914d40007e2d6a610253278c80fec4521feb72de0feba5b5e5"
+    },
+    "qa": {
+      "fixtures/manager-m1/v1/evidence-limits.json": "448c6f99bb6894a1ba1f28c8892955a8f966fe3198f7616c6fb4cd0c9fa15db3",
+      "fixtures/manager-m1/v1/vectors.json": "54a18bac36941877a3fdb22d589640827ea2bef7bd31d48a5ba9b75da7ff92d5"
+    },
+    "review": {
+      "docs/validation/review-0.9.5.lock.json": "c9af2bb4dbd59167f0922e33833227e7650dbb669c0c08e2e80fb8498cd469a7",
+      "tests/fixtures/diff-inventory/ordinary-text.json": "502b3347edc9bd98333950f45df6fd9f8085457350ec245edbf1fcfdc7abbe8c",
+      "tests/fixtures/review-protocol/v1/catalog.json": "45fbbb0eda0d83d0b9608ccbd148a4b5e901650b19912fc85b4c28148d5134c4"
+    }
+  },
+  "producer_revisions": {
+    "code": "6fed53af34399e035937297629edb52eb0a8decb",
+    "manager": "180664001ce2e0b7abf8db2b98ee4a9c9399f56c",
+    "qa": "83d1d97878b07d700a66c823648a5f0be4040b87",
+    "review": "930ee374ad1d2f64174fa66f77d02735ea453b77"
+  },
+  "profile": "offline-catalog/1",
+  "purpose": "qualification",
+  "reader_lock": "review-0.9.5"
+}
