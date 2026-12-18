@@ -3,7 +3,7 @@ from pathlib import Path
 import sys
 from unittest.mock import patch
 
-from manager_sensei import review_adapter
+from manager_sensei import review_adapter, review_install
 from manager_sensei.core import Refusal, canonical
 from manager_sensei.native import file_digest, invoke
 from test_native import CLI
@@ -15,6 +15,17 @@ class ReviewPreflightTests(CLI):
         path.write_text("#!" + sys.executable + "\n" + source)
         path.chmod(0o700)
         return {"path": str(path), "sha256": file_digest(path)}
+
+    def test_typed_and_ordinary_share_the_published_identity(self):
+        ordinary = review_install.provenance()
+        typed = review_install.provenance(typed=True)
+        self.assertEqual(typed, ordinary | {"qualification": "typed-v1-offline"})
+        self.assertEqual(typed["lock_sha256"], review_install.LOCK_SHA256)
+        self.assertEqual(typed["payload_sha256"], review_install.PAYLOAD_SHA256)
+        self.assertEqual(typed["wheel_sha256"], review_install.WHEEL_SHA256)
+        self.assertEqual(set(review_install.TYPED_MODULES), {
+            "review_sensei/typed_review.py", "review_sensei/cli/review_evidence.py",
+        })
 
     def test_exact_version_passes_and_later_executable_drift_is_still_refused(self):
         tool = self.reviewer("import sys\nassert sys.argv[1:] == ['--version']\n"

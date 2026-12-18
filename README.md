@@ -17,9 +17,9 @@ available with the default `init`. Python 3.11+ is required.
 
 For the separate [offline typed Review experiment](docs/typed-review.md),
 select `cli:review-sensei:typed-v1:fixture` when creating a new native plan.
-This proof requires an exact, unreleased Review build for the independent
-step only. It does not change the published wheel requirement for ordinary
-workflows or make the fixture a live approval.
+Install the [published ReviewSensei 0.9.5 wheel](docs/native-pilot.md#qualification)
+once for Code and Manager. Ordinary, typed and keyed controls share that
+installation. Typed evidence remains fixture-only.
 
 ## Run without installation
 
