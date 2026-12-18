@@ -73,7 +73,12 @@ class NativeCatalog(unittest.TestCase):
         self.assertEqual(actual, self.normalized[name])
 
     def test_proposed_records_cannot_authorize_delivery(self):
-        self.assertIn(PROJECTION_LOCK_SHA256, (ROOT / "docs/protocol-v1.md").read_text(encoding="utf-8"))
+        docs = ROOT / "docs/protocol-v1.md"
+        description = docs.read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r"`([0-9a-f]{64})`", description), [PROJECTION_LOCK_SHA256])
+        for link in re.findall(r"\]\(([^)]+)\)", description):
+            if not link.startswith("https://"):
+                self.assertTrue((docs.parent / link.split("#")[0]).is_file(), link)
         records = code_examples(self.inputs, self.catalog["producer_revisions"])
         self.assertEqual(set(records) | {"qa_baseline", "qa_candidate"}, set(self.examples))
         for name, expected in records.items():
@@ -118,6 +123,20 @@ class NativeCatalog(unittest.TestCase):
             with self.subTest(effect=value), self.assertRaises(Refusal):
                 native_effect(value)
         result = self.examples["result"]
+        # Each variant has a required, unique schema tag. A missing tag
+        # matches none. Repeated tags must fail before schema validation.
+        variants = self.validator.schema["oneOf"]
+        definitions = self.validator.schema["$defs"]
+        tags = []
+        for variant in variants:
+            definition = definitions[variant["$ref"].split("/")[-1]]
+            self.assertIn("schema", definition["required"])
+            tags.append(definition["properties"]["schema"]["const"])
+        self.assertEqual(len(tags), 6)
+        self.assertEqual(set(tags), {obj["schema"] for obj in self.examples.values()})
+        self.assertFalse(self.validator.is_valid({k: v for k, v in result.items() if k != "schema"}))
+        # The Python regex end anchor can match before a final newline.
+        self.assertFalse(self.validator.is_valid(self.examples["artifact"] | {"kind": "checkpoint\n"}))
         raw = canonical(result)
         for altered in (
             result | {"schema": "sensei.result/2.0"}, result | {"usage": 0},
@@ -128,7 +147,8 @@ class NativeCatalog(unittest.TestCase):
         ):
             with self.subTest(fields=tuple(altered)):
                 self.assertFalse(self.validator.is_valid(altered))
-        for doc in (b'{"usage":null,' + raw[1:], raw + raw, b"\xff",
+        repeated = b"{" + b"".join(b'"schema":' + canonical(tag) + b"," for tag in tags) + raw[1:]
+        for doc in (repeated, b'{"usage":null,' + raw[1:], raw + raw, b"\xff",
                     *(raw.replace(b'"usage":null', b'"usage":' + token)
                       for token in (b"NaN", b"Infinity", b"-Infinity", b"1e999"))):
             with self.subTest(size=len(doc)), self.assertRaises(Refusal):
@@ -224,9 +244,19 @@ class NativeCatalog(unittest.TestCase):
                 self.assertEqual(projection["assessment"], case["verdict"])
                 self.assertEqual(projection["recovery"], "readback_only")
                 self.assert_projection("qa_" + name, projection)
+                for path in ("export.json", "bundle/receipt.json", "bundle/manifest.json", "bundle/COMPLETE"):
+                    pins = {k: v for k, v in case["sha256"].items() if k != path}
+                    with self.subTest(missing=path), self.assertRaises(Refusal):
+                        qa_example(receipt, captured, {"sha256": pins}, self.catalog["producer_revisions"]["qa"])
+                missing = Evidence(handoff)
+                missing.blobs = captured.blobs.copy()
+                first_leaf = parse(files["bundle/manifest.json"])["artifacts"][0]
+                del missing.blobs[first_leaf["sha256"]]
+                with self.assertRaises(Refusal):
+                    qa_example(receipt, missing, case, self.catalog["producer_revisions"]["qa"])
                 # Isolate the projection adapter. Even if a new fixture pins a
                 # conflicting export verbatim, it must agree with the observation.
-                for fault in ("outcome", "manifest", "receipt", "length", "reference"):
+                for fault in ("outcome", "manifest", "receipt", "length", "reference", "missing"):
                     with self.subTest(conflict=fault):
                         data = parse(files["export.json"])
                         if fault == "outcome":
@@ -235,6 +265,8 @@ class NativeCatalog(unittest.TestCase):
                             data["manifest"]["sha256"] = case["sha256"]["bundle/receipt.json"]
                         elif fault == "receipt":
                             data["native_receipt"]["sha256"] = case["sha256"]["bundle/manifest.json"]
+                        elif fault == "missing":
+                            del data["manifest"]["bytes"]
                         elif fault == "reference":
                             data["checks"][0]["evidence_refs"] = []
                         else:

@@ -101,6 +101,7 @@ jobs:
 
           for root, pattern, minimum in (
               (sys.argv[1], "test*.py", 131),
+              # Five native checks plus three projection checks. Reject skipped tests below.
               (sys.argv[1], "qualify_catalog.py", 8),
               (sys.argv[1], "qualify_transfer.py", 5),
               (sys.argv[1], "qualify_remediation.py", 3),
@@ -131,6 +132,7 @@ jobs:
           cp "$lock" "$evidence/"
           cp "$GITHUB_WORKSPACE/examples/protocol-v1/catalog.json" "$evidence/"
           cp "$GITHUB_WORKSPACE/examples/protocol-v1/projection-lock.json" "$evidence/"
+          printf '%s  %s\n' 62f8dee0bc4ab3c5f0565fc3f855f2ef9930ff7f723892ee9b2325ad369bce24 "$evidence/projection-lock.json" | shasum -a 256 -c -
       - name: Reject private imports and run each wheel without its peers
         env:
           SENSEI_QUALIFICATION_WHEELS: ${{ runner.temp }}/qualification-wheels

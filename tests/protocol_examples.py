@@ -56,24 +56,35 @@ def code_examples(inputs, revisions):
 
 def qa_example(receipt, captured, case, revision):
     """Use only the completed Manager observation of QA's own verified export."""
-    pins = case["sha256"]
+    try:
+        return _qa_example(receipt, captured.blobs, case["sha256"], revision)
+    except (KeyError, TypeError, ValueError, RecursionError) as exc:
+        raise Refusal("invalid_projection", "Incomplete QA observation or evidence.", 3) from exc
+
+
+def _qa_example(receipt, blobs, pins, revision):
+    required = {"export.json", "bundle/manifest.json", "bundle/receipt.json", "bundle/COMPLETE"}
+    check(type(pins) is dict and required <= pins.keys(), "Missing QA evidence pin.")
 
     def original(kind, key):
-        return artifact("qa", revision, kind, captured.blobs[key], key)
+        check(key in blobs, "Missing retained QA evidence.")
+        return artifact("qa", revision, kind, blobs[key], key)
 
     evidence = [original(kind, pins[path]) for kind, path in (
         ("qa_export", "export.json"), ("qa_bundle_manifest", "bundle/manifest.json"),
         ("qa_complete_marker", "bundle/COMPLETE"))]
-    manifest = parse(captured.blobs[pins["bundle/manifest.json"]])
+    # The catalog pins vectors.json, which pins the entire manifest.
+    # Every leaf digest comes from that exact manifest, including the logs.
+    manifest = parse(blobs[pins["bundle/manifest.json"]])
     for index, item in enumerate(manifest["artifacts"]):
         ref = original(f"indexed.{index}", item["sha256"])
         check(ref["bytes"] == item["size"], "Incorrect QA evidence length.")
         evidence.append(ref)
-    data = parse(captured.blobs[pins["export.json"]])
+    data = parse(blobs[pins["export.json"]])
     for name, path in (("manifest", "bundle/manifest.json"), ("native_receipt", "bundle/receipt.json")):
         ref = data[name]
         check(ref["producer"] == "qasensei" and ref["sha256"] == pins[path]
-              and type(ref["bytes"]) is int and ref["bytes"] == len(captured.blobs[pins[path]]),
+              and type(ref["bytes"]) is int and ref["bytes"] == len(blobs[pins[path]]),
               "QA export refers to different evidence.")
     check(all(row["evidence_refs"] == [pins["bundle/receipt.json"]] for row in data["checks"]),
           "QA outcome refers to another native receipt.")
