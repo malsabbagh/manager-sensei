@@ -26,6 +26,8 @@ permission for a provider call.
 A successful `submit` returns `sensei.manager.submission/1.0` under `data`.
 `acknowledgement: reserved` means one handoff was committed. It makes
 no claim of execution, effect confirmation, cancellation or acceptance.
+Use [`handoff`](native-handoff.md) to record a new observation, cancellation
+refusal or reconciliation request for this submission.
 Use `status` for the observed component reference and task state,
 `resume` to reconcile original pending work and `gate` for readiness.
 

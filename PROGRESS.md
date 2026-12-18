@@ -109,6 +109,13 @@ observation led to one linked correction within nine total handoffs. The
 original gate still failed after the successor passed. One trusted operator
 owns cross-journal reservations. No live charge or retry policy was tested.
 
+## Commands on one original handoff
+
+[Manager #18](https://github.com/malsabbagh/manager-sensei/issues/18)
+records [targeted follow-ups](docs/native-handoff.md) without another
+submission. An unsupported cancellation returns exit 3 and preserves
+uncertainty. Only a new reconciliation request may read back pending work.
+
 ## One reservation across submission retries
 
 [Manager #18](https://github.com/malsabbagh/manager-sensei/issues/18)

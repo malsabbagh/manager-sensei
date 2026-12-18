@@ -29,5 +29,6 @@ reservation in the same transaction, including on process interruption.
 
 This control addresses the existing v1 replay boundary of
 [Manager #18](https://github.com/malsabbagh/manager-sensei/issues/18).
-The cross-tool wire contract, separate cancel and reconcile commands
-and verification of cancellation effects remain separate work.
+[Follow-up commands](native-handoff.md) distinguish observation,
+reconciliation and unsupported cancellation for a submitted operation.
+Remote cancellation requires its own verified native acknowledgement.

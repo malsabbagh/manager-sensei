@@ -108,6 +108,7 @@ jobs:
               (sys.argv[1], "qualify_ownership.py", 3),
               (sys.argv[1], "qualify_decision.py", 2),
               (sys.argv[1], "qualify_submission.py", 9),
+              (sys.argv[1], "qualify_handoff.py", 6),
               (sys.argv[2], "qualify_manager_bounds.py", 1),
           ):
               suite = unittest.TestLoader().discover(root, pattern=pattern)
