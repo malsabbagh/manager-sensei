@@ -5,7 +5,7 @@ import json
 import os
 from unittest.mock import patch
 
-from manager_sensei import review_adapter, typed_review
+from manager_sensei import native, review_adapter, typed_review
 from manager_sensei.core import Journal, Refusal, behavior_digest, sha
 from manager_sensei.native import dispatch
 from qualify_transfer import TransferFixture
@@ -121,6 +121,31 @@ class ReviewAuthority(TransferFixture):
                 self.assertIn("before analysis", review["receipt"]["reason"])
                 self.assertEqual(review["attempts"], 1)
                 self.assertFalse(held["complete"])
+        trace = self.calls.read_bytes()
+        self.assertEqual(self.cli("resume")["data"], held)
+        self.assertEqual(self.dispatch("review", self.review)["data"], held)
+        self.assertEqual(self.calls.read_bytes(), trace)
+
+    def test_missing_authority_during_the_first_launch_is_not_sent(self):
+        status = self.ready()
+        original = native.collect
+
+        def drop(journal, handoff, *, launch):
+            self.assertTrue(launch)
+            intent = dict(handoff["native"])
+            del intent["review_authority"]
+            return original(journal, handoff | {"native": intent}, launch=launch)
+
+        with closing(Journal(self.db)) as journal, patch.dict(os.environ, self.env):
+            with patch.object(native, "collect", side_effect=drop) as collect:
+                held = dispatch(journal, "review", "op-review", status["revision"], self.review)
+            collect.assert_called_once()
+            self.assertIsNone(journal.operation("capture." + sha("op-review")))
+            self.assertEqual(held["handoffs_used"], 3)
+            review = self.task(held, "review")
+            self.assertEqual(review["state"], "blocked")
+            self.assertEqual(review["attempts"], 1)
+            self.assertEqual(review["receipt"]["effects"], "not_sent")
         trace = self.calls.read_bytes()
         self.assertEqual(self.cli("resume")["data"], held)
         self.assertEqual(self.dispatch("review", self.review)["data"], held)

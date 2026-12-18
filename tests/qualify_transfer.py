@@ -348,7 +348,7 @@ class InstalledInventory(unittest.TestCase):
 
     def test_review_covers_deleted_hunks_without_opening_deleted_files(self):
         from manager_sensei import review_adapter, typed_review
-        from manager_sensei.native import Evidence, digest, executable
+        from manager_sensei.native import Evidence, ReviewWithheld, digest, executable
 
         change = test_review_inventory.make_change(Path(self.enterContext(TemporaryDirectory())).resolve())
         root = change.root / "review"
@@ -369,16 +369,31 @@ class InstalledInventory(unittest.TestCase):
                             "task": {"acceptance": ["text"]}, "native": native}
         native["typed"] = typed_review.admit(h)
         self.assertEqual(json.loads((root / "request.json").read_bytes())["snapshot"], change.files)
-        # Only storage is a double. Keep the actual observed exit and all three documents.
+        # This stand-alone fixture has no Manager claim or authority.
+        # Calling the adapter directly must refuse before invoking analysis.
         blobs = {digest(change.diff): change.diff}
         journal = Mock()
         journal.artifact.side_effect = blobs.__getitem__
-        review_adapter.launch(h, journal)
-        # This storage seam records the launch. Observation may only read it.
-        (recorded,) = journal._capture_review.call_args_list
-        operation, capture, documents = recorded.args
-        self.assertEqual((operation, capture["exit_code"]), ("op", 0))
-        blobs.update(documents)
+        with self.assertRaises(ReviewWithheld):
+            review_adapter.launch(h, journal)
+        journal._capture_review.assert_not_called()
+        self.assertFalse((root / "result.json").exists())
+
+        # Exercise the separate public Review CLI on the external Git diff.
+        candidate = h["candidate"]
+        args = ["--diff", root / "input.diff", "--config", root / "config.yml",
+                "--base-sha", candidate["base_commit"], "--head-sha", candidate["commit"],
+                "--format", "json", "--exit-semantics", "review", "--no-learning-proposals",
+                "--output", root / "result.json", "--outcome", root / "outcome.json",
+                "--provider", "fixture", "--model", "fixture-v1", "--fixture-response", root / "fixture.json",
+                *typed_review.launch_args(h)]
+        code, _ = review_adapter.isolated_call(tool, args, root)
+        self.assertEqual(code, 0)
+        capture = {"exit_code": code}
+        for name in ("result", "outcome", "typed"):
+            raw = (root / (name + ".json")).read_bytes()
+            capture[name] = digest(raw)
+            blobs[capture[name]] = raw
         record = json.loads(blobs[capture["typed"]])
         self.assertEqual(record["inventory"], change.expected)
         self.assertTrue(record["coverage"]["fully_reviewed"])
@@ -393,7 +408,7 @@ class InstalledInventory(unittest.TestCase):
         blobs[digest(changed)] = changed
         journal.operation.return_value = capture | {"revision": 4, "typed": digest(changed)}
         self.assertFalse(typed_review.matches(h, journal, receipt))
-        self.assertEqual(journal._capture_review.call_args_list, [recorded])
+        journal._capture_review.assert_not_called()
 
 
 def retain_keyed(source, base):

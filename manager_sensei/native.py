@@ -220,7 +220,6 @@ def dispatch(journal, task_id, operation_id, revision, settings, *, submission=N
                 bind_review(journal, intent)
                 intent["review_authority"] = authority
                 intent["typed"] = admit(h | {"native": intent})
-                check(decision(h, journal, tool, settings) == authority, "The review authority changed during admission.")
         if h["profile_ref"] == MUSE_CODE_PROFILE:
             intent["verified_code_receipt_sha256"] = impl.pin_code_receipt(h | {"native": intent}, root)
         return intent
@@ -255,8 +254,6 @@ def collect(journal, handoff, *, launch=False):
     impl = adapter(handoff["task"]["role"], handoff["profile_ref"])
     try:
         if launch:
-            if handoff["profile_ref"] == TYPED_REVIEW_PROFILE:
-                check("review_authority" in handoff["native"], "Missing typed Review authority.")
             impl.launch(handoff, journal)
         receipt = impl.observe(handoff, journal, evidence)
     except ReviewWithheld as exc:

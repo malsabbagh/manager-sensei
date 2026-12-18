@@ -42,8 +42,8 @@ and zero model submissions. Cost is unknown (`null`). The earlier read-only
 inventory and plan calls do not run analysis.
 
 Immediately before starting analysis Manager rechecks the committed handoff,
-current approvals, frozen candidate and any keyed Code freeze. If authorization
-fails here, the task blocks as `not_sent`. Loss of the result after launch
+current approvals, frozen candidate and any keyed Code freeze. If the typed request or
+authorization fails here, the task blocks as `not_sent`. Loss of the result after launch
 leaves effects `unknown`. Both outcomes keep the attempt and the handoff
 charge. Neither permits automatic resubmission. Older captured evidence
 keeps its original invocation ID on replay.

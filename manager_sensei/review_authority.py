@@ -7,7 +7,11 @@ from .typed_review import CONFIG, POLICY_SHA, STAGE
 
 
 def decision(h, journal, tool, settings):
-    """Check the exact approved route before invoking even a version probe."""
+    """Use the caller's transaction. These reads share one snapshot.
+
+    Admission runs in the reservation write transaction. Only the process
+    that won it obtains a new read snapshot before analysis.
+    """
     closed(settings, ("config", "config_sha256", "fixture_response", "fixture_sha256"), "typed Review settings")
     task = h["task"]
     effects = set(task["permitted_effects"])
@@ -43,13 +47,15 @@ def decision(h, journal, tool, settings):
 def authorize(h, journal):
     """Read the committed handoff again before the one-shot review."""
     n = h["native"]
+    check(h.get("dispatch") == "intent_committed" and type(n.get("review_authority")) is dict,
+          "Typed Review needs a committed dispatch with its original authority.")
     with journal._read_transaction():
         saved = journal.operation(h["operation_id"], kind="dispatch.v1")
-        check(h.get("dispatch") == "intent_committed" and saved and canonical(saved) == canonical(h)
+        check(saved and canonical(saved) == canonical(h)
               and journal._recorded(h["operation_id"], h["revision"], "dispatch.v1",
                                     task_id=h["task_id"], settings=n["settings"]),
               "The original typed Review handoff changed.")
-        check("review_authority" in n and n["provider"] == "fixture" and n["component"] == "review-sensei"
+        check(n["provider"] == "fixture" and n["component"] == "review-sensei"
               and canonical(n["review_authority"]) == canonical(decision(h, journal, n["tool"], n["settings"])),
               "The original typed Review authority changed.")
         # A keyed Code review also needs the original, still-frozen handoff.
