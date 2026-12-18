@@ -85,6 +85,11 @@ class InstalledDecision(TransferFixture):
         self.assertEqual(drift["decision"], "blocked")
         self.assertEqual(drift["current_candidate"]["reason"], "qa_candidate_refused")
         self.assertEqual(drift["evidence_sha256"], digest(report))
+        self.repo.rename(self.root / "offline")
+        missing = self.cli("gate", "--decision", "--require-current", expected=3)["data"]
+        self.assertEqual(missing["decision"], "blocked")
+        self.assertEqual(missing["current_candidate"]["reason"], "checkout_unavailable")
+        self.assertEqual(missing["evidence_sha256"], digest(report))
         self.assertEqual(self.cli("gate", "--decision")["data"]["decision"], "passed")
         self.assertEqual(self.cli("events"), log)
         self.assertEqual(self.provider_calls.read_bytes(), calls)

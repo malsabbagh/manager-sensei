@@ -176,18 +176,23 @@ def verify_current_muse(proof, candidate):
     check(parse(retained_binding) == binding, "The current Git identity or retained Code evidence differs.")
 
 
-def current_gate(journal):
+def current_gate(journal, *, snapshot=None):
     def result(report, status, reason):
         return (report | {"current_candidate": {"status": status, "reason": reason}},
                 0 if status == "verified" else 3)
 
-    initial = journal.report()
+    # A decision already read the original plan and report atomically.
+    # Release that read transaction before running the checkout probe.
+    if snapshot is None:
+        initial = journal.report()
+    else:
+        plan, initial, original = snapshot
     if initial.get("proof_scope") == "experimental_muse_historical":
         return result(initial, "not_verified", "historical_muse_evidence")
     if not initial["native_evidence_complete"] or not initial["candidate"]:
         return result(initial, "not_verified", "no_complete_native_candidate")
     try:
-        stat_before = journal.path.stat()
+        stat_before = journal.path.stat() if snapshot is None else original
         proof = retained_qa_proof(journal, initial)
         muse_proof = retained_muse_git_proof(journal, initial)
     except (OSError, Refusal, ValueError, TypeError, KeyError):
@@ -205,7 +210,12 @@ def current_gate(journal):
         # A fresh connection also rejects replacement of the path, rather than
         # validating a journal that was unlinked while the probe was active.
         with closing(Journal(journal.path)) as fresh:
-            latest = fresh.report()
+            if snapshot is None:
+                latest = fresh.report()
+            else:
+                with fresh.snapshot() as (latest_plan, latest):
+                    if sha(plan) != sha(latest_plan):
+                        return result(latest, "not_verified", "workflow_changed")
             stat_after = fresh.path.stat()
             if ((stat_before.st_dev, stat_before.st_ino) != (stat_after.st_dev, stat_after.st_ino)
                     or initial != latest or proof != retained_qa_proof(fresh, latest)

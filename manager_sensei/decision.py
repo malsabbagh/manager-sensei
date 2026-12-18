@@ -2,11 +2,14 @@
 from .core import canonical, now, require, sha
 from .current_gate import current_gate
 
+TASK_REVISION_V1 = 1
+
 
 def _failed(journal, report, task, row):
     """Do not promote a free-form observation or a damaged projection into a native failure."""
     receipt, op = row["receipt"], row.get("native_operation")
-    if (row["state"] != "failed" or row["blockers"] or not op or not receipt
+    if (row["state"] != "failed" or row["blockers"] or type(op) is not dict or not receipt
+            or not {"operation_id", "component_run_ref"} <= op.keys()
             or receipt["state"] != "failed" or receipt["workflow_id"] != report["workflow_id"]
             or receipt["task_id"] != task["task_id"] or receipt["handoff_operation_id"] != op["operation_id"]
             or receipt["component_run_ref"] != op["component_run_ref"]
@@ -38,7 +41,7 @@ def _tasks(journal, plan, report):
         # Subsequent journal revisions record activity, never task amendments.
         route = plan["routes"][task["role"]]
         subject = receipt["candidate"] if receipt else None
-        tasks.append({"task_id": task["task_id"], "role": task["role"], "task_revision": 1,
+        tasks.append({"task_id": task["task_id"], "role": task["role"], "task_revision": TASK_REVISION_V1,
                       "profile_sha256": sha(route), "subject_sha256": sha(subject) if subject else None,
                       "expected_producer": route["profile_ref"].split(":")[1],
                       "receipt_sha256": sha(receipt) if receipt else None,
@@ -52,19 +55,31 @@ def _tasks(journal, plan, report):
     return tasks
 
 
+def _current(journal, snapshot):
+    observed, code = current_gate(journal, snapshot=snapshot)
+    status = observed.get("current_candidate") if type(observed) is dict else None
+    unknown = {"status": "not_verified", "reason": "no_current_check"}
+    if type(status) is not dict or set(status) != {"status", "reason"}:
+        return unknown
+    if canonical(observed) != canonical(snapshot[1] | {"current_candidate": status}):
+        return {"status": "not_verified", "reason": "workflow_changed"}
+    if code == 0 and status == {"status": "verified", "reason": None}:
+        return status
+    if code == 3 and status["status"] == "not_verified" and isinstance(status["reason"], str):
+        return status
+    return unknown
+
+
 def decide(journal, *, require_current):
     with journal.snapshot() as (plan, report):
         require(report["dispatch"] == "fixed_native_cli", "native_plan_required",
                 "Decision receipts require a native plan. Use gate to inspect operator history.", 3)
         tasks = _tasks(journal, plan, report)
-    current = None
-    passed = report["native_evidence_complete"] and report["complete"]
-    if require_current:
-        observed, code = current_gate(journal)
-        current = observed.pop("current_candidate")
-        if canonical(observed) != canonical(report):
-            current = {"status": "not_verified", "reason": "workflow_changed"}
-        passed = passed and code == 0 and current["status"] == "verified"
+        if require_current:
+            original = journal.path.stat()
+    current = _current(journal, (plan, report, original)) if require_current else None
+    passed = (report["native_evidence_complete"] and report["complete"]
+              and (current is None or current["status"] == "verified"))
 
     outstanding = [{key: op[key] for key in ("task_id", "operation_id", "action")}
                    for op in report["unresolved_operations"]]

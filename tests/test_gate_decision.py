@@ -1,8 +1,12 @@
 """Optional gate decision receipts through the operator CLI."""
 import hashlib
 import json
+from contextlib import closing
 from datetime import UTC, datetime
+from unittest.mock import patch
 
+from manager_sensei import decision
+from manager_sensei.core import Journal
 from test_native import CLI, pilot
 
 
@@ -56,7 +60,11 @@ class GateDecisionTests(CLI):
         before = self.cli("events")
         decision = self.cli("gate", "--decision", "--require-current", expected=3)["data"]
         self.assertEqual(decision["decision"], "needs_decision")
-        self.assertEqual(decision["current_candidate"]["status"], "not_verified")
+        self.assertEqual(decision["current_candidate"],
+                         {"status": "not_verified", "reason": "no_complete_native_candidate"})
+        history = self.cli("gate", "--decision", expected=3)["data"]
+        self.assertEqual(history["decision"], "needs_decision")
+        self.assertIsNone(history["current_candidate"])
         self.assertEqual(decision["unresolved_operations"], [
             {"task_id": "qualify", "operation_id": "first", "action": "reconcile_existing_component; do_not_redispatch"}
         ])
@@ -90,3 +98,24 @@ class GateDecisionTests(CLI):
         path.write_text(json.dumps(plan))
         self.cli("init", "--plan", path, "--operation-id", "init")
         self.assertEqual(self.cli("gate", "--decision", expected=3)["error"]["code"], "native_plan_required")
+
+    def test_current_check_uses_the_captured_report_and_refuses_an_incomplete_probe(self):
+        self.init(pilot(str(self.root), "a" * 40))
+        with closing(Journal(self.db)) as journal:
+            report = journal.report()
+            with patch.object(journal, "report", side_effect=AssertionError("Repeated initial read")):
+                data, code = decision.decide(journal, require_current=True)
+            self.assertEqual((code, data["current_candidate"]["reason"]), (3, "no_complete_native_candidate"))
+            for reply in (None, report, report | {"current_candidate": {}},
+                          report | {"current_candidate": {"status": "verified", "reason": "inconsistent"}}):
+                with self.subTest(reply=type(reply)), patch.object(decision, "current_gate", return_value=(reply, 0)):
+                    data, code = decision.decide(journal, require_current=True)
+                    self.assertEqual(code, 3)
+                    self.assertEqual(data["current_candidate"], {"status": "not_verified", "reason": "no_current_check"})
+            changed = report | {"revision": report["revision"] + 1,
+                                "current_candidate": {"status": "verified", "reason": None}}
+            with patch.object(decision, "current_gate", return_value=(changed, 0)):
+                data, code = decision.decide(journal, require_current=True)
+                self.assertEqual((code, data["current_candidate"]["reason"]), (3, "workflow_changed"))
+                self.assertEqual(data["evidence_sha256"], digest(report))
+                self.assertIn("current_candidate", changed)

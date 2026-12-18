@@ -43,7 +43,10 @@ original work to reconcile. The per-task obligation digests reference
 the exact strings in the retained receipt. Missing usage and cost stay
 null. Readback performs no implementation, inference, settlement or QA
 test. The optional [current probe](../README.md) inspects the original
-checkout and rechecks the same report before returning.
+checkout using that initial snapshot, after releasing the transaction.
+It reopens the journal and compares the file identity, plan, report and
+proofs before returning. A missing or inconsistent probe result cannot
+verify the candidate.
 
 ## Reproduce the digests
 
