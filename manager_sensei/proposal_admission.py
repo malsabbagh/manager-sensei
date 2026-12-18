@@ -109,7 +109,7 @@ def _profile(settings):
 
 def _invoke(tool, args, root, timeout):
     # Pass no account configuration or inherited Python/Git settings to
-    # the installed reader. The CLI uses explicit existing State.
+    # the installed reader or fixture owner. The CLI uses explicit State.
     env = {"HOME": str(root), "PATH": os.defpath, "PYTHONNOUSERSITE": "1", "PYTHONSAFEPATH": "1",
            "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPYCACHEPREFIX": str(root / "cache"),
            "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_NO_REPLACE_OBJECTS": "1",
@@ -128,8 +128,8 @@ def _check_paths(bound, settings):
 def call(bound, settings, command, *, handoff=None):
     with TemporaryDirectory() as temp:
         root = Path(temp)
-        check(command in {"providers", "prepare-provider-task", "provider-operation"},
-              "Only inspect the configured proposal.")
+        check(command in {"providers", "prepare-provider-task", "provider-operation", "run"},
+              "Use only the configured proposal route.")
         args = ["--state-dir", settings["state_dir"], "--json", command]
         if command in {"providers", "prepare-provider-task"}:
             args.append("--existing-state")
@@ -140,13 +140,13 @@ def call(bound, settings, command, *, handoff=None):
                 args.extend(["codex", "--request", path])
             else:
                 pin = settings["admission"]
-                check(command == "provider-operation" and handoff, "Only read back the original operation.")
+                check(handoff, "Use the original operation.")
                 args.extend(["--provider", "codex", "--request", path, "--key", pin["command_id"],
                              "--expected-plan-digest", pin["request_digest"],
                              "--expected-configuration-digest", pin["configuration_digest"],
                              "--handoff-digest", handoff])
         _check_paths(bound, settings)
-        result = _invoke(bound["tool"], args, root, timeout=15)
+        result = _invoke(bound["tool"], args, root, timeout=75 if command == "run" else 15)
         _check_paths(bound, settings)
         return result
 
