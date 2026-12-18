@@ -1,0 +1,43 @@
+# Running each product without its peers
+
+The [standalone controls](../tests/qualify_independence.py) use the four
+archives from the [keyed transfer](keyed-review.md#reproduce-and-roll-back).
+Each test environment gets one archive and its ordinary dependencies.
+The test probes actual import resolution, runs `pip check` and invokes
+the installed executable with its own disposable home and work directory.
+Neither a source checkout nor another Sensei install is on its search path.
+
+| Owner | Standalone operation | Integration boundary |
+| --- | --- | --- |
+| Manager | `plan`, `validate`, `init` and `gate` on the G34 example | The operator plan is valid. Without work and receipts the gate exits 3. Manager owns the coordination journal and retained copies. |
+| Code | `guide` and `providers` with empty state | The optional `manager-handoff freeze` must report `manager_exchange_unavailable` and `not_sent` without creating a peer database. Code owns implementation runs and settlements. |
+| Review | `plan --diff-inventory-only` and a read-only fixture review | Require the original input bytes and local fixture profile. Planning reports zero calls. Review records one fixture response and owns its result and outcome. The inventory must reject an unsupported diff with exit 2. No provider account or hosted publication participates. |
+| QA | `verify-export` and `gate` on both public invoice exports | Candidate passes, baseline fails and all original bundle files remain byte-identical. Withholding the completion marker must block even a previously passing result. QA owns the check and verdict. |
+
+Manager calls the other products by their documented CLI contracts.
+The only approved cross-product Python import in this matrix is
+`manager_sensei.review_exchange.read_handoff_v1` in the opt-in
+[Code handoff](keyed-review.md). That read API belongs to Manager. Code
+must not import its journal or engine to obtain the same information.
+
+The static check reads Python sources from the exact wheel archives. It
+identifies ordinary imports and direct literal uses of `__import__` and
+`import_module`. A private journal import, an undeclared peer, an extra
+symbol on the exception and an import outside the allowed module must
+all fail. This is a dependency regression test. It cannot exclude arbitrary
+runtime loading or prove that a process never writes another owner's files.
+
+For local reproduction, set `SENSEI_QUALIFICATION_WHEELS` to the keyed transfer
+wheel directory and `QA_SENSEI_FIXTURE_SOURCE` to the pinned QA checkout.
+The script requires one ordinary wheel per product and checks the QA vector
+digest before copying either fixture. The host pip installs directly into
+each separate environment with `--python`. The child environments have no
+bundled pip.
+From outside the sources, use a Python environment with pip supporting
+`--python` and run `python -I "$MANAGER_SOURCE/tests/qualify_independence.py"`.
+To run offline, set `PIP_NO_INDEX=1` and point `PIP_FIND_LINKS` to a
+wheelhouse containing the ordinary dependencies. The [CI workflow](../.github/workflows/ci.yml)
+records the source and archive identities in the matching `typed-installation.json` from
+the same CI run. Separate controls must establish writer exclusion and
+checkout freshness. The current fixture reviewer cannot qualify a live
+route or select a production provider.

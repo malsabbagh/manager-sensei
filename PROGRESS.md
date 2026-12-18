@@ -83,6 +83,15 @@ observation led to one linked correction within nine total handoffs. The
 original gate still failed after the successor passed. One trusted operator
 owns cross-journal reservations. No live charge or retry policy was tested.
 
+## Standalone CLI boundaries
+
+[Manager #21](https://github.com/malsabbagh/manager-sensei/issues/21)
+now has [installed controls](docs/independence.md) for four standalone
+workflows, the opt-in Code to Manager read API and rejection of direct
+private imports. The test uses the same four wheel files as the keyed
+fixture transfer and installs them separately for this check only.
+Shared work and concurrent writer exclusion need distinct evidence.
+
 ## External review inventory
 
 On December 18, 2026 the [fixture inventory](docs/typed-review.md#what-is-checked)
