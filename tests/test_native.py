@@ -160,10 +160,10 @@ class CLI(unittest.TestCase):
     def git(self, *args):
         return self.call(["git", "-C", self.repo, *args]).decode().strip()
 
-    def freeze_qa(self, tag):
+    def freeze_qa(self, tag, *, workflow_id="addition-pilot"):
         folder = self.root / tag
         folder.mkdir()
-        spec = {"version": 1, "workflow_id": "addition-pilot", "repository": str(self.repo),
+        spec = {"version": 1, "workflow_id": workflow_id, "repository": str(self.repo),
                 "candidate_commit": self.git("rev-parse", "HEAD"), "checks": [{
                     "id": "sum", "required": True, "argv": [sys.executable, "check_sum.py"],
                     "expected": {"sum": 5}, "fixtures": ["check_sum.py"], "timeout_seconds": 10}]}

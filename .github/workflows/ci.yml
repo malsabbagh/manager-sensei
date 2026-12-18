@@ -157,9 +157,14 @@ jobs:
           import sys
           import unittest
 
-          suite = unittest.defaultTestLoader.discover(sys.argv[1], pattern="qualify_transfer.py")
+          suite = unittest.TestSuite()
+          for name, minimum in (("qualify_transfer.py", 4), ("qualify_remediation.py", 2)):
+              controls = unittest.TestLoader().discover(sys.argv[1], pattern=name)
+              if controls.countTestCases() < minimum:
+                  raise SystemExit(f"Missing installed controls in {name}")
+              suite.addTests(controls)
           result = unittest.TextTestRunner(verbosity=2).run(suite)
-          if result.testsRun < 4 or result.skipped or not result.wasSuccessful():
+          if result.testsRun < 6 or result.skipped or not result.wasSuccessful():
               raise SystemExit("Every installed transfer control is mandatory")
           PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
