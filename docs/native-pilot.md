@@ -15,6 +15,8 @@ For the separate operator-driven, synthetic keyed Code profile, see
 [settling the original run with one typed review](keyed-review.md).
 Use the same [published installation](#qualification) for that handoff.
 
+For fresh QA, read the [admission checks and limits](qa-admission.md).
+
 ## Create the workflow
 
 Start with a `sensei.manager.request/1.0` such as the supplied

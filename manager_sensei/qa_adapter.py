@@ -5,8 +5,11 @@ import os
 from pathlib import Path
 import tempfile
 
-from .core import HEX, Refusal, canonical, closed, ident, parse, qa_manifest_entries, sha, validate_candidate
-from .native import check, digest, fields, freeze, invoke, read
+from .core import (
+    HEX, Refusal, behavior_digest, canonical, closed, ident, parse, qa_manifest_entries,
+    require, sha, validate_candidate,
+)
+from .native import check, digest, fields, file_digest, freeze, invoke, read
 
 COMPONENT = "qa-sensei"
 EXPORT_FIELDS = ("schema", "task_id", "suite", "workflow_id", "candidate_commit", "candidate",
@@ -123,10 +126,32 @@ def prepare(h, settings, root, journal):
     return {"run_ref": str(bundle), "require_verify_export": True}
 
 
-def capabilities(h):
+# Canonical CLI documents from the four-wheel pilot at QA 8e81258c.
+# These bind the public behavior surface, independent of the launcher hash.
+CAPABILITIES_SHA = "9613bd28954390f738632c8fe0ef45550cff449fb23b42cf38f689816a610ee9"
+SCHEMA_SHA = {
+    "export": "5ebcbaa73122d1f54bff1231981e0cfd5cec7f9897f350109a32ad30d8d60d0c",
+    "candidate": "16b5f8ddafb43d6050261338f4cd0a1700d4852b9506012f1245565b1d73475a",
+}
+
+
+def capabilities(h, *, qualify=False):
     n = h["native"]
-    code, raw = invoke(n["tool"], ["capabilities", "--json"], n["root"])
-    response = fields(parse(raw), ("schema", "runner_profile", "schemas", "operations"), "QA capabilities")
+    try:
+        code, raw = invoke(n["tool"], ["capabilities", "--json"], n["root"])
+        response = fields(parse(raw), ("schema", "runner_profile", "schemas", "operations"), "QA capabilities")
+    except (Refusal, OSError) as exc:
+        if qualify:
+            raise Refusal("qa_capabilities_unknown", "Cannot read the QA operation inventory.", 3) from exc
+        raise
+    if qualify:
+        require(code == 0 and all(type(response[k]) is list and all(type(v) is str for v in response[k])
+                                  for k in ("schemas", "operations")), "qa_capabilities_unknown",
+                "Cannot read the QA operation inventory.", 3)
+        require({"candidate", "run", "gate", "export", "verify-export", "schema"} <= set(response["operations"]),
+                "qa_unsupported", "The selected QA CLI lacks a required operation.", 3)
+        require(sha(response) == CAPABILITIES_SHA, "qa_unqualified",
+                "The QA source profile, contract or limits differ from qualification.", 3)
     check(code == 0 and response["schema"] == "sensei.qa.capabilities/1.0"
           and response["runner_profile"] == "python-json-check/1"
           and {"sensei.candidate/1.0", "sensei.qa/1.0"} <= set(response["schemas"])
@@ -137,14 +162,61 @@ def capabilities(h):
                             "untracked_sha256", "fixture_sha256", "environment_sha256"}
         for name, required_fields, version in (("export", set(EXPORT_FIELDS), "sensei.qa/1.0"),
                                       ("candidate", candidate_fields, "sensei.candidate/1.0")):
-            code, raw = invoke(n["tool"], ["schema", name], n["root"])
-            schema = parse(raw)
+            try:
+                code, raw = invoke(n["tool"], ["schema", name], n["root"])
+                schema = parse(raw)
+            except (Refusal, OSError) as exc:
+                if qualify:
+                    raise Refusal("qa_capabilities_unknown", "Cannot read the QA schema.", 3) from exc
+                raise
+            if qualify:
+                require(code == 0 and sha(schema) == SCHEMA_SHA[name], "qa_unqualified",
+                        "The QA schema differs from qualification.", 3)
             check(code == 0 and schema["additionalProperties"] is False and set(schema["required"]) == required_fields
                   and schema["properties"]["schema"].get("const") == version,
                   "The installed QA contract needs compatibility qualification.")
     if n.get("require_verify_export") is True:
         check("verify-export" in response["operations"], "Fresh QA work requires native verify-export support.")
-    return response["operations"]
+    return response if qualify else response["operations"]
+
+
+def approved_plan(h, journal):
+    plan, _ = journal._workflow()
+    check(journal._recorded(None, 1, "native_init.v1", plan=plan)
+          and behavior_digest(plan) == h["behavior_digest"]
+          and h["workflow_id"] == plan["workflow_id"] and h["source"] == plan["source"]
+          and h["profile_ref"] == plan["routes"]["qa"]["profile_ref"] == "cli:qa-sensei"
+          and any(t["task_id"] == h["task_id"] and canonical(t) == canonical(h["task"]) for t in plan["tasks"]),
+          "The original QA authority or plan changed.")
+    return plan
+
+
+def admit(h, journal):
+    """Qualify a new local QA run. Never execute a product or export a bundle here."""
+    n, task = h["native"], h["task"]
+    require(task["role"] == "qa" and not task["write_paths"]
+            and set(task["permitted_effects"]) == {"read_source", "local_test"},
+            "qa_scope", "QA requires read_source and local_test without write authority.", 3)
+    plan = approved_plan(h, journal)
+    offered = capabilities(h, qualify=True)
+    limits = offered["limits"]
+    raw = read(Path(n["root"]) / "plan.json")
+    check(len(raw) <= limits["plan_bytes"] and digest(raw) == n["settings"]["plan_sha256"],
+          "The frozen QA plan changed or exceeds the qualified limit.")
+    checks = frozen_plan(raw)["spec"]["checks"]
+    check(len(checks) <= limits["checks"] and all(
+        type(item["timeout_seconds"]) in (float, int)
+        and 1 <= item["timeout_seconds"] <= limits["timeout_seconds_per_check"] for item in checks
+    ), "A required QA timeout exceeds the qualified limit.")
+    check(file_digest(n["tool"]["path"]) == n["tool"]["sha256"], "The QA launcher changed during admission.")
+    check(canonical(approved_plan(h, journal)) == canonical(plan), "QA authority changed during admission.")
+    return {"schema": "sensei.manager.qa-admission/1.0", "status": "supported", "role": "qa",
+            "operation": task["required_capabilities"][0], "destination": "trusted_local_process_group",
+            "launcher_sha256": n["tool"]["sha256"], "plan_sha256": digest(raw),
+            "capabilities_sha256": sha(offered), "schemas_sha256": SCHEMA_SHA.copy(),
+            "profile_sha256": sha(plan["routes"]["qa"]), "authority_sha256": sha(plan["approvals"]),
+            "policy_sha256": h["behavior_digest"], "runner_profile": offered["runner_profile"],
+            "limits": limits, "handoffs": plan["limits"]}
 
 
 def launch(h, journal):
@@ -155,7 +227,7 @@ def launch(h, journal):
         return
     check(digest(read(root / "plan.json")) == settings["plan_sha256"], "The frozen QA plan changed.")
     candidate_file = root / "candidate.json"
-    capabilities(h)
+    check(admit(h, journal) == n["qa_admission"], "QA admission changed before candidate selection.")
     code, _ = invoke(n["tool"], ["candidate", "--plan", root / "plan.json", "--base-commit",
                                   h["source"]["base_commit"], "--out", candidate_file], root)
     check(code == 0, "QASensei refused the frozen plan or candidate.")
@@ -164,6 +236,7 @@ def launch(h, journal):
         check(shared == h["candidate"], "QASensei selected another source, fixture or environment.")
     else:
         check(shared["commit"] == h["source"]["base_commit"], "Qualification needs the frozen baseline.")
+    check(admit(h, journal) == n["qa_admission"], "QA admission changed before execution.")
     invoke(n["tool"], ["run", "--plan", root / "plan.json", "--plan-sha256", settings["plan_sha256"],
                        "--out", n["run_ref"]], root, timeout=2010)
 
@@ -181,12 +254,17 @@ def observe(h, journal, evidence):
         check(digest(raw) == settings["export_sha256"], "The retained native export changed.")
     # Recheck before export even when resuming a completed producer. Older
     # reservations without the requirement retain their original read path.
-    operations = capabilities(h) if imported or n.get("require_verify_export") is True else ()
+    if not imported and "qa_admission" in n:
+        check(admit(h, journal) == n["qa_admission"], "QA admission changed before export.")
+        verify_export = True  # The qualified inventory requires native verification.
+    else:
+        operations = capabilities(h) if imported or n.get("require_verify_export") is True else ()
+        verify_export = "verify-export" in operations
     if not imported:
         code, raw = invoke(n["tool"], ["export", "--bundle", bundle, "--candidate", candidate_file,
                                        "--task-id", h["task_id"], "--suite", settings["suite"]], root)
         check(code == 0, "QASensei could not verify and export the reserved bundle.")
-    if "verify-export" in operations:
+    if verify_export:
         data = parse(raw)
         expected = h["candidate"] if "candidate" in h["task"]["inputs"] else data["candidate"]
         with tempfile.TemporaryDirectory(dir=root) as scratch:
