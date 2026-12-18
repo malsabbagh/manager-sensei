@@ -28,6 +28,30 @@ reserves a handoff or commits a submission. Correct the inputs or qualify
 the route separately. The adapter never selects another executable to
 recover a failed probe.
 
+## Keep the baseline checks fixed
+
+On the [keyed route](keyed-review.md), prepare the full QA check list
+before qualifying the baseline. Each new candidate reservation, including
+a bundle import, must match the retained baseline plan. Manager compares
+the ordered specifications, executable and fixture fingerprints, and
+environment. The candidate must have the same fixture and environment
+digests. Its Git revision and plan timestamp are expected to differ.
+
+An added check can share the original fixtures and leave the candidate
+identity unchanged. A new or omitted check, including an optional one,
+still changes the plan. `qa_oracle_changed` refuses that request before
+reservation. A fresh local candidate run rechecks its baseline after
+candidate selection, immediately before executing QA. If that read fails,
+Manager holds the existing attempt and starts no check. Keep the original
+plan or qualify a new workflow. Previously recorded observations remain
+readable.
+
+[Installed controls](../tests/qualify_decision.py) also keep a deliberate
+failure outside the passing workflow. The checker reports `failed` with
+exit 0 and the expected sum. After a lost QA response, the gate preserves
+that failure and the missing independent Review result separately. No
+completed QA check runs again.
+
 ## Limits and evidence
 
 The QA profile allows at most 262,144 plan bytes, 32 checks and 1–60
@@ -50,7 +74,7 @@ during `resume`. A change after reservation leaves the original operation
 and charge visible. Preserve the original evidence. Recovery can read a
 completed bundle without repeating checks. An incomplete run stays held.
 
-Existing receipts stay readable. Retained imports keep their original
+Existing receipts stay readable. Previously recorded imports keep their original
 verification rules. Ordinary profiles rely on trusted installed
 code. The keyed pilot adds a narrower build check described below. Neither
 route provides runtime isolation. External authorization services,

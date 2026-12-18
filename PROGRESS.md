@@ -178,6 +178,12 @@ Installed controls cover a verified behavioral failure with an open Code
 operation and a complete candidate invalidated by later source drift.
 The command records no new journal event and grants no delivery authority.
 
+[Manager #17](https://github.com/malsabbagh/manager-sensei/issues/17) and
+[QA #6](https://github.com/malsabbagh/qa-sensei/issues/6) have an installed
+[keyed QA control](docs/qa-admission.md#keep-the-baseline-checks-fixed)
+for added checks and an explicit zero-exit failure after response loss.
+This control uses an isolated synthetic candidate.
+
 ## Standalone CLI boundaries
 
 [Manager #21](https://github.com/malsabbagh/manager-sensei/issues/21)
