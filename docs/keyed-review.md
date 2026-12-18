@@ -91,6 +91,33 @@ These are deterministic content checks, **not** behavioral QA.
    available to check current state. Neither substitutes for GitHub CI or
    native ReviewSensei approval.
 
+## Code installation for a keyed freeze
+
+Install the selected [Code revision](native-pilot.md#current-workflow)
+from its local pip wheel in the shared virtual environment. The archive
+SHA-256 is `bcf2cd29d8060b41024bec133a8c98a896c67914c50c7834d1fc197148eb986a`.
+For the 218 original wheel members other than `RECORD`, the digest of the
+canonical path-to-SHA-256 map is
+`3832dc68a8916129a19c6ea0387f900bdf1a8ddc156bb555da4b7d935c09fb26`.
+Use the pinned build tools, source modes and timestamp. A version string
+or equivalent help output is insufficient.
+
+Manager checks the Code archive origin, installed payload, launcher,
+interpreter and pip entry in `RECORD` before Review inventory and again
+before committing the implementation handoff. A failed check consumes
+no Manager reservation. In this workflow the operator has already
+started Code. Preserve its key, State, effects and allowance.
+
+The committed handoff retains the build digests and original launcher.
+Manager rechecks them around `manager-handoff freeze` and `settle`.
+A change after reservation keeps the original attempt and charge.
+If Code already settled, restore the exact installation and run `resume`
+to observe the original result. Never restart implementation or Review.
+An older pending reservation without a build pin needs its original
+tools. Completed historical receipts remain readable from the journal.
+The check assumes trusted local stores and a trusted Python environment.
+It does not qualify live dispatch or rule out a race on a hostile host.
+
 ## Independent operation
 
 After the integrated test, [standalone checks](independence.md) exercise

@@ -11,6 +11,14 @@ December 16, 2026. The native pilot and the original operator workflow are alpha
 - Fresh-process resume/report and a fail-closed acceptance gate.
 - Portable source, deterministic controls, MIT packaging and initial CI configuration.
 
+## Keyed Code installation
+
+[Manager #17](https://github.com/malsabbagh/manager-sensei/issues/17)
+checks the [installed Code owner](docs/keyed-review.md#code-installation-for-a-keyed-freeze)
+before consuming a handoff and around each freeze or settlement. The
+[installed controls](tests/qualify_code_install.py) cover changed launchers,
+changed modules and recovery of an already accepted native operation.
+
 ## Authority for independent typed Review
 
 [Manager #17](https://github.com/malsabbagh/manager-sensei/issues/17)
