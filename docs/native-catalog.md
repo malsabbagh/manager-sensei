@@ -48,25 +48,27 @@ example to the original bytes. Their independent lock covers the Draft
 
 ## Reproduce the invoice diff
 
-After `qa-sensei verify-export` returns both original exports, the test
-rebuilds the [two invoice commits](https://github.com/malsabbagh/qa-sensei/tree/976dbd95b3963a77de3453be0dc24b854b9c8b9d/fixtures/manager-m1/v1)
+Before it opens either archived plan or candidate, the test rebuilds
+the [two invoice commits](https://github.com/malsabbagh/qa-sensei/tree/976dbd95b3963a77de3453be0dc24b854b9c8b9d/fixtures/manager-m1/v1)
 in a temporary Git repository. The catalog pins all five baseline files,
-including the archived checker, separately from the plans. It applies the
-pinned
-[quantity.patch](https://github.com/malsabbagh/qa-sensei/blob/976dbd95b3963a77de3453be0dc24b854b9c8b9d/fixtures/invoice-v1/quantity.patch)
+including the archived checker, separately from the plans. The test applies
+the pinned [quantity.patch](https://github.com/malsabbagh/qa-sensei/blob/976dbd95b3963a77de3453be0dc24b854b9c8b9d/fixtures/invoice-v1/quantity.patch)
 to `invoice.py` and commits that edit alone.
 
-Before each commit, the test checks all five files against that revision's
-archived manifest and compares `git write-tree` with the archived tree ID.
-It then reads the file modes and blob IDs from `git ls-tree -r HEAD`,
+At each revision, the test compares the staged tree from `git write-tree`
+with the tree of the new commit. It then reads the file modes and blob
+IDs from `git ls-tree -r HEAD`,
 retrieves each blob by ID with `git cat-file` and rebuilds the sorted
-manifest, including the final newline in QA's digest. The archived
-plan and installed `qa-sensei plan` must both match that revision's files.
+manifest, including the final newline in QA's digest. The working files
+and the installed `qa-sensei plan` must match those committed bytes.
 The test builds a fresh 725-cent specification from the Git commit and
-the public invoice example. It compares the complete specification with
-the archived one after substituting the local repository and interpreter.
+the public invoice example.
 
-Installed `qa-sensei candidate` must reproduce the archived commit, tree,
+After the independent run, `qa-sensei verify-export` must return both
+archived exports byte for byte. The test compares the complete specifications
+after substituting the local repository and interpreter. Git's commits,
+trees and manifests must match the archives. The test also checks each
+field of the shared candidate from `qa-sensei candidate`, including the
 fixture and diff digests. Only the local repository path and environment
 digest may differ in the candidate. The fresh candidates have distinct
 normalized digests and inherit no verdict. Neither the product nor the
