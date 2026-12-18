@@ -56,6 +56,10 @@ class Refusal(Exception):
         super().__init__(message)
 
 
+class ReviewWithheld(Refusal):
+    """Manager rejected final typed authority before starting the review."""
+
+
 def require(condition, code, message, exit_code=2):
     if not condition:
         raise Refusal(code, message, exit_code)

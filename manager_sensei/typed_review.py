@@ -20,10 +20,8 @@ from .muse_adapter import directory_identity, local_object_store
 from .native import Evidence, check, digest, executable, invoke, read
 from .review_adapter import inventory
 from .review_install import provenance
-
-STAGE = "typed-correctness-v1"
-POLICY_SHA = "2020dafacc81c79e02f134fc66d5b0f2c64a5e9c53cff1e5e66d364d3d7b3e9f"
-CONFIG = digest(b"schema: 1\n")
+from . import review_authority
+from .review_authority import CONFIG, POLICY_SHA, STAGE
 
 
 def wire(value):
@@ -156,6 +154,9 @@ def admission(h):
             "source",
         )
     }
+    if "review_authority" in n:
+        # Historical requests keep their original invocation IDs.
+        subject["review_authority"] = n["review_authority"]
     if "code_freeze_sha256" in n:
         subject["code_freeze_sha256"] = n["code_freeze_sha256"]
     subject.update(
@@ -183,7 +184,15 @@ def admission(h):
     }
 
 
-def admit(h):
+def admit(h, journal):
+    # Only a fresh Manager reservation can write a request. Historical
+    # replay uses admission() to reconstruct its original invocation ID.
+    n = h["native"]
+    authority = n.get("review_authority")
+    check(h.get("dispatch") == "not_performed" and type(authority) is dict
+          and authority.get("schema") == review_authority.AUTHORITY
+          and canonical(authority) == canonical(review_authority.decision(h, journal, n["tool"], n["settings"])),
+          "A fresh Manager request requires matching typed Review authority.")
     root = Path(h["native"]["root"])
     fixture = read(root / "fixture.json")
     check(digest(fixture) == h["native"]["settings"]["fixture_sha256"], "The original Review fixture changed.")

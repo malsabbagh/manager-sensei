@@ -105,18 +105,19 @@ def checked_freeze(journal, h, receipt):
     return sha(_data(raw, h)), record["revision"]
 
 
-def bind_review(journal, intent):
-    """Add Code provenance to the typed invocation before the reviewer starts."""
+def review_freeze(journal, tool, fixture_sha256):
+    """Read the original freeze digest or None for a non-keyed route."""
     plan, _ = journal._workflow()
     if plan["routes"]["code"]["profile_ref"] != KEYED_CODE_PROFILE:
-        return
+        return None
     code = next(t for t in plan["tasks"] if t["role"] == "code")
     row = journal._rows()[code["task_id"]]
     h = journal.operation(row["active_operation"], kind="dispatch.v1")
-    check(journal._frozen(plan, code, row) and h["native"]["review_tool"] == intent["tool"]
-          and h["native"]["settings"]["admission"]["fixture_sha256"] == intent["settings"]["fixture_sha256"],
+    check(journal._frozen(plan, code, row) and h["native"]["review_tool"] == tool
+          and h["native"]["settings"]["admission"]["fixture_sha256"] == fixture_sha256,
           "The reviewer must use the previously approved fixture.")
-    intent["code_freeze_sha256"], _ = checked_freeze(journal, h, replay_receipt(row, native=True))
+    frozen, _ = checked_freeze(journal, h, replay_receipt(row, native=True))
+    return frozen
 
 
 def _settled(journal, h, raw, original, evidence):

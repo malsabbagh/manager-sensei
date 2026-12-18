@@ -1,12 +1,14 @@
 """One independent ReviewSensei invocation for the exact retained text diff."""
 import json
 import os
+import sqlite3
 from pathlib import Path
 import tempfile
 from urllib.parse import urlsplit
 
-from .core import HEX, TYPED_REVIEW_PROFILE, Refusal, closed, parse, require, sha
+from .core import HEX, TYPED_REVIEW_PROFILE, Refusal, ReviewWithheld, closed, parse, require, sha
 from .native import check, digest, fields, file_digest, freeze, invoke, read
+from .review_authority import authorize
 from .review_inventory import inventory
 from .review_install import VERSION, provenance, qualify_installation
 
@@ -170,17 +172,12 @@ def qualify(tool, *, root, provider, candidate, typed=False):
     return {"review_qualification": qualification}
 
 
-def launch(h, journal):
+def _command(h, journal, typed):
     n = h["native"]
     root, c, settings = Path(n["root"]), h["candidate"], n["settings"]
     check(digest(read(root / "config.yml")) == settings["config_sha256"], "The reserved review configuration changed.")
     check(read(root / "input.diff") == journal.artifact(c["diff_sha256"]),
           "The reserved review diff changed.")
-    typed = h["profile_ref"] == TYPED_REVIEW_PROFILE
-    _verify_install(n["tool"], typed)
-    if typed:
-        check(n["review_qualification"].get("launcher_sha256") == n["tool"]["sha256"],
-              "The typed Review launcher differs from its qualification.")
     args = ["--diff", root / "input.diff", "--config", root / "config.yml", "--base-sha", c["base_commit"],
             "--head-sha", c["commit"], "--format", "json", "--exit-semantics", "review", "--no-learning-proposals",
             "--output", root / "result.json", "--outcome", root / "outcome.json"]
@@ -193,9 +190,34 @@ def launch(h, journal):
     outputs = ["result", "outcome"]
     if typed:
         from .typed_review import launch_args
-        args.extend(launch_args(h))
+        request_args = launch_args(h)
+        authorize(h, journal)
+        args.extend(request_args)
         outputs.append("typed")
-    code, _ = isolated_call(n["tool"], args, root)
+    return n["tool"], args, root, outputs
+
+
+def launch(h, journal):
+    typed = h["profile_ref"] == TYPED_REVIEW_PROFILE
+    # Preserve the original installation trust boundary. If the selected
+    # runner itself has drifted, Manager cannot attest its effects.
+    n = h["native"]
+    _verify_install(n["tool"], typed)
+    if typed:
+        check(n["review_qualification"].get("launcher_sha256") == n["tool"]["sha256"],
+              "The typed Review launcher differs from its qualification.")
+    try:
+        tool, args, root, outputs = _command(h, journal, typed)
+    except (Refusal, OSError, sqlite3.Error, TypeError, ValueError, KeyError, IndexError, AttributeError) as exc:
+        if not typed:
+            raise
+        # Never include file paths, parser details or provider output.
+        reason = "Typed Review withheld before analysis."
+        if isinstance(exc, Refusal) and exc.code in {"review_authority", "review_scope"}:
+            reason += " " + str(exc)
+        raise ReviewWithheld("review_withheld", reason, 3) from exc
+    # Outside the pre-launch handler. A failed call or capture has unknown effects.
+    code, _ = isolated_call(tool, args, root)
     blobs = {}
     capture = {"exit_code": code}
     for name in outputs:

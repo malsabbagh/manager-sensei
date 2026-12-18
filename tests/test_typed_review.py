@@ -290,19 +290,50 @@ class TypedReviewTests(TestCase):
             with self.subTest(delta=delta), self.assertRaises(Refusal):
                 self.observe(h=self.h | delta)
 
-    def test_snapshot_and_frozen_request_must_match_before_launch(self):
+    def test_new_manager_request_cannot_fall_back_to_a_legacy_invocation(self):
+        cases = (("missing dispatch", None, None), ("missing authority", "not_performed", None),
+                 ("already committed", "intent_committed", {"schema": "sensei.manager.review-authority/1.0"}),
+                 ("empty decision", "not_performed", {}))
+        for name, phase, authority in cases:
+            with self.subTest(case=name), TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                h = deepcopy(self.h)
+                h["native"].update(root=tmp, run_ref=tmp)
+                if phase is not None:
+                    h["dispatch"] = phase
+                if authority is not None:
+                    h["native"]["review_authority"] = authority
+                (root / "fixture.json").write_bytes(self.fixture)
+                (root / "input.diff").write_bytes(self.patch)
+                with patch("manager_sensei.typed_review.snapshot", return_value={"a.py": "new\n"}) as snapshot:
+                    with self.assertRaisesRegex(Refusal, "authority"):
+                        admit(h, None)
+                    snapshot.assert_not_called()
+                    self.assertFalse((root / "request.json").exists())
+
+    @patch("manager_sensei.review_authority.decision")
+    def test_snapshot_and_frozen_request_must_match_before_launch(self, current):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             h = deepcopy(self.h)
-            h["native"].update(root=tmp, run_ref=tmp)
+            h["dispatch"] = "not_performed"
+            decision = {"schema": "sensei.manager.review-authority/1.0", "candidate_sha256": sha(h["candidate"]),
+                        "task_sha256": sha(h["task"]), "fixture_sha256": digest(self.fixture)}
+            current.return_value = decision
+            h["native"].update(root=tmp, run_ref=tmp, review_authority=decision)
             (root / "fixture.json").write_bytes(self.fixture)
             (root / "input.diff").write_bytes(self.patch)
+            for field in decision:
+                different = h["native"] | {"review_authority": decision | {field: "0" * 64}}
+                with self.subTest(changed=field), self.assertRaisesRegex(Refusal, "authority"):
+                    admit(h | {"native": different}, Mock())
+                self.assertFalse((root / "request.json").exists())
             with patch("manager_sensei.typed_review.snapshot", return_value={"a.py": "new\n"}):
-                h["native"]["typed"] = admit(h)
+                h["native"]["typed"] = admit(h, Mock())
                 dest = root / "request.json"
                 original = dest.read_bytes()
                 with self.assertRaises(Refusal) as conflict:
-                    admit(h)
+                    admit(h, Mock())
                 self.assertEqual(conflict.exception.code, "handoff_mismatch")
                 self.assertEqual(dest.read_bytes(), original)
             self.assertEqual(launch_args(h), ["--evidence-request", dest, "--review-evidence", root / "typed.json"])

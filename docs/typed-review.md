@@ -26,6 +26,33 @@ findings never pass. No automatic migration, re-dispatch, provider calls on
 replay, or live delivery approval. Roll back by disabling new admissions;
 preserve existing journals.
 
+## Review authority
+
+For a new typed fixture handoff, the approved Review task must allow
+`read_source`. It may also allow `local_test`. Any write authority refuses
+the request before the first reviewer probe, without a handoff charge.
+Both `dispatch` and `submit` use the same checks. The other Review profiles
+retain their existing policies.
+
+Manager records `sensei.manager.review-authority/1.0` in the private
+handoff and includes it in the invocation ID. It binds the original approvals,
+task, profile, candidate, wheel, launcher, configuration, fixture and policy
+by digest. It compares the complete decision again before reading the
+request inputs. The plan's `max_handoffs` spans all roles and `repair_limit`
+is zero. Neither grants provider calls. This one-shot task
+has a separate ceiling of one CLI review, one fixture response and zero
+model submissions. Cost is unknown (`null`). The earlier read-only
+inventory and plan calls do not run analysis.
+
+If the installed runner changes after commit, the original operation
+remains blocked with unknown effects under the [installation rules](native-pilot.md).
+With the trusted runner in place, Manager rechecks the committed handoff,
+current approvals, frozen candidate and any keyed Code freeze. If the typed request or
+authorization fails here, the task blocks as `not_sent`. Loss of the result after launch
+leaves effects `unknown`. Both outcomes keep the attempt and the handoff
+charge. Neither permits automatic resubmission. Older captured evidence
+keeps its original invocation ID on replay.
+
 ## What is checked
 
 Use `plan --native`, select `routes.review.profile_ref` above and keep
