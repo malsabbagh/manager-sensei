@@ -133,8 +133,8 @@ class InstalledCode(TransferFixture):
             intent = journal.operation("op-implement", kind="dispatch.v1")
             self.assertEqual(intent["native"]["code_installation"], {
                 "version": "0.1.0a1",
-                "wheel_sha256": "bcf2cd29d8060b41024bec133a8c98a896c67914c50c7834d1fc197148eb986a",
-                "payload_sha256": "3832dc68a8916129a19c6ea0387f900bdf1a8ddc156bb555da4b7d935c09fb26",
+                "wheel_sha256": "c91ee0ecfab58495bfe66c30d8e48894712d150fcdeffbceb9bb80458ab219b7",
+                "payload_sha256": "0ec2420a08f4b532c9d44b087c0b7655309f35b4bb48fc362a016105cd52f518",
             })
             # No backfilling an earlier pending handoff with today's wheel.
             legacy = intent | {"native": dict(intent["native"])}
