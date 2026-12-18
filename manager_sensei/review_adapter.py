@@ -195,6 +195,16 @@ def launch(h, journal):
         from .typed_review import launch_args
         args.extend(launch_args(h))
         outputs.append("typed")
+    # The independent inventory fixture has no Manager dispatch. Every
+    # Manager handoff must carry its committed authority, including on a
+    # direct call to the adapter with an old or incomplete reservation.
+    if typed and ("dispatch" in h or "review_authority" in n):
+        from .native import ReviewWithheld
+        from .review_authority import authorize
+        try:
+            authorize(h, journal)
+        except Refusal as exc:
+            raise ReviewWithheld("review_withheld", "Typed Review authority changed before analysis.", 3) from exc
     code, _ = isolated_call(n["tool"], args, root)
     blobs = {}
     capture = {"exit_code": code}

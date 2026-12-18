@@ -156,6 +156,9 @@ def admission(h):
             "source",
         )
     }
+    if "review_authority" in n:
+        # Historical requests keep their original invocation IDs.
+        subject["review_authority"] = n["review_authority"]
     if "code_freeze_sha256" in n:
         subject["code_freeze_sha256"] = n["code_freeze_sha256"]
     subject.update(

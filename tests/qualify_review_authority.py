@@ -1,0 +1,156 @@
+"""Admission and launch boundaries on the installed typed fixture route."""
+
+from contextlib import closing
+import json
+import os
+from unittest.mock import patch
+
+from manager_sensei import review_adapter, typed_review
+from manager_sensei.core import Journal, Refusal, behavior_digest, sha
+from manager_sensei.native import dispatch
+from qualify_transfer import TransferFixture
+from test_native import save
+
+
+class ReviewAuthority(TransferFixture):
+    effects = ("read_source", "local_test")
+
+    def init(self, plan):
+        task, = (item for item in plan["tasks"] if item["role"] == "review")
+        task["permitted_effects"] = list(self.effects)
+        for approval in plan["approvals"].values():
+            approval["digest"] = behavior_digest(plan)
+        self.approved = plan
+        super().init(plan)
+
+    def ready(self):
+        self.prepare()
+        status = self.dispatch("implement", self.settings)["data"]
+        self.assertEqual(self.task(status, "review")["state"], "ready")
+        self.assertEqual(status["handoffs_used"], 2)
+        return status
+
+    def refused(self):
+        status = self.ready()
+        before, trace = self.cli("events"), self.calls.read_bytes()
+        args = ["--task-id", "review", "--expected-revision", status["revision"],
+                "--input", save(self.root / "review-input", self.review)]
+        for action in (["dispatch", "--operation-id", "review-op"],
+                       ["submit", "--command-id", "request-review", "--task-revision", 1,
+                        "--handoff-operation-id", "review-op"]):
+            with self.subTest(entry=action[0]):
+                result = self.cli(*action, *args, expected=3)
+                self.assertEqual(result["error"]["code"], "review_scope")
+                self.assertEqual(self.calls.read_bytes(), trace)
+                self.assertEqual(self.cli("events"), before)
+                self.assertEqual(self.cli("status")["data"], status)
+
+    def test_no_source_permission_prevents_all_reviewer_calls(self):
+        self.effects = ("local_test",)
+        self.refused()
+
+    def test_excess_write_authority_prevents_all_reviewer_calls(self):
+        self.effects = ("read_source", "workspace_write")
+        self.refused()
+
+    def test_read_only_scope_keeps_one_redacted_decision_and_observation(self):
+        self.effects = ("read_source",)
+        self.ready()
+        result = self.dispatch("review", self.review)["data"]
+        self.assertEqual(self.task(result, "review")["state"], "passed")
+        with closing(Journal(self.db)) as journal:
+            handoff = journal.operation("op-review", kind="dispatch.v1")
+            capture = journal.operation("capture." + sha("op-review"), kind="native_capture.v2")
+            typed = json.loads(journal.artifact(capture["typed"]))
+        decision = handoff["native"]["review_authority"]
+        self.assertEqual(decision["schema"], "sensei.manager.review-authority/1.0")
+        self.assertEqual(decision["authority_sha256"], sha(self.approved["approvals"]))
+        self.assertEqual(decision["profile_sha256"], sha(self.approved["routes"]["review"]))
+        self.assertEqual(decision["candidate_sha256"], sha(self.candidate))
+        self.assertEqual(decision["config_sha256"], self.review["config_sha256"])
+        self.assertEqual(decision["fixture_sha256"], self.review["fixture_sha256"])
+        self.assertEqual(decision["policy_sha256"], typed_review.POLICY_SHA)
+        self.assertEqual(decision["handoffs"], self.approved["limits"])
+        self.assertEqual(decision["task_sha256"], sha(handoff["task"]))
+        self.assertEqual(decision["launcher_sha256"], handoff["native"]["tool"]["sha256"])
+        self.assertEqual(decision["destination"], "local_fixture")
+        self.assertEqual(decision["max_model_submissions"], 0)
+        self.assertEqual(decision["max_fixture_responses"], 1)
+        self.assertEqual(decision["max_cli_reviews"], 1)
+        self.assertIsNone(decision["cost"])
+        self.assertNotIn(str(self.root), json.dumps(decision))
+        self.assertNotIn("fixture:owner", json.dumps(decision))
+        self.assertEqual(typed["admission"], typed_review.admission(handoff))
+        changed = decision | {"authority_sha256": "0" * 64}
+        other = handoff | {"native": handoff["native"] | {"review_authority": changed}}
+        self.assertNotEqual(typed["admission"]["invocation_id"], typed_review.admission(other)["invocation_id"])
+        self.assertEqual(self.dispatch("review", self.review)["data"], result)
+        self.assertEqual(self.task(self.cli("resume")["data"], "implement")["state"], "passed")
+        calls = [json.loads(line) for line in self.calls.read_text().splitlines()]
+        self.assertEqual(sum(name == "review-sensei" and "--outcome" in args for name, args in calls), 1)
+        self.assertEqual(len(self.provider_calls.read_text().splitlines()), 1)
+
+    def test_revoked_authority_after_reservation_cannot_launch_or_be_retried(self):
+        status = self.ready()
+        original = review_adapter.launch
+        isolation = review_adapter.isolated_call
+        observations = []
+
+        def watch(tool, args, cwd, **kw):
+            observations.append(tuple(args))
+            return isolation(tool, args, cwd, **kw)
+
+        def revoke(handoff, journal):
+            plan, revision = journal._workflow()
+            plan["approvals"]["implementation"] = None
+            with patch.object(journal, "_workflow", return_value=(plan, revision)):
+                return original(handoff, journal)
+
+        with closing(Journal(self.db)) as journal, patch.dict(os.environ, self.env):
+            with (patch.object(review_adapter, "launch", side_effect=revoke) as submit,
+                  patch.object(review_adapter, "isolated_call", side_effect=watch)):
+                held = dispatch(journal, "review", "op-review", status["revision"], self.review)
+                submit.assert_called_once()
+                self.assertTrue(any(args[0] == "plan" for args in observations))
+                self.assertFalse(any("--outcome" in args for args in observations))
+                self.assertIsNone(journal.operation("capture." + sha("op-review")))
+                self.assertEqual(held["handoffs_used"], 3)
+                review = self.task(held, "review")
+                self.assertEqual(review["state"], "blocked")
+                self.assertEqual(review["receipt"]["effects"], "not_sent")
+                self.assertIn("before analysis", review["receipt"]["reason"])
+                self.assertEqual(review["attempts"], 1)
+                self.assertFalse(held["complete"])
+        trace = self.calls.read_bytes()
+        self.assertEqual(self.cli("resume")["data"], held)
+        self.assertEqual(self.dispatch("review", self.review)["data"], held)
+        self.assertEqual(self.calls.read_bytes(), trace)
+
+    def test_losing_a_real_response_stays_unknown_and_never_starts_another_review(self):
+        status = self.ready()
+        isolation = review_adapter.isolated_call
+        exits = []
+
+        def lose_reply(tool, args, cwd, **kw):
+            result = isolation(tool, args, cwd, **kw)
+            if "--outcome" in args:
+                exits.append(result[0])
+                raise Refusal("lost_reply", "Test process lost the Review reply.", 3)
+            return result
+
+        with closing(Journal(self.db)) as journal, patch.dict(os.environ, self.env):
+            with patch.object(review_adapter, "isolated_call", side_effect=lose_reply):
+                held = dispatch(journal, "review", "op-review", status["revision"], self.review)
+                self.assertEqual(exits, [0])
+                self.assertIsNone(journal.operation("capture." + sha("op-review")))
+                self.assertEqual(self.task(held, "review")["receipt"]["effects"], "unknown")
+        trace = self.calls.read_bytes()
+        recovered = self.cli("resume")["data"]
+        review = self.task(recovered, "review")
+        self.assertEqual(review["receipt"]["effects"], "unknown")
+        self.assertEqual(review["next_action"], "reconcile_existing_component")
+        self.assertEqual(review["attempts"], 1)
+        self.assertEqual(recovered["handoffs_used"], 3)
+        self.assertEqual(self.cli("resume")["data"], recovered)
+        self.assertEqual(self.dispatch("review", self.review)["data"], recovered)
+        self.assertEqual(self.calls.read_bytes(), trace)

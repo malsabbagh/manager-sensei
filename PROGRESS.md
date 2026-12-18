@@ -11,6 +11,14 @@ December 16, 2026. The native pilot and the original operator workflow are alpha
 - Fresh-process resume/report and a fail-closed acceptance gate.
 - Portable source, deterministic controls, MIT packaging and initial CI configuration.
 
+## Authority for independent typed Review
+
+[Manager #17](https://github.com/malsabbagh/manager-sensei/issues/17)
+now binds [read-only fixture authority](docs/typed-review.md#review-authority)
+to the original typed invocation. A revoked approval before analysis and
+a lost response after execution retain distinct effects and the same
+one-shot limit. Live provider admission remains open.
+
 ## Admission for local QA
 
 [Manager #17](https://github.com/malsabbagh/manager-sensei/issues/17)

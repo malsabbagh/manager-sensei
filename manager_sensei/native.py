@@ -14,6 +14,10 @@ import tempfile
 from .core import MAX_BYTES, KEYED_CODE_PROFILE, MUSE_CODE_PROFILE, TYPED_REVIEW_PROFILE, Refusal, closed, now, require, sha
 
 
+class ReviewWithheld(Refusal):
+    """Manager rejected final typed authority before starting the review."""
+
+
 def check(condition, message):
     require(condition, "native_evidence", message, 3)
 
@@ -192,7 +196,9 @@ def dispatch(journal, task_id, operation_id, revision, settings, *, submission=N
         preflight = getattr(impl, "preflight", None)
         typed = h["task"]["role"] == "review" and h["profile_ref"] == TYPED_REVIEW_PROFILE
         if typed:
+            from .review_authority import decision
             check(callable(preflight), "Typed Review requires an installation preflight.")
+            authority = decision(h, journal, tool, settings)
             preflight(tool, journal.path.parent, typed=True)
         elif preflight is not None:
             preflight(tool, journal.path.parent)
@@ -212,7 +218,9 @@ def dispatch(journal, task_id, operation_id, revision, settings, *, submission=N
                 from .typed_review import admit
                 from .keyed_adapter import bind_review
                 bind_review(journal, intent)
+                intent["review_authority"] = authority
                 intent["typed"] = admit(h | {"native": intent})
+                check(decision(h, journal, tool, settings) == authority, "The review authority changed during admission.")
         if h["profile_ref"] == MUSE_CODE_PROFILE:
             intent["verified_code_receipt_sha256"] = impl.pin_code_receipt(h | {"native": intent}, root)
         return intent
@@ -247,8 +255,14 @@ def collect(journal, handoff, *, launch=False):
     impl = adapter(handoff["task"]["role"], handoff["profile_ref"])
     try:
         if launch:
+            if handoff["profile_ref"] == TYPED_REVIEW_PROFILE:
+                check("review_authority" in handoff["native"], "Missing typed Review authority.")
             impl.launch(handoff, journal)
         receipt = impl.observe(handoff, journal, evidence)
+    except ReviewWithheld as exc:
+        # No analysis invocation occurred. Keep the handoff and charge. This
+        # is distinct from losing a one-shot response after process start.
+        receipt = evidence.receipt("blocked", exc.message, effects="not_sent")
     except (OSError, Refusal, TypeError, ValueError, KeyError, IndexError, AttributeError) as exc:
         if handoff["profile_ref"] == KEYED_CODE_PROFILE and any(
                 t["task_id"] == handoff["task_id"] and t["next_action"] in
