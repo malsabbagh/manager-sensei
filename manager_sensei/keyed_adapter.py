@@ -4,6 +4,7 @@ from pathlib import Path
 import tempfile
 
 from .code_adapter import command_result
+from . import code_install
 from .core import HEX, KEYED_CODE_PROFILE, Refusal, canonical, closed, replay_receipt, sha
 from .muse_adapter import admitted_checkout, directory_identity, observe_git
 from .native import Evidence, check, digest, executable, invoke
@@ -173,11 +174,16 @@ def observe(h, journal, evidence):
         observe_git(h, s["candidate"], root)
         env = {k: v for k, v in os.environ.items() if not k.startswith(("PYTHON", "GIT_"))}
         env.update(PYTHONNOUSERSITE="1", PYTHONSAFEPATH="1", PYTHONDONTWRITEBYTECODE="1",
+                   PYTHONPYCACHEPREFIX=str(Path(root) / "cache"),
                    GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_NO_REPLACE_OBJECTS="1",
                    GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0")
+        check(code_install.qualify_installation(n["tool"]) == n.get("code_installation"),
+              "Use the original qualified Code installation for this pending handoff.")
         code, raw = invoke(n["tool"], ["--state-dir", s["state_dir"], "--json", "manager-handoff", phase,
                                        "--run-id", s["run_id"], "--journal", journal.path,
                                        "--operation-id", h["operation_id"]], root, env=env)
+    check(code_install.qualify_installation(n["tool"]) == n.get("code_installation"),
+          "The Code installation changed during observation.")
     check_directories()
     check(code == 0, "Code could not verify the original run or typed Review. Preserve both stores.")
     if pending:

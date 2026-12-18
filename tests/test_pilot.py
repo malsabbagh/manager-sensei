@@ -115,7 +115,7 @@ class InstalledPilot(CLI):
         folder = self.root / "instrumented"
         folder.mkdir()
         self.calls = self.root / "calls.jsonl"
-        wrappers = ("code-sensei",) if keyed else ("code-sensei", "qa-sensei")
+        wrappers = () if keyed else ("code-sensei", "qa-sensei")
         for name in wrappers:
             actual = shutil.which(name)
             script = folder / name
@@ -131,10 +131,16 @@ class InstalledPilot(CLI):
         self.env["PATH"] = str(folder) + os.pathsep + self.env["PATH"]
         # Exercise the installed CLI's public main without replacing the
         # qualified Review launcher. Controls affect only this test process.
-        # A keyed transfer verifies the actual QA launcher. Observe the
+        # A keyed transfer verifies the actual QA and Code launchers. Observe the
         # adapter call inside this test process instead of replacing the CLI.
-        qa_observer = (
-            "from manager_sensei import qa_adapter, current_gate\n"
+        keyed_observer = (
+            "from manager_sensei import qa_adapter, current_gate, keyed_adapter\n"
+            "owner_call = keyed_adapter.invoke\n"
+            "def observe_owner(tool, args, cwd, **bounds):\n"
+            f"    with open({str(self.calls)!r}, 'a') as stream:\n"
+            "        stream.write(json.dumps(['code-sensei', list(map(str, args))]) + '\\n')\n"
+            "    return owner_call(tool, args, cwd, **bounds)\n"
+            "keyed_adapter.invoke = observe_owner\n"
             "qa_call = qa_adapter.invoke\n"
             "def observe_qa(tool, args, cwd, **bounds):\n"
             f"    with open({str(self.calls)!r}, 'a') as stream:\n"
@@ -189,7 +195,7 @@ class InstalledPilot(CLI):
             "    return result\n"
             "review_install.read = observe_read\n"
             "review_adapter.isolated_call = observe_call\n"
-            + qa_observer + "raise SystemExit(main())\n")
+            + keyed_observer + "raise SystemExit(main())\n")
         self.manager = [sys.executable, "-I", hook]
 
     def interrupted(self, task, settings, binary):

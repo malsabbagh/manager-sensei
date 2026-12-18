@@ -195,6 +195,10 @@ def dispatch(journal, task_id, operation_id, revision, settings, *, submission=N
         # the reservation back before any compatibility probe.
         preflight = getattr(impl, "preflight", None)
         typed = h["task"]["role"] == "review" and h["profile_ref"] == TYPED_REVIEW_PROFILE
+        keyed = h["profile_ref"] == KEYED_CODE_PROFILE
+        if keyed:
+            from .code_install import qualify_installation
+            code_build = qualify_installation(tool)
         if typed:
             from .review_authority import decision
             check(callable(preflight), "Typed Review requires an installation preflight.")
@@ -209,6 +213,9 @@ def dispatch(journal, task_id, operation_id, revision, settings, *, submission=N
         details = impl.prepare(h, settings, root, journal)
         intent = {"component": impl.COMPONENT, "tool": tool, "root": str(root),
                   "created_at": now(), "settings": settings, **details}
+        if keyed:
+            check(qualify_installation(tool) == code_build, "Code changed during inventory.")
+            intent["code_installation"] = code_build
         if h["task"]["role"] == "qa" and "bundle" not in settings:
             intent["qa_admission"] = impl.admit(h | {"native": intent}, journal)
         if h["task"]["role"] == "review":

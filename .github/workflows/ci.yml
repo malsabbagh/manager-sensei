@@ -52,7 +52,7 @@ jobs:
       - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
         with:
           repository: malsabbagh/code-sensei
-          ref: d86e6a4d14e811b78d984cd99e2c94a445f171d3
+          ref: 07fbfd5d0fc96eb10f9f8fd0c6c851f711601815
           path: component-src/code
           persist-credentials: false
       - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
@@ -70,7 +70,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           src="$GITHUB_WORKSPACE/component-src"
           tests="$GITHUB_WORKSPACE/tests"
-          test "$(git -C "$src/code" rev-parse HEAD)" = "d86e6a4d14e811b78d984cd99e2c94a445f171d3"
+          test "$(git -C "$src/code" rev-parse HEAD)" = "07fbfd5d0fc96eb10f9f8fd0c6c851f711601815"
           test "$(git -C "$src/qa" rev-parse HEAD)" = "8e81258c45ecf58872321c43bb0cb746b710c0c6"
           test "$(git -C "$src/review-lock" rev-parse HEAD)" = "12054803528f7e9853c3a06096bffa485bcec90a"
           lock="$src/review-lock/docs/validation/review-0.9.5.lock.json"
@@ -113,6 +113,7 @@ jobs:
               (sys.argv[1], "qualify_handoff.py", 10),
               (sys.argv[1], "qualify_admission.py", 11),
               (sys.argv[1], "qualify_qa_install.py", 11),
+              (sys.argv[1], "qualify_code_install.py", 5),
               (sys.argv[1], "qualify_review_authority.py", 10),
               (sys.argv[2], "qualify_manager_bounds.py", 1),
           ):
