@@ -99,7 +99,8 @@ def snapshot(h, root, patch):
     size = 0
     for index, path in enumerate(paths, start=1):
         if path in deleted:
-            # The exact Git diff above proves deletion. Never mask a failed blob read.
+            # The bounded diff includes every deletion. Only retained blobs
+            # consume the separate postimage budget. Never mask a failed read.
             continue
         code, blob = git_call("cat-file", "blob", head + ":" + path)
         size += len(blob)

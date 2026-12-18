@@ -35,6 +35,7 @@ def _identity(header):
         kind = b"new file mode " if added else b"deleted file mode "
         check(meta and meta.pop(0) in (kind + b"100644", kind + b"100755"),
               "Review requires an ordinary file addition or deletion.")
+        check(meta, "Review additions and deletions need a Git index without a mode suffix.")
     # Old modification captures sometimes omit the index. Review's native
     # inventory is still mandatory for new reservations.
     if meta:

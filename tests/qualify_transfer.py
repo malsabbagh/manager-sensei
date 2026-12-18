@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock
 
@@ -338,16 +339,15 @@ class InstalledTransfer(TransferFixture):
 
 class InstalledInventory(unittest.TestCase):
     """Exercise the real typed CLI on an external Git fixture, without a Code claim."""
-    make_change = test_review_inventory.ReviewInventory.make_change
 
     def test_review_covers_deleted_hunks_without_opening_deleted_files(self):
         from manager_sensei import review_adapter, typed_review
         from manager_sensei.native import Evidence, digest, executable
 
-        self.make_change()
-        root = self.root / "review"
+        change = test_review_inventory.make_change(Path(self.enterContext(TemporaryDirectory())).resolve())
+        root = change.root / "review"
         root.mkdir()
-        (root / "input.diff").write_bytes(self.diff)
+        (root / "input.diff").write_bytes(change.diff)
         config = b"schema: 1\n"
         fixture = b'{"summary":"Checked","candidates":[]}\n'
         (root / "config.yml").write_bytes(config)
@@ -357,27 +357,28 @@ class InstalledInventory(unittest.TestCase):
                   "tool": tool, "provider": "fixture", "created_at": "fixture",
                   "settings": {"config_sha256": digest(config), "fixture_sha256": digest(fixture)}}
         native.update(review_adapter.qualify(tool, root=root, provider="fixture",
-                                             candidate=self.subject["candidate"], typed=True))
-        h = self.subject | {"workflow_id": "external", "task_id": "review", "attempt_id": "review.1",
+                                             candidate=change.subject["candidate"], typed=True))
+        h = change.subject | {"workflow_id": "external", "task_id": "review", "attempt_id": "review.1",
                             "operation_id": "op", "profile_ref": TYPED_REVIEW_PROFILE, "behavior_digest": "1" * 64,
                             "task": {"acceptance": ["text"]}, "native": native}
         native["typed"] = typed_review.admit(h)
-        self.assertEqual(json.loads((root / "request.json").read_bytes())["snapshot"], self.files)
+        self.assertEqual(json.loads((root / "request.json").read_bytes())["snapshot"], change.files)
         # Only storage is a double. Keep the actual observed exit and all three documents.
-        blobs = {digest(self.diff): self.diff}
+        blobs = {digest(change.diff): change.diff}
         journal = Mock()
         journal.artifact.side_effect = blobs.__getitem__
         review_adapter.launch(h, journal)
-        journal._capture_review.assert_called_once()
-        operation, capture, documents = journal._capture_review.call_args.args
+        # This storage seam records the launch. Observation may only read it.
+        (recorded,) = journal._capture_review.call_args_list
+        operation, capture, documents = recorded.args
         self.assertEqual((operation, capture["exit_code"]), ("op", 0))
         blobs.update(documents)
         record = json.loads(blobs[capture["typed"]])
-        self.assertEqual(record["inventory"], self.expected)
+        self.assertEqual(record["inventory"], change.expected)
         self.assertTrue(record["coverage"]["fully_reviewed"])
         journal.operation.return_value = capture | {"revision": 4}
-        root.rename(self.root / "offline")
+        root.rename(change.root / "offline")
         receipt = review_adapter.observe(h, journal, Evidence(h))
         self.assertEqual(receipt["state"], "passed")
         self.assertTrue(typed_review.matches(h, journal, receipt))
-        journal._capture_review.assert_called_once()
+        self.assertEqual(journal._capture_review.call_args_list, [recorded])
