@@ -29,19 +29,28 @@ def pinned(path, expected):
 
 def clean_subject(candidate, source):
     target = validate_candidate(candidate, source)
-    if (target["dirty"] or target["untracked_sha256"] != sha([])
-            or not all(re.fullmatch("[0-9a-f]{40}", target[k]) for k in ("base_commit", "commit", "tree"))):
-        raise Refusal("catalog_mismatch", "The catalog requires a clean SHA-1 subject.", 3)
+    for key in ("base_commit", "commit", "tree"):
+        if not re.fullmatch("[0-9a-f]{40}", target[key]):
+            raise Refusal("catalog_mismatch", f"The catalog requires a 40-hex {key}.", 3)
+    if target["dirty"]:
+        raise Refusal("catalog_mismatch", "The catalog rejects a dirty subject.", 3)
+    if target["untracked_sha256"] != sha([]):
+        raise Refusal("catalog_mismatch", "The catalog requires an empty untracked_sha256 inventory.", 3)
     return target
 
 
 class NativeCatalog(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.roots = {"manager": ROOT, **{
-            name: Path(os.environ[name.upper() + "_SENSEI_FIXTURE_SOURCE"]).resolve()
-            for name in ("code", "qa", "review")
-        }}
+        # This explicit qualification is outside default test*.py discovery.
+        # Its CI result must fail if even one of the required roots is absent.
+        cls.roots = {"manager": ROOT}
+        for role in ("code", "qa", "review"):
+            key = role.upper() + "_SENSEI_FIXTURE_SOURCE"
+            value = os.environ.get(key)
+            if not value or not Path(value).is_dir():
+                raise RuntimeError(f"Set {key} to the pinned checkout. See docs/native-catalog.md.")
+            cls.roots[role] = Path(value).resolve()
         cls.catalog = parse(pinned(ROOT / "examples/protocol-v1/catalog.json", CATALOG_SHA256))
         cls.inputs = {role: {name: pinned(cls.roots[role] / name, key) for name, key in files.items()}
                       for role, files in cls.catalog["inputs"].items()}
@@ -51,12 +60,20 @@ class NativeCatalog(unittest.TestCase):
         raw = read(path)
         target = parse(raw)["candidate"]
         source = parse(self.inputs["manager"]["examples/code-handoff/observations.json"])["task"]["source"]
+        # File identity and subject policy are distinct checks.
+        self.assertIn(CATALOG_SHA256, (ROOT / "docs/native-catalog.md").read_text(encoding="utf-8"))
         with self.assertRaises(Refusal):
             pinned(path, sha(parse(raw)))
-        for delta in ({"commit": "e" * 64}, {"dirty": True}, {"untracked_sha256": "f" * 64},
-                      {"base_commit": "a" * 40}):
-            with self.subTest(delta=delta), self.assertRaises(Refusal):
-                clean_subject(target | delta, source)
+        self.assertEqual(clean_subject(target, source), target)
+        with self.assertRaises(Refusal):
+            validate_candidate(target | {"base_commit": "a" * 40}, source)
+        for field, value in (("commit", "e" * 64), ("tree", "f" * 64),
+                             ("dirty", True), ("untracked_sha256", "f" * 64)):
+            with self.subTest(field=field):
+                other = target | {field: value}
+                self.assertEqual(validate_candidate(other, source), other)
+                with self.assertRaisesRegex(Refusal, field):
+                    clean_subject(other, source)
 
     def test_frozen_and_settled_are_different_observations(self):
         examples = self.inputs["manager"]
@@ -91,6 +108,10 @@ class NativeCatalog(unittest.TestCase):
                 target = clean_subject(subject, {"repository": plan["spec"]["repository"],
                                                  "base_commit": baseline["commit"]})
                 self.assertEqual(sha(target), case["candidate_normalized_sha256"])
+                # Both subjects are assessed as delivery candidates. Asking
+                # Manager to expect failure would exercise baseline qualification
+                # and turn a witnessed mismatch into a successful qualification.
+                self.assertEqual(case["verdict"], "failed" if name == "baseline" else "passed")
                 settings = {"suite": vectors["suite"], "bundle": str(root / "bundle"),
                             "plan_sha256": digest(files["bundle/plan.json"]),
                             "export_sha256": digest(files["export.json"]), "expected_verdict": "passed"}
@@ -130,6 +151,7 @@ class NativeCatalog(unittest.TestCase):
                                                      Path(tmp), timeout=15)
             self.assertEqual(code, 0)
             self.assertEqual(canonical(review_adapter.validate_inventory(raw, patch)), canonical(parse(golden)))
+            # Inventory is read-only. Compare all input bytes directly.
             self.assertEqual(diff.read_bytes(), patch)
 
     def test_published_inventory(self):

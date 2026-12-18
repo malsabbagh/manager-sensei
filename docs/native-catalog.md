@@ -44,9 +44,21 @@ schemas and fixtures is [12054803](https://github.com/malsabbagh/review-sensei/c
 
 ## Reproduce
 
+The catalog intentionally pins Manager's own examples alongside the
+other three producers. To refresh it, review the changed source revision
+and input bytes first. Update the affected entries, then run
+`shasum -a 256 examples/protocol-v1/catalog.json` from the repository root.
+Update `CATALOG_SHA256` and the digest above together. The installed
+control checks both. A new digest alone cannot qualify changed examples.
+
 Use the four-wheel pilot environment outside the checkouts. Set
 `CODE_SENSEI_FIXTURE_SOURCE`, `QA_SENSEI_FIXTURE_SOURCE` and
 `REVIEW_SENSEI_FIXTURE_SOURCE` to the corresponding pinned source roots.
+This explicit suite fails if a required checkout is missing. Default
+`test*.py` discovery excludes it. Both invoice subjects are evaluated
+against the same delivery requirement. Using an expected failure instead
+would test whether the baseline was qualified by a witnessed mismatch.
+
 Run `python -I -m unittest discover -s "$MANAGER_SOURCE/tests" -p qualify_catalog.py -v`.
 The schema validator comes from the installed products. Manager gains no
 runtime dependency or dispatch command. Re-run after any reader or corpus
