@@ -200,7 +200,11 @@ def launch(h, journal):
             outputs.append("typed")
             authorize(h, journal)
         except Refusal as exc:
-            raise ReviewWithheld("review_withheld", "Typed Review request or authority changed before analysis.", 3) from exc
+            reason = "Typed Review withheld before analysis."
+            if exc.code in {"review_authority", "review_scope"}:
+                reason += " " + exc.message
+            raise ReviewWithheld("review_withheld", reason, 3) from exc
+    # Outside the pre-launch handler. A failed call or capture has unknown effects.
     code, _ = isolated_call(n["tool"], args, root)
     blobs = {}
     capture = {"exit_code": code}

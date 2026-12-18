@@ -348,6 +348,7 @@ class InstalledInventory(unittest.TestCase):
 
     def test_review_covers_deleted_hunks_without_opening_deleted_files(self):
         from manager_sensei import review_adapter, typed_review
+        from manager_sensei.core import Refusal
         from manager_sensei.native import Evidence, ReviewWithheld, digest, executable
 
         change = test_review_inventory.make_change(Path(self.enterContext(TemporaryDirectory())).resolve())
@@ -367,7 +368,17 @@ class InstalledInventory(unittest.TestCase):
         h = change.subject | {"workflow_id": "external", "task_id": "review", "attempt_id": "review.1",
                             "operation_id": "op", "profile_ref": TYPED_REVIEW_PROFILE, "behavior_digest": "1" * 64,
                             "task": {"acceptance": ["text"]}, "native": native}
-        native["typed"] = typed_review.admit(h)
+        # The standalone reviewer gets a CLI request built directly from
+        # the external inventory. No Manager dispatch or approved task exists.
+        with self.assertRaises(Refusal):
+            typed_review.admit(h)
+        self.assertFalse((root / "request.json").exists())
+        files = typed_review.snapshot(h, root, change.diff)
+        self.assertEqual(files, change.files)
+        native["typed"] = {"snapshot_sha256": digest(typed_review.wire(files)), "fixture_bytes": len(fixture),
+                           "stage_output_sha256": digest(typed_review.wire(json.loads(fixture)))}
+        request = typed_review.admission(h) | {"snapshot": files}
+        (root / "request.json").write_bytes(typed_review.wire(request))
         self.assertEqual(json.loads((root / "request.json").read_bytes())["snapshot"], change.files)
         # This stand-alone fixture has no Manager claim or authority.
         # Calling the adapter directly must refuse before invoking analysis.

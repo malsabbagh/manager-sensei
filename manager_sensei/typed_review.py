@@ -21,6 +21,7 @@ from .native import Evidence, check, digest, executable, invoke, read
 from .review_adapter import inventory
 from .review_install import provenance
 
+AUTHORITY = "sensei.manager.review-authority/1.0"
 STAGE = "typed-correctness-v1"
 POLICY_SHA = "2020dafacc81c79e02f134fc66d5b0f2c64a5e9c53cff1e5e66d364d3d7b3e9f"
 CONFIG = digest(b"schema: 1\n")
@@ -187,11 +188,16 @@ def admission(h):
 
 
 def admit(h):
-    # Only the standalone inventory exercise lacks a Manager dispatch.
-    # Use admission() directly to reconstruct historical evidence.
-    if "dispatch" in h:
-        check(h["dispatch"] == "not_performed" and type(h["native"].get("review_authority")) is dict,
-              "A fresh Manager request requires typed Review authority.")
+    # Only a fresh Manager reservation can write a request. Historical
+    # replay uses admission() to reconstruct its original invocation ID.
+    n = h["native"]
+    decision = n.get("review_authority")
+    check(h.get("dispatch") == "not_performed" and type(decision) is dict
+          and decision.get("schema") == AUTHORITY
+          and decision.get("candidate_sha256") == sha(h["candidate"])
+          and decision.get("task_sha256") == sha(h["task"])
+          and decision.get("fixture_sha256") == n["settings"]["fixture_sha256"],
+          "A fresh Manager request requires matching typed Review authority.")
     root = Path(h["native"]["root"])
     fixture = read(root / "fixture.json")
     check(digest(fixture) == h["native"]["settings"]["fixture_sha256"], "The original Review fixture changed.")
