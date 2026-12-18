@@ -13,7 +13,7 @@ from protocol_examples import code_examples, compare, native_effect, qa_example
 from manager_sensei import qa_adapter, review_adapter
 from manager_sensei.core import Refusal, build_plan, canonical, parse, sha, validate_candidate, validate_receipt
 from manager_sensei.native import Evidence, digest, executable, invoke, read
-from manager_sensei.review_install import LOCK_SHA256, WHEEL_SHA256, qualify_installation
+from manager_sensei.review_install import LOCK_SHA256, PAYLOAD_SHA256, WHEEL_SHA256, qualify_installation
 from manager_sensei.typed_review import wire
 
 
@@ -474,16 +474,46 @@ class NativeCatalog(unittest.TestCase):
             # Inventory is read-only. Compare all input bytes directly.
             self.assertEqual(diff.read_bytes(), patch)
 
+    def assert_review_capabilities(self, core):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        env = {"PATH": os.environ["PATH"], "HOME": str(root), "PYTHONNOUSERSITE": "1",
+               "PYTHONDONTWRITEBYTECODE": "1"}
+
+        def output(name, *args):
+            code, raw = invoke(executable(name), args, root, timeout=15, env=env)
+            self.assertEqual(code, 0, (name, args, raw))
+            return raw
+
+        def data(name, command):
+            result = parse(output(name, command, "--json"))
+            self.assertEqual(result["command"], command)
+            self.assertIs(result["ok"], True)
+            return result["data"]
+
+        version = core["version"]
+        self.assertEqual(output("review-sensei", "--version").strip(), version.encode())
+        manager = data("manager-sensei", "capabilities")
+        owner = data("code-sensei", "manager-handoff-policy")["review"]
+        self.assertEqual(manager["qualified_review_versions"],
+                         {"independent": version, "code_sensei_fixture": version})
+        shared = {"version": version, "wheel_sha256": core["sha256"], "payload_sha256": PAYLOAD_SHA256}
+        self.assertEqual({key: owner[key] for key in shared}, shared)
+        wheel = shared | {"lock_sha256": LOCK_SHA256}
+        self.assertEqual(manager["review_wheel"], wheel)
+        self.assertEqual(manager["typed_fixture_wheel"], wheel | {"qualification": "typed-v1-offline"})
+
     def test_published_inventory(self):
         inputs = self.inputs["review"]
         lock = inputs["docs/validation/review-0.9.5.lock.json"]
         self.assertEqual(digest(lock), LOCK_SHA256)
-        self.assertEqual(parse(lock)["core"]["sha256"], WHEEL_SHA256)
-        hashes = parse(lock)["fixture_sha256"]
+        release = parse(lock)
+        self.assertEqual(release["core"]["sha256"], WHEEL_SHA256)
+        hashes = release["fixture_sha256"]
         patch = parse(inputs["tests/fixtures/diff-inventory/ordinary-text.json"])["diff_utf8"].encode()
         self.assertEqual(digest(patch), hashes["ordinary-text.patch"])
         golden = self.roots["review"] / "tests/fixtures/schemas/golden/diff-inventory.json"
         self.assert_inventory(patch, pinned(golden, hashes["diff-inventory.json"]))
+        self.assert_review_capabilities(release["core"])
 
     def test_historical_envelopes_keep_their_own_producer(self):
         review = self.roots["review"]
