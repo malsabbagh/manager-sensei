@@ -40,7 +40,9 @@ cannot supply or replace the committed Git blob.
 
 For independent fixture review, additions, modifications and whole-file
 deletions use the original Git path and global hunk order. Spaces and
-Git's octal quoting of UTF-8 bytes are supported. Only LF separates Git
+Git's octal quoting of non-ASCII UTF-8 bytes are supported. Other Git
+escapes, including controls, backslashes, quotes and ASCII octals, are
+outside this path profile and cause a refusal. Only LF separates Git
 records, so a Unicode line separator inside source text remains data.
 A deleted file counts toward coverage and has no postimage. A missing
 retained file or a failed read of a required Git blob still blocks review.

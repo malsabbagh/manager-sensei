@@ -111,6 +111,8 @@ def snapshot(h, root, patch):
             files[path] = blob.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise Refusal("native_evidence", error, 3) from exc
+    check(set(files).isdisjoint(deleted) and set(files) | deleted == set(paths),
+          "The frozen inventory and postimage paths differ.")
     check(
         git_call(*diff_args) == (0, patch)
         and directory_identity(repo, label="candidate checkout") == binding

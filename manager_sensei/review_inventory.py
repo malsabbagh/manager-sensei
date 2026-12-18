@@ -26,7 +26,10 @@ def _identity(header):
           "Review paths disagree.")
     if quoted:
         name = name[:-1]
-        # Git's default core.quotePath renders non-ASCII UTF-8 bytes as octal.
+        # Admit only Git's canonical high-byte octals for UTF-8. Reject
+        # other escapes before decoding, including controls and ASCII octals.
+        check(re.fullmatch(rb'(?:[\x20-\x21\x23-\x5b\x5d-\x7e]|\\[23][0-7]{2})+', name)
+              and b"\\" in name, "Unsupported Git path quoting.")
         name = re.sub(rb"\\([23][0-7]{2})", lambda m: bytes([int(m[1], 8)]), name)
     check(b"\\" not in name and b'"' not in name and not re.search(rb"[\x00-\x1f\x7f]", name)
           and all(p not in (b"", b".", b"..", b".git") for p in name.split(b"/")),
@@ -44,7 +47,7 @@ def _identity(header):
               and (not index[1].strip(b"0")) == added and (not index[2].strip(b"0")) == deleted,
               "Unsupported Review file metadata.")
     try:
-        return name.decode("utf-8"), added, deleted
+        return name.decode("utf-8"), added, deleted, quoted
     except UnicodeDecodeError as exc:
         raise Refusal("native_evidence", "Review needs a UTF-8 path.", 3) from exc
 
@@ -60,10 +63,10 @@ def inventory(patch, *, postimage=None, deletions=None, ordinary=False):
     for file in patch[len(b"diff --git "):].split(b"\ndiff --git "):
         header, *changes = file.removesuffix(b"\n").split(b"\n@@ ")
         check(b"\r" not in header, "Review requires LF-delimited Git diff headers; CRLF source lines are allowed.")
-        path, added, deleted = _identity((b"diff --git " + header).split(b"\n"))
+        path, added, deleted, quoted = _identity((b"diff --git " + header).split(b"\n"))
         if ordinary:
-            check(not added and not deleted and re.fullmatch(r"[\w./-]+", path)
-                  and file.startswith(b"a/"), "This route supports ordinary modifications only.")
+            check(not added and not deleted and not quoted and re.fullmatch(r"[\w./-]+", path),
+                  "This route supports ordinary modifications only.")
         check(changes and path not in seen, "Every Review file needs a unique path and text hunks.")
         seen.add(path)
         paths.append(path)
@@ -73,9 +76,14 @@ def inventory(patch, *, postimage=None, deletions=None, ordinary=False):
             line, *body = change.split(b"\n")
             match = re.fullmatch(rb"-([0-9]{1,9})(?:,([0-9]{1,9}))? \+([0-9]{1,9})(?:,([0-9]{1,9}))? @@[^\r]*", line)
             check(match, "Unsupported Review hunk.")
-            old, left, start, right = map(int, match.groups(b"1"))
+            old, start = int(match[1]), int(match[3])
+            left, right = int(match[2] or b"1"), int(match[4] or b"1")
+            # A zero-length side in a modification can follow a nonzero
+            # line. The missing side of a whole-file change must start at 0.
             check((left or right) and (not left or old) and (not right or start)
-                  and (not added or not left) and (not deleted or not right), "Invalid Review hunk range.")
+                  and (not added or (len(changes) == 1 and old == left == 0 and start == 1))
+                  and (not deleted or (len(changes) == 1 and start == right == 0 and old == 1))
+                  and left <= len(body) and right <= len(body), "Invalid Review hunk range.")
             previous = False
             removed = inserted = 0
             for row in body:

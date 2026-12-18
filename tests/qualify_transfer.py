@@ -381,4 +381,10 @@ class InstalledInventory(unittest.TestCase):
         receipt = review_adapter.observe(h, journal, Evidence(h))
         self.assertEqual(receipt["state"], "passed")
         self.assertTrue(typed_review.matches(h, journal, receipt))
+        # A complete-looking replay that drops a deletion is not the original proof.
+        record["inventory"]["paths"].remove("gone.txt")
+        changed = typed_review.wire(record)
+        blobs[digest(changed)] = changed
+        journal.operation.return_value = capture | {"revision": 4, "typed": digest(changed)}
+        self.assertFalse(typed_review.matches(h, journal, receipt))
         self.assertEqual(journal._capture_review.call_args_list, [recorded])

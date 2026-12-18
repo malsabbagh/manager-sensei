@@ -31,10 +31,9 @@ def prepare(h, settings, root, journal):
     diff.write_bytes(patch)
     status, raw = review_adapter.isolated_call(tool, ["plan", "--diff", diff, "--json", "--diff-inventory-only"], root, timeout=15)
     check(status == 0, "The shared reviewer cannot inventory this patch.")
-    inv = review_adapter.validate_inventory(raw, patch)
+    inv = review_adapter.validate_inventory(raw, patch, require_postimages=True)
     files = snapshot(h | {"candidate": c}, root, patch)
-    # The current Code verifier accepts regular postimages only.
-    check(set(files) == set(inv["paths"]), "Keyed Code cannot attest a deleted postimage.")
+    check(set(files) == set(inv["paths"]), "Keyed Code snapshot and inventory paths differ.")
     check({p: digest(text.encode()) for p, text in files.items()}
           == {r["path"]: r["sha256"] for r in settings["admission"]["expectations"]},
           "The frozen postimages differ from the approved developer checks.")

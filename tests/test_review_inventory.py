@@ -72,6 +72,8 @@ class ReviewInventory(unittest.TestCase):
         with self.assertRaisesRegex(Refusal, "ordinary modifications"):
             inventory(self.change.diff, ordinary=True)
         self.assertEqual(validate_inventory(canonical(self.change.expected), self.change.diff), self.change.expected)
+        with self.assertRaisesRegex(Refusal, "cannot accept deletions"):
+            validate_inventory(canonical(self.change.expected), self.change.diff, require_postimages=True)
         self.assertEqual(snapshot(self.change.subject, self.change.root, self.change.diff), self.change.files)
         for key in ("paths", "hunks"):
             values = self.change.expected[key]
@@ -88,6 +90,21 @@ class ReviewInventory(unittest.TestCase):
         self.assertEqual(validate_inventory(raw, self.change.diff), self.change.expected)
         self.assertEqual(path.read_bytes(), self.change.diff)
 
+    def test_single_line_defaults_and_empty_ranges_in_modifications(self):
+        header = b"diff --git a/item b/item\n--- a/item\n+++ b/item\n"
+        for hunk in (
+            b"@@ -1 +1 @@\n-old\n+new\n",
+            b"@@ -3 +2,0 @@\n-remove\n",
+            b"@@ -3,0 +4 @@\n+diff --git a/example b/example\n",
+        ):
+            with self.subTest(hunk=hunk):
+                self.assertEqual(inventory(header + hunk, ordinary=True), (["item"], [(1, "item")]))
+        for name in (rb"\101.txt", rb"\t.txt", rb"\n.txt", rb"quote\".txt", rb"slash\\.txt"):
+            left, right = b'"a/' + name + b'"', b'"b/' + name + b'"'
+            patch = b"diff --git %s %s\n--- %s\n+++ %s\n@@ -1 +1 @@\n-a\n+b\n" % (left, right, left, right)
+            with self.subTest(name=name), self.assertRaisesRegex(Refusal, "Unsupported Git path quoting"):
+                inventory(patch)
+
     def test_refuse_ambiguous_or_incomplete_headers_and_hunks(self):
         for patch in (
             b"diff --git a/item b/item\nold mode 100644\nnew mode 100755\n",
@@ -103,6 +120,7 @@ class ReviewInventory(unittest.TestCase):
             (b"deleted file mode 100644", b"old mode 100644"), (b"new file mode 100644", b"new file mode 120000"),
             (b"new file mode", b"copy from a\nnew file mode"), (b"deleted file mode", b"rename from x\ndeleted file mode"),
             (b"-retired", b"Binary files differ"), (b"-retired", b"-retired\n-extra"),
+            (b"@@ -1 +0,0 @@", b"@@ -1 +4,0 @@"), (b"@@ -0,0 +1 @@", b"@@ -3,0 +1 @@"),
             (b"@@ -1 +0,0 @@", b"@@ -1,2 +0,0 @@"), (b"gone.txt", b"../gone.txt"),
             (b"release notes.txt", b"release\rnotes.txt"), (rb"\350", rb"\377"), (rb"\350", rb"\101"),
         ):

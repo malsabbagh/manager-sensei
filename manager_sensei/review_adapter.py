@@ -62,9 +62,12 @@ def provider_args(provider):
     return ["--provider", "local-ollama"]
 
 
-def validate_inventory(raw, patch):
+def validate_inventory(raw, patch, *, require_postimages=False):
     actual = parse(raw)
-    files, hunks = inventory(patch)
+    deleted = set()
+    files, hunks = inventory(patch, deletions=deleted)
+    if require_postimages:
+        check(not deleted, "Keyed Code requires a postimage for every path and cannot accept deletions.")
     expected = {"schema_version": "1.0", "diff_sha256": digest(patch), "paths": files,
                 "hunks": [{"index": index, "path": path} for index, path in hunks]}
     # Compare canonical JSON, not Python equality (True is not a hunk index).
