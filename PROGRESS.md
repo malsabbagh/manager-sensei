@@ -45,6 +45,11 @@ binds both approved digests before launch and recovers the original Code
 proposal by lookup after losing the reply. Replayed keys leave the
 synthetic submission count at one.
 
+[Installed keyed policy](docs/keyed-review.md#read-the-installed-settlement-policy)
+compares the pinned peers with the Code settlement reader before any workflow.
+The current reader supports synthetic fixtures only. A live requirement
+returns a refusal without opening State or launching a provider.
+
 ## Proposed protocol projections
 
 [Manager #8](https://github.com/malsabbagh/manager-sensei/issues/8)

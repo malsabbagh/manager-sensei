@@ -8,6 +8,39 @@ are trusted. The exchange authenticates an operation against those local
 stores, not against a detached JSON file or a remote signer. Keep journals,
 state, fixtures, checkouts and captures private.
 
+## Read the installed settlement policy
+
+Before selecting a task, inspect the co-installed readers from a trusted
+directory outside any checkout.
+
+```sh
+manager-sensei capabilities --keyed --json
+manager-sensei capabilities --keyed --require-live --json
+```
+
+The first command checks the pinned Code, QA and Review installations and
+launchers before and after one read of `code-sensei manager-handoff-policy`.
+It compares the complete reader result to the qualified local contract.
+It takes no State, journal, repository, credentials or provider inputs.
+Plain `capabilities` still works in a standalone Manager installation.
+
+A successful read reports `sensei.manager.keyed-policy/1.0` under `data`.
+Match the Code and Review profiles below. The Code owner requires
+`codex` with `synthetic-model` and exactly one controller submission.
+Review requires the same locked 0.9.5 wheel, the typed correctness stage,
+one `fixture` response from `fixture-v1` and zero retries or model calls.
+`reader_sha256` covers the canonical requirements. This read makes zero
+model submissions. No candidate or cost was observed.
+
+The second command requires a live settlement reader. With the current
+pins it exits 3 with `keyed_live_unsupported`. Other errors include
+a missing or changed installation and an incompatible policy. In every
+case `dispatch_authorized` is false or no successful policy is returned.
+An available standalone local reviewer cannot establish a keyed live
+route. These commands establish no account, enforcement of a spending
+limit, task authority, checkout identity or approval. Continue to require
+the original inputs and checks below for any fixture operation.
+
 ## Bind the request before implementation
 
 Use the [native workflow](native-pilot.md) with a fresh canonical journal
@@ -95,10 +128,10 @@ These are deterministic content checks, **not** behavioral QA.
 
 Install the selected [Code revision](native-pilot.md#current-workflow)
 from its local pip wheel in the shared virtual environment. The archive
-SHA-256 is `bcf2cd29d8060b41024bec133a8c98a896c67914c50c7834d1fc197148eb986a`.
+SHA-256 is `c91ee0ecfab58495bfe66c30d8e48894712d150fcdeffbceb9bb80458ab219b7`.
 For the 218 original wheel members other than `RECORD`, the digest of the
 canonical path-to-SHA-256 map is
-`3832dc68a8916129a19c6ea0387f900bdf1a8ddc156bb555da4b7d935c09fb26`.
+`0ec2420a08f4b532c9d44b087c0b7655309f35b4bb48fc362a016105cd52f518`.
 Use the pinned build tools, source modes and timestamp. A version string
 or equivalent help output is insufficient.
 

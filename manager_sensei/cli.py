@@ -24,7 +24,9 @@ def parser():
     def command(name):
         cmd = sub.add_parser(name); cmd.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
         return cmd
-    command("capabilities")
+    p = command("capabilities")
+    p.add_argument("--keyed", action="store_true", help="Read installed keyed settlement requirements.")
+    p.add_argument("--require-live", action="store_true", help="Require a live settlement reader with --keyed.")
     p = command("plan"); p.add_argument("--input", required=True)
     p.add_argument("--native", action="store_true", help="Build the fixed native CLI pilot for a bounded bug.")
     p.add_argument("--behavior-authority-ref"); p.add_argument("--implementation-authority-ref")
@@ -89,7 +91,12 @@ def capabilities():
 
 def execute(args):
     cmd = args.command
-    if cmd == "capabilities": return capabilities(), 0
+    if cmd == "capabilities":
+        if args.keyed:
+            from .keyed_policy import inspect_pair
+            return inspect_pair(require_live=args.require_live), 0
+        require(not args.require_live, "invalid_cli", "Use --require-live with --keyed.")
+        return capabilities(), 0
     if cmd == "plan":
         plan = build_plan(load(args.input), native=args.native)
         for kind in ("behavior", "implementation"):
