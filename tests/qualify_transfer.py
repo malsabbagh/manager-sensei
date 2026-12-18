@@ -54,6 +54,8 @@ class TransferFixture(CLI):
         self.propose(finding=finding)
 
     def run_owner(self, admission, req):
+        # A bounded correction shares the ledger with its failed predecessor.
+        prior = self.provider_calls.read_bytes() if self.provider_calls.exists() else b""
         # Discard the entire launch reply. Only readback may recover this run.
         flags = ("--provider", "codex", "--request", req, "--key", admission["command_id"],
                  "--expected-plan-digest", admission["request_digest"],
@@ -71,7 +73,7 @@ class TransferFixture(CLI):
         replay = self.code("run", *flags)
         self.assertEqual(replay, self.code("run", *flags))
         self.assertEqual(replay["data"], observed["data"])
-        self.assertEqual(self.provider_calls.read_text().splitlines(), [admission["request_digest"]])
+        self.assertEqual(self.provider_calls.read_bytes(), prior + admission["request_digest"].encode() + b"\n")
         return observed["data"]
 
     def start(self):
