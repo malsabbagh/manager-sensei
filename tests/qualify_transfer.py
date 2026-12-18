@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import json
+import os
 from pathlib import Path
 import shlex
 import shutil
@@ -238,6 +239,13 @@ class InstalledTransfer(TransferFixture):
         self.assertEqual(before, self.calls.read_bytes())
         self.assert_journal_qa("qualify", self.baseline, self.original, self.red, entry_count=4)
         self.assert_journal_qa("qa", self.qa, self.candidate, green, entry_count=4)
+        if os.environ.get("MANAGER_PILOT_OUT"):
+            # Only the closed journal leaves this test's temporary directory.
+            retained = Path(os.environ["MANAGER_PILOT_OUT"] + "-keyed").resolve()
+            retained.mkdir(mode=0o700, parents=False, exist_ok=False)
+            for suffix in ("-wal", "-journal"):
+                self.assertFalse(Path(str(self.db) + suffix).exists())
+            shutil.copyfile(self.db, retained / "journal.db")
 
     def assert_once(self):
         calls = [json.loads(s) for s in self.calls.read_text().splitlines()]

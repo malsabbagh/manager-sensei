@@ -33,7 +33,10 @@ outside these controls. See the proposed projections above for the schema checks
 The [installed pilot](docs/native-pilot.md#qualification) uses the
 provenance-verified published ReviewSensei 0.9.5 archive for ordinary and
 typed operations, including the original keyed Code handoff. The same
-environment runs both workflows and both journal-only QA replays. Earlier
+environment now requires three journal-only QA replays. The [keyed
+replay](https://github.com/malsabbagh/qa-sensei/pull/15) checks the
+original Code freeze, independent Review and final settlement alongside
+the two QA exports after removal of the producer workspace. Earlier
 milestones below describe historical builds. This proof uses synthetic
 inputs and grants no live trial or delivery authority.
 
