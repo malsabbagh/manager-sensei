@@ -84,6 +84,9 @@ class NativeCatalog(unittest.TestCase):
         for name, expected in records.items():
             with self.subTest(example=name):
                 self.assert_projection(name, expected)
+        for invalid in ({}, self.inputs | {"manager": {}}, self.inputs | {"code": None}):
+            with self.assertRaises(Refusal):
+                code_examples(invalid, self.catalog["producer_revisions"])
         self.assertEqual(records["result"]["assessment"], "pending")
         self.assertEqual(records["result"]["recovery"], "readback_only")
         self.assertFalse(records["gate"]["delivery_authorized"])
@@ -244,6 +247,11 @@ class NativeCatalog(unittest.TestCase):
                 self.assertEqual(projection["assessment"], case["verdict"])
                 self.assertEqual(projection["recovery"], "readback_only")
                 self.assert_projection("qa_" + name, projection)
+                producer = self.catalog["producer_revisions"]["qa"]
+                for invalid in ((None, captured, case), (receipt, object(), case),
+                                (receipt, captured, None), (receipt, captured, {})):
+                    with self.assertRaises(Refusal):
+                        qa_example(*invalid, producer)
                 for path in ("export.json", "bundle/receipt.json", "bundle/manifest.json", "bundle/COMPLETE"):
                     pins = {k: v for k, v in case["sha256"].items() if k != path}
                     with self.subTest(missing=path), self.assertRaises(Refusal):
@@ -254,9 +262,21 @@ class NativeCatalog(unittest.TestCase):
                 del missing.blobs[first_leaf["sha256"]]
                 with self.assertRaises(Refusal):
                     qa_example(receipt, missing, case, self.catalog["producer_revisions"]["qa"])
+                # A repinned manifest with the wrong shape must fail before
+                # any indexed leaf is used, even when its export also changes.
+                for artifacts in ({}, [None], None):
+                    manifest = canonical({"artifacts": artifacts})
+                    exported = parse(files["export.json"])
+                    exported["manifest"].update(sha256=digest(manifest), bytes=len(manifest))
+                    raw = canonical(exported)
+                    pins = case["sha256"] | {"bundle/manifest.json": digest(manifest), "export.json": digest(raw)}
+                    evidence = Evidence(handoff)
+                    evidence.blobs = captured.blobs | {digest(manifest): manifest, digest(raw): raw}
+                    with self.subTest(artifacts=artifacts), self.assertRaises(Refusal):
+                        qa_example(receipt, evidence, {"sha256": pins}, producer)
                 # Isolate the projection adapter. Even if a new fixture pins a
                 # conflicting export verbatim, it must agree with the observation.
-                for fault in ("outcome", "manifest", "receipt", "length", "reference", "missing"):
+                for fault in ("outcome", "manifest", "receipt", "length", "reference", "missing", "shape"):
                     with self.subTest(conflict=fault):
                         data = parse(files["export.json"])
                         if fault == "outcome":
@@ -265,6 +285,8 @@ class NativeCatalog(unittest.TestCase):
                             data["manifest"]["sha256"] = case["sha256"]["bundle/receipt.json"]
                         elif fault == "receipt":
                             data["native_receipt"]["sha256"] = case["sha256"]["bundle/manifest.json"]
+                        elif fault == "shape":
+                            data["checks"] = [None]
                         elif fault == "missing":
                             del data["manifest"]["bytes"]
                         elif fault == "reference":

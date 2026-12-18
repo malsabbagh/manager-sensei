@@ -1,12 +1,26 @@
 """Test-only, one-way projections of the exact offline catalog. Never dispatch."""
-from manager_sensei.core import Refusal, canonical, parse, sha
-from manager_sensei.native import check, digest
+from functools import wraps
+
+from manager_sensei.core import Refusal, canonical, parse, qa_manifest_entries, sha, validate_receipt
+from manager_sensei.native import check, digest, fields
 
 from code_handoff_example import assess
 
 
+def guarded(reader):
+    """Keep missing fields and type errors at this fixture boundary explicit."""
+    @wraps(reader)
+    def read(*args, **kwargs):
+        try:
+            return reader(*args, **kwargs)
+        except (LookupError, TypeError, ValueError, AttributeError, RecursionError, OverflowError) as exc:
+            raise Refusal("invalid_projection", "Incomplete fixture observation or evidence.", 3) from exc
+
+    return read
+
+
 def native_effect(value):
-    """Only these observations can occupy the native Manager effects field."""
+    """Native observations exclude the protocol-only pending state."""
     check(value in ("confirmed", "not_sent", "unknown"), "Unrepresentable native effect.")
     return value
 
@@ -17,6 +31,7 @@ def artifact(role, revision, kind, raw, expected):
             "producer_revision": revision, "sha256": expected, "bytes": len(raw)}
 
 
+@guarded
 def code_examples(inputs, revisions):
     # The three public examples have already been pinned by the test.
     observation = parse(inputs["manager"]["examples/code-handoff/observations.json"])
@@ -54,20 +69,18 @@ def code_examples(inputs, revisions):
     return {"task": task, "context": context, "operation": operation, "artifact": ref, "result": result, "gate": gate}
 
 
+@guarded
 def qa_example(receipt, captured, case, revision):
     """Use only the completed Manager observation of QA's own verified export."""
-    try:
-        return _qa_example(receipt, captured.blobs, case["sha256"], revision)
-    except (KeyError, TypeError, ValueError, RecursionError) as exc:
-        raise Refusal("invalid_projection", "Incomplete QA observation or evidence.", 3) from exc
-
-
-def _qa_example(receipt, blobs, pins, revision):
+    validate_receipt(receipt)
+    blobs = getattr(captured, "blobs", None)
+    check(type(blobs) is dict, "Expected a QA evidence store.")
+    pins = fields(case, ("sha256",), "QA case")["sha256"]
     required = {"export.json", "bundle/manifest.json", "bundle/receipt.json", "bundle/COMPLETE"}
     check(type(pins) is dict and required <= pins.keys(), "Missing QA evidence pin.")
 
     def original(kind, key):
-        check(key in blobs, "Missing retained QA evidence.")
+        check(type(key) is str and type(blobs.get(key)) is bytes, "Missing retained QA evidence.")
         return artifact("qa", revision, kind, blobs[key], key)
 
     evidence = [original(kind, pins[path]) for kind, path in (
@@ -76,13 +89,22 @@ def _qa_example(receipt, blobs, pins, revision):
     # The catalog pins vectors.json, which pins the entire manifest.
     # Every leaf digest comes from that exact manifest, including the logs.
     manifest = parse(blobs[pins["bundle/manifest.json"]])
-    for index, item in enumerate(manifest["artifacts"]):
+    entries = qa_manifest_entries(manifest)
+    paths = {item["path"]: item["sha256"] for item in entries}
+    check(len(paths) == len(entries) and paths.get("receipt.json") == pins["bundle/receipt.json"],
+          "Missing or conflicting QA receipt in the verified manifest.")
+    for index, item in enumerate(entries):
         ref = original(f"indexed.{index}", item["sha256"])
         check(ref["bytes"] == item["size"], "Incorrect QA evidence length.")
         evidence.append(ref)
-    data = parse(blobs[pins["export.json"]])
+    data = fields(parse(blobs[pins["export.json"]]),
+                  ("checks", "manifest", "native_receipt", "execution_status", "verdict",
+                   "candidate", "task_id", "workflow_id"), "QA export")
+    check(type(data["checks"]) is list and 1 <= len(data["checks"]) <= 32, "Invalid QA check count.")
+    for row in data["checks"]:
+        fields(row, ("id", "outcome", "evidence_refs"), "QA check")
     for name, path in (("manifest", "bundle/manifest.json"), ("native_receipt", "bundle/receipt.json")):
-        ref = data[name]
+        ref = fields(data[name], ("producer", "sha256", "bytes"), "QA evidence reference")
         check(ref["producer"] == "qasensei" and ref["sha256"] == pins[path]
               and type(ref["bytes"]) is int and ref["bytes"] == len(blobs[pins[path]]),
               "QA export refers to different evidence.")
@@ -91,7 +113,7 @@ def _qa_example(receipt, blobs, pins, revision):
     outcomes = {row["id"]: row["outcome"] for row in data["checks"]}
     check(len(outcomes) == len(data["checks"]) and outcomes == receipt["criteria"]
           and data["execution_status"] == "completed" and data["verdict"] == receipt["state"]
-          and data["candidate"] == receipt["candidate"] and data["task_id"] == receipt["task_id"]
+          and canonical(data["candidate"]) == canonical(receipt["candidate"]) and data["task_id"] == receipt["task_id"]
           and data["workflow_id"] == receipt["workflow_id"], "Inconsistent QA result.")
     # Revision 1 and no publication are fixture policy, never claims by QA.
     return {"schema": "sensei.result/1.0",

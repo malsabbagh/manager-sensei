@@ -50,3 +50,11 @@ record. Its SHA-256 is
 `62f8dee0bc4ab3c5f0565fc3f855f2ef9930ff7f723892ee9b2325ad369bce24`.
 The separate native catalog retains Review's own schema and example digests.
 Reproduce the entire comparison after changing a producer or reader.
+
+To update a proposed field, review the original inputs first. Rebuild
+the examples and hash each normalized record independently. Update
+the two raw file digests and the normalized entries in the lock, then
+compare `shasum -a 256 examples/protocol-v1/projection-lock.json` with
+the test constant, archived copy check and documentation. The installed
+suite verifies the underlying schema and examples before comparing
+individual records. A lock change alone cannot establish compatibility.
