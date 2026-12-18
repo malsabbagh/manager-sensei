@@ -1,6 +1,7 @@
 """One independent ReviewSensei invocation for the exact retained text diff."""
 import json
 import os
+import sqlite3
 from pathlib import Path
 import tempfile
 from urllib.parse import urlsplit
@@ -177,10 +178,6 @@ def _command(h, journal, typed):
     check(digest(read(root / "config.yml")) == settings["config_sha256"], "The reserved review configuration changed.")
     check(read(root / "input.diff") == journal.artifact(c["diff_sha256"]),
           "The reserved review diff changed.")
-    _verify_install(n["tool"], typed)
-    if typed:
-        check(n["review_qualification"].get("launcher_sha256") == n["tool"]["sha256"],
-              "The typed Review launcher differs from its qualification.")
     args = ["--diff", root / "input.diff", "--config", root / "config.yml", "--base-sha", c["base_commit"],
             "--head-sha", c["commit"], "--format", "json", "--exit-semantics", "review", "--no-learning-proposals",
             "--output", root / "result.json", "--outcome", root / "outcome.json"]
@@ -202,9 +199,16 @@ def _command(h, journal, typed):
 
 def launch(h, journal):
     typed = h["profile_ref"] == TYPED_REVIEW_PROFILE
+    # Preserve the original installation trust boundary. If the selected
+    # runner itself has drifted, Manager cannot attest its effects.
+    n = h["native"]
+    _verify_install(n["tool"], typed)
+    if typed:
+        check(n["review_qualification"].get("launcher_sha256") == n["tool"]["sha256"],
+              "The typed Review launcher differs from its qualification.")
     try:
         tool, args, root, outputs = _command(h, journal, typed)
-    except (Refusal, OSError, TypeError, ValueError, KeyError, IndexError, AttributeError) as exc:
+    except (Refusal, OSError, sqlite3.Error, TypeError, ValueError, KeyError, IndexError, AttributeError) as exc:
         if not typed:
             raise
         # Never include file paths, parser details or provider output.

@@ -307,7 +307,7 @@ class TypedReviewTests(TestCase):
                 (root / "input.diff").write_bytes(self.patch)
                 with patch("manager_sensei.typed_review.snapshot", return_value={"a.py": "new\n"}) as snapshot:
                     with self.assertRaisesRegex(Refusal, "authority"):
-                        admit(h, Mock())
+                        admit(h, None)
                     snapshot.assert_not_called()
                     self.assertFalse((root / "request.json").exists())
 

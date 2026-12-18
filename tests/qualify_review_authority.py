@@ -246,6 +246,16 @@ class ReviewAuthority(TransferFixture):
         transitions = []
         snapshots = []
         original = review_authority.decision
+        freeze = keyed_adapter.review_freeze
+        observed_freezes = []
+
+        def check_freeze(journal, tool, fixture):
+            self.assertTrue(journal.db.in_transaction)
+            before = journal.db.total_changes, tuple(transitions)
+            result = freeze(journal, tool, fixture)
+            self.assertEqual((journal.db.total_changes, tuple(transitions)), before)
+            observed_freezes.append((tuple(transitions), result))
+            return result
 
         def boundary(statement):
             first = statement.split(maxsplit=1)[0]
@@ -259,7 +269,8 @@ class ReviewAuthority(TransferFixture):
 
         with closing(Journal(self.db)) as journal, patch.dict(os.environ, self.env):
             journal.db.set_trace_callback(boundary)
-            with patch.object(review_authority, "decision", side_effect=observe):
+            with (patch.object(review_authority, "decision", side_effect=observe),
+                  patch.object(keyed_adapter, "review_freeze", side_effect=check_freeze)):
                 final = dispatch(journal, "review", "op-review", status["revision"], self.review)
             self.assertEqual(self.task(final, "review")["state"], "passed")
             h = journal.operation("op-review", kind="dispatch.v1")
@@ -276,3 +287,36 @@ class ReviewAuthority(TransferFixture):
         self.assertEqual(launch[1][-1], "BEGIN")
         self.assertEqual(launch[2], n["review_authority"])
         self.assertEqual(launch[2], first[2])
+        self.assertEqual(observed_freezes, [(first[1], n["code_freeze_sha256"]),
+                                            (launch[1], n["code_freeze_sha256"])])
+
+    def test_changed_keyed_freeze_after_authority_check_prevents_analysis(self):
+        status = self.ready()
+        original = review_adapter.launch
+        freeze = keyed_adapter.review_freeze
+
+        def swap(handoff, journal):
+            def other(*args):
+                actual = freeze(*args)
+                self.assertEqual(actual, handoff["native"]["code_freeze_sha256"])
+                return sha(["different", actual])
+
+            with (patch.object(keyed_adapter, "review_freeze", side_effect=other) as read,
+                  patch.object(review_adapter, "isolated_call") as invoke):
+                with self.assertRaisesRegex(ReviewWithheld, "Code freeze") as withheld:
+                    original(handoff, journal)
+                read.assert_called_once()
+                invoke.assert_not_called()
+            raise withheld.exception
+
+        with closing(Journal(self.db)) as journal, patch.dict(os.environ, self.env):
+            with patch.object(review_adapter, "launch", side_effect=swap) as launch:
+                held = dispatch(journal, "review", "op-review", status["revision"], self.review)
+            launch.assert_called_once()
+            review = self.task(held, "review")
+            self.assertEqual(review["receipt"]["effects"], "not_sent")
+            self.assertEqual(review["state"], "blocked")
+            self.assertIsNone(journal.operation("capture." + sha("op-review")))
+        before = self.calls.read_bytes()
+        self.assertEqual(self.cli("resume")["data"], held)
+        self.assertEqual(self.calls.read_bytes(), before)

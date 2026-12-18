@@ -44,7 +44,9 @@ has a separate ceiling of one CLI review, one fixture response and zero
 model submissions. Cost is unknown (`null`). The earlier read-only
 inventory and plan calls do not run analysis.
 
-Immediately before starting analysis Manager rechecks the committed handoff,
+If the installed runner changes after commit, the original operation
+remains blocked with unknown effects under the [installation rules](native-pilot.md).
+With the trusted runner in place, Manager rechecks the committed handoff,
 current approvals, frozen candidate and any keyed Code freeze. If the typed request or
 authorization fails here, the task blocks as `not_sent`. Loss of the result after launch
 leaves effects `unknown`. Both outcomes keep the attempt and the handoff
