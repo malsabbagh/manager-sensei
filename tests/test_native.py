@@ -441,21 +441,28 @@ class QAIndexLimits(unittest.TestCase):
 
 
 class QAIndexFixture(CLI):
-    def make_indexed_product(self):
+    def make_indexed_product(self, *, full_logs=False):
         """Prepare self.repo and self.base for the 32-check plan.
 
         Callers that need a Manager journal initialize their own pilot.
+        Only the result projection needs the full per-check log allowance.
         """
         self.make_product()
         # Keep all 64 streams distinct so content deduplication cannot hide a
         # missing entry or turn this into another small-bundle test.
+        diagnostic = "print(i, file=sys.stderr)\n"
+        if full_logs:
+            diagnostic = (
+                "line = f'addition check {i:02d}\\n'.encode('ascii')\n"
+                "count, tail = divmod(1048576 - len(answer), len(line))\n"
+                "sys.stderr.buffer.write(line * count + line[:tail])\n")
         (self.repo / "check_many.py").write_text(
             "import json, sys\nfrom arithmetic import add\n"
             "i = int(sys.argv[1])\n"
             "with open('.qa-observations', 'a') as ledger: print(i, file=ledger)\n"
-            "print(json.dumps({'version': 1, 'status': 'passed', 'effects': [], "
-            "'observed': {'sum': add(2, 3), 'index': i}}))\n"
-            "print(i, file=sys.stderr)\n")
+            "answer = (json.dumps({'version': 1, 'status': 'passed', 'effects': [], "
+            "'observed': {'sum': add(2, 3), 'index': i}}) + '\\n').encode('ascii')\n"
+            "sys.stdout.buffer.write(answer)\n" + diagnostic)
         self.git("add", "check_many.py")
         self.git("commit", "-qm", "Distinct QA streams")
         self.base = self.git("rev-parse", "HEAD")

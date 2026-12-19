@@ -1026,7 +1026,7 @@ class InstalledQAResult(QAIndexFixture):
         self.assertTrue(source, f"Set QA_SENSEI_FIXTURE_SOURCE to the QA checkout at {expected}.")
         revision = self.call(["git", "-C", Path(source).resolve(), "rev-parse", "HEAD"]).decode().strip()
         self.assertEqual(revision, expected, f"QA_SENSEI_FIXTURE_SOURCE must be at {expected}, got {revision}.")
-        self.make_indexed_product()
+        self.make_indexed_product(full_logs=True)
         plan, subject, ids = self.make_indexed_plan()
         self.assertEqual(len(set(ids)), 32)
         candidate = subject.read_bytes()
@@ -1113,6 +1113,24 @@ class InstalledQAResult(QAIndexFixture):
         (bundle / "COMPLETE").write_bytes(restored["qa_complete_marker"])
         for i, item in enumerate(parse(restored["qa_bundle_manifest"])["artifacts"]):
             (bundle / item["path"]).write_bytes(restored[f"indexed.{i}"])
+        # Measure the restored logs themselves. The allowance is per check,
+        # shared by stdout and stderr, and excludes the bundle metadata.
+        limits = parse(self.call(["qa-sensei", "capabilities", "--json"]))["limits"]
+        per_check = limits["combined_output_bytes_per_check"]
+        self.assertEqual((limits["checks"], per_check), (32, 1 << 20))
+        sizes = {path.relative_to(bundle).as_posix(): path.stat().st_size
+                 for path in (bundle / "evidence").iterdir()}
+        self.assertEqual(len(sizes), 64)
+        checks = parse((bundle / "receipt.json").read_bytes())["checks"]
+        self.assertEqual(len(checks), 32)
+        for row in checks:
+            total = 0
+            for stream in ("stdout", "stderr"):
+                path = row[stream]["path"]
+                self.assertIn(path, sizes, row["id"])
+                total += sizes.pop(path)
+            self.assertEqual(total, per_check, row["id"])
+        self.assertFalse(sizes)
         output = root / "export.json"
         output.write_bytes(restored["qa_export"])
         subject = root / "candidate.json"
