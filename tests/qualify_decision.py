@@ -220,7 +220,9 @@ class InstalledDecision(TransferFixture):
         self.assertEqual((held["state"], held["attempts"]), ("blocked", 1))
         self.assertEqual(json.loads(self.read_qa_export(checked, "qa", self.path))["verdict"], "incomplete")
         reviewed = self.dispatch("review", self.review)["data"]
-        review = self.task(reviewed, "review")["receipt"]
+        review_task = self.task(reviewed, "review")
+        self.assertEqual((review_task["state"], review_task["attempts"]), ("passed", 1))
+        review = review_task["receipt"]
         self.assertEqual(review["state"], "passed")
         self.assertEqual(review["candidate"], self.candidate)
         self.assertEqual(self.code(*read)["data"], frozen)
@@ -237,7 +239,8 @@ class InstalledDecision(TransferFixture):
         self.assertEqual(accepted["binding"], frozen["binding"])
         self.assertEqual(accepted["frozen_sha256"], digest(frozen))
         imported = accepted["review"]
-        self.assertEqual((imported["task_id"], imported["attempt_id"]), ("review", "review.1"))
+        self.assertEqual(imported["task_id"], review["task_id"])
+        self.assertEqual(imported["attempt_id"], review_task["native_operation"]["attempt_id"])
         self.assertEqual((imported["operation_id"], imported["receipt_sha256"]),
                          (review["handoff_operation_id"], digest(review)))
         self.assertEqual(self.task(report, "implement")["state"], "passed")
@@ -249,12 +252,14 @@ class InstalledDecision(TransferFixture):
         self.assertEqual(sum(t == "qa-sensei" and a[0] == "run" for t, a in calls), 2)
         self.assertEqual(self.provider_calls.read_text().splitlines(), [self.settings["admission"]["request_digest"]])
 
-        # Reopen Manager without the checkout and run files. Code reads its own retained state.
+        # Move only this test's temporary checkout and runs. Keep the journal and Code state available.
         self.manager = ["manager-sensei"]
         self.repo.rename(self.root / "source-offline")
         self.db.with_name(self.db.name + ".runs").rename(self.root / "runs-offline")
         events = self.cli("events")["data"]["events"]
-        capture, = [e for e in events if e["kind"] == "native_capture.v2"]
+        captures = [e for e in events if e["kind"] == "native_capture.v2"]
+        self.assertEqual(len(captures), 1, "Expected one retained Review capture after both resumes")
+        capture = captures[0]
         self.assertEqual(capture["payload"]["operation"], imported["operation_id"])
         self.assertEqual(imported["capture"], capture["payload"]["result"] | {"revision": capture["seq"]})
         for name, kind in kinds.items():
@@ -271,8 +276,8 @@ class InstalledDecision(TransferFixture):
         self.assertEqual(qa["receipt_sha256"], digest(held["receipt"]))
         self.assertEqual((qa["outcomes"], qa["effects"]), ({"sum": "skipped"}, "unknown"))
         self.assertIs(qa["verified_failure"], False)
-        pending, = decision["unresolved_operations"]
-        self.assertEqual((pending["task_id"], pending["operation_id"]), ("qa", "op-qa"))
+        pending = [(o["task_id"], o["operation_id"]) for o in decision["unresolved_operations"]]
+        self.assertEqual(pending, [("qa", "op-qa")])
         self.assertEqual(self.cli("events")["data"]["events"], events)
 
     def test_skipped_candidate_check_stays_incomplete_on_journal_replay(self):
