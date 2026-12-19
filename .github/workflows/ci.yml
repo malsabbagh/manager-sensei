@@ -115,6 +115,7 @@ jobs:
           catalog = {
               "qualify_catalog.InstalledObservation.test_installed_observe_projection_matches_retained_qa_receipt",
               "qualify_catalog.InstalledMixedInvoice.test_mixed_invoice_failure_survives_journal_replay",
+              "qualify_catalog.InstalledMixedInvoice.test_qa_result_preserves_the_failed_check_outside_the_cart_task",
               "qualify_catalog.InstalledMixedInvoice.test_incomplete_invoice_keeps_the_passing_cart_on_replay",
               "qualify_catalog.InstalledQAResult.test_full_qa_result_restores_all_69_references",
               "qualify_catalog.NativeCatalog.test_proposed_records_cannot_authorize_delivery",

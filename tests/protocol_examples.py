@@ -1,5 +1,5 @@
 """Test-only, one-way projections of the exact offline catalog. Never dispatch."""
-from manager_sensei.core import Refusal, canonical, parse, qa_manifest_entries, sha, validate_receipt
+from manager_sensei.core import Refusal, canonical, parse, qa_manifest_entries, sha, validate_native_plan, validate_receipt
 from manager_sensei.native import check, digest, fields
 
 from code_handoff_example import assess
@@ -100,7 +100,31 @@ def qa_observation(followup, receipt, request_bytes):
             "effects": native_effect(followup["effects"])}
 
 
-def qa_example(receipt, captured, case, revision):
+def qa_task_outcomes(plan, export, native, outcomes):
+    """Match the retained task to its required checks while preserving the complete QA verdict."""
+    validate_native_plan(plan)
+    tasks = [t for t in plan["tasks"] if t["task_id"] == export["task_id"]]
+    candidate = fields(export["candidate"], ("repository", "base_commit"), "QA candidate")
+    check(plan["workflow_id"] == export["workflow_id"] and len(tasks) == 1 and tasks[0]["role"] == "qa"
+          and all(candidate[k] == v for k, v in plan["source"].items()),
+          "Expected the original Manager QA task and source.")
+    fields(native, ("workflow_id", "verdict", "checks"), "QA receipt")
+    rows = native["checks"]
+    check(native["workflow_id"] == export["workflow_id"] and native["verdict"] == export["verdict"]
+          and type(rows) is list and len(rows) == len(outcomes), "Inconsistent native QA result.")
+    required = set()
+    for row, (name, outcome) in zip(rows, outcomes.items()):
+        fields(row, ("id", "status", "required"), "native QA check")
+        check(row["id"] == name and row["status"] == outcome and type(row["required"]) is bool,
+              "QA export differs from the original check outcomes.")
+        if row["required"]:
+            required.add(name)
+    ids = tasks[0]["acceptance"]
+    check(set(ids) <= required, "Missing required QA criterion.")
+    return {key: outcomes[key] for key in ids}
+
+
+def qa_example(receipt, captured, case, revision, *, manager_plan=None):
     """Use only the completed Manager observation of QA's own verified export."""
     validate_receipt(receipt)
     blobs = getattr(captured, "blobs", None)
@@ -146,10 +170,15 @@ def qa_example(receipt, captured, case, revision):
     check(all(row["evidence_refs"] == [pins["bundle/receipt.json"]] for row in data["checks"]),
           "QA outcome refers to another native receipt.")
     outcomes = {row["id"]: row["outcome"] for row in data["checks"]}
-    check(len(outcomes) == len(data["checks"]) and outcomes == receipt["criteria"]
+    check(len(outcomes) == len(data["checks"])
           and data["execution_status"] == "completed"
           and canonical(data["candidate"]) == canonical(receipt["candidate"]) and data["task_id"] == receipt["task_id"]
           and data["workflow_id"] == receipt["workflow_id"], "Inconsistent QA result.")
+    # Without the original Manager plan, require exact coverage as before.
+    expected = outcomes
+    if manager_plan is not None:
+        expected = qa_task_outcomes(manager_plan, data, document(blobs[pins["bundle/receipt.json"]]), outcomes)
+    check(expected == receipt["criteria"], "Inconsistent QA task criteria.")
     # Verification can succeed even when the example cannot project the assessment.
     if data["verdict"] == "incomplete":
         raise Refusal("invalid_projection", "This example cannot project an incomplete QA assessment.", 3)

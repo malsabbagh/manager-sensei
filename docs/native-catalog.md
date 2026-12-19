@@ -90,10 +90,10 @@ The original invoice prints and stores 325 cents. In
 [QA's incomplete case](https://github.com/malsabbagh/qa-sensei/blob/a8d961cbe2cfd7d5b235b0330f6d197bcce1b952/tests/test_handoff.py#L164-L188)
 the invoice command exits 5. Its checker exits 0 and reports `blocked`
 with the diagnostic `invoice command exited 5` and no ledger append. Manager
-expects ordinary success for both criteria, so a witnessed failure cannot
+expects ordinary success, so a witnessed failure cannot
 count as successful baseline qualification.
 
-| Native QA verdict and gate exit | Manager QA task | Invoice / cart | Effects | Verified failure |
+| Native QA verdict and gate exit | Manager QA task | Native invoice / cart | Effects | Verified failure |
 | --- | --- | --- | --- | --- |
 | `failed`, 1 | `failed` | `failed` / `passed` | `confirmed` | yes |
 | `incomplete`, 2 | `blocked` | `blocked` / `passed` | `unknown` | no |
@@ -110,7 +110,7 @@ the observation. Journal-only reconstruction keeps the operation unresolved.
 In the [installed pilot environment](#reproduce), point
 `QA_INVOICE_FIXTURE_SOURCE` at a local QA checkout of
 `a8d961cbe2cfd7d5b235b0330f6d197bcce1b952`. Keep `QA_SENSEI_FIXTURE_SOURCE`
-at the pilot revision. Run the two tests outside the checkouts.
+at the pilot revision. Run the three tests outside the checkouts.
 
 ```sh
 python -I -m unittest discover -s "$MANAGER_SOURCE/tests" -p qualify_catalog.py -k InstalledMixedInvoice -v
@@ -131,7 +131,10 @@ At this revision Code accepts the candidate manifest. Its
 [documented command inputs](https://github.com/malsabbagh/code-sensei/blob/0b1306d925cf5dc02472ea70bf454e0acbdf40ef/src/code_sensei/cli.py#L93-L104)
 provide no intake for a `sensei.qa/1.0` export or its per-check outcomes.
 Manager reads the verified export after the checkout is gone. Its fresh
-`report` must agree on the full candidate and preserve each criterion.
+`report` must agree on the full candidate and preserve each task criterion.
+One test uses the same failed invoice with a task that names only the
+passing cart check. The [result projection](protocol-v1.md#mixed-invoice-results)
+keeps both QA outcomes. Delivery remains blocked.
 
 The [independent fixture reader](../tests/read_invoice.py) uses only
 `candidate.json` and `bundle/receipt.json`. It reads QA's final `status`
