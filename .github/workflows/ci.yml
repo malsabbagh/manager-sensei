@@ -113,6 +113,7 @@ jobs:
               "qualify_catalog.NativeCatalog.test_installed_manager_preserves_code_effects_and_checkpoint_bytes",
               "qualify_catalog.NativeCatalog.test_installed_qa_verification_and_manager_observation",
               "qualify_catalog.NativeCatalog.test_published_inventory",
+              "qualify_catalog.NativeCatalog.test_installed_empty_review_requires_complete_coverage",
               "qualify_catalog.NativeCatalog.test_installed_review_round_trip_preserves_producer_and_obligations",
           }
 

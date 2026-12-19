@@ -93,6 +93,12 @@ recovers both historical examples from separate Manager journals. The
 installed Review CLI reproduces the original inventory from each exported
 patch. Only the advisory retains an unresolved finding.
 
+The [empty Review comparison](docs/native-catalog.md#empty-review-results)
+uses the installed 0.9.5 fixture CLI on the same patch with two stages
+tested separately. Manager's legacy reader accepts the complete assessment
+and refuses the summary-only result despite zero comments in both.
+Both operator journals remain blocked.
+
 ## Native compatibility catalog
 
 The [offline catalog](docs/native-catalog.md) for
