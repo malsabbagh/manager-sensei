@@ -1,4 +1,5 @@
 """Offline contract checks against pinned public fixtures and installed CLIs."""
+import json
 import os
 import re
 from pathlib import Path
@@ -6,6 +7,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest.mock import Mock
 
 from jsonschema import Draft202012Validator
 
@@ -891,11 +893,11 @@ class NativeCatalog(unittest.TestCase):
         self.assert_inventory(diff, pinned(golden, hashes["diff-inventory.json"]))
         self.assert_review_capabilities(release["core"])
 
-    def review_readback(self, request, review, files):
-        """Keep each historical example in a separate operator journal."""
+    def review_readback(self, files, *, candidate, producer, operation_id, run_ref, effects, obligations):
+        """Retain one fixture in its own blocked operator journal."""
         root, manager = self.operator_journal()
         draft = parse(read(ROOT / "examples/g34-request.json"))
-        source = {key: request["candidate"][key] for key in ("repository", "base_commit")}
+        source = {key: candidate[key] for key in ("repository", "base_commit")}
         plan = build_plan(draft | {"source": source})
         with tempfile.TemporaryDirectory(dir=root) as tmp:
             stage = Path(tmp)
@@ -906,16 +908,15 @@ class NativeCatalog(unittest.TestCase):
             for name, raw in files.items():
                 path = stage / name
                 path.write_bytes(raw)
-                artifacts.append({"kind": name, "producer": request["producer"]["name"], "path": str(path),
+                artifacts.append({"kind": name, "producer": producer, "path": str(path),
                                   "sha256": digest(raw), "bytes": len(raw), "media_type": types[path.suffix],
                                   "created_at": "fixture"})
             observation = {
                 "schema": "sensei.manager.receipt/1.0", "workflow_id": plan["workflow_id"], "task_id": "review",
-                "handoff_operation_id": request["operation_id"], "component_run_ref": review["invocation_id"],
-                "state": "blocked", "candidate": request["candidate"],
-                "effects": native_effect(review["execution_effect"]), "obligations": review["obligations"],
+                "handoff_operation_id": operation_id, "component_run_ref": run_ref,
+                "state": "blocked", "candidate": candidate, "effects": effects, "obligations": obligations,
                 "criteria": {"result-retained": "passed", "candidate-aligned": "not_run"},
-                "artifacts": artifacts, "reason": "Historical Review qualification only",
+                "artifacts": artifacts, "reason": "Review fixture qualification only",
             }
             (stage / "observation.json").write_bytes(canonical(observation))
             manager("observe", "--receipt", stage / "observation.json", "--operation-id", "retain",
@@ -929,7 +930,7 @@ class NativeCatalog(unittest.TestCase):
         self.assertEqual(report["proof_scope"], "operator_attestations")
         self.assertFalse(report["complete"])
         self.assertEqual(report["handoffs_used"], 1)
-        pending = [request["operation_id"]] if review["obligations"] else []
+        pending = [operation_id] if obligations else []
         self.assertEqual([op["operation_id"] for op in report["unresolved_operations"]], pending)
         self.assertEqual(task["next_action"], "reconcile_existing_component" if pending else "none")
         self.assertEqual(manager("gate", expected=3), report)
@@ -1003,7 +1004,10 @@ class NativeCatalog(unittest.TestCase):
 
             with self.subTest(example=name):
                 self.assertEqual(len(files), 10 if clean else 12)
-                restored = self.review_readback(request, receipt, files)
+                restored = self.review_readback(
+                    files, candidate=request["candidate"], producer=request["producer"]["name"],
+                    operation_id=request["operation_id"], run_ref=receipt["invocation_id"],
+                    effects=native_effect(receipt["execution_effect"]), obligations=receipt["obligations"])
                 # Feed Manager's exported patch directly to the current inventory reader.
                 original = read(restored / "inventory.json")
                 raw = self.assert_inventory(restored / "candidate.patch", original)
@@ -1016,6 +1020,107 @@ class NativeCatalog(unittest.TestCase):
                 self.assertEqual(digest(wire(result_doc["review_verdict"])), assessment["verdict_sha256"])
                 self.assertEqual(coverage["enumerated_paths"], inventory["paths"])
                 self.assertEqual(coverage["hunks"], [h | {"outcome": "reviewed"} for h in inventory["hunks"]])
+
+    def run_empty_review(self, tool, candidate, inputs, partial):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            for name, raw in inputs.items():
+                (root / name).write_bytes(raw)
+            args = ["--diff", "candidate.patch", "--config", "config.yml", "--provider", "fixture",
+                    "--model", "fixture-v1", "--fixture-response", "fixture.json",
+                    "--base-sha", candidate["base_commit"], "--head-sha", candidate["commit"],
+                    "--format", "json", "--exit-semantics", "review", "--no-learning-proposals",
+                    "--output", "result.json", "--outcome", "outcome.json"]
+            if partial:
+                # Review's test_local_cli_contract.py summary stage produces a real partial outcome.
+                (root / "stages").mkdir()
+                stage = {"name": "Summary only", "outputs": ["summary"], "prompt_template": "{diff}"}
+                (root / "stages/01-summary.json").write_bytes(json.dumps(stage).encode())
+                args.extend(["--stages-dir", "stages"])
+            env = {"PATH": os.environ["PATH"], "HOME": str(root), "PYTHONNOUSERSITE": "1",
+                   "PYTHONSAFEPATH": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+            code, _ = invoke(tool, args, root, env=env, timeout=30)
+            self.assertEqual(code, 2 if partial else 0)
+            self.assertEqual({name: read(root / name) for name in inputs}, inputs)
+            # Only the exit and bytes leave this context. Cleanup precedes Manager readback.
+            return code, {"candidate.patch": inputs["candidate.patch"], "result.json": read(root / "result.json"),
+                          "outcome.json": read(root / "outcome.json")}
+
+    def test_installed_empty_review_requires_complete_coverage(self):
+        fixtures = self.roots["review"] / "tests/fixtures"
+        native = fixtures / "review-correspondence/v1"
+        catalog = parse(self.inputs["review"]["tests/fixtures/review-protocol/v1/catalog.json"])
+        protocol = fixtures / "review-protocol/v1"
+        request = parse(pinned(protocol / "request.json", catalog["request"]["sha256"]))
+        patch = pinned(native / "candidate.patch", catalog["native_sha256"]["candidate.patch"])
+        candidate = request["candidate"]
+        self.assertEqual(digest(patch), candidate["diff_sha256"])
+        inventory = review_adapter.validate_inventory(pinned(native / "inventory.json", request["inventory_sha256"]), patch)
+        tool = executable("review-sensei")
+        qualify_installation(tool, typed=True)
+        # Reuse the public inputs, never the historical result, outcome or invocation.
+        inputs = {"candidate.patch": patch, "config.yml": pinned(protocol / "config.yml", request["config_sha256"]),
+                  "fixture.json": json.dumps({"summary": "No findings", "comments": []}).encode()}
+        for partial in (False, True):
+            with self.subTest(partial=partial):
+                code, files = self.run_empty_review(tool, candidate, inputs, partial)
+                operation = "empty-partial" if partial else "empty-complete"
+                restored = self.review_readback(files, candidate=candidate, producer="review-sensei",
+                                                operation_id=operation, run_ref=operation, effects="confirmed",
+                                                obligations=[])
+                result, outcome = (parse(read(restored / name)) for name in ("result.json", "outcome.json"))
+                self.assertEqual((result["provider"], result["model"], result["evidence_policy"]),
+                                 ("fixture", "fixture-v1", "legacy"))
+                self.assertEqual((result["comments"], result.get("finding_lifecycles", [])), ([], []))
+                self.assertEqual(result["review_verdict"]["selected_comments_sha256"], digest(b"[]"))
+                self.assertIs(type(outcome["provider_calls"]), int)
+                self.assertEqual(outcome["provider_calls"], 1)
+                stage = "Summary only" if partial else "Default Review Stage"
+                self.assertEqual(outcome["stage_summary"], {stage: "complete"})
+                self.assertEqual((outcome["base_sha"], outcome["head_sha"]),
+                                 (candidate["base_commit"], candidate["commit"]))
+                self.assertEqual((result["review_status"], outcome["status"], outcome["diagnostic"]),
+                                 ("summary-only", "partial", "partial_coverage") if partial
+                                 else ("complete", "reviewed", None))
+                coverage = result["coverage"]
+                self.assertIs(coverage["enumeration_complete"], True)
+                self.assertIs(coverage["fully_reviewed"], not partial)
+                self.assertEqual(coverage["enumerated_paths"], inventory["paths"])
+                mark = {"outcome": "unsupported", "reason": "no-review-stage"} if partial else {"outcome": "reviewed"}
+                self.assertCountEqual(coverage["files"], [{"path": path, **mark} for path in inventory["paths"]])
+                self.assertEqual(canonical(coverage["hunks"]), canonical([h | mark for h in inventory["hunks"]]))
+                self.check_review_capture(restored, candidate, operation, code, partial)
+
+    def check_review_capture(self, restored, candidate, operation, code, partial):
+        # Model only the capture lookup. Supply the actual exit and unmodified CLI exports
+        # to the installed legacy reader. Never insert a native operation into the journal.
+        handoff = {"workflow_id": "fixture", "task_id": "review", "operation_id": operation,
+                   "candidate": candidate, "task": {"acceptance": ["coverage"]},
+                   "native": {"component": "review-sensei", "provider": "fixture", "root": str(restored),
+                              "created_at": "fixture", "run_ref": operation}}
+        outputs = {name: read(restored / (name + ".json")) for name in ("result", "outcome")}
+        blobs = {digest(raw): raw for raw in outputs.values()}
+        patch = pinned(restored / "candidate.patch", candidate["diff_sha256"])
+        artifacts = blobs | {digest(patch): patch}
+
+        def artifact(key):
+            if key not in artifacts:
+                self.fail(f"Unexpected Review artifact digest for {operation}: {key!r}")
+            return artifacts[key]
+
+        capture = Mock(spec=["operation", "artifact"])
+        capture.operation.return_value = {"exit_code": code, **{name: digest(raw) for name, raw in outputs.items()}}
+        capture.artifact.side_effect = artifact
+        evidence = Evidence(handoff)
+        if partial:
+            with self.assertRaisesRegex(Refusal, "did not cover every candidate file and hunk") as refused:
+                review_adapter.observe(handoff, capture, evidence)
+            self.assertEqual((refused.exception.code, refused.exception.exit_code), ("native_evidence", 3))
+        else:
+            receipt = review_adapter.observe(handoff, capture, evidence)
+            self.assertEqual((receipt["state"], receipt["candidate"]), ("passed", candidate))
+        capture.operation.assert_called_once_with("capture." + sha(operation), kind="native_capture.v1")
+        self.assertEqual(evidence.blobs, blobs)
 
 
 class InstalledQAResult(QAIndexFixture):

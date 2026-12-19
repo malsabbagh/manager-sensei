@@ -46,6 +46,35 @@ schemas and fixtures is [12054803](https://github.com/malsabbagh/review-sensei/c
 example to the original bytes. Their independent lock covers the Draft
 2020-12 schema, examples and normalized digests.
 
+## Empty Review results
+
+The [installed catalog](../tests/qualify_catalog.py) runs the published
+[0.9.5 wheel](https://github.com/malsabbagh/review-sensei/blob/12054803528f7e9853c3a06096bffa485bcec90a/docs/validation/review-0.9.5.md)
+twice on the same [public patch](https://github.com/malsabbagh/review-sensei/blob/12054803528f7e9853c3a06096bffa485bcec90a/tests/fixtures/review-correspondence/v1/candidate.patch).
+Both runs use the pinned base, head and configuration, the fixture response
+`{"summary": "No findings", "comments": []}` and `--exit-semantics review`.
+The second adds Review's [summary-only stage](https://github.com/malsabbagh/review-sensei/blob/12054803528f7e9853c3a06096bffa485bcec90a/tests/cli/test_local_cli_contract.py#L230-L256).
+Both finish their stage and select zero comments.
+
+| Stage | CLI exit | Result / outcome | Three files and three hunks | Manager legacy reader |
+| --- | --- | --- | --- | --- |
+| Default | 0 | `complete` / `reviewed` | All reviewed | Fixture assessment passes |
+| Summary only | 2 | `summary-only` / `partial` | All enumerated, none reviewed | Refuses incomplete coverage |
+
+The test deletes each run directory, then uses `manager-sensei observe`,
+`resume` and `export-artifact` to round-trip the captured patch, result and
+outcome bytes. The test supplies the measured process exit and exported
+bytes to the installed adapter through a read-only capture fixture. It
+does not issue a native handoff. Each operator journal remains blocked
+with gate exit 3. Neither legacy result establishes typed candidate intake
+or independent approval for [Review #681](https://github.com/malsabbagh/review-sensei/issues/681).
+
+With the [pilot environment](#reproduce) active outside the checkouts, run
+
+```sh
+python -I -m unittest discover -s "$MANAGER_SOURCE/tests" -p qualify_catalog.py -k test_installed_empty_review_requires_complete_coverage -v
+```
+
 ## Reproduce the invoice diff
 
 Before it opens either archived plan or candidate, the test rebuilds
