@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
 
@@ -24,6 +25,8 @@ from manager_sensei.typed_review import wire
 ROOT = Path(__file__).resolve().parents[1]
 PROJECTION_LOCK_SHA256 = "62f8dee0bc4ab3c5f0565fc3f855f2ef9930ff7f723892ee9b2325ad369bce24"
 CATALOG_SHA256 = "b28b8686af4e6a72ea0c2da32138b6dd5d49cd02c162f0cca478598816bd7f2a"
+# The four-wheel pilot verifies this producer separately from fixture digests.
+PILOT_QA_REVISION = "8e81258c45ecf58872321c43bb0cb746b710c0c6"
 # QA's archived text diff uses seven-character blob IDs in its index line.
 INVOICE_DIFF_SHA256 = "2cbc294b1510b23eb24c2486a2b7e363e09bb1104521547288141327ca650b16"
 
@@ -192,8 +195,10 @@ class InstalledMixedInvoice(CLI):
     def freeze_invoice(self, root, incomplete):
         self.repo = root / "product"
         self.repo.mkdir()
-        source = Path(os.environ["QA_SENSEI_FIXTURE_SOURCE"])
+        source = Path(os.environ["QA_SENSEI_FIXTURE_SOURCE"]).resolve()
         inputs = parse(pinned(ROOT / "examples/protocol-v1/catalog.json", CATALOG_SHA256))["inputs"]["qa"]
+        vectors = "fixtures/manager-m1/v1/vectors.json"
+        self.qa_mapping = parse(pinned(source / vectors, inputs[vectors]))["proposed_result"]
         for name in (".gitignore", "cart.json", "invoice.py", "wait_for_interrupt.py"):
             path = "fixtures/invoice-v1/product/" + name
             (self.repo / name).write_bytes(pinned(source / path, inputs[path]))
@@ -303,6 +308,8 @@ class InstalledMixedInvoice(CLI):
                     self.assertEqual(len((self.repo / ".invoices.jsonl").read_bytes().splitlines()), 1)
                 originals = {p.relative_to(root / "bundle"): p.read_bytes()
                              for p in (root / "bundle").rglob("*") if p.is_file()}
+                pins = {"bundle/" + path.as_posix(): digest(data) for path, data in originals.items()}
+                pins["export.json"] = digest(raw)
                 shutil.copytree(root / "bundle", bundle)
                 export.write_bytes(raw)
 
@@ -310,7 +317,7 @@ class InstalledMixedInvoice(CLI):
             self.init(self.invoice_workflow(candidate))
             # Expect ordinary success. An expected-failure baseline has different qualification semantics.
             settings = {"suite": "invoice-total", "expected_verdict": "passed", "plan_sha256": plan_sha,
-                        "bundle": str(bundle), "export": str(export), "export_sha256": digest(raw)}
+                        "bundle": str(bundle), "export": str(export), "export_sha256": pins["export.json"]}
             report = self.dispatch("qa", settings)["data"]
             task = self.task(report, "qa")
             receipt = task["receipt"]
@@ -329,7 +336,8 @@ class InstalledMixedInvoice(CLI):
         self.assertEqual(list(self.root.iterdir()), [self.db])
         if verdict == "failed":
             self.assertEqual(self.cli("resume")["data"], report)
-        self.assertEqual(self.cli("report")["data"], report)
+        retained = self.cli("report")["data"]
+        self.assertEqual(retained, report)
         self.assertEqual(self.cli("gate", expected=3)["data"], report)
         decision = self.cli("gate", "--decision", expected=3)["data"]
         row = self.task(decision, "qa")
@@ -341,8 +349,49 @@ class InstalledMixedInvoice(CLI):
         self.assertIs(decision["delivery_authorized"], False)
         # Plan, receipt, two stdout logs and one shared empty stderr log.
         rebuilt = self.assert_journal_qa("qa", settings, candidate, raw, entry_count=5, task_state=state, verdict=verdict)
-        self.assertEqual({p.relative_to(rebuilt): p.read_bytes() for p in rebuilt.rglob("*") if p.is_file()}, originals)
+        recovered = {p.relative_to(rebuilt): p.read_bytes() for p in rebuilt.rglob("*") if p.is_file()}
+        self.assertEqual(recovered, originals)
+        self.assert_invoice_projection(self.task(retained, "qa")["receipt"], native, pins,
+                                       (rebuilt.parent / "export.json").read_bytes(), recovered)
         self.assertEqual(self.cli("events")["data"], history)
+
+    def assert_invoice_projection(self, receipt, native, pins, exported, recovered):
+        # Only bytes exported from the journal supply the projection's evidence.
+        captured = SimpleNamespace(blobs={digest(data): data for data in [exported, *recovered.values()]})
+        mapping = self.qa_mapping
+        verdict = native[mapping["fields"]["assessment"]]
+        assessment = mapping["by_verdict"][verdict]["assessment"]
+        if verdict == "incomplete":
+            self.assertEqual((assessment, receipt["state"], receipt["effects"]), ("incomplete", "blocked", "unknown"))
+            self.assertTrue(receipt["obligations"], "The unresolved QA observation needs reconciliation.")
+            with self.assertRaises(Refusal) as held:
+                qa_example(receipt, captured, {"sha256": pins}, PILOT_QA_REVISION)
+            self.assertEqual((held.exception.code, held.exception.exit_code), ("invalid_projection", 3))
+            return
+
+        result = parse(canonical(qa_example(receipt, captured, {"sha256": pins}, PILOT_QA_REVISION)))
+        _, validator = projection_schema()
+        validator.validate(result)
+        self.assertEqual(result["schema"], mapping["schema"])
+        self.assertEqual(result["subject"], {"workflow_id": native["workflow_id"], "task_id": native["task_id"],
+                                             "task_revision": 1, "role": mapping["task_role"]})
+        self.assertEqual(result["candidate_sha256"], sha(native["candidate"]))
+        self.assertEqual(result["execution"], native[mapping["fields"]["execution"]])
+        self.assertEqual(result["assessment"], assessment)
+        self.assertEqual((result["effects"], result["obligations"]), ("confirmed", []))
+        self.assertCountEqual(result["criteria"], [{"id": c["id"], "role": "qa", "outcome": c["outcome"]}
+                                                    for c in native["checks"]])
+        paths = {"qa_export": "export.json", "qa_bundle_manifest": "bundle/manifest.json",
+                 "qa_complete_marker": "bundle/COMPLETE"}
+        for i, item in enumerate(parse(recovered[Path("manifest.json")])["artifacts"]):
+            paths[f"indexed.{i}"] = "bundle/" + item["path"]
+        self.assertEqual([ref["kind"] for ref in result["evidence"]], list(paths))
+        for ref in result["evidence"]:
+            kind, key = ref["kind"], ref["sha256"]
+            self.assertEqual((ref["producer"], ref["producer_revision"]), ("qa-sensei", PILOT_QA_REVISION), kind)
+            self.assertIn(key, captured.blobs, f"Missing journal bytes for {kind}")
+            self.assertEqual(key, pins[paths[kind]], kind)
+            self.assertEqual(ref["bytes"], len(captured.blobs[key]), kind)
 
     def test_mixed_invoice_failure_survives_journal_replay(self):
         self.verify_invoice("failed", "failed", "confirmed")
@@ -1291,7 +1340,7 @@ class NativeCatalog(unittest.TestCase):
 class InstalledQAResult(QAIndexFixture):
     def test_full_qa_result_restores_all_69_references(self):
         # The four-wheel qualification builds QA from this checkout.
-        expected = "8e81258c45ecf58872321c43bb0cb746b710c0c6"
+        expected = PILOT_QA_REVISION
         source = os.environ.get("QA_SENSEI_FIXTURE_SOURCE")
         self.assertTrue(source, f"Set QA_SENSEI_FIXTURE_SOURCE to the QA checkout at {expected}.")
         revision = self.call(["git", "-C", Path(source).resolve(), "rev-parse", "HEAD"]).decode().strip()
