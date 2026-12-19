@@ -52,6 +52,28 @@ exit 0 and the expected sum. After a lost QA response, the gate preserves
 that failure and the missing independent Review result separately. No
 completed QA check runs again.
 
+## A completed check can leave acceptance incomplete
+
+In the [installed decision test](../tests/qualify_decision.py), the same
+arithmetic checker runs on the baseline and candidate. Baseline qualification,
+Code settlement and fixture Review pass. On the candidate the checker exits
+0 and observes the expected sum of 5, but reports the required check as
+`skipped`. The [QA contract](https://github.com/malsabbagh/qa-sensei/blob/8e81258c45ecf58872321c43bb0cb746b710c0c6/README.md#L55-L75)
+distinguishes completed execution from acceptance.
+
+| Command | Exit | Result |
+| --- | --- | --- |
+| `qa-sensei report` | 0 | Execution completed, evidence integrity passed and the verdict is `incomplete`. |
+| `qa-sensei verify-export` | 0 | The restored bundle reproduces the original export bytes. |
+| `qa-sensei gate` | 2 | The required check remains skipped. |
+| `manager-sensei gate --decision --require-current` | 3 | The decision is `blocked`. Only the original QA operation needs reconciliation. |
+
+Manager preserves the skipped outcome and records no verified failure.
+After moving the source and run directories away, the test restores the
+bundle from the journal and compares the retained gate bytes with the
+original response. A fresh QA gate names the restored paths and returns
+the same verdict. The observation log still contains one candidate check.
+
 ## Limits and evidence
 
 The QA profile allows at most 262,144 plan bytes, 32 checks and 1–60

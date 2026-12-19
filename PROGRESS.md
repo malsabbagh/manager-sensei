@@ -105,6 +105,12 @@ The [shared installation audit](docs/native-pilot.md#qualification) for
 the candidate and export schemas through both QA launchers against the QA
 wheel. It also compares the candidate schema ID advertised by QA and Manager.
 
+The [installed QA replay](docs/qa-admission.md#a-completed-check-can-leave-acceptance-incomplete)
+for [Manager #7](https://github.com/malsabbagh/manager-sensei/issues/7) and
+[Manager #19](https://github.com/malsabbagh/manager-sensei/issues/19)
+keeps a skipped required check visible after Code and fixture Review pass.
+The journal reproduces the incomplete QA verdict and Manager remains blocked.
+
 ## Original keyed Code run and typed Review (offline)
 
 The [installed transfer control](docs/keyed-review.md) exercises the

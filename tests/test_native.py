@@ -96,11 +96,12 @@ class CLI(unittest.TestCase):
     def task(self, report, name):
         return next(t for t in report["tasks"] if t["task_id"] == name)
 
-    def assert_journal_qa(self, task_id, settings, candidate, original_export, *, entry_count):
+    def assert_journal_qa(self, task_id, settings, candidate, original_export, *, entry_count,
+                          task_state="passed", verdict=None):
         """Rebuild from public journal reads. Original files are unavailable."""
         self.assertFalse(self.repo.exists())
         task = self.task(self.cli("report")["data"], task_id)
-        self.assertEqual(task["state"], "passed", task)
+        self.assertEqual(task["state"], task_state, task)
         receipt = task["receipt"]
         self.assertFalse(Path(receipt["component_run_ref"]).exists())
         self.assertEqual(receipt["candidate"], candidate)
@@ -133,8 +134,10 @@ class CLI(unittest.TestCase):
                               "--plan-sha256", settings["plan_sha256"], "--task-id", task_id,
                               "--suite", settings["suite"]])
         self.assertEqual(verified, original_export)
-        verdict = settings["expected_verdict"]
-        gate = self.call(["qa-sensei", "gate", "--bundle", bundle], expected={"failed": 1, "passed": 0}[verdict])
+        if verdict is None:
+            verdict = settings["expected_verdict"]
+        expected_exit = {"passed": 0, "failed": 1, "incomplete": 2}[verdict]
+        gate = self.call(["qa-sensei", "gate", "--bundle", bundle], expected=expected_exit)
         self.assertEqual(json.loads(gate)["verdict"], verdict)
         return bundle
 
