@@ -55,19 +55,36 @@ class InstalledObservation(CLI):
         self.manager = [executable("manager-sensei")["path"]]
         self.env.pop("PYTHONPATH", None)
         self.make_product()
-        self.init(pilot(str(self.repo), self.base))
+        plan = pilot(str(self.repo), self.base)
+        self.init(plan)
+        task_revision = 1
         request = self.root / "baseline-settings.json"
-        save(request, self.freeze_qa("baseline"))
+        save(request, self.freeze_qa("baseline", workflow_id=plan["workflow_id"]))
         original = request.read_bytes()
         self.assertTrue(original.endswith(b"\n"))
-        submitted = self.cli("submit", "--task-id", "qualify", "--task-revision", 1,
+        submitted = self.cli("submit", "--task-id", "qualify", "--task-revision", task_revision,
                              "--command-id", "submit-baseline", "--handoff-operation-id", "baseline-once",
                              "--expected-revision", 1, "--input", request)["data"]
         request.unlink()
         before = self.cli("status")["data"]
         baseline = self.task(before, "qualify")
+        self.assertEqual(before["workflow_id"], plan["workflow_id"])
         self.assertEqual((baseline["role"], baseline["state"]), ("qa", "passed"))
         self.assertEqual(baseline["receipt"]["effects"], "confirmed")
+        operation = baseline["native_operation"]
+        self.assertEqual(baseline["attempts"], 1)
+        self.assertEqual(operation["attempt_id"], f"{baseline['task_id']}.{baseline['attempts']}")
+        self.assertEqual(operation["operation_id"], "baseline-once")
+
+        # Check each acknowledgment against the plan, requested revision and first status.
+        def assert_binding(ack):
+            self.assertEqual(ack["workflow_id"], plan["workflow_id"])
+            self.assertEqual(ack["task_id"], baseline["task_id"])
+            self.assertEqual(ack["task_revision"], task_revision)
+            self.assertEqual(ack["attempt_id"], operation["attempt_id"])
+            self.assertEqual(ack["handoff_operation_id"], operation["operation_id"])
+
+        assert_binding(submitted)
         self.assertEqual(submitted["schema"], "sensei.manager.submission/1.0")
         self.assertEqual(submitted["command_id"], "submit-baseline")
         self.assertEqual(submitted["request_sha256"], digest(original))
@@ -76,12 +93,10 @@ class InstalledObservation(CLI):
         args = ("handoff", "--action", "observe", "--command-id", "inspect-1", "--submission-id", "submit-baseline",
                 "--handoff-operation-id", "baseline-once", "--expected-revision", before["revision"])
         observed = self.cli(*args)["data"]
+        assert_binding(observed)
         self.assertEqual(observed["submission_id"], submitted["command_id"])
         self.assertEqual(observed["request_sha256"], digest(original))
         self.assertEqual(observed["handoff_sha256"], submitted["handoff_sha256"])
-        self.assertEqual(observed["handoff_operation_id"], baseline["native_operation"]["operation_id"])
-        for key in ("workflow_id", "task_id", "task_revision", "attempt_id", "handoff_operation_id"):
-            self.assertEqual(observed[key], submitted[key], key)
 
         # The journal supplies the revision separately from its retained payload.
         event, = self.cli("events", "--after-seq", before["revision"])["data"]["events"]
@@ -97,8 +112,9 @@ class InstalledObservation(CLI):
 
         # Use the original settings bytes and keep QA's local bundle path out of the run ID.
         expected = {"schema": "sensei.operation/1.0", "command": "observe", "command_id": "inspect-1",
-                    "subject": {"workflow_id": "addition-pilot", "task_id": "qualify", "task_revision": 1, "role": "qa"},
-                    "handoff_operation_id": "baseline-once", "request_sha256": digest(original),
+                    "subject": {"workflow_id": plan["workflow_id"], "task_id": baseline["task_id"],
+                                "task_revision": task_revision, "role": baseline["role"]},
+                    "handoff_operation_id": operation["operation_id"], "request_sha256": digest(original),
                     "component_run_ref": None, "effects": "confirmed"}
         raw = canonical(qa_observation(retained, receipt, original))
         self.assertEqual(compare(raw, expected, validator), sha(expected))
