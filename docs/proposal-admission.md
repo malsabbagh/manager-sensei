@@ -169,6 +169,33 @@ its existing attempt. Stop on a mismatch. Only independent typed Review,
 verified Code settlement, candidate QA and continuity permit a current
 fixture decision. No step grants authority to publish.
 
+## What two passing sums prove
+
+The [installed fixture fidelity test](../tests/qualify_proposal.py) starts
+two independent workflows at the same Git baseline. Both can change only
+`arithmetic.py`. The same QA check observes `-1` before each change and
+`5` afterward. One run proposes `a + b` and the other `sum((a, b))`.
+
+Each plan binds the [expected file bytes](keyed-review.md#bind-the-request-before-implementation)
+before the proposal runs. Both candidates pass QA and fixture Review.
+Each Code run refuses the other checkout's candidate. It also refuses
+both freeze and settlement with the other journal.
+Only its own Review receipt settles the original freeze. The checks use
+complete candidates and journals, so rejection can occur at the owner
+identity check before Code inspects individual Review documents.
+
+This proves that two passing results stay with their respective runs.
+It cannot measure a provider's ability to produce a previously unknown
+implementation. The fixture gate grants no delivery authority.
+
+Run this control from outside the checkouts in the
+[installed pilot](native-pilot.md#qualification).
+
+```sh
+python -I -m unittest discover -s "$MANAGER_SOURCE/tests" -p qualify_proposal.py \
+  -k test_paired_fixture_fidelity_keeps_two_passing_sums_separate -v
+```
+
 ## Journal compatibility
 
 The opt-in route adds `native_proposal.v1` with the exact request blob and

@@ -2,6 +2,7 @@
 import json
 import os
 import signal
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
@@ -10,6 +11,7 @@ from unittest.mock import patch
 from manager_sensei.core import Journal, Refusal
 from manager_sensei import proposal, proposal_admission
 
+import qualify_transfer
 from qualify_proposal_admission import ProposalFixture
 from test_native import save, sha
 
@@ -527,3 +529,120 @@ class InstalledProposal(ProposalFixture):
                 read_handoff_v1(self.db, "op-implement")
         self.assertEqual(read_handoff_v1(self.db, "op-implement"), good)
         self.assertEqual(self.calls.read_bytes(), calls)
+
+
+class FixtureFidelity(ProposalFixture):
+    """Two separately preapproved outputs, never an unknown implementation."""
+
+    def instrument(self):
+        # Keep the installed console. This test needs no interruption hooks.
+        self.assertEqual(self.manager, [str(Path(sys.executable).with_name("manager-sensei"))])
+
+    def run_owner(self, admission, req):
+        self.bind(admission, req)
+        self.assertFalse(self.provider_calls.exists())
+        ack = self.cli("propose", "--task-id", "implement", "--task-revision", 1,
+                       "--command-id", "propose-addition", "--handoff-operation-id", "op-implement",
+                       "--expected-revision", self.revision, "--input", self.payload)["data"]
+        self.assertEqual(ack["acknowledgement"], "reserved")
+        return self.code("provider-operation", "--provider", "codex", "--request", req,
+                         "--key", admission["command_id"], "--expected-plan-digest", admission["request_digest"],
+                         "--expected-configuration-digest", admission["configuration_digest"],
+                         "--handoff-digest", ack["handoff_digest"], "--include-reservation")["data"]
+
+    def candidate_for(self, source, *, expected=0):
+        return self.code("candidate-receipt", "--repository", source.repo, "--candidate", source.path,
+                         "--run-id", self.run, expected=expected)
+
+    def review_sum(self, expression, proposal_sha):
+        # Reproduce the same baseline commit in two independent checkouts.
+        stamp = "2001-02-03T04:05:06Z"
+        self.env.update(GIT_AUTHOR_DATE=stamp, GIT_COMMITTER_DATE=stamp)
+        # Select the inert response before configuring the owner or approving the plan.
+        response = qualify_transfer.FAKE.replace("return a + b", f"return {expression}")
+        with patch.object(qualify_transfer, "FAKE", response):
+            self.start()
+        postimage = f"def add(a, b):\n    return {expression}\n"
+        self.propose(postimage=postimage, patch_sha=proposal_sha)
+        self.assertEqual(self.settings_before["request"]["writable_paths"], ["arithmetic.py"])
+        self.assertEqual((self.repo / "arithmetic.py").read_bytes(), postimage.encode())
+        red = json.loads(self.red)
+        baseline, = red["checks"]
+        self.assertEqual((red["verdict"], baseline["observed"]), ("failed", {"sum": -1}))
+        self.dispatch("implement", self.settings)
+        self.read = ("manager-handoff", "read", "--run-id", self.run)
+        self.frozen = self.code(*self.read)["data"]
+        self.assertEqual(self.frozen["state"], "candidate_observed")
+        self.assertFalse(self.frozen["independently_accepted"])
+        self.assertEqual(self.frozen["candidate"], self.candidate)
+        self.assertEqual(self.frozen["developer_checks"]["passed"], [
+            {"criterion": "sum", "path": "arithmetic.py", "sha256": sha(postimage.encode())}])
+        self.assertEqual(self.candidate_for(self)["data"]["candidate"], self.candidate)
+
+        checked = self.dispatch("qa", self.qa)["data"]
+        export = json.loads(self.read_qa_export(checked, "qa", self.path))
+        self.assertEqual((export["candidate"], export["verdict"]), (self.candidate, "passed"))
+        check, = export["checks"]
+        self.assertEqual((check["id"], check["observed"]), ("sum", {"sum": 5}))
+        self.assertEqual(self.task(checked, "qa")["state"], "passed")
+        self.oracle = check["check_spec_sha256"]
+        self.assertEqual(self.oracle, baseline["check_spec_sha256"])
+        self.reviewed = self.dispatch("review", self.review)["data"]
+        self.assertEqual(self.task(self.reviewed, "implement")["next_action"], "settle_original_code")
+        self.review_receipt = self.task(self.reviewed, "review")["receipt"]
+        self.assertEqual(self.review_receipt["candidate"], self.candidate)
+        self.assertEqual(self.review_receipt["state"], "passed")
+        self.assertEqual(self.code(*self.read)["data"], self.frozen)
+        self.events = self.cli("events")
+
+    def test_paired_fixture_fidelity_keeps_two_passing_sums_separate(self):
+        from manager_sensei.core import sha as document_sha
+
+        other = FixtureFidelity()
+        self.addCleanup(lambda: self.assertTrue(other.doCleanups()))
+        other.setUp()
+        self.review_sum("a + b", "66fef5cb76f2e5716f987a40c43216d2960d115d3be6635faa72b701f89ba0e8")
+        other.review_sum("sum((a, b))", "ff7230a2c79095fd733127174236778c8ef5cf6ffc93bd583142baaa7037e2fa")
+        self.assertEqual(self.oracle, other.oracle)
+        for key in ("base_commit", "fixture_sha256", "environment_sha256"):
+            self.assertEqual(self.candidate[key], other.candidate[key])
+        for key in ("commit", "tree", "diff_sha256"):
+            self.assertNotEqual(self.candidate[key], other.candidate[key])
+        self.assertNotEqual(self.run, other.run)
+        self.assertNotEqual(self.review_receipt, other.review_receipt)
+
+        # Both reviews have passed. Try the other run's unedited candidate
+        # and journal in both directions before either run settles.
+        for owner, peer in ((self, other), (other, self)):
+            wrong = owner.candidate_for(peer, expected=3)
+            self.assertEqual(wrong["errors"][0]["code"], "candidate_base_mismatch")
+            for phase in ("freeze", "settle"):
+                refused = owner.code("manager-handoff", phase, "--journal", peer.db,
+                                     "--operation-id", "op-implement", "--run-id", owner.run, expected=3)
+                self.assertEqual(refused["errors"][0]["code"], "manager_handoff_mismatch")
+                self.assertEqual(owner.code(*owner.read)["data"], owner.frozen)
+
+        for owner in (self, other):
+            self.assertEqual(owner.cli("events"), owner.events)
+            self.assertEqual(owner.cli("status")["data"], owner.reviewed)
+            settled = owner.cli("resume")["data"]
+            accepted = owner.code(*owner.read)["data"]
+            self.assertEqual((accepted["state"], accepted["run_id"]), ("accepted", owner.run))
+            self.assertIs(accepted["independently_accepted"], True)
+            self.assertEqual(accepted["binding"], owner.frozen["binding"])
+            self.assertEqual(accepted["frozen_sha256"], document_sha(owner.frozen))
+            self.assertEqual(accepted["review"]["receipt_sha256"], document_sha(owner.review_receipt))
+            self.assertEqual(owner.code("manager-handoff", "freeze", *owner.handle)["data"], owner.frozen)
+            self.assertEqual(owner.task(settled, "implement")["state"], "passed")
+            self.assertEqual(owner.task(settled, "qa"), owner.task(owner.reviewed, "qa"))
+            owner.dispatch("continuity", {})
+            decision = owner.cli("gate", "--require-current", "--decision")["data"]
+            self.assertEqual(decision["decision"], "passed")
+            self.assertIs(decision["delivery_authorized"], False)
+            events = owner.cli("events")["data"]["events"]
+            capture, = [e for e in events if e["kind"] == "native_capture.v2"]
+            original = capture["payload"]["result"] | {"revision": capture["seq"]}
+            self.assertEqual(accepted["review"]["capture"], original)
+            request = owner.settings["admission"]["request_digest"]
+            self.assertEqual(owner.provider_calls.read_text().splitlines(), [request])
+            self.assertEqual((owner.repo / owner.observation_log).read_text(), "5\n")
