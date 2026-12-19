@@ -31,6 +31,20 @@ def files(root, *, checkout=False):
     return result
 
 
+def manager_wheel(origins, environment):
+    """The pilot needs one positional wheel install, even when versions match."""
+    message = (f"Install the Manager wheel by file path in the {environment} environment "
+               "so direct_url.json records its archive SHA-256.")
+    try:
+        origin, = origins
+        digest = json.loads(origin)["archive_info"]["hashes"]["sha256"]
+    except (KeyError, TypeError, ValueError):
+        raise AssertionError(message) from None
+    if not isinstance(digest, str) or len(digest) != 64 or set(digest) - set("0123456789abcdef"):
+        raise AssertionError(message)
+    return digest
+
+
 class InstalledOwnership(TransferFixture):
     def setUp(self):
         super().setUp()
@@ -57,15 +71,17 @@ class InstalledOwnership(TransferFixture):
                "PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1", "PYTHONSAFEPATH": "1"}
         # Both environments must use the same Manager archive. Check actual
         # import resolution too, so a missing launcher alone cannot pass.
-        probe = ("from importlib import metadata, util\n"
-                 "for module in ('code_sensei', 'review_sensei', 'qasensei', 'qasensei_contracts'):\n"
-                 "    if util.find_spec(module) is not None: raise SystemExit(module)\n"
-                 "print(metadata.distribution('manager-sensei').read_text('direct_url.json'))")
-        origin = subprocess.check_output([tools / "python", "-I", "-B", "-c", probe],
-                                         cwd=self.root, env=env, timeout=10)
-        shared = json.loads(metadata.distribution("manager-sensei").read_text("direct_url.json"))
-        self.assertEqual(json.loads(origin)["archive_info"]["hashes"]["sha256"],
-                         shared["archive_info"]["hashes"]["sha256"])
+        probe = ("import json\n"
+                 "from importlib import metadata, util\n"
+                 "modules = ('code_sensei', 'review_sensei', 'qasensei', 'qasensei_contracts')\n"
+                 "found = [m for m in modules if util.find_spec(m) is not None]\n"
+                 "origins = [d.read_text('direct_url.json') for d in metadata.distributions(name='manager-sensei')]\n"
+                 "print(json.dumps([found, origins]))")
+        found, origins = json.loads(subprocess.check_output(
+            [tools / "python", "-I", "-B", "-c", probe], cwd=self.root, env=env, timeout=10))
+        self.assertEqual(found, [], "Unexpected peer modules in standalone Manager")
+        shared = [d.read_text("direct_url.json") for d in metadata.distributions(name="manager-sensei")]
+        self.assertEqual(manager_wheel(origins, "standalone"), manager_wheel(shared, "shared"))
         for peer in ("code-sensei", "review-sensei", "qa-sensei"):
             self.assertIsNone(shutil.which(peer, path=env["PATH"]))
 
@@ -112,6 +128,8 @@ class InstalledOwnership(TransferFixture):
                 self.assertEqual(receipt["request_sha256"], request_sha)
                 self.assertEqual((receipt["task_id"], receipt["command_id"], receipt["handoff_operation_id"]),
                                  (task, "submit-" + task, "op-" + task))
+                # A reservation only acknowledges the command (docs/native-submit.md).
+                # Check this fixture's actual outcomes separately through status.
                 after = self.cli("status")["data"]
                 current = self.task(after, task)
                 self.assertEqual(after["handoffs_used"], before["handoffs_used"] + 1)
