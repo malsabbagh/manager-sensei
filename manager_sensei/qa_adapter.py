@@ -6,13 +6,14 @@ from pathlib import Path
 import tempfile
 
 from .core import (
-    HEX, KEYED_CODE_PROFILE, Refusal, behavior_digest, canonical, closed, ident, parse, qa_manifest_entries, replay_receipt,
-    require, sha, validate_candidate,
+    HEX, KEYED_CODE_PROFILE, NATIVE_EVIDENCE, Refusal, behavior_digest, canonical, closed, ident, native_details, parse,
+    qa_manifest_entries, replay_receipt, require, sha, validate_candidate,
 )
 from .qa_install import qualified_build, qualify_installation
 from .native import check, digest, fields, file_digest, freeze, invoke, read
 
 COMPONENT = "qa-sensei"
+RECEIPT_SECTIONS = ("check_receipts", "effect_trace", "qualification_report")
 EXPORT_FIELDS = ("schema", "task_id", "suite", "workflow_id", "candidate_commit", "candidate",
                  "environment_ref", "checks", "coverage", "verdict", "execution_status",
                  "plan_sha256", "native_receipt", "manifest")
@@ -82,6 +83,51 @@ def witnessed_mismatch(check):
     return check["reported_status"] == "failed" and (
         (check["reason"] == "reported_failed" and check["exit_code"] == 0)
         or (check["reason"] == "nonzero_exit" and check["exit_code"] == 1))
+
+
+def held_failure(journal, intent, receipt):
+    """Read a witnessed mismatch independently of an unresolved QA effect."""
+    native = native_details(intent)
+    failed = {key for key, outcome in receipt["criteria"].items() if outcome == "failed"}
+    if (not native or native["component"] != COMPONENT or intent.get("profile_ref") != "cli:qa-sensei"
+            or native.get("require_verify_export") is not True or native["settings"].get("expected_verdict") != "passed"
+            or not failed or receipt["effects"] != "unknown" or receipt["obligations"] != ["resolve QA evidence or effects"]):
+        return False
+    # The snapshot checked the retained bytes, including all manifest leaves.
+    # Use the original verified check, never a criterion label or the live bundle.
+    refs = {a["kind"]: a["sha256"] for a in receipt["artifacts"]}
+    required = NATIVE_EVIDENCE["qa"] | {"qa_complete_marker"}
+    sections = set(RECEIPT_SECTIONS).intersection(intent["task"]["required_evidence"])
+    if (len(refs) != len(receipt["artifacts"]) or refs.keys() != (required | sections)
+            or len({refs[k] for k in required}) != len(required)
+            or any(refs[k] != refs["native_receipt"] for k in sections)):
+        return False
+    if not journal._recorded(intent["operation_id"], intent["revision"], "dispatch.v1",
+                             task_id=receipt["task_id"], settings=native["settings"]):
+        return False
+    try:
+        report = parse(journal.artifact(refs["native_receipt"]))
+        gate = parse(journal.artifact(refs["qa_gate"]))
+        if type(report) is not dict:
+            return False
+        original, recorded = report.get("candidate"), receipt["candidate"]
+        if (type(original) is not dict or type(recorded) is not dict
+                or any(type(original.get(k)) is not str or original[k] != recorded.get(k)
+                       for k in ("repository", "commit", "tree"))):
+            return False
+        return (gate["evidence_integrity"] == "passed" and gate["execution_status"] == "completed"
+                and gate["receipt"]["sha256"] == refs["native_receipt"]
+                and gate["manifest"]["sha256"] == refs["qa_bundle_manifest"]
+                and gate["verdict"] == report["verdict"] == "failed"
+                and report["candidate_unchanged"] is True and report["error"] is None
+                and report["plan_sha256"] == native["settings"]["plan_sha256"]
+                and report["workflow_id"] == receipt["workflow_id"]
+                and any(c["required"] is True and c["id"] in failed and c["timeout"] is False
+                        and c["output_capped"] is False and type(c["observed"]) is dict and type(c["expected"]) is dict
+                        and witnessed_mismatch(c)
+                        for c in report["checks"]))
+    except (Refusal, KeyError, TypeError, ValueError, RecursionError):
+        return False
 
 
 def _oracle(plan):
@@ -460,7 +506,7 @@ def observe(h, journal, evidence):
     evidence.blobs.update(transitive)
     evidence.add("native_receipt", receipt_raw, receipt_path, ref=data["native_receipt"])
     # Older approved plans request these sections of the same native document.
-    for kind in ("check_receipts", "effect_trace", "qualification_report"):
+    for kind in RECEIPT_SECTIONS:
         if kind in h["task"]["required_evidence"]:
             evidence.add(kind, receipt_raw, receipt_path, ref=data["native_receipt"])
     criteria = {name: outcomes[name] for name in h["task"]["acceptance"]}

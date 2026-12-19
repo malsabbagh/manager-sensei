@@ -226,7 +226,7 @@ class InstalledMixedInvoice(CLI):
         payload = canonical({key: value for key, value in data.items() if key != "receipt"})
         self.assertEqual((data["receipt"]["sha256"], data["receipt"]["bytes"]), (digest(payload), len(payload)))
 
-    def freeze_invoice(self, root, incomplete):
+    def freeze_invoice(self, root, incomplete, *, timeout_index=None):
         self.repo = root / "product"
         self.repo.mkdir()
         source = Path(os.environ["QA_SENSEI_FIXTURE_SOURCE"]).resolve()
@@ -269,6 +269,15 @@ class InstalledMixedInvoice(CLI):
                    "fixtures": ["check_invoice.py", "cart.json"], "timeout_seconds": 10},
                   {"id": "cart-total", "required": True, "argv": [sys.executable, "check_cart.py"],
                    "expected": {"cart_cents": 725}, "fixtures": ["check_cart.py", "cart.json"], "timeout_seconds": 10}]
+        fixtures = {"check_invoice.py": digest(checker), "cart.json": inputs["fixtures/invoice-v1/product/cart.json"]}
+        if timeout_index is None:
+            fixtures["check_cart.py"] = digest(cart)
+        else:
+            checks.pop()  # Replace the cart check with the pinned waiting product.
+            checks.insert(timeout_index, {"id": "wait-check", "required": True,
+                          "argv": [sys.executable, "wait_for_interrupt.py"], "expected": {"ready": True},
+                          "fixtures": ["wait_for_interrupt.py"], "timeout_seconds": 1})
+            fixtures["wait_for_interrupt.py"] = inputs["fixtures/invoice-v1/product/wait_for_interrupt.py"]
         spec = {"version": 1, "workflow_id": "cart-pilot", "repository": str(self.repo),
                 "candidate_commit": base, "checks": checks}
         plan, subject = root / "plan.json", root / "candidate.json"
@@ -284,8 +293,6 @@ class InstalledMixedInvoice(CLI):
         self.assertEqual(canonical(candidate), canonical(identity["candidate"]))
         self.assertEqual((candidate["commit"], candidate["tree"]), (base, self.git("rev-parse", "HEAD^{tree}")))
         # Only the declared checker inputs contribute to this digest. The product varies above.
-        fixtures = {"check_invoice.py": digest(checker), "check_cart.py": digest(cart),
-                    "cart.json": inputs["fixtures/invoice-v1/product/cart.json"]}
         self.assertEqual(candidate["fixture_sha256"], sha(fixtures))
         self.assert_code_candidate(root, subject, candidate)
         self.assertEqual(digest(subject.read_bytes()), identity["sha256"])
@@ -295,7 +302,7 @@ class InstalledMixedInvoice(CLI):
                          "--task-id", "qa", "--suite", "invoice-total"])
         return candidate, identity["sha256"], plan_sha, raw
 
-    def invoice_workflow(self, candidate, *, cart_only=False):
+    def invoice_workflow(self, candidate, *, cart_only=False, wait=False):
         template = pilot(str(self.repo), candidate["base_commit"])
         behavior = {"goal": "Check invoice and cart totals.", "examples": ["The cart totals 725 cents."],
                     "acceptance": {"invoice-total": "Print and store 725 cents.", "cart-total": "Compute 725 cents.",
@@ -304,6 +311,10 @@ class InstalledMixedInvoice(CLI):
         if cart_only:
             behavior["goal"] = "Check the cart total."
             del behavior["acceptance"]["invoice-total"]
+        elif wait:
+            behavior["goal"] = "Check the invoice and wait for readiness."
+            del behavior["acceptance"]["cart-total"]
+            behavior["acceptance"]["wait-check"] = "Report readiness before the deadline."
         plan = build_plan({"schema": "sensei.manager.request/1.0", "workflow_id": "cart-pilot", "behavior": behavior,
                            "source": template["source"], "limits": template["limits"], "routes": template["routes"],
                            "write_paths": []}, native=True)
@@ -314,24 +325,33 @@ class InstalledMixedInvoice(CLI):
             task["dependencies"] = [labels.get(key, key) for key in task["dependencies"]]
         return plan
 
-    def verify_invoice(self, verdict, state, effects, *, cart_only=False):
+    def verify_invoice(self, verdict, state, effects, *, cart_only=False, timeout_index=None, expected_verdict="passed"):
         self.manager = [executable("manager-sensei")["path"]]
         self.env.pop("PYTHONPATH", None)
-        expected = {"invoice-total": state, "cart-total": "passed"}
+        waiting = timeout_index is not None
+        expected = ({"invoice-total": "failed", "wait-check": "blocked"} if waiting
+                    else {"invoice-total": state, "cart-total": "passed"})
         task_outcomes = {"cart-total": "passed"} if cart_only else expected
         with tempfile.TemporaryDirectory(dir=self.root) as transfer:
             bundle, export = Path(transfer) / "bundle", Path(transfer) / "export.json"
             with tempfile.TemporaryDirectory(dir=self.root) as producer:
                 root = Path(producer)
-                candidate, candidate_pin, plan_sha, raw = self.freeze_invoice(root, verdict == "incomplete")
+                candidate, candidate_pin, plan_sha, raw = self.freeze_invoice(
+                    root, verdict == "incomplete", timeout_index=timeout_index)
                 native = parse(raw)
                 self.assertEqual((native["execution_status"], native["verdict"]), ("completed", verdict))
                 self.assertCountEqual([(c["id"], c["execution"], c["outcome"]) for c in native["checks"]],
                                       [(key, "completed", value) for key, value in expected.items()])
                 self.assertEqual(native["candidate"], candidate)
                 observed = {c["id"]: c["observed"] for c in native["checks"]}
-                self.assertEqual(observed["cart-total"], {"cart_cents": 725})
                 receipt = parse(pinned(root / "bundle/receipt.json", native["native_receipt"]["sha256"]))
+                if waiting:
+                    wait = receipt["checks"][timeout_index]
+                    self.assertEqual((wait["id"], wait["status"], wait["reason"]), ("wait-check", "blocked", "timeout"))
+                    self.assertIs(wait["timeout"], True)
+                    self.assertTrue((self.repo / ".qa-waiting").exists())
+                else:
+                    self.assertEqual(observed["cart-total"], {"cart_cents": 725})
                 reference = invoice_reference(root)
                 self.assertEqual(reference["criteria"], sorted([k, v] for k, v in expected.items()))
                 invoice, = [c for c in receipt["checks"] if c["id"] == "invoice-total"]
@@ -346,6 +366,7 @@ class InstalledMixedInvoice(CLI):
                 else:
                     self.assertEqual((invoice["reported_status"], invoice["status"], invoice["reason"]),
                                      ("passed", "failed", "expected_mismatch"))
+                    self.assertEqual(invoice["expected"]["printed_total_cents"], 725)
                     self.assertEqual(observed["invoice-total"]["printed_total_cents"], 325)
                     self.assertEqual(observed["invoice-total"]["stored_total_cents"], 325)
                     self.assertEqual(len((self.repo / ".invoices.jsonl").read_bytes().splitlines()), 1)
@@ -357,10 +378,9 @@ class InstalledMixedInvoice(CLI):
                 export.write_bytes(raw)
 
             self.assertFalse(root.exists())
-            workflow = self.invoice_workflow(candidate, cart_only=cart_only)
+            workflow = self.invoice_workflow(candidate, cart_only=cart_only, wait=waiting)
             self.init(workflow)
-            # Expect ordinary success. An expected-failure baseline has different qualification semantics.
-            settings = {"suite": "invoice-total", "expected_verdict": "passed", "plan_sha256": plan_sha,
+            settings = {"suite": "invoice-total", "expected_verdict": expected_verdict, "plan_sha256": plan_sha,
                         "bundle": str(bundle), "export": str(export), "export_sha256": pins["export.json"]}
             report = self.dispatch("qa", settings)["data"]
             task = self.task(report, "qa")
@@ -369,8 +389,10 @@ class InstalledMixedInvoice(CLI):
             self.assertEqual(receipt["criteria"], task_outcomes)
             self.assertEqual((task["attempts"], report["handoffs_used"], report["complete"]), (1, 1, False))
             history = self.cli("events")["data"]
+            before = self.cli("gate", "--decision", expected=3)["data"]
             # An unresolved observation needs the original transfer for reconciliation.
-            if verdict == "incomplete":
+            if state == "blocked":
+                self.assertEqual(receipt["obligations"], ["resolve QA evidence or effects"])
                 self.assertEqual(self.cli("resume")["data"], report)
 
         # Leave just the closed journal for the new Manager processes.
@@ -378,7 +400,7 @@ class InstalledMixedInvoice(CLI):
         (self.root / "workflow.json").unlink()
         (self.root / "settings.json").unlink()
         self.assertEqual(list(self.root.iterdir()), [self.db])
-        if verdict == "failed":
+        if state == "failed":
             self.assertEqual(self.cli("resume")["data"], report)
         retained = self.cli("report")["data"]
         self.assertEqual(retained, report)
@@ -388,15 +410,17 @@ class InstalledMixedInvoice(CLI):
                          invoice_summary(retained_receipt, native["verdict"], candidate_pin, pins["bundle/receipt.json"]))
         self.assertEqual(self.cli("gate", expected=3)["data"], report)
         decision = self.cli("gate", "--decision", expected=3)["data"]
+        self.assertEqual(before | {"evaluated_at": decision["evaluated_at"]}, decision)
         row = self.task(decision, "qa")
         self.assertEqual((row["state"], row["outcomes"], row["effects"]), (state, task_outcomes, effects))
-        self.assertIs(row["verified_failure"], verdict == "failed")
-        self.assertEqual(decision["decision"], "failed" if verdict == "failed" else "needs_decision")
+        failure = verdict == "failed" and expected_verdict == "passed"
+        self.assertIs(row["verified_failure"], failure)
+        self.assertEqual(decision["decision"], "failed" if failure else "needs_decision")
         self.assertEqual(row["receipt_sha256"], sha(retained_receipt))
         self.assertEqual(row["obligation_sha256"], [sha(item) for item in retained_receipt["obligations"]])
         self.assertEqual(retained_receipt["handoff_operation_id"], "op-qa")
         self.assertEqual([(op["task_id"], op["operation_id"]) for op in decision["unresolved_operations"]],
-                         [] if verdict == "failed" else [("qa", "op-qa")])
+                         [] if state == "failed" else [("qa", "op-qa")])
         self.assertIs(decision["delivery_authorized"], False)
         # Plan, receipt, two stdout logs and one shared empty stderr log.
         rebuilt = self.assert_journal_qa("qa", settings, candidate, raw, entry_count=5, task_state=state, verdict=verdict)
@@ -424,6 +448,13 @@ class InstalledMixedInvoice(CLI):
 
         def project(observation):
             return qa_example(observation, captured, {"sha256": pins}, PILOT_QA_REVISION, manager_plan=manager_plan)
+
+        if verdict == "failed" and receipt["state"] == "blocked":
+            # The proposed result mapping has no failed assessment with open obligations.
+            with self.assertRaisesRegex(Refusal, "Unmapped QA assessment or obligations") as held:
+                project(receipt)
+            self.assertEqual((held.exception.code, held.exception.exit_code), ("invalid_projection", 3))
+            return
 
         result = parse(canonical(project(receipt)))
         _, validator = projection_schema()
@@ -476,6 +507,15 @@ class InstalledMixedInvoice(CLI):
 
     def test_mixed_invoice_failure_survives_journal_replay(self):
         self.verify_invoice("failed", "failed", "confirmed")
+
+    def test_invoice_failure_before_timeout(self):
+        self.verify_invoice("failed", "blocked", "unknown", timeout_index=1)
+
+    def test_invoice_failure_after_timeout(self):
+        self.verify_invoice("failed", "blocked", "unknown", timeout_index=0)
+
+    def test_expected_invoice_failure_with_timeout_stays_inconclusive(self):
+        self.verify_invoice("failed", "blocked", "unknown", timeout_index=1, expected_verdict="failed")
 
     def test_qa_result_preserves_the_failed_check_outside_the_cart_task(self):
         # The cart criterion passes. The same QA export also reports a failed invoice.

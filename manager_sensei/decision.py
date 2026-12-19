@@ -1,6 +1,7 @@
 """Read-only native gate explanation derived from the same snapshot as report."""
 from .core import canonical, now, require, sha
 from .current_gate import current_gate
+from .qa_adapter import held_failure
 
 TASK_REVISION_V1 = 1
 
@@ -8,9 +9,12 @@ TASK_REVISION_V1 = 1
 def _failed(journal, report, task, row):
     """Do not promote a free-form observation or a damaged projection into a native failure."""
     receipt, op = row["receipt"], row.get("native_operation")
-    if (row["state"] != "failed" or row["blockers"] or type(op) is not dict or not receipt
+    state = row["state"]
+    if state != "failed" and not (state == "blocked" and task["role"] == "qa"):
+        return False
+    if (row["blockers"] or type(op) is not dict or not receipt
             or not {"operation_id", "component_run_ref"} <= op.keys()
-            or receipt["state"] != "failed" or receipt["workflow_id"] != report["workflow_id"]
+            or receipt["state"] != state or receipt["workflow_id"] != report["workflow_id"]
             or receipt["task_id"] != task["task_id"] or receipt["handoff_operation_id"] != op["operation_id"]
             or receipt["component_run_ref"] != op["component_run_ref"]
             or set(receipt["criteria"]) != set(task["acceptance"])):
@@ -26,8 +30,13 @@ def _failed(journal, report, task, row):
         return False
     key = sha(receipt)
     ack = journal.operation("receipt." + key, kind="native_receipt.v1")
-    return bool(ack and ack.get("receipt_digest") == key and ack.get("task_id") == task["task_id"]
-                and ack.get("state") == "failed" and ack["revision"] <= report["revision"])
+    if (not ack or ack.get("receipt_digest") != key or ack.get("task_id") != task["task_id"]
+            or ack.get("state") != state or ack["revision"] > report["revision"]):
+        return False
+    if state == "failed":
+        return True
+    # Only the QA adapter interprets its retained assertion evidence.
+    return held_failure(journal, intent, receipt)
 
 
 def _tasks(journal, plan, report):
