@@ -2,7 +2,7 @@
 
 [Manager #8](https://github.com/malsabbagh/manager-sensei/issues/8) starts with
 [these native fixtures](../examples/protocol-v1/catalog.json). The SHA-256
-of that file is `f7457db36d222c099e3cf92d6af76359161e9a399499579f91610bf56f155754`.
+of that file is `b28b8686af4e6a72ea0c2da32138b6dd5d49cd02c162f0cca478598816bd7f2a`.
 The [installed controls](../tests/qualify_catalog.py) pin this root before
 reading its child digests. Only fixture data and schemas cross repositories.
 These samples describe **three distinct candidates**. No reader can combine
@@ -45,6 +45,71 @@ schemas and fixtures is [12054803](https://github.com/malsabbagh/review-sensei/c
 [Proposed protocol projections](protocol-v1.md) bind each supported
 example to the original bytes. Their independent lock covers the Draft
 2020-12 schema, examples and normalized digests.
+
+## Reproduce the invoice diff
+
+Before it opens either archived plan or candidate, the test rebuilds
+the [two invoice commits](https://github.com/malsabbagh/qa-sensei/tree/976dbd95b3963a77de3453be0dc24b854b9c8b9d/fixtures/manager-m1/v1)
+in a temporary Git repository. The catalog pins all five baseline files,
+including the archived checker, separately from the plans. The test applies
+the pinned [quantity.patch](https://github.com/malsabbagh/qa-sensei/blob/976dbd95b3963a77de3453be0dc24b854b9c8b9d/fixtures/invoice-v1/quantity.patch)
+to `invoice.py` and commits that edit alone.
+
+At each revision, the test compares the staged tree from `git write-tree`
+with the tree of the new commit. It then reads the file modes and blob
+IDs from `git ls-tree -r HEAD`,
+retrieves each blob by ID with `git cat-file` and rebuilds the sorted
+manifest, including the final newline in QA's digest. The working files
+and the installed `qa-sensei plan` must match those committed bytes.
+The test builds a fresh 725-cent specification from the Git commit and
+the public invoice example.
+
+After the independent run, `qa-sensei verify-export` must return both
+archived exports byte for byte. The test compares the complete specifications
+after substituting the local repository and interpreter. Git's commits,
+trees and manifests must match the archives. The test also checks each
+field of the shared candidate from `qa-sensei candidate`, including the
+fixture and diff digests. Only the local repository path and environment
+digest may differ in the candidate. The fresh candidates have distinct
+normalized digests and inherit no verdict. Neither the product nor the
+checker runs.
+
+For a second comparison, the test checks out each archived commit in its
+own local clone. Before calling QA, it reads each clone's Git commit,
+tree and blobs again and compares them with the archived candidate and
+plan. It runs `qa-sensei plan` with the archived specification's original
+commit and local paths. It also runs `qa-sensei candidate` on a
+copy of the verified plan using the freshly measured Git subject. Only
+the two repository labels may differ from the original plan.
+The archived environment remains metadata. Restoring the original repository
+label in the returned candidate must reproduce every byte of the published
+`candidate.json`, including its final newline. The original plans and
+exports stay untouched. The relocated copies are never used for a gate.
+
+The edit file and the committed Git diff have different bytes. The test
+checks the hunk header, the two additional blank context lines and the
+entire original edit body. It also checks the raw diff against
+`INVOICE_DIFF_SHA256` and passes it to
+`review-sensei plan --diff-inventory-only`. Review and Manager must agree
+with QA's candidate on the diff SHA-256 and with each other on a single
+hunk in `invoice.py`.
+
+The digest covers the Git headers as well as the edit. The comparison
+uses seven-character blob IDs, the `a/` and `b/` prefixes, the Myers algorithm
+and three lines of context. A Git version that emits different bytes for
+the same edit cannot reproduce this archived candidate. Record
+`git --version` when investigating a mismatch.
+
+Use Python 3.11 or newer in the [POSIX pilot](native-pilot.md#current-workflow).
+Set the [fixture roots](#reproduce) and export `MANAGER_SOURCE` as the
+absolute Manager source root. Put the pilot's `bin` directory first on
+`PATH`. The test finds Git and the installed CLIs through absolute `PATH`
+entries. Python's `-I` excludes user site packages. Run the comparison
+and its readback from outside the checkouts.
+
+```sh
+python -I -m unittest discover -s "$MANAGER_SOURCE/tests" -p qualify_catalog.py -k test_installed_qa_verification_and_manager_observation -v
+```
 
 ## Reproduce
 

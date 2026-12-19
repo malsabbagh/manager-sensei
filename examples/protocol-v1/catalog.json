@@ -13,6 +13,12 @@
       "examples/code-handoff/observations.json": "533cb93b038848914d40007e2d6a610253278c80fec4521feb72de0feba5b5e5"
     },
     "qa": {
+      "fixtures/invoice-v1/product/.gitignore": "266b57884d6b855b369cd8632ec9c65e3fdc43d83c7dd8c43fbde0d5286d9238",
+      "fixtures/invoice-v1/product/cart.json": "8059b9d05e92932fac56ebd740bc8530f0399caf8ee8924e638ef04adb06cf82",
+      "fixtures/invoice-v1/product/invoice.py": "a32d3b408197ebf33cc370a8c985d3d24436049ebee614fd9f58f9529b5be6e6",
+      "fixtures/invoice-v1/product/wait_for_interrupt.py": "e4dd65af060f34f402489584518ca718dd63dfb8d26257989429a92a79e79bfd",
+      "fixtures/invoice-v1/quantity.patch": "df38d1f41e8d9ffd1e914e7f8bd6e400152ef3d2a2faaa656e7fb400eff1c666",
+      "fixtures/manager-m1/v1/check_invoice.py": "b1f1166afdc4378d8cea53118f19c2788bb87b3f77e7f3c7825f7b92d44610ae",
       "fixtures/manager-m1/v1/evidence-limits.json": "448c6f99bb6894a1ba1f28c8892955a8f966fe3198f7616c6fb4cd0c9fa15db3",
       "fixtures/manager-m1/v1/vectors.json": "54a18bac36941877a3fdb22d589640827ea2bef7bd31d48a5ba9b75da7ff92d5"
     },
