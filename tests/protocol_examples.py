@@ -78,7 +78,7 @@ def code_examples(inputs, revisions):
     return {"task": task, "context": context, "operation": operation, "artifact": ref, "result": result, "gate": gate}
 
 
-def qa_observation(followup, receipt):
+def qa_observation(followup, receipt, request_bytes):
     """Project a settled local QA observation from the retained Manager event."""
     validate_receipt(receipt)
     fields(followup, ("schema", "action", "outcome", "component", "unresolved", "receipt_sha256", "effects",
@@ -88,6 +88,8 @@ def qa_observation(followup, receipt):
           and followup["outcome"] == "observed" and followup["component"] == "qa-sensei"
           and followup["unresolved"] is False and followup["native_run_id"] is None,
           "Expected a settled QA observation.")
+    check(type(request_bytes) is bytes and followup["request_sha256"] == digest(request_bytes),
+          "Observation differs from the submitted QA settings.")
     check(followup["receipt_sha256"] == sha(receipt)
           and all(followup[k] == receipt[k] for k in ("workflow_id", "task_id", "handoff_operation_id", "effects")),
           "Observation differs from the retained QA receipt.")

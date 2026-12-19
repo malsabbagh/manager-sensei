@@ -68,21 +68,27 @@ class InstalledObservation(CLI):
         baseline = self.task(before, "qualify")
         self.assertEqual((baseline["role"], baseline["state"]), ("qa", "passed"))
         self.assertEqual(baseline["receipt"]["effects"], "confirmed")
+        self.assertEqual(submitted["schema"], "sensei.manager.submission/1.0")
+        self.assertEqual(submitted["command_id"], "submit-baseline")
+        self.assertEqual(submitted["request_sha256"], digest(original))
+        self.assertRegex(submitted["handoff_sha256"], r"\A[0-9a-f]{64}\Z")
 
         args = ("handoff", "--action", "observe", "--command-id", "inspect-1", "--submission-id", "submit-baseline",
                 "--handoff-operation-id", "baseline-once", "--expected-revision", before["revision"])
         observed = self.cli(*args)["data"]
-        self.assertEqual(submitted["command_id"], "submit-baseline")
         self.assertEqual(observed["submission_id"], submitted["command_id"])
-        for key in ("workflow_id", "task_id", "task_revision", "attempt_id", "handoff_operation_id",
-                    "request_sha256", "handoff_sha256"):
+        self.assertEqual(observed["request_sha256"], digest(original))
+        self.assertEqual(observed["handoff_sha256"], submitted["handoff_sha256"])
+        self.assertEqual(observed["handoff_operation_id"], baseline["native_operation"]["operation_id"])
+        for key in ("workflow_id", "task_id", "task_revision", "attempt_id", "handoff_operation_id"):
             self.assertEqual(observed[key], submitted[key], key)
 
-        # Rebuild the acknowledgment from the journal in a new process.
+        # The journal supplies the revision separately from its retained payload.
         event, = self.cli("events", "--after-seq", before["revision"])["data"]["events"]
         self.assertEqual((event["kind"], event["operation_id"]), ("native_followup.v1", "inspect-1"))
         retained = event["payload"]["receipt"]
-        self.assertEqual(retained | {"revision": event["seq"]}, observed)
+        self.assertEqual(event["seq"], observed["revision"])
+        self.assertEqual(retained, {k: v for k, v in observed.items() if k != "revision"})
         after = self.cli("status")["data"]
         self.assertEqual(after["revision"], event["seq"])
         self.assertEqual(after["handoffs_used"], 1)
@@ -94,7 +100,7 @@ class InstalledObservation(CLI):
                     "subject": {"workflow_id": "addition-pilot", "task_id": "qualify", "task_revision": 1, "role": "qa"},
                     "handoff_operation_id": "baseline-once", "request_sha256": digest(original),
                     "component_run_ref": None, "effects": "confirmed"}
-        raw = canonical(qa_observation(retained, receipt))
+        raw = canonical(qa_observation(retained, receipt, original))
         self.assertEqual(compare(raw, expected, validator), sha(expected))
         restored = self.root / "restored.json"
         self.cli("export-artifact", "--sha256", parse(raw)["request_sha256"], "--output", restored)
