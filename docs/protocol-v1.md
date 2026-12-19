@@ -27,18 +27,28 @@ baseline once. QA observes −1 where the check expects 5. That expected
 mismatch qualifies the baseline. Manager then records
 [`handoff --action observe`](native-handoff.md) without running QA again.
 
-The [example reader](../tests/protocol_examples.py) projects the saved
-`native_followup.v1` event for task `qualify`, revision 1. The command ID
-is `inspect-1`. The original submission `submit-baseline` identifies the
-handoff `baseline-once`. Fresh Manager processes must return the same
-acknowledgment and the matching `status` receipt. The receipt confirms the
-effects. The QA bundle path stays local and `component_run_ref` is `null`.
+The test deletes the settings file and moves the source, workflow, QA plan
+and run directory aside. Fresh Manager processes read both commands from
+`events` and the settled receipt from `status`. Each saved payload must
+match its original acknowledgment, with the event sequence supplying the
+revision.
 
-After the test removes the settings file, the projected `request_sha256`
-must recover its exact bytes through `export-artifact`, including the final
-newline. The settings contain a temporary plan path, so the reader checks
-this generated example against each run's input and the locked schema.
-The static examples and their digests stay unchanged.
+| Journal event | Command ID | What the reader uses |
+| --- | --- | --- |
+| `native_submit.v1` | `submit-baseline` | The original settings digest retrieves the submitted bytes through `export-artifact`. |
+| `native_followup.v1` | `inspect-1` | The observation identifies the same handoff `baseline-once` and binds the settled QA receipt. |
+
+The [example reader](../tests/protocol_examples.py) builds the operation
+from the recovered bytes, observation and receipt. The test checks the
+subject against the original plan and first status for task `qualify`,
+revision 1. Effects are `confirmed`. The QA bundle path stays local and
+`component_run_ref` is `null`.
+
+A second export using the projected `request_sha256` must reproduce the
+original settings, including the final newline. Replaying `inspect-1`
+leaves the status and event history unchanged. The temporary plan path
+makes the request digest specific to each run. The test uses the locked
+schema and leaves the static examples and their digests unchanged.
 
 Run this check in the [installed catalog environment](native-catalog.md#reproduce)
 outside the source trees.
