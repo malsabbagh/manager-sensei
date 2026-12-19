@@ -17,6 +17,9 @@ The [installed Manager checks](docs/native-catalog.md#mixed-invoice-replay)
 recover an original two-check QA export from the journal. A passing cart
 calculation stays visible alongside either a failed or a blocked invoice.
 Neither case passes the workflow gate.
+The [result example](docs/protocol-v1.md#mixed-invoice-results) preserves both
+criteria for the failed invoice and holds the incomplete case for which
+the catalog has no lossless mapping.
 
 ## Keyed Code installation
 

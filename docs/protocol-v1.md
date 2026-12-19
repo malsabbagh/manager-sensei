@@ -148,6 +148,28 @@ It supplies the frozen candidate separately. `qa-sensei verify-export`
 returns the original export byte for byte (exit 0). All 32 mismatches
 remain failures and `qa-sensei gate` exits 1 without rerunning a check.
 
+### Mixed invoice results
+
+The [mixed invoice tests](native-catalog.md#mixed-invoice-replay) give the
+[example mapper](../tests/protocol_examples.py) the receipt from a fresh
+Manager process and the eight files recovered with `export-artifact`.
+The [QA mapping](https://github.com/malsabbagh/qa-sensei/blob/8e81258c45ecf58872321c43bb0cb746b710c0c6/fixtures/manager-m1/v1/vectors.json)
+supplies the expected assessment. The test pins each file before import.
+
+When the invoice total is wrong, the serialized `sensei.result/1.0` has
+execution `completed`, assessment `failed` and effects `confirmed`. Its
+`invoice-total` criterion fails and `cart-total` passes. The test checks the
+candidate digest, both criteria and all eight references against the original
+bytes, including the five indexed entries in manifest order.
+
+When the invoice observation is unavailable, QA reports `incomplete` and
+Manager records `blocked` with `unknown` effects. The example mapper requires
+matching verdict and receipt state. It refuses this pair with
+`invalid_projection`. Manager's obligation `resolve QA evidence or effects`
+is free text. The proposed schema requires obligation IDs, and this example
+defines no ID for that text. The native receipt and export remain available
+for readback. Neither the CLI nor the example mapper settles the observation.
+
 ## Review evidence round trip
 
 The [installed catalog test](../tests/qualify_catalog.py) imports the

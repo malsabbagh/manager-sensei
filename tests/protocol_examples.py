@@ -147,9 +147,13 @@ def qa_example(receipt, captured, case, revision):
           "QA outcome refers to another native receipt.")
     outcomes = {row["id"]: row["outcome"] for row in data["checks"]}
     check(len(outcomes) == len(data["checks"]) and outcomes == receipt["criteria"]
-          and data["execution_status"] == "completed" and data["verdict"] == receipt["state"]
+          and data["execution_status"] == "completed"
           and canonical(data["candidate"]) == canonical(receipt["candidate"]) and data["task_id"] == receipt["task_id"]
           and data["workflow_id"] == receipt["workflow_id"], "Inconsistent QA result.")
+    # Both states are valid. The example has no lossless mapping for this pair.
+    if data["verdict"] == "incomplete" and receipt["state"] == "blocked":
+        raise Refusal("invalid_projection", "Cannot project incomplete QA with a blocked Manager receipt.", 3)
+    check(data["verdict"] == receipt["state"], "Inconsistent QA result.")
     # Revision 1 and no publication are fixture policy, never claims by QA.
     return {"schema": "sensei.result/1.0",
             "subject": {"workflow_id": data["workflow_id"], "task_id": data["task_id"],
