@@ -334,6 +334,15 @@ extra and both Review installation checks. Code's actual CLI receipts
 supply independent evidence of the same reviewer. The tests compare the
 original reviewer executable and wheel digests across consumers.
 
+The audit also runs `qa-sensei schema candidate` and `qa-sensei schema export`
+through both the canonical launcher and its
+[documented `sensei-qa` alias](https://github.com/malsabbagh/qa-sensei/blob/8e81258c45ecf58872321c43bb0cb746b710c0c6/README.md#L17-L20).
+Each pair must emit identical bytes. The parsed JSON must match the
+corresponding schema in the QA wheel. Both `qa-sensei capabilities --json`
+and `manager-sensei capabilities --json` must list `sensei.candidate/1.0`.
+QA also lists its own export contract, `sensei.qa/1.0`. Manager continues
+to invoke `qa-sensei` for QA operations.
+
 Each runner must replay three closed journals before staging its installation
 record. The `shared-review-qualification-<os>` artifact includes the release
 lock, source SHAs, wheel and launcher hashes, versions and three redacted

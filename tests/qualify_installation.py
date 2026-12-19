@@ -2,14 +2,17 @@
 import hashlib
 from importlib import metadata, util
 import json
+import os
 import platform
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import sysconfig
+from tempfile import TemporaryDirectory
 import zipfile
 
+from manager_sensei.core import canonical
 from manager_sensei.native import executable, file_digest
 from manager_sensei.review_install import (
     LOCK_SHA256, PAYLOAD_MEMBERS, PAYLOAD_SHA256, TYPED_MODULES, VERSION, WHEEL_SHA256, qualify_installation,
@@ -26,6 +29,36 @@ def audit(wheels, lock, sources):
     result["sources"]["review-sensei"] = qualified["commit"]
     return result | {"review_lock_sha256": LOCK_SHA256, "review_release": qualified,
                      "review_payload_sha256": PAYLOAD_SHA256}
+
+
+def check_qa_schemas(bin_dir, dist, wheel):
+    """Compare the two installed QA launchers with their wheel and Manager."""
+    scripts = dist.entry_points.select(group="console_scripts").names
+    if not {"qa-sensei", "sensei-qa"} <= scripts:
+        raise ValueError("The QA distribution must declare both documented launchers")
+    with TemporaryDirectory() as work, zipfile.ZipFile(wheel) as archive:
+        env = {"PATH": str(bin_dir) + os.pathsep + os.defpath, "HOME": work, "TMPDIR": work,
+               "PYTHONNOUSERSITE": "1", "PYTHONSAFEPATH": "1"}
+
+        def output(tool, *args):
+            return subprocess.check_output([bin_dir / tool, *args], cwd=work, env=env, timeout=30)
+
+        manager = json.loads(output("manager-sensei", "capabilities", "--json"))
+        qa = json.loads(output("qa-sensei", "capabilities", "--json"))
+        if (manager["ok"] is not True or not isinstance(manager["data"]["schemas"], list)
+                or not isinstance(qa["schemas"], list)):
+            raise ValueError("Expected schema lists from Manager and QA capabilities")
+        for name, tag in (("candidate", "sensei.candidate/1.0"), ("export", "sensei.qa/1.0")):
+            raw = output("qa-sensei", "schema", name)
+            if output("sensei-qa", "schema", name) != raw:
+                raise ValueError(f"QA launchers disagree on schema {name} bytes")
+            published = json.loads(archive.read(f"qasensei_contracts/v1/{name}.schema.json"))
+            if canonical(json.loads(raw)) != canonical(published):
+                raise ValueError(f"QA schema {name} differs from the recorded wheel")
+            if published["properties"]["schema"]["const"] != tag or tag not in qa["schemas"]:
+                raise ValueError(f"QA schema {name} and capabilities must identify {tag}")
+            if name == "candidate" and tag not in manager["data"]["schemas"]:
+                raise ValueError(f"Manager must advertise the shared candidate schema {tag}")
 
 
 def _installation(wheels, wheel, sources):
@@ -63,6 +96,8 @@ def _installation(wheels, wheel, sources):
         archive_hash = file_digest(artifact)
         if json.loads(dist.read_text("direct_url.json"))["archive_info"]["hashes"]["sha256"] != archive_hash:
             raise ValueError(f"{name} was not installed from its recorded wheel")
+        if name == "qa-sensei":
+            check_qa_schemas(venv_bin, dist, artifact)
         qualified_tools[name] = {"version": dist.version, "wheel_sha256": archive_hash,
                                  "launcher_sha256": file_digest(selected),
                                  "entry": selected.relative_to(Path(sys.prefix).resolve()).as_posix(),

@@ -100,6 +100,11 @@ The [installed inventory check](docs/native-pilot.md#compare-the-installed-revie
 compares both Manager capability labels and wheel records with Code's
 declared Review build, the installed Review version and the published lock.
 
+The [shared installation audit](docs/native-pilot.md#qualification) for
+[Manager #7](https://github.com/malsabbagh/manager-sensei/issues/7) checks
+the candidate and export schemas through both QA launchers against the QA
+wheel. It also compares the candidate schema ID advertised by QA and Manager.
+
 ## Original keyed Code run and typed Review (offline)
 
 The [installed transfer control](docs/keyed-review.md) exercises the
