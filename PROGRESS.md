@@ -89,6 +89,9 @@ outside these controls. See the proposed projections above for the schema checks
 
 ## Shared published Review wheel
 
+See the [installed evidence after #62](docs/installed-evidence.md) for
+the exact builds, test results and remaining gaps in #7, #8 and #21.
+
 The [installed pilot](docs/native-pilot.md#qualification) uses the
 provenance-verified published ReviewSensei 0.9.5 archive for ordinary and
 typed operations, including the original keyed Code handoff. The same
