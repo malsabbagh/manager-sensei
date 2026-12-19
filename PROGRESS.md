@@ -11,6 +11,13 @@ December 16, 2026. The native pilot and the original operator workflow are alpha
 - Fresh-process resume/report and a fail-closed acceptance gate.
 - Portable source, deterministic controls, MIT packaging and initial CI configuration.
 
+## Mixed invoice replay
+
+The [installed Manager checks](docs/native-catalog.md#mixed-invoice-replay)
+recover an original two-check QA export from the journal. A passing cart
+calculation stays visible alongside either a failed or a blocked invoice.
+Neither case passes the workflow gate.
+
 ## Keyed Code installation
 
 [Manager #17](https://github.com/malsabbagh/manager-sensei/issues/17)

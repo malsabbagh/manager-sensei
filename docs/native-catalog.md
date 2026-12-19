@@ -75,6 +75,47 @@ With the [pilot environment](#reproduce) active outside the checkouts, run
 python -I -m unittest discover -s "$MANAGER_SOURCE/tests" -p qualify_catalog.py -k test_installed_empty_review_requires_complete_coverage -v
 ```
 
+## Mixed invoice replay
+
+The installed `InstalledMixedInvoice` tests recreate the
+[QA #16 case](https://github.com/malsabbagh/qa-sensei/blob/a8d961cbe2cfd7d5b235b0330f6d197bcce1b952/tests/test_handoff.py#L91-L162)
+with the existing QA wheel from `8e81258c`. A separate checkout supplies
+only [QA's public cart checker](https://github.com/malsabbagh/qa-sensei/blob/a8d961cbe2cfd7d5b235b0330f6d197bcce1b952/fixtures/invoice-v1/check_cart.py).
+The test checks its revision and file digest before copying it into the
+disposable product. The two checkers and cart determine the shared fixture
+digest. The product manifest and Git commit identify each version of `invoice.py`.
+
+QA runs each pair of checks once. The cart totals 725 cents in both cases.
+The original invoice prints and stores 325 cents. In
+[QA's incomplete case](https://github.com/malsabbagh/qa-sensei/blob/a8d961cbe2cfd7d5b235b0330f6d197bcce1b952/tests/test_handoff.py#L164-L188)
+the invoice command exits 5. Its checker exits 0 and reports `blocked`
+with the diagnostic `invoice command exited 5` and no ledger append. Manager
+expects ordinary success for both criteria, so a witnessed failure cannot
+count as successful baseline qualification.
+
+| Native QA verdict and gate exit | Manager QA task | Invoice / cart | Effects | Verified failure |
+| --- | --- | --- | --- | --- |
+| `failed`, 1 | `failed` | `failed` / `passed` | `confirmed` | yes |
+| `incomplete`, 2 | `blocked` | `blocked` / `passed` | `unknown` | no |
+
+The original checkout disappears before Manager imports the retained bundle.
+After the transfer and run directory disappear, `report`, `gate` and
+`export-artifact` read the journal. The installed QA verifier returns the
+exact export bytes from the rebuilt bundle with exit 0 in both cases.
+Manager's gate exits 3 in both. With this fixture's unapproved later stages,
+the workflow decisions are `failed` and `needs_decision`, respectively.
+For the unresolved case, `resume` needs the original transfer to reconcile
+the observation. Journal-only reconstruction keeps the operation unresolved.
+
+In the [installed pilot environment](#reproduce), point
+`QA_INVOICE_FIXTURE_SOURCE` at a local QA checkout of
+`a8d961cbe2cfd7d5b235b0330f6d197bcce1b952`. Keep `QA_SENSEI_FIXTURE_SOURCE`
+at the pilot revision. Run the two tests outside the checkouts.
+
+```sh
+python -I -m unittest discover -s "$MANAGER_SOURCE/tests" -p qualify_catalog.py -k InstalledMixedInvoice -v
+```
+
 ## Reproduce the invoice diff
 
 Before it opens either archived plan or candidate, the test rebuilds
@@ -152,6 +193,7 @@ control checks both. A new digest alone cannot qualify changed examples.
 Use the four-wheel pilot environment outside the checkouts. Set
 `CODE_SENSEI_FIXTURE_SOURCE`, `QA_SENSEI_FIXTURE_SOURCE` and
 `REVIEW_SENSEI_FIXTURE_SOURCE` to the corresponding pinned source roots.
+Set [`QA_INVOICE_FIXTURE_SOURCE`](#mixed-invoice-replay) for the cart checker.
 This explicit suite fails if a required checkout is missing. Default
 `test*.py` discovery excludes it. Both invoice subjects are evaluated
 against the same delivery requirement. Using an expected failure instead
