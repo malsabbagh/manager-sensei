@@ -429,9 +429,8 @@ class InstalledMixedInvoice(CLI):
         events = self.cli("events")["data"]["events"]
         plans = [e["payload"]["plan"] for e in events if e["kind"] == "native_init.v1"]
         self.assertEqual(plans, [workflow])
-        if not waiting:  # The proposed result mapping excludes failed verdicts with open obligations.
-            self.assert_invoice_projection(retained_receipt, native, pins,
-                                           (rebuilt.parent / "export.json").read_bytes(), recovered, plans[0])
+        self.assert_invoice_projection(retained_receipt, native, pins,
+                                       (rebuilt.parent / "export.json").read_bytes(), recovered, plans[0])
         self.assertEqual(retained_receipt, receipt)
         self.assertEqual(self.cli("events")["data"], history)
 
@@ -449,6 +448,13 @@ class InstalledMixedInvoice(CLI):
 
         def project(observation):
             return qa_example(observation, captured, {"sha256": pins}, PILOT_QA_REVISION, manager_plan=manager_plan)
+
+        if verdict == "failed" and receipt["state"] == "blocked":
+            # The proposed result mapping has no failed assessment with open obligations.
+            with self.assertRaisesRegex(Refusal, "Unmapped QA assessment or obligations") as held:
+                project(receipt)
+            self.assertEqual((held.exception.code, held.exception.exit_code), ("invalid_projection", 3))
+            return
 
         result = parse(canonical(project(receipt)))
         _, validator = projection_schema()

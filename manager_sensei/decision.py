@@ -1,6 +1,7 @@
 """Read-only native gate explanation derived from the same snapshot as report."""
 from .core import canonical, now, require, sha
 from .current_gate import current_gate
+from .qa_adapter import held_failure
 
 TASK_REVISION_V1 = 1
 
@@ -34,7 +35,7 @@ def _failed(journal, report, task, row):
         return False
     if state == "failed":
         return True
-    from .qa_adapter import held_failure
+    # Only the QA adapter interprets its retained assertion evidence.
     return held_failure(journal, intent, receipt)
 
 
