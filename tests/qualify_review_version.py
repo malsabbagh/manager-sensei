@@ -16,16 +16,21 @@ from test_native import save, sha
 # The direct invocation below remains the source of the CLI result.
 OBSERVE = """
 import json, os, runpy, sys
-sys.argv = sys.argv[1:]
-children = []
+_, script, *arguments = sys.argv
+sys.argv = [script, *arguments]
+seen = {"entry": [], "children": [], "other": []}
 def record(event, args):
-    if event == "subprocess.Popen":
-        children.append(os.path.basename(args[0]))
+    if event == "exec" and args[0].co_filename == script:
+        seen["entry"].append(sys.argv.copy())
+    elif event == "subprocess.Popen":
+        seen["children"].append(os.path.basename(os.fsdecode(args[0])))
+    elif event in {"os.exec", "os.posix_spawn", "os.fork", "os.forkpty", "os.system"}:
+        seen["other"].append(event)
 sys.addaudithook(record)
 try:
-    runpy.run_path(sys.argv[0], run_name="__main__")
+    runpy.run_path(script, run_name="__main__")
 finally:
-    print(json.dumps(children), file=sys.stderr)
+    print(json.dumps(seen), file=sys.stderr)
 """
 
 
@@ -48,14 +53,24 @@ class InstalledReviewVersion(TransferFixture):
             self.assertEqual(files(self.root), unchanged)
         observed = self.invoke(tools, "python", "-I", "-B", "-c", OBSERVE,
                                tools / "manager-sensei", *args, expected=expected)
-        self.assertEqual(observed.stdout, direct.stdout)
-        self.assertEqual(json.loads(observed.stderr), children)
+        self.assertEqual((observed.returncode, observed.stdout), (direct.returncode, direct.stdout))
+        seen = json.loads(observed.stderr)
+        # The actual script execution must reach the hook once, even on refusal.
+        self.assertEqual(seen["entry"], [list(map(os.fsdecode, direct.args))])
+        self.assertEqual(seen["children"], children)
+        if not children:
+            self.assertEqual(seen["other"], [])
         return json.loads(direct.stdout)
 
     def test_review_094_cannot_consume_a_pending_review(self):
         self.scratch = self.enterContext(TemporaryDirectory())
         current = Path(sys.executable).parent
         prior = Path(os.environ["MANAGER_COMPARISON_BIN"]).resolve()
+        versions = self.invoke(prior, "python", "-I", "-B", "-c",
+                               "from importlib.metadata import distributions\n"
+                               "for dist in distributions(name='review-sensei'): print(dist.version)")
+        self.assertEqual(versions.stdout.splitlines(), [b"0.9.4"])
+        self.assertEqual(self.invoke(prior, "review-sensei", "--version").stdout.strip(), b"0.9.4")
         policy = ("capabilities", "--keyed", "--json")
         # A successful policy read must observe the installed Code child.
         supported = self.manager_result(current, *policy, expected=0, children=["code-sensei"])
@@ -71,7 +86,6 @@ class InstalledReviewVersion(TransferFixture):
         self.assertEqual(sha(patch.read_bytes()), self.candidate["diff_sha256"])
         # Both versions can inventory this exact patch. The old one still cannot review it.
         inventory = ("review-sensei", "plan", "--diff", patch, "--diff-inventory-only", "--json")
-        self.assertEqual(self.invoke(prior, "review-sensei", "--version").stdout.strip(), b"0.9.4")
         original = json.loads(self.invoke(current, *inventory).stdout)
         self.assertEqual(original["diff_sha256"], self.candidate["diff_sha256"])
         self.assertEqual(original["paths"], ["arithmetic.py"])

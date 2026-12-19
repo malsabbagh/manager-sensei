@@ -336,8 +336,9 @@ the comparison environment's `bin` directory and keep it off the pilot
 `PATH`. Both Review versions can inventory the same frozen patch.
 With 0.9.4, keyed preflight, `dispatch` and `submit` must each exit 3
 with `unqualified_review_cli`. Each command runs directly and again with
-a passive count of subprocess launches. The supported policy read starts
-Code once. The refused commands start no children. The Review task stays
+a Python audit hook. The hook must observe the installed script executing
+with the original arguments. The supported policy read starts Code once.
+The refused commands emit no process launch events. The Review task stays
 ready with zero attempts, the journal stays byte-identical and delivery
 stays blocked.
 

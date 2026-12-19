@@ -171,6 +171,10 @@ jobs:
           ):
               loader = unittest.TestLoader()
               suite = loader.discover(root, pattern=pattern)
+              if pattern == "qualify_review_version.py":
+                  refusal = "qualify_review_version.InstalledReviewVersion.test_review_094_cannot_consume_a_pending_review"
+                  if refusal not in test_ids(suite):
+                      raise SystemExit(f"Missing installed version check: {refusal}")
               if pattern == "qualify_catalog.py":
                   if loader.errors:
                       raise SystemExit("\n".join(loader.errors))
