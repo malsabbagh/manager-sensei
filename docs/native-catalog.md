@@ -75,6 +75,42 @@ With the [pilot environment](#reproduce) active outside the checkouts, run
 python -I -m unittest discover -s "$MANAGER_SOURCE/tests" -p qualify_catalog.py -k test_installed_empty_review_requires_complete_coverage -v
 ```
 
+## Mixed invoice replay
+
+The installed `InstalledMixedInvoice` tests recreate the
+[QA #16 case](https://github.com/malsabbagh/qa-sensei/blob/a8d961cbe2cfd7d5b235b0330f6d197bcce1b952/tests/test_handoff.py#L91-L162)
+with the existing QA wheel from `8e81258c`. The test-only
+[cart checker](../tests/fixtures/invoice-v1/check_cart.py) is an exact copy
+of [QA's public fixture](https://github.com/malsabbagh/qa-sensei/blob/a8d961cbe2cfd7d5b235b0330f6d197bcce1b952/fixtures/invoice-v1/check_cart.py).
+The test pins both checker files, the product inputs and each synthetic
+Git commit. Neither the installed versions nor the archived M1 vectors change.
+
+QA runs each pair of checks once. The cart totals 725 cents in both cases.
+The original invoice prints and stores 325 cents. The second case uses QA's
+unavailable invoice observation alongside the same passing cart. Manager
+expects ordinary success for both criteria, so a witnessed failure cannot
+count as successful baseline qualification.
+
+| Native QA verdict and gate exit | Manager QA task | Invoice / cart | Effects | Verified failure |
+| --- | --- | --- | --- | --- |
+| `failed`, 1 | `failed` | `failed` / `passed` | `confirmed` | yes |
+| `incomplete`, 2 | `blocked` | `blocked` / `passed` | `unknown` | no |
+
+The original checkout disappears before Manager imports the retained bundle.
+After the transfer and run directory disappear, `report`, `gate` and
+`export-artifact` read the journal. The installed QA verifier returns the
+exact export bytes from the rebuilt bundle with exit 0 in both cases.
+Manager's gate exits 3 in both. With this fixture's unapproved later stages,
+the workflow decisions are `failed` and `needs_decision`, respectively.
+For the unresolved case, `resume` needs the original transfer to reconcile
+the observation. Journal-only reconstruction keeps the operation unresolved.
+
+In the [installed pilot environment](#reproduce), run
+
+```sh
+python -I -m unittest discover -s "$MANAGER_SOURCE/tests" -p qualify_catalog.py -k InstalledMixedInvoice -v
+```
+
 ## Reproduce the invoice diff
 
 Before it opens either archived plan or candidate, the test rebuilds
