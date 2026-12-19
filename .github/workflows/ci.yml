@@ -49,6 +49,15 @@ jobs:
           ref: 8e81258c45ecf58872321c43bb0cb746b710c0c6
           path: component-src/qa
           persist-credentials: false
+      - name: Read only the public QA invoice fixture added in QA PR 16
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          repository: malsabbagh/qa-sensei
+          ref: a8d961cbe2cfd7d5b235b0330f6d197bcce1b952
+          path: component-src/qa-invoice
+          sparse-checkout: /fixtures/invoice-v1/check_cart.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
         with:
           repository: malsabbagh/code-sensei
@@ -89,6 +98,7 @@ jobs:
           export MANAGER_CLI="$RUNNER_TEMP/pilot/bin/manager-sensei" MANAGER_REQUIRE_PILOT=1
           export CODE_SENSEI_FIXTURE_SOURCE="$src/code"
           export QA_SENSEI_FIXTURE_SOURCE="$src/qa"
+          export QA_INVOICE_FIXTURE_SOURCE="$src/qa-invoice"
           export REVIEW_SENSEI_FIXTURE_SOURCE="$src/review-lock"
           # Each qualification must create its own three producers, including on reruns.
           pilots=$(mktemp -d "$RUNNER_TEMP/manager-pilots.XXXXXXXX")

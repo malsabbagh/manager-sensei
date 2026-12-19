@@ -197,16 +197,22 @@ class InstalledMixedInvoice(CLI):
         for name in (".gitignore", "cart.json", "invoice.py", "wait_for_interrupt.py"):
             path = "fixtures/invoice-v1/product/" + name
             (self.repo / name).write_bytes(pinned(source / path, inputs[path]))
-        # QA #16 uses the current invoice oracle, not the archived M1 oracle.
+        # QA #16 uses the product checker with structured diagnostics.
         checker = pinned(source / "fixtures/invoice-v1/product/check_invoice.py",
                          "3ae024c43288aa1519c24578d3eb82a88d15cdbe4e05718abd42b841e97f1a1f")
         (self.repo / "check_invoice.py").write_bytes(checker)
-        # Exact fixture from QA a8d961cb. The installed QA build stays at 8e81258c.
-        cart = pinned(ROOT / "tests/fixtures/invoice-v1/check_cart.py",
+        # Only the new cart checker comes from QA #16. The installed build stays at 8e81258c.
+        fixture = os.environ.get("QA_INVOICE_FIXTURE_SOURCE")
+        self.assertTrue(fixture, "Set QA_INVOICE_FIXTURE_SOURCE to the QA #16 checkout. See docs/native-catalog.md.")
+        fixture = Path(fixture).resolve()
+        self.assertEqual(self.call(["git", "-C", fixture, "rev-parse", "HEAD"]).decode().strip(),
+                         "a8d961cbe2cfd7d5b235b0330f6d197bcce1b952")
+        cart = pinned(fixture / "fixtures/invoice-v1/check_cart.py",
                       "edba6af50543d35585d94f757418ad8b210682923c890b6f8460eca2d882df9c")
         (self.repo / "check_cart.py").write_bytes(cart)
         if incomplete:
-            # QA's unusable invoice example, with the independent cart check still present.
+            # As in QA's test_verified_incomplete_export_is_not_a_behavioral_pass,
+            # the product exits 5. Its unmodified checker reports a blocked observation.
             (self.repo / "invoice.py").write_bytes(b"raise SystemExit(5)\n")
         self.env.update(GIT_AUTHOR_DATE="2025-01-01T00:00:00Z", GIT_COMMITTER_DATE="2025-01-01T00:00:00Z",
                         GIT_AUTHOR_NAME="QA Fixture", GIT_COMMITTER_NAME="QA Fixture",
@@ -229,11 +235,18 @@ class InstalledMixedInvoice(CLI):
         plan, subject = root / "plan.json", root / "candidate.json"
         frozen = parse(self.call(["qa-sensei", "plan", "--spec", save(root / "spec.json", spec), "--out", plan]))
         plan_sha = frozen["plan_sha256"]
-        self.assertEqual(parse(pinned(plan, plan_sha))["spec"], spec)
+        reviewed = parse(pinned(plan, plan_sha))
+        self.assertEqual(reviewed["spec"], spec)
+        manifest = {item["path"]: item["sha256"] for item in reviewed["candidate"]["manifest"]}
+        self.assertEqual(manifest["invoice.py"], digest(b"raise SystemExit(5)\n") if incomplete
+                         else inputs["fixtures/invoice-v1/product/invoice.py"])
         identity = parse(self.call(["qa-sensei", "candidate", "--plan", plan, "--base-commit", base, "--out", subject]))
         candidate = parse(pinned(subject, identity["sha256"]))
         self.assertEqual((candidate["commit"], candidate["tree"]), (base, self.git("rev-parse", "HEAD^{tree}")))
-        self.assertEqual(candidate["fixture_sha256"], "9dee96d25274caf20211d0cbf1162a4feb99f3c28f658b54b3eb8db6e5095fab")
+        # Only the declared checker inputs contribute to this digest. The product varies above.
+        fixtures = {"check_invoice.py": digest(checker), "check_cart.py": digest(cart),
+                    "cart.json": inputs["fixtures/invoice-v1/product/cart.json"]}
+        self.assertEqual(candidate["fixture_sha256"], sha(fixtures))
         bundle = root / "bundle"
         self.call(["qa-sensei", "run", "--plan", plan, "--plan-sha256", plan_sha, "--out", bundle])
         raw = self.call(["qa-sensei", "export", "--bundle", bundle, "--candidate", subject,
@@ -272,7 +285,19 @@ class InstalledMixedInvoice(CLI):
                 self.assertEqual(native["candidate"], candidate)
                 observed = {c["id"]: c["observed"] for c in native["checks"]}
                 self.assertEqual(observed["cart-total"], {"cart_cents": 725})
-                if verdict == "failed":
+                receipt = parse(pinned(root / "bundle/receipt.json", native["native_receipt"]["sha256"]))
+                invoice, = [c for c in receipt["checks"] if c["id"] == "invoice-total"]
+                self.assertEqual(invoice["exit_code"], 0)
+                self.assertEqual(invoice["observed"], observed["invoice-total"])
+                if verdict == "incomplete":
+                    self.assertEqual((invoice["reported_status"], invoice["status"], invoice["reason"]),
+                                     ("blocked", "blocked", "reported_blocked"))
+                    self.assertEqual(invoice["observed"], {"diagnostic": "invoice command exited 5"})
+                    self.assertEqual(invoice["effects"], [])
+                    self.assertFalse((self.repo / ".invoices.jsonl").exists())
+                else:
+                    self.assertEqual((invoice["reported_status"], invoice["status"], invoice["reason"]),
+                                     ("passed", "failed", "expected_mismatch"))
                     self.assertEqual(observed["invoice-total"]["printed_total_cents"], 325)
                     self.assertEqual(observed["invoice-total"]["stored_total_cents"], 325)
                     self.assertEqual(len((self.repo / ".invoices.jsonl").read_bytes().splitlines()), 1)
@@ -297,8 +322,11 @@ class InstalledMixedInvoice(CLI):
             if verdict == "incomplete":
                 self.assertEqual(self.cli("resume")["data"], report)
 
-        # Remove the run folder too. Read back without another checker execution.
+        # Leave just the closed journal for the new Manager processes.
         shutil.rmtree(self.db.with_name(self.db.name + ".runs"))
+        (self.root / "workflow.json").unlink()
+        (self.root / "settings.json").unlink()
+        self.assertEqual(list(self.root.iterdir()), [self.db])
         if verdict == "failed":
             self.assertEqual(self.cli("resume")["data"], report)
         self.assertEqual(self.cli("report")["data"], report)
@@ -311,6 +339,7 @@ class InstalledMixedInvoice(CLI):
         self.assertEqual([op["task_id"] for op in decision["unresolved_operations"]],
                          [] if verdict == "failed" else ["qa"])
         self.assertIs(decision["delivery_authorized"], False)
+        # Plan, receipt, two stdout logs and one shared empty stderr log.
         rebuilt = self.assert_journal_qa("qa", settings, candidate, raw, entry_count=5, task_state=state, verdict=verdict)
         self.assertEqual({p.relative_to(rebuilt): p.read_bytes() for p in rebuilt.rglob("*") if p.is_file()}, originals)
         self.assertEqual(self.cli("events")["data"], history)
