@@ -20,6 +20,10 @@ Neither case passes the workflow gate.
 The [result example](docs/protocol-v1.md#qa-reconciliation-obligation)
 keeps both criteria even for a cart-only task. An incomplete invoice
 retains unknown effects and the `qa.resolve_evidence_or_effects` obligation.
+
+The [native decision](docs/gate-decision.md#a-failed-assertion-and-an-unresolved-qa-check)
+also retains a verified invoice failure when a separate required check
+times out. The original QA operation stays open for reconciliation.
 The native receipt keeps the original text and operation ID.
 The [invoice reader checks](docs/native-catalog.md#comparing-invoice-readers)
 compare Code's local candidate observation with the subject retained by

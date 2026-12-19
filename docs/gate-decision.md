@@ -48,6 +48,22 @@ It reopens the journal and compares the file identity, plan, report and
 proofs before returning. A missing or inconsistent probe result cannot
 verify the candidate.
 
+### A failed assertion and an unresolved QA check
+
+When a task expects QA to pass, a verified mismatch on a required task
+criterion can coexist with a timeout on another check. In the
+[installed invoice tests](../tests/qualify_catalog.py), the invoice checker
+exits 0 but reports 325 cents against 725 expected. The other check times
+out. In either order, QA records `failed` and `blocked` respectively.
+Manager reports `verified_failure: true` and the decision is `failed`
+(exit 3). The QA task stays `blocked`, effects stay `unknown` and
+`unresolved_operations` retains the original handoff. Delivery stays held.
+
+The decision uses the acknowledged receipt and the retained native gate
+and checks. A baseline that explicitly expected the mismatch stays
+inconclusive with the timeout. Reading the decision never resolves an
+effect or extends the separate [result example](protocol-v1.md#qa-reconciliation-obligation).
+
 ## Reproduce the digests
 
 Each digest uses SHA-256 of compact, key-sorted UTF-8 JSON with Unicode

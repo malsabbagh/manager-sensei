@@ -6,8 +6,8 @@ from pathlib import Path
 import tempfile
 
 from .core import (
-    HEX, KEYED_CODE_PROFILE, Refusal, behavior_digest, canonical, closed, ident, parse, qa_manifest_entries, replay_receipt,
-    require, sha, validate_candidate,
+    HEX, KEYED_CODE_PROFILE, NATIVE_EVIDENCE, Refusal, behavior_digest, canonical, closed, ident, native_details, parse,
+    qa_manifest_entries, replay_receipt, require, sha, validate_candidate,
 )
 from .qa_install import qualified_build, qualify_installation
 from .native import check, digest, fields, file_digest, freeze, invoke, read
@@ -82,6 +82,41 @@ def witnessed_mismatch(check):
     return check["reported_status"] == "failed" and (
         (check["reason"] == "reported_failed" and check["exit_code"] == 0)
         or (check["reason"] == "nonzero_exit" and check["exit_code"] == 1))
+
+
+def held_failure(journal, intent, receipt):
+    """Read a witnessed mismatch independently of an unresolved QA effect."""
+    native = native_details(intent)
+    if (not native or native["component"] != COMPONENT or intent.get("profile_ref") != "cli:qa-sensei"
+            or native.get("require_verify_export") is not True or native["settings"].get("expected_verdict") != "passed"
+            or receipt["effects"] != "unknown" or receipt["obligations"] != ["resolve QA evidence or effects"]
+            or "failed" not in receipt["criteria"].values()):
+        return False
+    # The snapshot checked the retained bytes, including all manifest leaves.
+    # Use the original verified check, never a criterion label or the live bundle.
+    refs = {a["kind"]: a["sha256"] for a in receipt["artifacts"]}
+    required = NATIVE_EVIDENCE["qa"] | {"qa_complete_marker"}
+    if len(refs) != len(receipt["artifacts"]) or not required <= refs.keys():
+        return False
+    if not journal._recorded(intent["operation_id"], intent["revision"], "dispatch.v1",
+                             task_id=receipt["task_id"], settings=native["settings"]):
+        return False
+    try:
+        report = parse(journal.artifact(refs["native_receipt"]))
+        gate = parse(journal.artifact(refs["qa_gate"]))
+        return (gate["evidence_integrity"] == "passed" and gate["execution_status"] == "completed"
+                and gate["receipt"]["sha256"] == refs["native_receipt"]
+                and gate["manifest"]["sha256"] == refs["qa_bundle_manifest"]
+                and gate["verdict"] == report["verdict"] == "failed"
+                and report["candidate_unchanged"] is True and report["error"] is None
+                and report["plan_sha256"] == native["settings"]["plan_sha256"]
+                and report["workflow_id"] == receipt["workflow_id"]
+                and all(report["candidate"][k] == receipt["candidate"][k] for k in ("repository", "commit", "tree"))
+                and any(c["required"] is True and receipt["criteria"].get(c["id"]) == "failed"
+                        and c["timeout"] is False and c["output_capped"] is False and witnessed_mismatch(c)
+                        for c in report["checks"]))
+    except (Refusal, KeyError, TypeError, ValueError, AttributeError, RecursionError):
+        return False
 
 
 def _oracle(plan):
