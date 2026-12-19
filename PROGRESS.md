@@ -234,6 +234,10 @@ now has [installed controls](docs/independence.md) for four standalone
 workflows, the opt-in Code to Manager read API and rejection of direct
 private imports. The test uses the same four wheel files as the keyed
 fixture transfer and installs them separately for this check only.
+The [adapter inventory](docs/independence.md#public-adapter-interfaces)
+lists the commands and data formats for every advertised profile. The
+standalone check compares the installed profile names with that table and
+matches Review's two paths and three hunks to its completed coverage.
 With Manager installed alone, the test checks help and compares `--version`
 and `capabilities` with the installed package metadata. A missing subcommand
 must return a JSON error and exit 2.

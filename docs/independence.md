@@ -30,6 +30,42 @@ symbol on the exception and an import outside the allowed module must
 all fail. This is a dependency regression test. It cannot exclude arbitrary
 runtime loading or prove that a process never writes another owner's files.
 
+## Public adapter interfaces
+
+Run `manager-sensei capabilities --json` with only Manager installed.
+The installed check compares `data.fixed_adapters` with the first column,
+including profiles that need a separate installation or provider. An entry
+means Manager recognizes the name. It says nothing about local availability,
+permission to start work or the outcome of a run.
+
+| Fixed adapter | Public interface used by Manager | Data exchanged |
+| --- | --- | --- |
+| `cli:manager-sensei` | [Continuity](../manager_sensei/continuity.py) runs `manager-sensei report` in a fresh process. | A `sensei.manager.command/1.0` envelope carries `sensei.manager.report/1.0`. |
+| `cli:qa-sensei` | [QA](../manager_sensei/qa_adapter.py) reads `capabilities --json`, `schema candidate` and `schema export`. Fresh work uses `candidate`, `run` and `export`. Both fresh and retained bundles use `verify-export` and `gate` on the qualified build. | `sensei.candidate/1.0`, `sensei.qa/1.0` and the native bundle. A verified export can still have a failed verdict. |
+| `cli:code-sensei` | [Code](../manager_sensei/code_adapter.py) checks `validate` and `status` before `start`. It reads `status`, `result`, `events` and `export`. | `command_result` 1.0, `task_run` 1.0, `result_view` 2.2 and `run_export` 1.0. The operator supplies the repository registration and task specification. |
+| `cli:code-sensei:muse-receipt` | [Retained proposal](native-pilot.md#import-a-retained-experimental-muse-proposal) uses Code's `candidate-receipt` on an existing run. | A `command_result` 1.0 binds the saved proposal to the candidate. This only establishes provenance. |
+| `cli:code-sensei:keyed-typed:fixture` | [Keyed handoff](keyed-review.md) uses Code's `manager-handoff freeze` and `settle` phases. Code reads the Manager packet through `read_handoff_v1`. | `sensei.manager.keyed-review/1` and `code-sensei.manager-handoff/1`. The optional pair check reads `manager-handoff-policy`. |
+| `cli:review-sensei:fixture` | [Review](../manager_sensei/review_adapter.py) uses `--version`, `plan --diff-inventory-only`, `plan` and the fixture response with the original patch. | Inventory 1.0, plan v1, JSON result with coverage 1.0 and outcome 1.0. |
+| `cli:review-sensei:typed-v1:fixture` | [Typed Review](typed-review.md) adds `--evidence-request` and `--review-evidence` to the fixture interface. | `review-sensei.evidence-request/1` and `review-sensei.evidence/1` accompany the result and outcome. |
+| `cli:review-sensei:local-ollama` | [Review](native-pilot.md#create-the-workflow) selects the local provider and model. | The same inventory, plan, result and outcome interface. The standalone test only checks this profile's name. |
+| `cli:review-sensei:deep-verification` | [Review](native-pilot.md#create-the-workflow) selects the named cloud profile. | The same inventory, plan, result and outcome interface. The standalone test only checks this profile's name. |
+
+The isolated Review fixture compares its two planned paths and three
+numbered hunks with the completed coverage. The outcome must identify both
+supplied commit labels. Code uses the same envelope format for `guide`,
+`providers` and the unavailable handoff. QA returns each original invoice
+candidate inside its verified export. Manager can report a blocked draft.
+None of these checks invokes a live provider.
+
+For the [pinned builds and product CI](installed-evidence.md#which-builds-ran),
+see Code's [packaged guides](https://github.com/malsabbagh/code-sensei/actions/runs/50315426060/job/155204135977#step:9:355),
+QA's [native invoice verification](https://github.com/malsabbagh/qa-sensei/actions/runs/50280813704/job/155086360621#step:6:64)
+and Review's [published wheel comparison](https://github.com/malsabbagh/review-sensei/blob/12054803528f7e9853c3a06096bffa485bcec90a/docs/validation/review-0.9.5.md#L67-L85).
+The [Manager workflow](../.github/workflows/ci.yml) runs all four standalone
+examples. Each linked product check covers its own inputs.
+
+## Reproduce the standalone checks
+
 For local reproduction, set `SENSEI_QUALIFICATION_WHEELS` to the shared pilot
 wheel directory and `QA_SENSEI_FIXTURE_SOURCE` to the pinned QA checkout.
 The script requires one ordinary wheel per product and checks the QA vector

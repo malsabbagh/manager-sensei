@@ -3,6 +3,7 @@ import ast
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -147,6 +148,15 @@ class IndependentProducts(unittest.TestCase):
         self.assertIs(reply["ok"], True)
         self.assertEqual(reply["data"]["schema"], "sensei.manager.capabilities/1.0")
         self.assertEqual(reply["data"]["version"], installed)
+        # The first column in the adapter table names each public profile once.
+        guide = Path(__file__).resolve().parents[1] / "docs/independence.md"
+        section = guide.read_text(encoding="utf-8").partition("\n## Public adapter interfaces\n")[2]
+        table = section.partition("\n## ")[0]
+        documented = re.findall(r"^\|[ \t]*`(cli:[^`\s|]+)`[ \t]*\|", table, re.MULTILINE)
+        self.assertTrue(documented, "Missing fixed adapter table in docs/independence.md")
+        self.assertEqual(len(documented), len(set(documented)), "Duplicate adapter in docs/independence.md")
+        self.assertIsInstance(reply["data"]["fixed_adapters"], list)
+        self.assertCountEqual(reply["data"]["fixed_adapters"], documented)
 
         missing = cli(expected=2)
         self.assertEqual(missing["schema"], reply["schema"])
@@ -171,6 +181,7 @@ class IndependentProducts(unittest.TestCase):
         cli("init", *db, "--plan", plan, "--operation-id", "init")
         plan.unlink()
         before = cli("status", *db)["data"]
+        self.assertEqual(before["schema"], "sensei.manager.report/1.0")
         self.assertEqual(before["behavior_digest"], interview["behavior_digest"])
         self.assertEqual((before["revision"], before["handoffs_used"]), (1, 0))
         self.assertEqual(before["unresolved_operations"], [])
@@ -200,26 +211,48 @@ class IndependentProducts(unittest.TestCase):
 
     def code(self, cli, work):
         args = ["--state-dir", work / "state", "--json"]
-        self.assertTrue(cli(*args, "guide")["ok"])
-        self.assertTrue(cli(*args, "providers")["ok"])
+        for command in ("guide", "providers"):
+            reply = cli(*args, command)
+            self.assertEqual((reply["kind"], reply["schema_version"], reply["command"]),
+                             ("command_result", "1.0", command))
+            self.assertIs(reply["ok"], True)
         # Manager is optional. Requesting the absent capability must stop here.
         source = work / "never-created.db"
         result = cli(*args, "manager-handoff", "freeze", "--run-id", str(uuid.uuid4()),
                      "--journal", source, "--operation-id", "trial", expected=3)
+        self.assertEqual((result["kind"], result["schema_version"], result["command"]),
+                         ("command_result", "1.0", "manager-handoff"))
+        self.assertIs(result["ok"], False)
         self.assertEqual(result["errors"][0]["code"], "manager_exchange_unavailable")
         self.assertEqual(result["errors"][0]["effect_outcome"], "not_sent")
         self.assertFalse(source.exists())
 
     def review(self, cli, work):
-        patch = b"diff --git a/item b/item\nindex 1111111..2222222 100644\n--- a/item\n+++ b/item\n@@ -1 +1 @@\n-a\n+b\n"
+        # Two separated edits in one file and a third in another exercise
+        # both path order and global hunk numbering in the completed review.
+        patch = (b"diff --git a/item b/item\nindex 3f8b3dc..f1996ae 100644\n--- a/item\n+++ b/item\n"
+                 b"@@ -1 +1 @@\n-a\n+b\n@@ -12 +12 @@ line11\n-c\n+d\n"
+                 b"diff --git a/notes b/notes\nindex 3367afd..3e75765 100644\n--- a/notes\n+++ b/notes\n"
+                 b"@@ -1 +1 @@\n-old\n+new\n")
         (work / "change.diff").write_bytes(patch)
         (work / "config.yml").write_bytes(b"schema: 1\n")
         (work / "fixture.json").write_bytes(b'{"summary":"Checked change","comments":[]}\n')
         data = cli("plan", "--diff", "change.diff", "--json", "--diff-inventory-only")
-        self.assertEqual(data["diff_sha256"], hashlib.sha256(patch).hexdigest())
+        expected = {
+            "schema_version": "1.0", "diff_sha256": hashlib.sha256(patch).hexdigest(),
+            "paths": ["item", "notes"],
+            "hunks": [{"index": 1, "path": "item"}, {"index": 2, "path": "item"}, {"index": 3, "path": "notes"}],
+        }
+        # JSON distinguishes hunk index 1 from true and keeps list order.
+        self.assertEqual(json.dumps(data, sort_keys=True), json.dumps(expected, sort_keys=True))
+        base, head = "a" * 40, "b" * 40
         args = ["--diff", "change.diff", "--config", "config.yml", "--provider", "fixture", "--model", "fixture-v1",
-                "--base-sha", "a" * 40, "--head-sha", "b" * 40]
+                "--base-sha", base, "--head-sha", head]
         plan = cli("plan", "--json", *args)
+        self.assertEqual((plan["schema_version"], plan["status"]), ("v1", "ready"))
+        self.assertEqual((plan["identity"]["base_sha"], plan["identity"]["head_sha"]), (base, head))
+        for field in ("changed_paths", "reviewed_paths"):
+            self.assertCountEqual(plan["verification"][field], data["paths"])
         route = plan["provider_configuration"]
         self.assertEqual((route["provider"], route["inference_location"], route["model"]),
                          ("fixture", "local", "fixture-v1"))
@@ -230,9 +263,19 @@ class IndependentProducts(unittest.TestCase):
             "--output", "result.json", "--outcome", "outcome.json")
         self.assertEqual((work / "change.diff").read_bytes(), patch)
         outcome = json.loads((work / "outcome.json").read_bytes())
+        self.assertEqual((outcome["schema_version"], outcome["base_sha"], outcome["head_sha"]), ("1.0", base, head))
         # Review counts one local fixture response. No model is contacted.
         self.assertEqual((outcome["status"], outcome["provider_calls"]), ("reviewed", 1))
-        self.assertEqual(json.loads((work / "result.json").read_bytes())["comments"], [])
+        result = json.loads((work / "result.json").read_bytes())
+        self.assertEqual((result["review_status"], result["comments"]), ("complete", []))
+        coverage = result["coverage"]
+        self.assertEqual(coverage["schema_version"], "1.0")
+        self.assertIs(coverage["enumeration_complete"], True)
+        self.assertIs(coverage["fully_reviewed"], True)
+        self.assertEqual(coverage["enumerated_paths"], data["paths"])
+        self.assertEqual(coverage["files"], [{"path": path, "outcome": "reviewed"} for path in data["paths"]])
+        reviewed = [hunk | {"outcome": "reviewed"} for hunk in data["hunks"]]
+        self.assertEqual(json.dumps(coverage["hunks"], sort_keys=True), json.dumps(reviewed, sort_keys=True))
         (work / "invalid.diff").write_bytes(b"unsupported diff\n")
         self.assertIsNone(cli("plan", "--diff", "invalid.diff", "--json", "--diff-inventory-only", expected=2))
 
@@ -259,6 +302,9 @@ class IndependentProducts(unittest.TestCase):
             result = cli("verify-export", "--bundle", root / "bundle", "--candidate", root / "candidate.json",
                          "--export", root / "export.json", "--plan-sha256", pin["bundle/plan.json"],
                          "--export-sha256", pin["export.json"], "--task-id", "qa", "--suite", "invoice-total")
+            self.assertEqual((result["schema"], result["candidate"]["schema"]),
+                             ("sensei.qa/1.0", "sensei.candidate/1.0"))
+            self.assertEqual(result["candidate"], json.loads((root / "candidate.json").read_bytes()))
             self.assertEqual(result["verdict"], cases[name]["verdict"])
             self.assertEqual(cli("gate", "--bundle", root / "bundle", expected=gate)["verdict"], result["verdict"])
             self.assertEqual(inventory(root), before)
