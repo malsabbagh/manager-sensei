@@ -16,6 +16,7 @@ from test_native import save, sha
 # The direct invocation below remains the source of the CLI result.
 OBSERVE = """
 import json, os, resource, runpy, sys
+# CPython -c gives ["-c", <absolute console path>, *arguments].
 _, script, *arguments = sys.argv
 sys.argv = [script, *arguments]
 seen = {"entry": [], "children": [], "other": []}
@@ -62,9 +63,8 @@ class InstalledReviewVersion(TransferFixture):
         # The actual script execution must reach the hook once, even on refusal.
         self.assertEqual(seen["entry"], [list(map(os.fsdecode, direct.args))])
         self.assertEqual(seen["children"], children)
+        self.assertEqual(seen["other"], [])
         self.assertIs(seen["child_usage_changed"], bool(children))
-        if not children:
-            self.assertEqual(seen["other"], [])
         return json.loads(direct.stdout)
 
     def test_review_094_cannot_consume_a_pending_review(self):
