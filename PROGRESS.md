@@ -20,6 +20,8 @@ Neither case passes the workflow gate.
 The [result example](docs/protocol-v1.md#mixed-invoice-results) preserves both
 criteria for the failed invoice and holds the incomplete case for which
 the catalog has no lossless mapping.
+The cart-only task also keeps the failed invoice in the projected QA
+result, even though the task's sole criterion passed.
 The [invoice reader checks](docs/native-catalog.md#comparing-invoice-readers)
 compare Code's local candidate observation with the subject retained by
 Manager. A separate reader compares the per-check outcomes from QA's

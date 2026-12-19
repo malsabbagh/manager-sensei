@@ -295,12 +295,15 @@ class InstalledMixedInvoice(CLI):
                          "--task-id", "qa", "--suite", "invoice-total"])
         return candidate, identity["sha256"], plan_sha, raw
 
-    def invoice_workflow(self, candidate):
+    def invoice_workflow(self, candidate, *, cart_only=False):
         template = pilot(str(self.repo), candidate["base_commit"])
         behavior = {"goal": "Check invoice and cart totals.", "examples": ["The cart totals 725 cents."],
                     "acceptance": {"invoice-total": "Print and store 725 cents.", "cart-total": "Compute 725 cents.",
                                    "continuity": "Resume once."},
                     "non_goals": ["Publication and delivery."], "decision_owner": "fixture owner"}
+        if cart_only:
+            behavior["goal"] = "Check the cart total."
+            del behavior["acceptance"]["invoice-total"]
         plan = build_plan({"schema": "sensei.manager.request/1.0", "workflow_id": "cart-pilot", "behavior": behavior,
                            "source": template["source"], "limits": template["limits"], "routes": template["routes"],
                            "write_paths": []}, native=True)
@@ -311,10 +314,11 @@ class InstalledMixedInvoice(CLI):
             task["dependencies"] = [labels.get(key, key) for key in task["dependencies"]]
         return plan
 
-    def verify_invoice(self, verdict, state, effects):
+    def verify_invoice(self, verdict, state, effects, *, cart_only=False):
         self.manager = [executable("manager-sensei")["path"]]
         self.env.pop("PYTHONPATH", None)
         expected = {"invoice-total": state, "cart-total": "passed"}
+        task_outcomes = {"cart-total": "passed"} if cart_only else expected
         with tempfile.TemporaryDirectory(dir=self.root) as transfer:
             bundle, export = Path(transfer) / "bundle", Path(transfer) / "export.json"
             with tempfile.TemporaryDirectory(dir=self.root) as producer:
@@ -329,6 +333,7 @@ class InstalledMixedInvoice(CLI):
                 self.assertEqual(observed["cart-total"], {"cart_cents": 725})
                 receipt = parse(pinned(root / "bundle/receipt.json", native["native_receipt"]["sha256"]))
                 reference = invoice_reference(root)
+                self.assertEqual(reference["criteria"], sorted([k, v] for k, v in expected.items()))
                 invoice, = [c for c in receipt["checks"] if c["id"] == "invoice-total"]
                 self.assertEqual(invoice["exit_code"], 0)
                 self.assertEqual(invoice["observed"], observed["invoice-total"])
@@ -352,7 +357,8 @@ class InstalledMixedInvoice(CLI):
                 export.write_bytes(raw)
 
             self.assertFalse(root.exists())
-            self.init(self.invoice_workflow(candidate))
+            workflow = self.invoice_workflow(candidate, cart_only=cart_only)
+            self.init(workflow)
             # Expect ordinary success. An expected-failure baseline has different qualification semantics.
             settings = {"suite": "invoice-total", "expected_verdict": "passed", "plan_sha256": plan_sha,
                         "bundle": str(bundle), "export": str(export), "export_sha256": pins["export.json"]}
@@ -360,7 +366,7 @@ class InstalledMixedInvoice(CLI):
             task = self.task(report, "qa")
             receipt = task["receipt"]
             self.assertEqual((task["state"], receipt["state"], receipt["effects"]), (state, state, effects))
-            self.assertEqual(receipt["criteria"], expected)
+            self.assertEqual(receipt["criteria"], task_outcomes)
             self.assertEqual((task["attempts"], report["handoffs_used"], report["complete"]), (1, 1, False))
             history = self.cli("events")["data"]
             # An unresolved observation needs the original transfer for reconciliation.
@@ -377,12 +383,13 @@ class InstalledMixedInvoice(CLI):
         retained = self.cli("report")["data"]
         self.assertEqual(retained, report)
         retained_receipt = self.task(retained, "qa")["receipt"]
-        self.assertEqual(reference, invoice_summary(retained_receipt, native["verdict"], candidate_pin,
-                                                    pins["bundle/receipt.json"]))
+        task_reference = [row for row in reference["criteria"] if row[0] in task_outcomes]
+        self.assertEqual(reference | {"criteria": task_reference},
+                         invoice_summary(retained_receipt, native["verdict"], candidate_pin, pins["bundle/receipt.json"]))
         self.assertEqual(self.cli("gate", expected=3)["data"], report)
         decision = self.cli("gate", "--decision", expected=3)["data"]
         row = self.task(decision, "qa")
-        self.assertEqual((row["state"], row["outcomes"], row["effects"]), (state, expected, effects))
+        self.assertEqual((row["state"], row["outcomes"], row["effects"]), (state, task_outcomes, effects))
         self.assertIs(row["verified_failure"], verdict == "failed")
         self.assertEqual(decision["decision"], "failed" if verdict == "failed" else "needs_decision")
         self.assertEqual([op["task_id"] for op in decision["unresolved_operations"]],
@@ -392,11 +399,14 @@ class InstalledMixedInvoice(CLI):
         rebuilt = self.assert_journal_qa("qa", settings, candidate, raw, entry_count=5, task_state=state, verdict=verdict)
         recovered = {p.relative_to(rebuilt): p.read_bytes() for p in rebuilt.rglob("*") if p.is_file()}
         self.assertEqual(recovered, originals)
+        events = self.cli("events")["data"]["events"]
+        plans = [e["payload"]["plan"] for e in events if e["kind"] == "native_init.v1"]
+        self.assertEqual(plans, [workflow])
         self.assert_invoice_projection(retained_receipt, native, pins,
-                                       (rebuilt.parent / "export.json").read_bytes(), recovered)
+                                       (rebuilt.parent / "export.json").read_bytes(), recovered, plans[0])
         self.assertEqual(self.cli("events")["data"], history)
 
-    def assert_invoice_projection(self, receipt, native, pins, exported, recovered):
+    def assert_invoice_projection(self, receipt, native, pins, exported, recovered, manager_plan):
         # Only bytes exported from the journal supply the projection's evidence.
         captured = SimpleNamespace(blobs={digest(data): data for data in [exported, *recovered.values()]})
         mapping = self.qa_mapping
@@ -406,11 +416,17 @@ class InstalledMixedInvoice(CLI):
             self.assertEqual((assessment, receipt["state"], receipt["effects"]), ("incomplete", "blocked", "unknown"))
             self.assertTrue(receipt["obligations"], "The unresolved QA observation needs reconciliation.")
             with self.assertRaises(Refusal) as held:
-                qa_example(receipt, captured, {"sha256": pins}, PILOT_QA_REVISION)
+                qa_example(receipt, captured, {"sha256": pins}, PILOT_QA_REVISION, manager_plan=manager_plan)
             self.assertEqual((held.exception.code, held.exception.exit_code), ("invalid_projection", 3))
             return
 
-        result = parse(canonical(qa_example(receipt, captured, {"sha256": pins}, PILOT_QA_REVISION)))
+        if len(receipt["criteria"]) < len(native["checks"]):
+            # The receipt alone cannot explain why a check has no Manager criterion.
+            with self.assertRaises(Refusal) as missing_plan:
+                qa_example(receipt, captured, {"sha256": pins}, PILOT_QA_REVISION)
+            self.assertEqual((missing_plan.exception.code, missing_plan.exception.exit_code), ("native_evidence", 3))
+        projection = qa_example(receipt, captured, {"sha256": pins}, PILOT_QA_REVISION, manager_plan=manager_plan)
+        result = parse(canonical(projection))
         _, validator = projection_schema()
         validator.validate(result)
         self.assertEqual(result["schema"], mapping["schema"])
@@ -420,8 +436,8 @@ class InstalledMixedInvoice(CLI):
         self.assertEqual(result["execution"], native[mapping["fields"]["execution"]])
         self.assertEqual(result["assessment"], assessment)
         self.assertEqual((result["effects"], result["obligations"]), ("confirmed", []))
-        self.assertCountEqual(result["criteria"], [{"id": c["id"], "role": "qa", "outcome": c["outcome"]}
-                                                    for c in native["checks"]])
+        self.assertEqual(result["criteria"], [{"id": c["id"], "role": "qa", "outcome": c["outcome"]}
+                                               for c in native["checks"]])
         paths = {"qa_export": "export.json", "qa_bundle_manifest": "bundle/manifest.json",
                  "qa_complete_marker": "bundle/COMPLETE"}
         for i, item in enumerate(parse(recovered[Path("manifest.json")])["artifacts"]):
@@ -436,6 +452,10 @@ class InstalledMixedInvoice(CLI):
 
     def test_mixed_invoice_failure_survives_journal_replay(self):
         self.verify_invoice("failed", "failed", "confirmed")
+
+    def test_qa_result_preserves_the_failed_check_outside_the_cart_task(self):
+        # The cart criterion passes. The same QA export also reports a failed invoice.
+        self.verify_invoice("failed", "failed", "confirmed", cart_only=True)
 
     def test_incomplete_invoice_keeps_the_passing_cart_on_replay(self):
         self.verify_invoice("incomplete", "blocked", "unknown")

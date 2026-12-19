@@ -163,6 +163,19 @@ execution `completed`, assessment `failed` and effects `confirmed`. Its
 candidate digest, both criteria and all eight references against the original
 bytes, including the five indexed entries in manifest order.
 
+The cart-only Manager task illustrates why the result keeps every QA check.
+The task names only `cart-total`, which passed. QA also checked the invoice
+and failed it. Manager reports the one requested criterion and a failed
+task. The [QA mapping](https://github.com/malsabbagh/qa-sensei/blob/8e81258c45ecf58872321c43bb0cb746b710c0c6/fixtures/manager-m1/v1/README.md#proposed-result-mapping)
+requires both outcomes in the result. Its assessment stays `failed`.
+
+After restart the test matches the plan in the `native_init.v1` event to
+the original Manager plan. The mapper checks the workflow, source and QA
+task, compares every exported check with its native receipt and requires
+the task's criteria to be required QA checks. It compares the Manager
+receipt against that selection. Without the original plan the mapper
+still requires the receipt and export to name exactly the same checks.
+
 When the invoice observation is unavailable, QA reports `incomplete` and
 Manager records `blocked` with `unknown` effects. After checking the retained
 evidence, the example mapper refuses an `incomplete` assessment with
