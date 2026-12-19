@@ -165,9 +165,12 @@ class InstalledObservation(CLI):
         self.assertEqual(followup["attempt_id"], operation["attempt_id"])
         raw = self.journal_projection(submission, followup, receipt)
         projected = parse(raw)
+        validator.validate(projected)
         self.assertEqual(projected["subject"], subject)
+        self.assertEqual(projected["component_run_ref"], followup["native_run_id"])
+        self.assertEqual(projected["effects"], receipt["effects"])
+        self.assertEqual(projected["handoff_operation_id"], receipt["handoff_operation_id"])
         self.assertEqual(raw, canonical(expected))
-        self.assertEqual(compare(raw, expected, validator), sha(expected))
         # The projected reference must independently recover the original file.
         restored = self.root / "restored.json"
         self.cli("export-artifact", "--sha256", projected["request_sha256"], "--output", restored)
