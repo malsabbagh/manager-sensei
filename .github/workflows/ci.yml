@@ -101,10 +101,30 @@ jobs:
           import sys
           import unittest
 
+          # A new test must not hide the loss of an installed catalog check.
+          catalog = {
+              "qualify_catalog.InstalledObservation.test_installed_observe_projection_matches_retained_qa_receipt",
+              "qualify_catalog.NativeCatalog.test_proposed_records_cannot_authorize_delivery",
+              "qualify_catalog.NativeCatalog.test_schema_alone_does_not_establish_provenance",
+              "qualify_catalog.NativeCatalog.test_unsupported_state_or_ambiguous_bytes_cannot_be_imported",
+              "qualify_catalog.NativeCatalog.test_raw_identity_and_subject_are_not_interchangeable",
+              "qualify_catalog.NativeCatalog.test_frozen_and_settled_are_different_observations",
+              "qualify_catalog.NativeCatalog.test_installed_manager_preserves_code_effects_and_checkpoint_bytes",
+              "qualify_catalog.NativeCatalog.test_installed_qa_verification_and_manager_observation",
+              "qualify_catalog.NativeCatalog.test_published_inventory",
+              "qualify_catalog.NativeCatalog.test_installed_review_round_trip_preserves_producer_and_obligations",
+          }
+
+          def test_ids(suite):
+              for item in suite:
+                  if isinstance(item, unittest.TestSuite):
+                      yield from test_ids(item)
+                  else:
+                      yield item.id()
+
           for root, pattern, minimum in (
               (sys.argv[1], "test*.py", 131),
-              # Include the installed QA observation alongside the nine catalog checks.
-              (sys.argv[1], "qualify_catalog.py", 10),
+              (sys.argv[1], "qualify_catalog.py", len(catalog)),
               (sys.argv[1], "qualify_transfer.py", 6),
               (sys.argv[1], "qualify_remediation.py", 3),
               (sys.argv[1], "qualify_ownership.py", 3),
@@ -120,6 +140,10 @@ jobs:
               (sys.argv[2], "qualify_manager_bounds.py", 1),
           ):
               suite = unittest.TestLoader().discover(root, pattern=pattern)
+              if pattern == "qualify_catalog.py":
+                  missing = catalog.difference(test_ids(suite))
+                  if missing:
+                      raise SystemExit(f"Missing installed catalog checks: {sorted(missing)}")
               result = unittest.TextTestRunner(verbosity=2).run(suite)
               if result.testsRun < minimum or result.skipped or not result.wasSuccessful():
                   raise SystemExit(f"Missing or unsuccessful installed controls in {pattern}")

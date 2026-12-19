@@ -71,7 +71,10 @@ the event history and leaves the QA observation count at one.
 
 The [installed checkpoint round trip](docs/protocol-v1.md#code-checkpoint-round-trip)
 checks all three effect values and recovers the original Code fixture from
-an operator journal. The confirmed checkpoint still leaves assessment pending.
+an operator journal. After restart, the `record` projection keeps Manager's
+command ID distinct from the Code submission while preserving the original
+request digest, handoff and run. The confirmed checkpoint still leaves
+assessment pending.
 
 The [QA evidence round trip](docs/protocol-v1.md#qa-evidence-round-trip)
 restores both invoice bundles from the published references and retained
@@ -91,6 +94,9 @@ Review envelopes in the installed pilot. Publication and delivery remain
 outside these controls. See the proposed projections above for the schema checks.
 
 ## Shared published Review wheel
+
+See the [installed evidence after #62](docs/installed-evidence.md) for
+the exact builds, test results and remaining gaps in #7, #8 and #21.
 
 The [installed pilot](docs/native-pilot.md#qualification) uses the
 provenance-verified published ReviewSensei 0.9.5 archive for ordinary and
@@ -235,6 +241,11 @@ The [ownership controls](docs/independence.md#ownership-during-a-transfer)
 also check verifier isolation on the frozen checkout, peer state, the
 single-writer plan, refused output redirection and the current gate after
 an unexpected file appears. These are local fixture boundaries.
+The [direct verifier comparison](docs/independence.md#compare-verifier-outputs-on-one-commit)
+checks the exact files left by installed Review and QA on one synthetic
+commit. It compares the checkout and six unversioned inputs after each
+command and checks that reading the passing QA bundle preserves both sets
+of outputs.
 
 ## External review inventory
 

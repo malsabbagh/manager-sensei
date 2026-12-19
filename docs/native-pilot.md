@@ -235,6 +235,10 @@ There is no in-place migration or carry-forward of approvals.
 
 ## Qualification
 
+The [installed evidence map](installed-evidence.md) links the four wheels
+tested after Manager #62 to the acceptance criteria for #7, #8 and #21.
+It separates fixture results from checks that need the final builds.
+
 ### Reproducible four-wheel snapshot
 
 [Merged pilot #37](https://github.com/malsabbagh/manager-sensei/pull/37)

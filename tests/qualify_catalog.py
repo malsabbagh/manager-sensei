@@ -61,6 +61,7 @@ class InstalledObservation(CLI):
 
     def retained_command(self, history, kind, acknowledgment):
         event, = [e for e in history if e["kind"] == kind]
+        self.assertEqual(set(event["payload"]), {"kind", "receipt"}, kind)
         self.assertEqual(event["payload"]["kind"], kind)
         saved = event["payload"]["receipt"]
         self.assertEqual(set(saved), self.RETAINED[kind], kind)
@@ -91,6 +92,12 @@ class InstalledObservation(CLI):
         save(request, self.freeze_qa("baseline", workflow_id=plan["workflow_id"]))
         original = request.read_bytes()
         self.assertTrue(original.endswith(b"\n"))
+        # Fix the expected projection before submitting the QA settings.
+        subject = {"workflow_id": plan["workflow_id"], "task_id": "qualify",
+                   "task_revision": task_revision, "role": "qa"}
+        expected = {"schema": "sensei.operation/1.0", "command": "observe", "command_id": "inspect-1",
+                    "subject": subject, "handoff_operation_id": "baseline-once",
+                    "request_sha256": digest(original), "component_run_ref": None, "effects": "confirmed"}
         submitted = self.cli("submit", "--task-id", "qualify", "--task-revision", task_revision,
                              "--command-id", "submit-baseline", "--handoff-operation-id", "baseline-once",
                              "--expected-revision", 1, "--input", request)["data"]
@@ -102,7 +109,7 @@ class InstalledObservation(CLI):
         self.assertEqual(baseline["receipt"]["effects"], "confirmed")
         operation = baseline["native_operation"]
         self.assertEqual(baseline["attempts"], 1)
-        self.assertEqual(operation["attempt_id"], f"{baseline['task_id']}.{baseline['attempts']}")
+        self.assertEqual(operation["attempt_id"], "qualify.1")
         self.assertEqual(operation["operation_id"], "baseline-once")
 
         args = ("handoff", "--action", "observe", "--command-id", "inspect-1", "--submission-id", "submit-baseline",
@@ -122,7 +129,7 @@ class InstalledObservation(CLI):
         after = self.cli("status")["data"]
         self.assertEqual(after, before | {"revision": observed["revision"]})
         self.assertEqual(after["handoffs_used"], 1)
-        task = self.task(after, followup["task_id"])
+        task = self.task(after, "qualify")
         receipt = task["receipt"]
         self.assertFalse(Path(receipt["component_run_ref"]).exists())
 
@@ -132,7 +139,7 @@ class InstalledObservation(CLI):
         self.assertEqual(submission["behavior_digest"], before["behavior_digest"])
         self.assertEqual(submission["command_id"], "submit-baseline")
         self.assertEqual(submission["workflow_id"], plan["workflow_id"])
-        self.assertEqual(submission["task_id"], baseline["task_id"])
+        self.assertEqual(submission["task_id"], "qualify")
         self.assertEqual(submission["task_revision"], task_revision)
         self.assertEqual(submission["attempt_id"], operation["attempt_id"])
         self.assertEqual(submission["handoff_operation_id"], operation["operation_id"])
@@ -141,14 +148,12 @@ class InstalledObservation(CLI):
         self.assertEqual(observed["request_sha256"], digest(original))
         self.assertEqual(observed["handoff_sha256"], submitted["handoff_sha256"])
 
-        subject = {"workflow_id": plan["workflow_id"], "task_id": baseline["task_id"],
-                   "task_revision": task_revision, "role": "qa"}
-        self.assertEqual({"workflow_id": followup["workflow_id"], "task_id": followup["task_id"],
-                          "task_revision": followup["task_revision"], "role": task["role"]}, subject)
+        self.assertEqual(followup["workflow_id"], plan["workflow_id"])
+        self.assertEqual(followup["task_id"], "qualify")
+        self.assertEqual(followup["task_revision"], task_revision)
+        self.assertEqual(followup["command_id"], "inspect-1")
+        self.assertIs(followup["cancellation_confirmed"], False)
         self.assertEqual(followup["attempt_id"], operation["attempt_id"])
-        expected = {"schema": "sensei.operation/1.0", "command": "observe", "command_id": "inspect-1",
-                    "subject": subject, "handoff_operation_id": "baseline-once",
-                    "request_sha256": digest(original), "component_run_ref": None, "effects": "confirmed"}
         raw = self.journal_projection(submission, followup, receipt)
         self.assertEqual(compare(raw, expected, validator), sha(expected))
         # The projected reference must independently recover the original file.
@@ -391,6 +396,30 @@ class NativeCatalog(unittest.TestCase):
         inputs = self.inputs | {"code": {source: restored}}
         for name, record in code_examples(inputs, self.catalog["producer_revisions"]).items():
             self.assert_projection(name, record)
+        self.assert_record_projection(manager, held, restored)
+
+    def assert_record_projection(self, manager, resumed, restored):
+        # Read the existing operator journal in fresh processes after the inputs are gone.
+        event, = [e for e in manager("events")["events"] if e["kind"] == "record"]
+        report = manager("status")
+        self.assertEqual(report, resumed)
+        self.assertEqual(event["seq"], report["revision"])
+        code, = [t for t in report["tasks"] if t["task_id"] == "implement"]
+        self.assertEqual(event["payload"], {"kind": "record", "receipt": code["receipt"]})
+        receipt = event["payload"]["receipt"]
+        artifact, = receipt["artifacts"]
+        self.assertEqual((artifact["kind"], artifact["sha256"]), ("checkpoint", digest(restored)))
+        frozen = parse(restored)
+        operation = {
+            "schema": "sensei.operation/1.0", "command": event["kind"], "command_id": event["operation_id"],
+            "subject": {"workflow_id": receipt["workflow_id"], "task_id": receipt["task_id"],
+                        "task_revision": frozen["task_revision"], "role": code["role"]},
+            "handoff_operation_id": receipt["handoff_operation_id"], "component_run_ref": receipt["component_run_ref"],
+            "request_sha256": frozen["task_sha256"], "effects": native_effect(receipt["effects"]),
+        }
+        # Only the command identity changes from the independently pinned Code submission.
+        expected = self.examples["operation"] | {"command": "record", "command_id": "retain-confirmed"}
+        self.assertEqual(compare(canonical(operation), expected, self.validator), sha(expected))
 
     def test_installed_qa_verification_and_manager_observation(self):
         # Copy only this public fixture. The absolute producer paths in the

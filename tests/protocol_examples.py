@@ -79,7 +79,7 @@ def code_examples(inputs, revisions):
 
 
 def qa_observation(followup, receipt, request_bytes):
-    """Project a settled local QA observation from the retained Manager event."""
+    """Use the follow-up event's nested command receipt and the QA receipt from status."""
     validate_receipt(receipt)
     fields(followup, ("schema", "action", "outcome", "component", "unresolved", "receipt_sha256", "effects",
                       "workflow_id", "task_id", "task_revision", "command_id", "handoff_operation_id",
