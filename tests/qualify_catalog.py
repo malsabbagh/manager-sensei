@@ -50,13 +50,25 @@ def projection_schema():
 
 
 class InstalledObservation(CLI):
+    # Observed on this fixture at events[].payload.receipt for each command.
+    COMMON = {"schema", "command_id", "workflow_id", "task_id", "task_revision", "attempt_id",
+              "handoff_operation_id", "request_sha256", "handoff_sha256"}
+    RETAINED = {
+        "native_submit.v1": COMMON | {"acknowledgement", "behavior_digest", "handoff_revision"},
+        "native_followup.v1": COMMON | {"submission_id", "action", "outcome", "component", "native_run_id",
+                                       "effects", "receipt_sha256", "unresolved", "cancellation_confirmed"},
+    }
+
     def retained_command(self, history, kind, acknowledgment):
         event, = [e for e in history if e["kind"] == kind]
         self.assertEqual(event["payload"]["kind"], kind)
         saved = event["payload"]["receipt"]
+        self.assertEqual(set(saved), self.RETAINED[kind], kind)
+        self.assertEqual(set(acknowledgment), self.RETAINED[kind] | {"revision"}, kind)
         self.assertEqual(event["operation_id"], saved["command_id"])
         self.assertEqual(event["seq"], acknowledgment["revision"])
-        self.assertEqual(saved, {k: v for k, v in acknowledgment.items() if k != "revision"})
+        for key in sorted(self.RETAINED[kind]):
+            self.assertEqual(canonical(saved[key]), canonical(acknowledgment[key]), (kind, key))
         return saved
 
     def journal_projection(self, submission, followup, receipt):
@@ -115,6 +127,9 @@ class InstalledObservation(CLI):
         self.assertFalse(Path(receipt["component_run_ref"]).exists())
 
         self.assertEqual(submission["schema"], "sensei.manager.submission/1.0")
+        self.assertEqual(submission["acknowledgement"], "reserved")
+        self.assertEqual(submission["handoff_revision"], submitted["revision"] - 1)
+        self.assertEqual(submission["behavior_digest"], before["behavior_digest"])
         self.assertEqual(submission["command_id"], "submit-baseline")
         self.assertEqual(submission["workflow_id"], plan["workflow_id"])
         self.assertEqual(submission["task_id"], baseline["task_id"])
@@ -126,13 +141,13 @@ class InstalledObservation(CLI):
         self.assertEqual(observed["request_sha256"], digest(original))
         self.assertEqual(observed["handoff_sha256"], submitted["handoff_sha256"])
 
-        subject = {"workflow_id": followup["workflow_id"], "task_id": followup["task_id"],
-                   "task_revision": followup["task_revision"], "role": task["role"]}
-        self.assertEqual(subject, {"workflow_id": plan["workflow_id"], "task_id": baseline["task_id"],
-                                   "task_revision": task_revision, "role": "qa"})
+        subject = {"workflow_id": plan["workflow_id"], "task_id": baseline["task_id"],
+                   "task_revision": task_revision, "role": "qa"}
+        self.assertEqual({"workflow_id": followup["workflow_id"], "task_id": followup["task_id"],
+                          "task_revision": followup["task_revision"], "role": task["role"]}, subject)
         self.assertEqual(followup["attempt_id"], operation["attempt_id"])
         expected = {"schema": "sensei.operation/1.0", "command": "observe", "command_id": "inspect-1",
-                    "subject": subject, "handoff_operation_id": operation["operation_id"],
+                    "subject": subject, "handoff_operation_id": "baseline-once",
                     "request_sha256": digest(original), "component_run_ref": None, "effects": "confirmed"}
         raw = self.journal_projection(submission, followup, receipt)
         self.assertEqual(compare(raw, expected, validator), sha(expected))

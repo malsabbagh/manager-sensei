@@ -38,6 +38,20 @@ revision.
 | `native_submit.v1` | `submit-baseline` | The original settings digest retrieves the submitted bytes through `export-artifact`. |
 | `native_followup.v1` | `inspect-1` | The observation identifies the same handoff `baseline-once` and binds the settled QA receipt. |
 
+For this fixture, `events[].payload.receipt` has 12 fields for the
+[submission](native-submit.md) and 18 for the [observation](native-handoff.md).
+The corresponding command's `data` adds `revision` from the event's `seq`.
+
+| Where the field appears | Fields |
+| --- | --- |
+| Both commands | `schema`, `command_id`, `workflow_id`, `task_id`, `task_revision`, `attempt_id`, `handoff_operation_id`, `request_sha256`, `handoff_sha256` |
+| Only `sensei.manager.submission/1.0` | `acknowledgement`, `behavior_digest`, `handoff_revision` |
+| Only `sensei.manager.followup/1.0` | `submission_id`, `action`, `outcome`, `component`, `native_run_id`, `effects`, `receipt_sha256`, `unresolved`, `cancellation_confirmed` |
+
+The test checks the field names and values for each command separately.
+It compares both request digests with the original settings bytes before
+checking the projection. The projection reader only receives journal data.
+
 The [example reader](../tests/protocol_examples.py) builds the operation
 from the recovered bytes, observation and receipt. The test checks the
 subject against the original plan and first status for task `qualify`,
