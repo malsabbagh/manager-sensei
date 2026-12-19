@@ -441,6 +441,9 @@ class QAIndexLimits(unittest.TestCase):
 
 
 class QAIndexFixture(CLI):
+    # Combined stdout and stderr allowance per check in the pinned QA profile.
+    COMBINED_OUTPUT_BYTES = 1 << 20
+
     def make_indexed_product(self, *, full_logs=False):
         """Prepare self.repo and self.base for the 32-check plan.
 
@@ -454,7 +457,7 @@ class QAIndexFixture(CLI):
         if full_logs:
             diagnostic = (
                 "line = f'addition check {i:02d}\\n'.encode('ascii')\n"
-                "count, tail = divmod(1048576 - len(answer), len(line))\n"
+                f"count, tail = divmod({self.COMBINED_OUTPUT_BYTES} - len(answer), len(line))\n"
                 "sys.stderr.buffer.write(line * count + line[:tail])\n")
         (self.repo / "check_many.py").write_text(
             "import json, sys\nfrom arithmetic import add\n"
