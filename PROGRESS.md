@@ -167,6 +167,11 @@ All 120 ordinary tests passed in the separate installed environment with
 the published Review wheel on Python 3.14.6. These are synthetic results
 only. Live qualification, publication and hosted approvals remain separate.
 
+A [QA-first control](docs/keyed-review.md#settle-code-while-qa-is-incomplete)
+now checks that Code's accepted receipt identifies the original Review
+capture. Manager can recover all three Review documents while the skipped
+candidate check still holds the workflow.
+
 ## Native CLI qualification
 
 On macOS with Python 3.14.6 the installed Manager, Code Sensei, ReviewSensei and
