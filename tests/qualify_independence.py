@@ -148,20 +148,40 @@ class IndependentProducts(unittest.TestCase):
         self.assertIs(reply["ok"], True)
         self.assertEqual(reply["data"]["schema"], "sensei.manager.capabilities/1.0")
         self.assertEqual(reply["data"]["version"], installed)
-        # The first column in the adapter table names each public profile once.
         guide = Path(__file__).resolve().parents[1] / "docs/independence.md"
-        section = guide.read_text(encoding="utf-8").partition("\n## Public adapter interfaces\n")[2]
-        table = section.partition("\n## ")[0]
-        documented = re.findall(r"^\|[ \t]*`(cli:[^`\s|]+)`[ \t]*\|", table, re.MULTILINE)
-        self.assertTrue(documented, "Missing fixed adapter table in docs/independence.md")
-        self.assertEqual(len(documented), len(set(documented)), "Duplicate adapter in docs/independence.md")
-        self.assertIsInstance(reply["data"]["fixed_adapters"], list)
-        self.assertCountEqual(reply["data"]["fixed_adapters"], documented)
+        self.assert_adapter_table(reply["data"]["fixed_adapters"], guide.read_text(encoding="utf-8"))
 
         missing = cli(expected=2)
         self.assertEqual(missing["schema"], reply["schema"])
         self.assertIs(missing["ok"], False)
         self.assertEqual(missing["error"]["code"], "invalid_cli")
+
+    def assert_adapter_table(self, advertised, guide):
+        """Every adapter occurs once on each side. Row order has no meaning."""
+        section = guide.partition("## Public adapter interfaces\n")[2].partition("\n## ")[0]
+        tables = [block for block in section.strip().split("\n\n") if block.startswith("| Fixed adapter |")]
+        self.assertEqual(len(tables), 1, "Expected one fixed adapter table in docs/independence.md")
+        rows = tables[0].splitlines()
+        self.assertGreater(len(rows), 2, "Missing fixed adapter rows in docs/independence.md")
+        self.assertRegex(rows[1], r"^\|(?:\s*:?-{3,}:?\s*\|){3}$")
+        documented = []
+        for row in rows[2:]:
+            match = re.fullmatch(r"\|\s*`(cli:[^`\s|]+)`\s*\|([^|]+)\|([^|]+)\|", row.strip())
+            self.assertIsNotNone(match, f"Malformed adapter row {row!r}")
+            self.assertTrue(match[2].strip() and match[3].strip(), f"Malformed adapter row {row!r}")
+            documented.append(match[1])
+        self.assertEqual(len(documented), len(set(documented)), "Duplicate adapter in docs/independence.md")
+        self.assertIsInstance(advertised, list)
+        self.assertCountEqual(advertised, documented)
+
+    def test_adapter_table_checks_every_row(self):
+        guide = ("## Public adapter interfaces\n\n| Fixed adapter | CLI | Schema |\n| --- | --- | --- |\n"
+                 "| `cli:a` | first | v1 |\n| `cli:b` | second | v1 |\n")
+        self.assert_adapter_table(["cli:b", "cli:a"], guide)
+        with self.assertRaisesRegex(AssertionError, "Malformed adapter row"):
+            self.assert_adapter_table(["cli:a", "cli:b"], guide + "| cli:extra | other | v1 |\n")
+        with self.assertRaises(AssertionError):
+            self.assert_adapter_table(["cli:a", "cli:b", "cli:b"], guide)
 
     def manager(self, cli, work):
         request = Path(__file__).resolve().parents[1] / "examples/g34-request.json"
@@ -272,10 +292,14 @@ class IndependentProducts(unittest.TestCase):
         self.assertEqual(coverage["schema_version"], "1.0")
         self.assertIs(coverage["enumeration_complete"], True)
         self.assertIs(coverage["fully_reviewed"], True)
-        self.assertEqual(coverage["enumerated_paths"], data["paths"])
-        self.assertEqual(coverage["files"], [{"path": path, "outcome": "reviewed"} for path in data["paths"]])
+        # The inventory pins global hunk numbers. The standalone result
+        # may report them in any order, with each occurrence covered once.
+        self.assertCountEqual(coverage["enumerated_paths"], data["paths"])
+        self.assertCountEqual(coverage["files"], [{"path": path, "outcome": "reviewed"} for path in data["paths"]])
         reviewed = [hunk | {"outcome": "reviewed"} for hunk in data["hunks"]]
-        self.assertEqual(json.dumps(coverage["hunks"], sort_keys=True), json.dumps(reviewed, sort_keys=True))
+        for hunk in coverage["hunks"]:
+            self.assertIs(type(hunk["index"]), int)
+        self.assertCountEqual(coverage["hunks"], reviewed)
         (work / "invalid.diff").write_bytes(b"unsupported diff\n")
         self.assertIsNone(cli("plan", "--diff", "invalid.diff", "--json", "--diff-inventory-only", expected=2))
 
@@ -321,5 +345,5 @@ class IndependentProducts(unittest.TestCase):
 if __name__ == "__main__":
     suite = unittest.TestLoader().loadTestsFromTestCase(IndependentProducts)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
-    if result.testsRun < 2 or result.skipped or not result.wasSuccessful():
+    if result.testsRun < 3 or result.skipped or not result.wasSuccessful():
         raise SystemExit("Standalone checks must run without skips.")

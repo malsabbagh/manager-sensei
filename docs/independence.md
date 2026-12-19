@@ -33,8 +33,8 @@ runtime loading or prove that a process never writes another owner's files.
 ## Public adapter interfaces
 
 Run `manager-sensei capabilities --json` with only Manager installed.
-The installed check compares `data.fixed_adapters` with the first column,
-including profiles that need a separate installation or provider. An entry
+The installed check requires each name in `data.fixed_adapters` and the
+first column to appear exactly once. Row order does not matter. An entry
 means Manager recognizes the name. It says nothing about local availability,
 permission to start work or the outcome of a run.
 
@@ -50,8 +50,9 @@ permission to start work or the outcome of a run.
 | `cli:review-sensei:local-ollama` | [Review](native-pilot.md#create-the-workflow) selects the local provider and model. | The same inventory, plan, result and outcome interface. The standalone test only checks this profile's name. |
 | `cli:review-sensei:deep-verification` | [Review](native-pilot.md#create-the-workflow) selects the named cloud profile. | The same inventory, plan, result and outcome interface. The standalone test only checks this profile's name. |
 
-The isolated Review fixture compares its two planned paths and three
-numbered hunks with the completed coverage. The outcome must identify both
+The isolated Review fixture checks two paths and three globally numbered
+hunks in patch order. Final coverage can list them in any order and must
+account for each path and hunk exactly once. The outcome must identify both
 supplied commit labels. Code uses the same envelope format for `guide`,
 `providers` and the unavailable handoff. QA returns each original invoice
 candidate inside its verified export. Manager can report a blocked draft.
