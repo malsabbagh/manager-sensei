@@ -1021,9 +1021,11 @@ class NativeCatalog(unittest.TestCase):
 class InstalledQAResult(QAIndexFixture):
     def test_full_qa_result_restores_all_69_references(self):
         # The four-wheel qualification builds QA from this checkout.
-        source = Path(os.environ["QA_SENSEI_FIXTURE_SOURCE"]).resolve()
-        revision = self.call(["git", "-C", source, "rev-parse", "HEAD"]).decode().strip()
-        self.assertEqual(revision, "8e81258c45ecf58872321c43bb0cb746b710c0c6")
+        expected = "8e81258c45ecf58872321c43bb0cb746b710c0c6"
+        source = os.environ.get("QA_SENSEI_FIXTURE_SOURCE")
+        self.assertTrue(source, f"Set QA_SENSEI_FIXTURE_SOURCE to the QA checkout at {expected}.")
+        revision = self.call(["git", "-C", Path(source).resolve(), "rev-parse", "HEAD"]).decode().strip()
+        self.assertEqual(revision, expected, f"QA_SENSEI_FIXTURE_SOURCE must be at {expected}, got {revision}.")
         self.make_indexed_product()
         plan, subject, ids = self.make_indexed_plan()
         self.assertEqual(len(set(ids)), 32)
@@ -1032,7 +1034,10 @@ class InstalledQAResult(QAIndexFixture):
         with tempfile.TemporaryDirectory(dir=self.root) as directory:
             receipt, captured, pins, originals = self.capture_qa_result(
                 Path(directory), plan, plan_digest, subject, candidate, ids)
-        self.assertFalse(Path(directory).exists())
+            original_bundle = Path(receipt["component_run_ref"])
+            self.assertEqual(original_bundle, Path(directory) / "bundle")
+        # Only the retained blobs can supply the projected files during readback.
+        self.assertFalse(original_bundle.exists())
         result = parse(canonical(qa_example(receipt, captured, {"sha256": pins}, revision)))
         _, validator = projection_schema()
         validator.validate(result)
@@ -1052,6 +1057,13 @@ class InstalledQAResult(QAIndexFixture):
         binding = ["--candidate", subject, "--task-id", "qualify", "--suite", "addition"]
         exported = self.call(["qa-sensei", "export", "--bundle", bundle, *binding])
         (root / "export.json").write_bytes(exported)
+        report = parse((bundle / "receipt.json").read_bytes())
+        self.assertEqual(report["verdict"], "failed")
+        self.assertEqual([row["id"] for row in report["checks"]], ids)
+        for i, row in enumerate(report["checks"]):
+            self.assertEqual((row["status"], row["reason"]), ("failed", "expected_mismatch"))
+            self.assertEqual(row["expected"], {"sum": 5, "index": i})
+            self.assertEqual(row["observed"], {"sum": -1, "index": i})
         # Use the delivery expectation so the 32 witnessed mismatches remain failures.
         settings = {"suite": "addition", "bundle": str(bundle), "plan_sha256": plan_digest,
                     "export_sha256": digest(exported), "expected_verdict": "passed"}

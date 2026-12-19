@@ -442,7 +442,10 @@ class QAIndexLimits(unittest.TestCase):
 
 class QAIndexFixture(CLI):
     def make_indexed_product(self):
-        """Freeze a disposable candidate with all 32 checks and 64 distinct streams."""
+        """Prepare self.repo and self.base for the 32-check plan.
+
+        Callers that need a Manager journal initialize their own pilot.
+        """
         self.make_product()
         # Keep all 64 streams distinct so content deduplication cannot hide a
         # missing entry or turn this into another small-bundle test.
