@@ -275,6 +275,30 @@ class NativeCatalog(unittest.TestCase):
         inputs = self.inputs | {"code": {source: restored}}
         for name, record in code_examples(inputs, self.catalog["producer_revisions"]).items():
             self.assert_projection(name, record)
+        self.assert_record_projection(manager, held, restored)
+
+    def assert_record_projection(self, manager, resumed, restored):
+        # Read the existing operator journal in fresh processes after the inputs are gone.
+        event, = [e for e in manager("events")["events"] if e["kind"] == "record"]
+        report = manager("status")
+        self.assertEqual(report, resumed)
+        self.assertEqual(event["seq"], report["revision"])
+        code, = [t for t in report["tasks"] if t["task_id"] == "implement"]
+        self.assertEqual(event["payload"], {"kind": "record", "receipt": code["receipt"]})
+        receipt = event["payload"]["receipt"]
+        artifact, = receipt["artifacts"]
+        self.assertEqual((artifact["kind"], artifact["sha256"]), ("checkpoint", digest(restored)))
+        frozen = parse(restored)
+        operation = {
+            "schema": "sensei.operation/1.0", "command": event["kind"], "command_id": event["operation_id"],
+            "subject": {"workflow_id": receipt["workflow_id"], "task_id": receipt["task_id"],
+                        "task_revision": frozen["task_revision"], "role": code["role"]},
+            "handoff_operation_id": receipt["handoff_operation_id"], "component_run_ref": receipt["component_run_ref"],
+            "request_sha256": frozen["task_sha256"], "effects": native_effect(receipt["effects"]),
+        }
+        # Only the command identity changes from the independently pinned Code submission.
+        expected = self.examples["operation"] | {"command": "record", "command_id": "retain-confirmed"}
+        self.assertEqual(compare(canonical(operation), expected, self.validator), sha(expected))
 
     def test_installed_qa_verification_and_manager_observation(self):
         # Copy only this public fixture. The absolute producer paths in the
