@@ -15,7 +15,7 @@ from test_native import save, sha
 # Repeat the installed command with a passive count of its child processes.
 # The direct invocation below remains the source of the CLI result.
 OBSERVE = """
-import json, os, runpy, sys
+import json, os, resource, runpy, sys
 _, script, *arguments = sys.argv
 sys.argv = [script, *arguments]
 seen = {"entry": [], "children": [], "other": []}
@@ -23,13 +23,17 @@ def record(event, args):
     if event == "exec" and args[0].co_filename == script:
         seen["entry"].append(sys.argv.copy())
     elif event == "subprocess.Popen":
-        seen["children"].append(os.path.basename(os.fsdecode(args[0])))
-    elif event in {"os.exec", "os.posix_spawn", "os.fork", "os.forkpty", "os.system"}:
+        executable, _argv, _cwd, _env = args
+        seen["children"].append(os.path.basename(os.fsdecode(executable)))
+    elif event in {"os.exec", "os.spawn", "os.posix_spawn", "os.fork", "os.forkpty", "os.system"}:
         seen["other"].append(event)
 sys.addaudithook(record)
+# POSIX also accounts for children Manager waited for, independently of Python events.
+before = resource.getrusage(resource.RUSAGE_CHILDREN)
 try:
     runpy.run_path(script, run_name="__main__")
 finally:
+    seen["child_usage_changed"] = resource.getrusage(resource.RUSAGE_CHILDREN) != before
     print(json.dumps(seen), file=sys.stderr)
 """
 
@@ -58,6 +62,7 @@ class InstalledReviewVersion(TransferFixture):
         # The actual script execution must reach the hook once, even on refusal.
         self.assertEqual(seen["entry"], [list(map(os.fsdecode, direct.args))])
         self.assertEqual(seen["children"], children)
+        self.assertIs(seen["child_usage_changed"], bool(children))
         if not children:
             self.assertEqual(seen["other"], [])
         return json.loads(direct.stdout)

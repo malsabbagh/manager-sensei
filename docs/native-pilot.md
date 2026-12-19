@@ -337,10 +337,11 @@ the comparison environment's `bin` directory and keep it off the pilot
 With 0.9.4, keyed preflight, `dispatch` and `submit` must each exit 3
 with `unqualified_review_cli`. Each command runs directly and again with
 a Python audit hook. The hook must observe the installed script executing
-with the original arguments. The supported policy read starts Code once.
-The refused commands emit no process launch events. The Review task stays
-ready with zero attempts, the journal stays byte-identical and delivery
-stays blocked.
+with the original arguments. The supported policy read starts Code once
+and changes POSIX resource usage for children Manager waited for.
+The refusals leave those counters unchanged and emit no process launch
+events. The Review task stays ready with zero attempts, the journal
+stays byte-identical and delivery stays blocked.
 
 The installed [native catalog](native-catalog.md) compares the archived
 QA bytes and independent diff inventories. Its public root travels with
