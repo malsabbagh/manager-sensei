@@ -11,7 +11,7 @@ from jsonschema import Draft202012Validator
 
 from code_handoff_example import assess
 from protocol_examples import code_examples, compare, native_effect, qa_example, qa_observation
-from test_native import CLI, pilot, save
+from test_native import CLI, QAIndexFixture, pilot, save
 from manager_sensei import qa_adapter, review_adapter
 from manager_sensei.core import Refusal, build_plan, canonical, parse, sha, validate_candidate, validate_receipt
 from manager_sensei.native import Evidence, digest, executable, invoke, read
@@ -1016,3 +1016,111 @@ class NativeCatalog(unittest.TestCase):
                 self.assertEqual(digest(wire(result_doc["review_verdict"])), assessment["verdict_sha256"])
                 self.assertEqual(coverage["enumerated_paths"], inventory["paths"])
                 self.assertEqual(coverage["hunks"], [h | {"outcome": "reviewed"} for h in inventory["hunks"]])
+
+
+class InstalledQAResult(QAIndexFixture):
+    def test_full_qa_result_restores_all_69_references(self):
+        # The four-wheel qualification builds QA from this checkout.
+        expected = "8e81258c45ecf58872321c43bb0cb746b710c0c6"
+        source = os.environ.get("QA_SENSEI_FIXTURE_SOURCE")
+        self.assertTrue(source, f"Set QA_SENSEI_FIXTURE_SOURCE to the QA checkout at {expected}.")
+        revision = self.call(["git", "-C", Path(source).resolve(), "rev-parse", "HEAD"]).decode().strip()
+        self.assertEqual(revision, expected, f"QA_SENSEI_FIXTURE_SOURCE must be at {expected}, got {revision}.")
+        self.make_indexed_product()
+        plan, subject, ids = self.make_indexed_plan()
+        self.assertEqual(len(set(ids)), 32)
+        candidate = subject.read_bytes()
+        plan_digest = digest(plan.read_bytes())
+        with tempfile.TemporaryDirectory(dir=self.root) as directory:
+            receipt, captured, pins, originals = self.capture_qa_result(
+                Path(directory), plan, plan_digest, subject, candidate, ids)
+            original_bundle = Path(receipt["component_run_ref"])
+            self.assertEqual(original_bundle, Path(directory) / "bundle")
+        # Only the retained blobs can supply the projected files during readback.
+        self.assertFalse(original_bundle.exists())
+        result = parse(canonical(qa_example(receipt, captured, {"sha256": pins}, revision)))
+        _, validator = projection_schema()
+        validator.validate(result)
+        self.assertEqual(result["subject"], {"workflow_id": "addition-pilot", "task_id": "qualify",
+                                             "task_revision": 1, "role": "qa"})
+        self.assertEqual(result["candidate_sha256"], sha(parse(candidate)))
+        self.assertEqual((result["execution"], result["assessment"]), ("completed", "failed"))
+        self.assertEqual((result["effects"], result["publication"], result["recovery"]),
+                         ("confirmed", "not_requested", "readback_only"))
+        self.assertEqual(result["criteria"], [{"role": "qa", "id": key, "outcome": "failed"} for key in ids])
+        self.assert_full_qa_readback(result, originals, captured.blobs, revision, candidate, plan_digest)
+        self.assertEqual((self.repo / self.observation_log).read_text().splitlines(), list(map(str, range(32))))
+
+    def capture_qa_result(self, root, plan, plan_digest, subject, candidate, ids):
+        bundle = root / "bundle"
+        self.call(["qa-sensei", "run", "--plan", plan, "--plan-sha256", plan_digest, "--out", bundle])
+        binding = ["--candidate", subject, "--task-id", "qualify", "--suite", "addition"]
+        exported = self.call(["qa-sensei", "export", "--bundle", bundle, *binding])
+        (root / "export.json").write_bytes(exported)
+        report = parse((bundle / "receipt.json").read_bytes())
+        self.assertEqual(report["verdict"], "failed")
+        self.assertEqual([row["id"] for row in report["checks"]], ids)
+        for i, row in enumerate(report["checks"]):
+            self.assertEqual((row["status"], row["reason"]), ("failed", "expected_mismatch"))
+            self.assertEqual(row["expected"], {"sum": 5, "index": i})
+            self.assertEqual(row["observed"], {"sum": -1, "index": i})
+        # Use the delivery expectation so the 32 witnessed mismatches remain failures.
+        settings = {"suite": "addition", "bundle": str(bundle), "plan_sha256": plan_digest,
+                    "export_sha256": digest(exported), "expected_verdict": "passed"}
+        handoff = {
+            "workflow_id": "addition-pilot", "task_id": "qualify", "operation_id": "import",
+            "candidate": parse(candidate), "source": {"repository": str(self.repo), "base_commit": self.base},
+            "task": {"acceptance": ids, "inputs": ["candidate"], "required_evidence": []},
+            "native": {"component": "qa-sensei", "tool": executable("qa-sensei"), "created_at": "fixture",
+                       "settings": settings, "run_ref": str(bundle), "root": str(root),
+                       "require_verify_export": True},
+        }
+        pins = {name: digest((root / name).read_bytes()) for name in (
+            "export.json", "bundle/manifest.json", "bundle/receipt.json", "bundle/COMPLETE")}
+        entries = parse((bundle / "manifest.json").read_bytes())["artifacts"]
+        self.assertEqual(len(entries), 66)
+        paths = [item["path"] for item in entries]
+        self.assertEqual(len(set(paths)), 66)
+        self.assertIn("plan.json", paths)
+        self.assertIn("receipt.json", paths)
+        for stream in ("stdout", "stderr"):
+            pattern = rf"evidence/[0-9a-f]{{64}}\.{stream}\.log"
+            self.assertEqual(sum(bool(re.fullmatch(pattern, path)) for path in paths), 32)
+        originals = {"qa_export": exported, "qa_bundle_manifest": (bundle / "manifest.json").read_bytes(),
+                     "qa_complete_marker": (bundle / "COMPLETE").read_bytes()}
+        originals.update({f"indexed.{i}": (bundle / path).read_bytes() for i, path in enumerate(paths)})
+        captured = Evidence(handoff)
+        receipt = qa_adapter.observe(handoff, None, captured)
+        return receipt, captured, pins, originals
+
+    def assert_full_qa_readback(self, result, originals, blobs, revision, candidate, plan_digest):
+        refs = result["evidence"]
+        self.assertEqual(len(refs), 69)
+        self.assertEqual(len({ref["sha256"] for ref in refs}), 69)
+        self.assertEqual([ref["kind"] for ref in refs], list(originals))
+        restored = {}
+        for ref in refs:
+            kind = ref["kind"]
+            raw = blobs[ref["sha256"]]
+            self.assertEqual((ref["producer"], ref["producer_revision"]), ("qa-sensei", revision))
+            self.assertEqual((ref["bytes"], ref["sha256"]), (len(raw), digest(raw)), kind)
+            self.assertEqual(raw, originals[kind], kind)
+            restored[kind] = raw
+        root = self.root / "replay"
+        bundle = root / "bundle"
+        (bundle / "evidence").mkdir(parents=True)
+        (bundle / "manifest.json").write_bytes(restored["qa_bundle_manifest"])
+        (bundle / "COMPLETE").write_bytes(restored["qa_complete_marker"])
+        for i, item in enumerate(parse(restored["qa_bundle_manifest"])["artifacts"]):
+            (bundle / item["path"]).write_bytes(restored[f"indexed.{i}"])
+        output = root / "export.json"
+        output.write_bytes(restored["qa_export"])
+        subject = root / "candidate.json"
+        subject.write_bytes(candidate)
+        exported = originals["qa_export"]
+        verified = self.call(["qa-sensei", "verify-export", "--bundle", bundle, "--export", output,
+                              "--export-sha256", digest(exported), "--plan-sha256", plan_digest,
+                              "--candidate", subject, "--task-id", "qualify", "--suite", "addition"])
+        self.assertEqual(verified, exported)
+        gate = parse(self.call(["qa-sensei", "gate", "--bundle", bundle], expected=1))
+        self.assertEqual((gate["evidence_integrity"], gate["verdict"]), ("passed", result["assessment"]))

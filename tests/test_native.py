@@ -440,9 +440,12 @@ class QAIndexLimits(unittest.TestCase):
             self.assertEqual(refused.exception.code, "artifact_integrity")
 
 
-@unittest.skipUnless(shutil.which("qa-sensei"), "requires installed qa-sensei")
-class FullQAIndex(CLI):
-    def test_maximum_qa_index_survives_journal_only_replay(self):
+class QAIndexFixture(CLI):
+    def make_indexed_product(self):
+        """Prepare self.repo and self.base for the 32-check plan.
+
+        Callers that need a Manager journal initialize their own pilot.
+        """
         self.make_product()
         # Keep all 64 streams distinct so content deduplication cannot hide a
         # missing entry or turn this into another small-bundle test.
@@ -456,7 +459,8 @@ class FullQAIndex(CLI):
         self.git("add", "check_many.py")
         self.git("commit", "-qm", "Distinct QA streams")
         self.base = self.git("rev-parse", "HEAD")
-        self.init(pilot(str(self.repo), self.base))
+
+    def make_indexed_plan(self):
         checks = [{"id": f"sum-{i}" if i else "sum", "required": True, "fixtures": ["check_many.py"],
                    "argv": [sys.executable, "check_many.py", str(i)], "timeout_seconds": 10,
                    "expected": {"sum": 5, "index": i}} for i in range(32)]
@@ -466,6 +470,15 @@ class FullQAIndex(CLI):
         self.call(["qa-sensei", "plan", "--spec", save(self.root / "spec.json", spec), "--out", plan])
         candidate = self.root / "candidate.json"
         self.call(["qa-sensei", "candidate", "--plan", plan, "--base-commit", self.base, "--out", candidate])
+        return plan, candidate, [check["id"] for check in checks]
+
+
+@unittest.skipUnless(shutil.which("qa-sensei"), "requires installed qa-sensei")
+class FullQAIndex(QAIndexFixture):
+    def test_maximum_qa_index_survives_journal_only_replay(self):
+        self.make_indexed_product()
+        self.init(pilot(str(self.repo), self.base))
+        plan, candidate, _ = self.make_indexed_plan()
         settings = {"plan": str(plan), "plan_sha256": sha(plan.read_bytes()),
                     "suite": "addition", "expected_verdict": "failed"}
         report = self.dispatch("qualify", settings)["data"]
