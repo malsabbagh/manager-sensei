@@ -232,6 +232,11 @@ The [ownership controls](docs/independence.md#ownership-during-a-transfer)
 also check verifier isolation on the frozen checkout, peer state, the
 single-writer plan, refused output redirection and the current gate after
 an unexpected file appears. These are local fixture boundaries.
+The [direct verifier comparison](docs/independence.md#compare-verifier-outputs-on-one-commit)
+checks the exact files left by installed Review and QA on one synthetic
+commit. It compares the checkout and six unversioned inputs after each
+command and checks that reading the passing QA bundle preserves both sets
+of outputs.
 
 ## External review inventory
 

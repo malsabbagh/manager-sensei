@@ -1,12 +1,15 @@
 """Independent checks on the installed, synthetic transfer. No provider access."""
 import copy
 import json
+import os
 import shutil
 import stat
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
-from qualify_transfer import TransferFixture
+from qualify_transfer import AFTER, TransferFixture
 from test_native import pilot, save, sha
 
 
@@ -45,6 +48,90 @@ class InstalledOwnership(TransferFixture):
     def source(self):
         return (self.git("rev-parse", "HEAD"), self.git("rev-parse", "HEAD^{tree}"),
                 self.git("ls-files", "--stage", "-z"), files(self.repo, checkout=True))
+
+    def test_installed_verifiers_write_only_their_outputs_on_one_candidate(self):
+        # Run the two installed tools directly, without a Manager journal or Code worker.
+        tools = Path(sys.executable).parent
+        # macOS toolchain scratch files (e.g. xcrun_db) belong outside the fixture.
+        scratch = self.enterContext(tempfile.TemporaryDirectory())
+        self.env = {"PATH": str(tools) + os.pathsep + os.defpath, "HOME": str(self.root),
+                    "TMPDIR": scratch, "GIT_CONFIG_NOSYSTEM": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+        self.make_product()
+        (self.repo / "arithmetic.py").write_text(AFTER)
+        self.git("commit", "-qam", "Implement addition")
+        frozen = self.source()
+        head, tree = frozen[:2]
+
+        # QA requires a clean Git tree. Keep the unversioned inputs beside it.
+        qa = self.freeze_qa("inputs")
+        inputs = self.root / "inputs"
+        candidate = inputs / "candidate.json"
+        self.call([tools / "qa-sensei", "candidate", "--plan", qa["plan"], "--base-commit", self.base,
+                   "--out", candidate])
+        identity = json.loads(candidate.read_bytes())
+        self.assertEqual((identity["repository"], identity["base_commit"], identity["commit"], identity["tree"]),
+                         (str(self.repo), self.base, head, tree))
+        self.assertIs(identity["dirty"], False)
+        self.assertEqual(identity["untracked_sha256"], sha(b"[]"))
+        patch = inputs / "change.diff"
+        patch.write_bytes(self.call(["git", "-C", self.repo, "diff", "--no-ext-diff", "--no-textconv",
+                                     "--binary", self.base, head, "--"]))
+        self.assertEqual(sha(patch.read_bytes()), identity["diff_sha256"])
+        config = inputs / "review.yml"
+        config.write_text("schema: 1\n")
+        fixture = save(inputs / "response.json", {"summary": "Checked addition.", "comments": []})
+        review = self.root / "review-output"
+        review.mkdir()
+        output = Path(self.observation_log).parent
+        original, empty = files(inputs), files(output)
+        self.assertEqual(set(original), {".", "spec.json", "plan.json", "candidate.json", "change.diff",
+                                         "review.yml", "response.json"})
+
+        def verify(*cmd):
+            p = subprocess.run(cmd, cwd=self.repo, env=self.env, capture_output=True, timeout=60)
+            self.assertEqual(p.returncode, 0, (cmd, p.stdout, p.stderr))
+            self.assertEqual(self.source(), frozen)
+            self.assertEqual(files(inputs), original)
+            self.assertEqual(set(self.root.iterdir()), {self.repo, inputs, review, output})
+            return p.stdout
+
+        self.assertEqual(self.source(), frozen)
+        self.assertEqual(set(empty), {"."})
+        verify(tools / "review-sensei", "--diff", patch, "--base-sha", self.base, "--head-sha", head,
+               "--config", config, "--provider", "fixture", "--model", "fixture-v1", "--fixture-response", fixture,
+               "--format", "json", "--exit-semantics", "review", "--no-learning-proposals",
+               "--output", review / "result.json", "--outcome", review / "outcome.json")
+        self.assertEqual(files(output), empty)
+        reviewed = files(review)
+        self.assertEqual(set(reviewed), {".", "result.json", "outcome.json"})
+        outcome = json.loads((review / "outcome.json").read_bytes())
+        self.assertEqual((outcome["status"], outcome["base_sha"], outcome["head_sha"]), ("reviewed", self.base, head))
+        self.assertEqual(outcome["provider_calls"], 1)  # One local fixture response.
+        result = json.loads((review / "result.json").read_bytes())
+        self.assertEqual((result["provider"], result["comments"]), ("fixture", []))
+        self.assertEqual(result["coverage"]["enumerated_paths"], ["arithmetic.py"])
+        self.assertIs(result["coverage"]["fully_reviewed"], True)
+
+        bundle = output / "bundle"
+        verify(tools / "qa-sensei", "run", "--plan", qa["plan"], "--plan-sha256", qa["plan_sha256"],
+               "--out", bundle)
+        self.assertEqual(files(review), reviewed)
+        receipt = json.loads((bundle / "receipt.json").read_bytes())
+        self.assertEqual(receipt["verdict"], "passed")
+        self.assertEqual(receipt["plan_sha256"], qa["plan_sha256"])
+        self.assertIs(receipt["candidate_unchanged"], True)
+        self.assertEqual((receipt["candidate"]["commit"], receipt["candidate"]["tree"]), (head, tree))
+        check, = receipt["checks"]
+        self.assertEqual(check["observed"], {"sum": 5})
+        self.assertEqual(Path(self.observation_log).read_bytes(), b"5\n")
+        logs = {f"bundle/evidence/{check[stream]['sha256']}.{stream}.log" for stream in ("stdout", "stderr")}
+        produced = files(output)
+        self.assertEqual(set(produced), {".", "sum", "bundle", "bundle/COMPLETE", "bundle/plan.json",
+                                         "bundle/receipt.json", "bundle/manifest.json", "bundle/evidence"} | logs)
+        gate = json.loads(verify(tools / "qa-sensei", "gate", "--bundle", bundle))
+        self.assertEqual(gate["verdict"], "passed")
+        self.assertEqual(files(review), reviewed)
+        self.assertEqual(files(output), produced)
 
     def test_frozen_inputs_and_peer_state_survive_both_verifiers(self):
         self.prepare()
