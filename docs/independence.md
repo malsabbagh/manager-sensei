@@ -98,8 +98,10 @@ still the only event. No QA command runs.
 Use the integrated environment from the [keyed example](keyed-review.md).
 Set `MANAGER_CLI` to its installed `manager-sensei` on `PATH`. From outside
 the source trees, run `python -I -B -m unittest discover -s "$MANAGER_SOURCE/tests" -p qualify_ownership.py -v`.
-The [three controls](../tests/qualify_ownership.py) use real installed
-entry points, a disposable local proposal worker and a fixture reviewer.
+The [ownership suite](../tests/qualify_ownership.py) uses installed entry
+points. The transfer exercises a disposable local proposal worker. A
+[direct comparison](#compare-verifier-outputs-on-one-commit) runs Review
+and QA without starting the worker or opening a Manager journal.
 
 | Boundary | Accepted | Rejected |
 | --- | --- | --- |
@@ -112,3 +114,30 @@ and untracked checkout files. They use the commit, tree and index for
 Git metadata. They provide before-and-after evidence for this fixture.
 They cannot detect a transient write that is undone, prevent concurrent
 writes from another process or provide an operating system sandbox.
+
+## Compare verifier outputs on one commit
+
+From the same installed environment, run just the successful case with
+
+```sh
+python -I -B -m unittest discover -s "$MANAGER_SOURCE/tests" -p qualify_ownership.py \
+  -k test_installed_verifiers_write_only_their_outputs_on_one_candidate -v
+```
+
+The test commits a correction to `add` in a disposable Git checkout.
+QA requires a clean candidate, so the six unversioned inputs live beside
+the checkout. They are the QA spec, plan and candidate manifest, the Git
+diff, the Review config and the fixture response. The diff must match the
+digest in QA's candidate manifest. Both tools run from that checkout.
+
+| Command | Expected result | New files in the fixture |
+| --- | --- | --- |
+| `review-sensei --diff` | The local fixture reviews the exact base and head with full coverage of `arithmetic.py`. | Only `result.json` and `outcome.json` under `review-output/`. The QA directory stays empty. |
+| `qa-sensei run` | The same commit and tree pass. The check observes `2 + 3 = 5` once. | Under `qa-output/`, the check writes `sum`. QA writes the plan, receipt, manifest, `COMPLETE` and two evidence logs in `bundle/`. The Review files stay unchanged. |
+| `qa-sensei gate` | The saved bundle passes. | None. Both output directories stay unchanged. |
+
+After each command the test compares HEAD, tree, index, checkout files
+outside `.git` and all six input files with the frozen snapshots. It checks
+names, modes and file bytes. These observations cover the disposable fixture
+at command boundaries. System scratch space and transient writes are outside
+the comparison.
