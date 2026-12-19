@@ -1,5 +1,6 @@
 """Independent checks on the installed, synthetic transfer. No provider access."""
 import copy
+from importlib import metadata
 import json
 import os
 import shutil
@@ -48,6 +49,87 @@ class InstalledOwnership(TransferFixture):
     def source(self):
         return (self.git("rev-parse", "HEAD"), self.git("rev-parse", "HEAD^{tree}"),
                 self.git("ls-files", "--stage", "-z"), files(self.repo, checkout=True))
+
+    def standalone_manager(self):
+        tools = Path(os.environ["MANAGER_STANDALONE_BIN"]).resolve()
+        scratch = self.enterContext(tempfile.TemporaryDirectory())
+        env = {"PATH": str(tools) + os.pathsep + os.defpath, "HOME": scratch, "TMPDIR": scratch,
+               "PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1", "PYTHONSAFEPATH": "1"}
+        # Both environments must use the same Manager archive. Check actual
+        # import resolution too, so a missing launcher alone cannot pass.
+        probe = ("from importlib import metadata, util\n"
+                 "for module in ('code_sensei', 'review_sensei', 'qasensei', 'qasensei_contracts'):\n"
+                 "    if util.find_spec(module) is not None: raise SystemExit(module)\n"
+                 "print(metadata.distribution('manager-sensei').read_text('direct_url.json'))")
+        origin = subprocess.check_output([tools / "python", "-I", "-B", "-c", probe],
+                                         cwd=self.root, env=env, timeout=10)
+        shared = json.loads(metadata.distribution("manager-sensei").read_text("direct_url.json"))
+        self.assertEqual(json.loads(origin)["archive_info"]["hashes"]["sha256"],
+                         shared["archive_info"]["hashes"]["sha256"])
+        for peer in ("code-sensei", "review-sensei", "qa-sensei"):
+            self.assertIsNone(shutil.which(peer, path=env["PATH"]))
+
+        def standalone(args, expected):
+            result = subprocess.run([tools / "manager-sensei", *args], cwd=self.root, env=env,
+                                    capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, expected, (result.stdout, result.stderr))
+            return json.loads(result.stdout)
+
+        return standalone
+
+    def test_manager_alone_refuses_new_work_but_replays_submissions(self):
+        standalone = self.standalone_manager()
+        self.prepare()
+        for task, peer, settings in (("implement", "code-sensei", self.settings),
+                                     ("review", "review-sensei", self.review),
+                                     ("qa", "qa-sensei", self.qa)):
+            with self.subTest(task=task):
+                before = self.cli("status")["data"]
+                pending = self.task(before, task)
+                self.assertEqual((pending["state"], pending["attempts"], pending["receipt"]), ("ready", 0, None))
+                path = self.root / (task + "-request.json")
+                save(path, settings)
+                request_sha = sha(path.read_bytes())
+                args = ("submit", "--task-id", task, "--task-revision", "1", "--command-id", "submit-" + task,
+                        "--handoff-operation-id", "op-" + task, "--expected-revision", str(before["revision"]),
+                        "--input", path, "--db", self.db)
+                # The plan offers the route, but the selected executable is absent.
+                original = files(self.root)
+                refused = standalone(args, 3)
+                self.assertEqual(refused["command"], "submit")
+                self.assertIs(refused["ok"], False)
+                self.assertNotIn("data", refused)
+                self.assertEqual(refused["error"]["code"], "native_evidence")
+                self.assertIn(peer, refused["error"]["message"])
+                self.assertIn("unavailable", refused["error"]["message"])
+                self.assertEqual(files(self.root), original)
+
+                # The same request, including both operation IDs, still works once.
+                accepted = json.loads(self.call([*self.manager, *args]))
+                self.assertIs(accepted["ok"], True)
+                receipt = accepted["data"]
+                self.assertEqual(receipt["acknowledgement"], "reserved")
+                self.assertEqual(receipt["request_sha256"], request_sha)
+                self.assertEqual((receipt["task_id"], receipt["command_id"], receipt["handoff_operation_id"]),
+                                 (task, "submit-" + task, "op-" + task))
+                after = self.cli("status")["data"]
+                current = self.task(after, task)
+                self.assertEqual(after["handoffs_used"], before["handoffs_used"] + 1)
+                self.assertEqual(current["attempts"], 1)
+                if task == "implement":
+                    self.assertEqual(current["state"], "blocked")
+                    self.assertEqual(current["next_action"], "awaiting_independent_review")
+                else:
+                    self.assertEqual(current["state"], "passed")
+                    self.assertIsNotNone(current["receipt"])
+                self.assertIs(self.cli("gate", "--decision", expected=3)["data"]["delivery_authorized"], False)
+
+                committed = files(self.root)
+                self.assertEqual(standalone(args, 0), accepted)
+                self.assertEqual(files(self.root), committed)
+        self.assertEqual(self.provider_calls.read_text().splitlines(), [self.settings["admission"]["request_digest"]])
+        self.assertEqual(len(list(self.runs.rglob("typed.json"))), 1)
+        self.assertEqual(Path(self.observation_log).read_text(), "5\n")
 
     def test_installed_verifiers_write_only_their_outputs_on_one_candidate(self):
         # Run the two installed tools directly, without a Manager journal or Code worker.

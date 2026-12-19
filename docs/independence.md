@@ -133,8 +133,22 @@ still the only event. No QA command runs.
 ## Ownership during a transfer
 
 Use the integrated environment from the [keyed example](keyed-review.md).
-Set `MANAGER_CLI` to its installed `manager-sensei` on `PATH`. From outside
-the source trees, run `python -I -B -m unittest discover -s "$MANAGER_SOURCE/tests" -p qualify_ownership.py -v`.
+Keep that environment on `PATH`. For the full suite, point
+`SENSEI_QUALIFICATION_WHEELS` at the [same wheels](#reproduce-the-standalone-checks)
+and install just Manager in a second disposable environment. From outside
+the source trees, run
+
+```sh
+export MANAGER_CLI="$(command -v manager-sensei)"
+solo="$(mktemp -d)"
+python -m venv --without-pip "$solo"
+export MANAGER_STANDALONE_BIN="$solo/bin"
+python -m pip --python "$MANAGER_STANDALONE_BIN/python" install --no-index \
+  "$SENSEI_QUALIFICATION_WHEELS"/manager_sensei-*.whl
+python -m pip --python "$MANAGER_STANDALONE_BIN/python" check
+python -I -B -m unittest discover -s "$MANAGER_SOURCE/tests" -p qualify_ownership.py -v
+```
+
 The [ownership suite](../tests/qualify_ownership.py) uses installed entry
 points. The transfer exercises a disposable local proposal worker. A
 [direct comparison](#compare-verifier-outputs-on-one-commit) runs Review
@@ -142,6 +156,7 @@ and QA without starting the worker or opening a Manager journal.
 
 | Boundary | Accepted | Rejected |
 | --- | --- | --- |
+| [Submission](native-submit.md) | The shared install reserves each request once. Manager alone can then replay the original receipt with the same command and input. | Before reservation, Manager alone exits 3 with `native_evidence` naming the absent Code, Review or QA executable. The journal and fixture files stay unchanged. |
 | Source | Code supplies a proposal, the operator applies it and both verifiers inspect the frozen commit. The QA check writes its observation to a separate temporary directory. | `validate` rejects a second Code writer on the same file and refuses a write grant to either verifier. |
 | State | Review and QA each get a fresh run directory. Their checks preserve Code state, previous run files, the original QA bundle, input fixtures and the proposal count. | Redirecting the run directory through a link to a second owner stops QA before reservation. No observation or output is created there. |
 | Freshness | `gate --require-current` checks the original candidate again after Code settlement and continuity. | A simulated verifier leaves an untracked file. The current gate exits 3, while the original decision stays readable. |
@@ -151,6 +166,12 @@ and untracked checkout files. They use the commit, tree and index for
 Git metadata. They provide before-and-after evidence for this fixture.
 They cannot detect a transient write that is undone, prevent concurrent
 writes from another process or provide an operating system sandbox.
+
+For the submission check alone, append `-k test_manager_alone` to the
+test command. All three routes are available in the plan. A missing
+executable differs from an [installed unsupported Review](native-pilot.md#qualification),
+which returns `unqualified_review_cli`. An existing receipt establishes the
+original reservation. The fixture still holds delivery.
 
 ## Compare verifier outputs on one commit
 

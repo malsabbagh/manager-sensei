@@ -288,6 +288,10 @@ must return a JSON error and exit 2.
 The [G34 draft](docs/independence.md#inspect-a-blocked-g34-draft) checks
 that a refused QA claim leaves the standalone Manager journal at revision 1
 with no handoffs. The incomplete gate still returns a readable report.
+For routes offered by the plan, the [submission check](docs/independence.md#ownership-during-a-transfer)
+requires Manager alone to name the missing peer before reservation. After
+the shared installation reserves the same request, Manager alone can
+return the original receipt for Code, Review and QA.
 The [ownership controls](docs/independence.md#ownership-during-a-transfer)
 also check verifier isolation on the frozen checkout, peer state, the
 single-writer plan, refused output redirection and the current gate after
