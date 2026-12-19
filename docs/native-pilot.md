@@ -298,8 +298,8 @@ the installer-rewritten `RECORD`. Both routes use all 179 hashes. Typed
 qualification checks the two typed module hashes separately and binds the
 launcher SHA-256 into the original request. It describes a capability of
 the same archive. Code checks the launcher's installed identity before
-import. The retired 0.9.4 archives are only for
-historical inspection. Use original tools to read old workflows. A previous
+import. The retired 0.9.4 archives are only for historical inspection
+and refusal checks. Use original tools to read old workflows. A previous
 typed capture cannot authorize new settlement.
 
 Install the Review wheel using its verified local archive path. The positional wheel install preserves its archive digest in
@@ -325,6 +325,21 @@ with `MANAGER_CLI` set to the installed entry point and
 source-only discovery can skip installed controls. Both routes use the
 same installation. Subsequent [standalone checks](independence.md) use
 fresh environments to test each archive in isolation.
+
+The [version refusal check](../tests/qualify_review_version.py) freezes
+the addition fixture in the qualified environment. For comparison, CI
+installs the same Manager, QA and standalone Code wheels alongside the
+[published Review 0.9.4 core](https://github.com/malsabbagh/review-sensei/blob/12054803528f7e9853c3a06096bffa485bcec90a/docs/validation/review-0.9.4.lock.json)
+in a disposable environment. Only the qualified install selects Code's
+`[review]` extra, which requires 0.9.5. Set `MANAGER_COMPARISON_BIN` to
+the comparison environment's `bin` directory and keep it off the pilot
+`PATH`. Both Review versions can inventory the same frozen patch.
+With 0.9.4, keyed preflight, `dispatch` and `submit` must each exit 3
+with `unqualified_review_cli`. Each command runs directly and again with
+a passive count of subprocess launches. The supported policy read starts
+Code once. The refused commands start no children. The Review task stays
+ready with zero attempts, the journal stays byte-identical and delivery
+stays blocked.
 
 The installed [native catalog](native-catalog.md) compares the archived
 QA bytes and independent diff inventories. Its public root travels with

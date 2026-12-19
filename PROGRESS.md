@@ -148,6 +148,12 @@ The [installed inventory check](docs/native-pilot.md#compare-the-installed-revie
 compares both Manager capability labels and wheel records with Code's
 declared Review build, the installed Review version and the published lock.
 
+The [installed version refusal](tests/qualify_review_version.py) for
+[Manager #7](https://github.com/malsabbagh/manager-sensei/issues/7)
+checks that the published Review 0.9.4 wheel can inventory a frozen patch
+while Manager leaves the pending Review handoff untouched on both
+`dispatch` and `submit`. The qualified install still uses 0.9.5 throughout.
+
 The [shared installation audit](docs/native-pilot.md#qualification) for
 [Manager #7](https://github.com/malsabbagh/manager-sensei/issues/7) checks
 the candidate and export schemas through both QA launchers against the QA
