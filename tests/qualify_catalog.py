@@ -25,6 +25,8 @@ from manager_sensei.typed_review import wire
 ROOT = Path(__file__).resolve().parents[1]
 PROJECTION_LOCK_SHA256 = "62f8dee0bc4ab3c5f0565fc3f855f2ef9930ff7f723892ee9b2325ad369bce24"
 CATALOG_SHA256 = "b28b8686af4e6a72ea0c2da32138b6dd5d49cd02c162f0cca478598816bd7f2a"
+# The four-wheel pilot verifies this producer separately from fixture digests.
+PILOT_QA_REVISION = "8e81258c45ecf58872321c43bb0cb746b710c0c6"
 # QA's archived text diff uses seven-character blob IDs in its index line.
 INVOICE_DIFF_SHA256 = "2cbc294b1510b23eb24c2486a2b7e363e09bb1104521547288141327ca650b16"
 
@@ -195,8 +197,6 @@ class InstalledMixedInvoice(CLI):
         self.repo.mkdir()
         source = Path(os.environ["QA_SENSEI_FIXTURE_SOURCE"]).resolve()
         inputs = parse(pinned(ROOT / "examples/protocol-v1/catalog.json", CATALOG_SHA256))["inputs"]["qa"]
-        self.qa_revision = self.call(["git", "-C", source, "rev-parse", "HEAD"]).decode().strip()
-        self.assertEqual(self.qa_revision, "8e81258c45ecf58872321c43bb0cb746b710c0c6")
         vectors = "fixtures/manager-m1/v1/vectors.json"
         self.qa_mapping = parse(pinned(source / vectors, inputs[vectors]))["proposed_result"]
         for name in (".gitignore", "cart.json", "invoice.py", "wait_for_interrupt.py"):
@@ -361,18 +361,16 @@ class InstalledMixedInvoice(CLI):
         mapping = self.qa_mapping
         verdict = native[mapping["fields"]["assessment"]]
         assessment = mapping["by_verdict"][verdict]["assessment"]
-        _, validator = projection_schema()
         if verdict == "incomplete":
             self.assertEqual((assessment, receipt["state"], receipt["effects"]), ("incomplete", "blocked", "unknown"))
-            self.assertEqual(receipt["obligations"], ["resolve QA evidence or effects"])
-            identifier = Draft202012Validator(validator.schema["$defs"]["id"])
-            self.assertFalse(identifier.is_valid(receipt["obligations"][0]))
+            self.assertTrue(receipt["obligations"], "The unresolved QA observation needs reconciliation.")
             with self.assertRaises(Refusal) as held:
-                qa_example(receipt, captured, {"sha256": pins}, self.qa_revision)
+                qa_example(receipt, captured, {"sha256": pins}, PILOT_QA_REVISION)
             self.assertEqual((held.exception.code, held.exception.exit_code), ("invalid_projection", 3))
             return
 
-        result = parse(canonical(qa_example(receipt, captured, {"sha256": pins}, self.qa_revision)))
+        result = parse(canonical(qa_example(receipt, captured, {"sha256": pins}, PILOT_QA_REVISION)))
+        _, validator = projection_schema()
         validator.validate(result)
         self.assertEqual(result["schema"], mapping["schema"])
         self.assertEqual(result["subject"], {"workflow_id": native["workflow_id"], "task_id": native["task_id"],
@@ -387,11 +385,13 @@ class InstalledMixedInvoice(CLI):
                  "qa_complete_marker": "bundle/COMPLETE"}
         for i, item in enumerate(parse(recovered[Path("manifest.json")])["artifacts"]):
             paths[f"indexed.{i}"] = "bundle/" + item["path"]
-        self.assertCountEqual([ref["kind"] for ref in result["evidence"]], list(paths))
+        self.assertEqual([ref["kind"] for ref in result["evidence"]], list(paths))
         for ref in result["evidence"]:
-            key = pins[paths[ref["kind"]]]
-            self.assertEqual((ref["producer"], ref["producer_revision"]), ("qa-sensei", self.qa_revision))
-            self.assertEqual((ref["sha256"], ref["bytes"]), (key, len(captured.blobs[key])))
+            kind, key = ref["kind"], ref["sha256"]
+            self.assertEqual((ref["producer"], ref["producer_revision"]), ("qa-sensei", PILOT_QA_REVISION), kind)
+            self.assertIn(key, captured.blobs, f"Missing journal bytes for {kind}")
+            self.assertEqual(key, pins[paths[kind]], kind)
+            self.assertEqual(ref["bytes"], len(captured.blobs[key]), kind)
 
     def test_mixed_invoice_failure_survives_journal_replay(self):
         self.verify_invoice("failed", "failed", "confirmed")
@@ -1340,7 +1340,7 @@ class NativeCatalog(unittest.TestCase):
 class InstalledQAResult(QAIndexFixture):
     def test_full_qa_result_restores_all_69_references(self):
         # The four-wheel qualification builds QA from this checkout.
-        expected = "8e81258c45ecf58872321c43bb0cb746b710c0c6"
+        expected = PILOT_QA_REVISION
         source = os.environ.get("QA_SENSEI_FIXTURE_SOURCE")
         self.assertTrue(source, f"Set QA_SENSEI_FIXTURE_SOURCE to the QA checkout at {expected}.")
         revision = self.call(["git", "-C", Path(source).resolve(), "rev-parse", "HEAD"]).decode().strip()

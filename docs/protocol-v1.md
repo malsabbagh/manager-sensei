@@ -155,6 +155,7 @@ The [mixed invoice tests](native-catalog.md#mixed-invoice-replay) give the
 Manager process and the eight files recovered with `export-artifact`.
 The [QA mapping](https://github.com/malsabbagh/qa-sensei/blob/8e81258c45ecf58872321c43bb0cb746b710c0c6/fixtures/manager-m1/v1/vectors.json)
 supplies the expected assessment. The test pins each file before import.
+The pilot verifies the QA build revision separately from the fixture bytes.
 
 When the invoice total is wrong, the serialized `sensei.result/1.0` has
 execution `completed`, assessment `failed` and effects `confirmed`. Its
@@ -163,12 +164,12 @@ candidate digest, both criteria and all eight references against the original
 bytes, including the five indexed entries in manifest order.
 
 When the invoice observation is unavailable, QA reports `incomplete` and
-Manager records `blocked` with `unknown` effects. The example mapper requires
-matching verdict and receipt state. It refuses this pair with
-`invalid_projection`. Manager's obligation `resolve QA evidence or effects`
-is free text. The proposed schema requires obligation IDs, and this example
-defines no ID for that text. The native receipt and export remain available
-for readback. Neither the CLI nor the example mapper settles the observation.
+Manager records `blocked` with `unknown` effects. After checking the retained
+evidence, the example mapper refuses an `incomplete` assessment with
+`invalid_projection`. It requires matching verdict and receipt state for
+the supported `passed` and `failed` assessments. Manager retains an open
+reconciliation obligation. This example defines no protocol ID for that
+free text. The native receipt and export remain available for readback.
 
 ## Review evidence round trip
 

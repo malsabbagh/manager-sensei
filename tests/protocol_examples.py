@@ -150,9 +150,9 @@ def qa_example(receipt, captured, case, revision):
           and data["execution_status"] == "completed"
           and canonical(data["candidate"]) == canonical(receipt["candidate"]) and data["task_id"] == receipt["task_id"]
           and data["workflow_id"] == receipt["workflow_id"], "Inconsistent QA result.")
-    # Both states are valid. The example has no lossless mapping for this pair.
-    if data["verdict"] == "incomplete" and receipt["state"] == "blocked":
-        raise Refusal("invalid_projection", "Cannot project incomplete QA with a blocked Manager receipt.", 3)
+    # Verification can succeed even when the example cannot project the assessment.
+    if data["verdict"] == "incomplete":
+        raise Refusal("invalid_projection", "This example cannot project an incomplete QA assessment.", 3)
     check(data["verdict"] == receipt["state"], "Inconsistent QA result.")
     # Revision 1 and no publication are fixture policy, never claims by QA.
     return {"schema": "sensei.result/1.0",
