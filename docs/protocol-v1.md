@@ -13,12 +13,70 @@ that expects its own closed input.
 | --- | --- | --- |
 | `sensei.task/1.0` | The [Code example](../examples/code-handoff/observations.json) binds the immutable task, role, revision, base and criterion. Only its scoped `propose_patch` maps to `implement`. The fixture requires Code, Review, QA and continuity. | Manager's example adapter compares the exact checkpoint and original task hash. The approved write scope and developer check IDs stay in those bytes. |
 | `sensei.context/1.0` | Fixture policy requests the task for a local fixture. Observed inclusion and exclusion are unknown (`null`). | Manager checks the destination and digest. A request cannot establish what a provider actually received. |
-| `sensei.operation/1.0` | The original proposal binding supplies distinct command, handoff and component IDs. Here the exact request is the canonical task object in the Code example. | The Code example tests `submit` and readback of `record`. Other command names are proposed vocabulary. A missing run ID conveys no certainty about effects. |
+| `sensei.operation/1.0` | Code uses the proposal binding and canonical task bytes. QA uses the retained follow-up and original settings bytes. | Installed checks cover Code `submit`, readback of `record` and QA `observe`. The `cancel` and `reconcile` projections remain proposed. A missing run ID conveys no certainty about effects. |
 | `sensei.artifact/1.0` | The pinned producer revision, logical kind, byte length and original SHA-256 replace transport paths. A QA evidence index refers to the same ordinal in the verified manifest. | Manager compares the two copies of the Code checkpoint. For QA it verifies the export, manifest, completion marker and each indexed leaf. Keep the original bytes for every reference. |
 | `sensei.result/1.0` | The Code operation completed but assessment is pending. The QA CLI and Manager agree on a completed failure and a completed success with the same criterion. Each result names its own full candidate digest. | Manager compares exact role, revision, outcome, evidence, obligations and effects. The fixture permits readback only. Token and cost usage are unknown. |
 | [`sensei.review.request/1.0`](https://github.com/malsabbagh/review-sensei/blob/12054803528f7e9853c3a06096bffa485bcec90a/docs/protocol/review/v1/request.schema.json) | Review's pinned historical request, candidate, raw diff, inventory, configuration, context and snapshot. | Manager verifies original and normalized digests. The published Review inventory command and Manager agree on the patch. |
 | [`sensei.review/1.0`](https://github.com/malsabbagh/review-sensei/blob/12054803528f7e9853c3a06096bffa485bcec90a/docs/protocol/review/v1/review.schema.json) | The original result, outcome and invocation. The finding example also binds its candidate finding and verification. | Manager checks both historical envelopes. A held finding with exit 0 still blocks. Neither example grants App approval. |
 | `sensei.gate/1.0` | The trusted fixture policy and the Code result leave all four roles outstanding after freeze. | Manager reconstructs a blocked decision. Delivery is always unauthorized. The three product examples must never be pooled into a passing workflow. |
+
+## QA observation after restart
+
+The [installed test](../tests/qualify_catalog.py) runs the local addition
+baseline once. QA observes −1 where the check expects 5. That expected
+mismatch qualifies the baseline. Manager then records
+[`handoff --action observe`](native-handoff.md) without running QA again.
+
+The test deletes the settings file and moves the source, workflow, QA plan
+and run directory aside. Fresh Manager processes read both commands from
+`events` and the settled QA receipt from `status`. Manager stores each
+command receipt inside a payload with two keys, `kind` and `receipt`.
+The [journal reader](../manager_sensei/core.py) reconstructs the command
+acknowledgment by adding the event sequence to that receipt as `revision`.
+
+| Journal event | Command ID | What the reader uses |
+| --- | --- | --- |
+| `native_submit.v1` | `submit-baseline` | The original settings digest retrieves the submitted bytes through `export-artifact`. |
+| `native_followup.v1` | `inspect-1` | The observation identifies the same handoff `baseline-once` and binds the settled QA receipt. |
+
+For this fixture, `events[].payload.receipt` has 12 fields for the
+[submission](native-submit.md) and 18 for the [observation](native-handoff.md).
+The corresponding command's `data` adds `revision` from the event's `seq`.
+
+| Where the field appears | Fields |
+| --- | --- |
+| Both commands | `schema`, `command_id`, `workflow_id`, `task_id`, `task_revision`, `attempt_id`, `handoff_operation_id`, `request_sha256`, `handoff_sha256` |
+| Only `sensei.manager.submission/1.0` | `acknowledgement`, `behavior_digest`, `handoff_revision` |
+| Only `sensei.manager.followup/1.0` | `submission_id`, `action`, `outcome`, `component`, `native_run_id`, `effects`, `receipt_sha256`, `unresolved`, `cancellation_confirmed` |
+
+The test requires the listed fields and checks their values for each
+command separately. Additional fields can coexist with these examples.
+It also matches the submission's `handoff_revision` to the sequence of
+the original `dispatch.v1` event for `baseline-once`.
+It compares both request digests with the original settings bytes before
+checking the projection. The projection reader only receives journal data.
+
+The [example reader](../tests/protocol_examples.py) builds the operation
+from the recovered bytes, the nested `native_followup.v1` command receipt
+and the settled QA receipt. Before
+submission the test fixes the expected subject using the plan's workflow,
+task `qualify`, revision 1 and role `qa`. Both command receipts identify the
+workflow, task and revision. Status supplies the role. Effects are
+`confirmed`. The QA bundle path stays local and
+`component_run_ref` is `null`.
+
+A second export using the projected `request_sha256` must reproduce the
+original settings, including the final newline. Replaying `inspect-1`
+leaves the status and event history unchanged. The temporary plan path
+makes the request digest specific to each run. The test uses the locked
+schema and leaves the static examples and their digests unchanged.
+
+Run this check in the [installed catalog environment](native-catalog.md#reproduce)
+outside the source trees.
+
+```sh
+python -I -m unittest discover -s "$MANAGER_SOURCE/tests" -p qualify_catalog.py -k test_installed_observe_projection -v
+```
 
 ## Code checkpoint round trip
 
@@ -119,10 +177,10 @@ python -I -m unittest discover -s "$MANAGER_SOURCE/tests" -p qualify_catalog.py 
   indexed entries plus the export, manifest and original completion marker.
   Resolve original paths only inside the reader's verified copy. Do not
   infer a producer from a filename or a caller-supplied name.
-- SHA-256 of canonical JSON binds each proposed record separately. Policy
+- SHA-256 of canonical JSON binds each proposed record separately. Code policy
   is the object with `required` in order (`code`, `review`, `qa`, `continuity`),
   `publication` set to `not_requested` and `source_task_sha256` set to the
-  operation's request digest. A gate hashes the full projected result.
+  Code submission's request digest. A gate hashes the full projected result.
   Original artifacts always use their raw byte digests.
 - [Installed tests](../tests/qualify_catalog.py) first pin the files, then
   [rebuild each record](../tests/protocol_examples.py) from the verified

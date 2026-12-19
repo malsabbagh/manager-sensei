@@ -63,6 +63,12 @@ policy, execution, outcome, effects and recovery keep both the unaccepted
 Code example and the failed QA observation visible. No runtime command
 accepts a proposed document as delivery evidence.
 
+The [QA observation after restart](docs/protocol-v1.md#qa-observation-after-restart)
+rebuilds the addition baseline's `observe` projection from the journal
+with the source and QA bundle offline. The projected request digest
+recovers the original settings bytes. Replaying the command preserves
+the event history and leaves the QA observation count at one.
+
 The [installed checkpoint round trip](docs/protocol-v1.md#code-checkpoint-round-trip)
 checks all three effect values and recovers the original Code fixture from
 an operator journal. After restart, the `record` projection keeps Manager's

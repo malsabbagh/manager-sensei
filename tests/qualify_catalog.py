@@ -10,7 +10,8 @@ import unittest
 from jsonschema import Draft202012Validator
 
 from code_handoff_example import assess
-from protocol_examples import code_examples, compare, native_effect, qa_example
+from protocol_examples import code_examples, compare, native_effect, qa_example, qa_observation
+from test_native import CLI, pilot, save
 from manager_sensei import qa_adapter, review_adapter
 from manager_sensei.core import Refusal, build_plan, canonical, parse, sha, validate_candidate, validate_receipt
 from manager_sensei.native import Evidence, digest, executable, invoke, read
@@ -44,6 +45,145 @@ def clean_subject(candidate, source):
     return target
 
 
+def projection_schema():
+    lock = parse(pinned(ROOT / "examples/protocol-v1/projection-lock.json", PROJECTION_LOCK_SHA256))
+    schema = parse(pinned(ROOT / "schemas/protocol-v1.schema.json", lock["schema_sha256"]))
+    Draft202012Validator.check_schema(schema)
+    return lock, Draft202012Validator(schema)
+
+
+class InstalledObservation(CLI):
+    """CLI.setUp gives each test a temporary root, journal path and environment.
+
+    CLI.make_product creates the repo and baseline with CLI.observation_log.
+    """
+    # Required fields at events[].payload.receipt for these v1 commands.
+    COMMON = {"schema", "command_id", "workflow_id", "task_id", "task_revision", "attempt_id",
+              "handoff_operation_id", "request_sha256", "handoff_sha256"}
+    RETAINED = {
+        "native_submit.v1": COMMON | {"acknowledgement", "behavior_digest", "handoff_revision"},
+        "native_followup.v1": COMMON | {"submission_id", "action", "outcome", "component", "native_run_id",
+                                       "effects", "receipt_sha256", "unresolved", "cancellation_confirmed"},
+    }
+
+    def retained_command(self, history, kind, acknowledgment):
+        event, = [e for e in history if e["kind"] == kind]
+        self.assertLessEqual({"kind", "receipt"}, event["payload"].keys(), kind)
+        self.assertEqual(event["payload"]["kind"], kind)
+        saved = event["payload"]["receipt"]
+        self.assertLessEqual(self.RETAINED[kind], saved.keys(), kind)
+        self.assertLessEqual(self.RETAINED[kind] | {"revision"}, acknowledgment.keys(), kind)
+        self.assertEqual(event["operation_id"], saved["command_id"])
+        self.assertEqual(event["seq"], acknowledgment["revision"])
+        for key in sorted(self.RETAINED[kind]):
+            self.assertEqual(canonical(saved[key]), canonical(acknowledgment[key]), (kind, key))
+        return saved
+
+    def journal_projection(self, submission, followup, receipt):
+        # Only the two stored commands, current receipt and journal are available here.
+        self.assertEqual(followup["submission_id"], submission["command_id"])
+        self.assertEqual(followup["handoff_operation_id"], submission["handoff_operation_id"])
+        settings = self.root / "journal-settings.json"
+        self.cli("export-artifact", "--sha256", submission["request_sha256"], "--output", settings)
+        return canonical(qa_observation(followup, receipt, settings.read_bytes()))
+
+    def test_installed_observe_projection_matches_retained_qa_receipt(self):
+        _, validator = projection_schema()
+        self.manager = [executable("manager-sensei")["path"]]
+        self.env.pop("PYTHONPATH", None)
+        self.make_product()
+        plan = pilot(str(self.repo), self.base)
+        self.init(plan)
+        task_revision = 1
+        request = self.root / "baseline-settings.json"
+        save(request, self.freeze_qa("baseline", workflow_id=plan["workflow_id"]))
+        original = request.read_bytes()
+        self.assertTrue(original.endswith(b"\n"))
+        # Fix the expected projection before submitting the QA settings.
+        subject = {"workflow_id": plan["workflow_id"], "task_id": "qualify",
+                   "task_revision": task_revision, "role": "qa"}
+        expected = {"schema": "sensei.operation/1.0", "command": "observe", "command_id": "inspect-1",
+                    "subject": subject, "handoff_operation_id": "baseline-once",
+                    "request_sha256": digest(original), "component_run_ref": None, "effects": "confirmed"}
+        submitted = self.cli("submit", "--task-id", "qualify", "--task-revision", task_revision,
+                             "--command-id", "submit-baseline", "--handoff-operation-id", "baseline-once",
+                             "--expected-revision", 1, "--input", request)["data"]
+        request.unlink()
+        before = self.cli("status")["data"]
+        baseline = self.task(before, "qualify")
+        self.assertEqual(before["workflow_id"], plan["workflow_id"])
+        self.assertEqual((baseline["role"], baseline["state"]), ("qa", "passed"))
+        self.assertEqual(baseline["receipt"]["effects"], "confirmed")
+        operation = baseline["native_operation"]
+        self.assertEqual(baseline["attempts"], 1)
+        self.assertEqual(operation["attempt_id"], "qualify.1")
+        self.assertEqual(operation["operation_id"], "baseline-once")
+        self.assertEqual((self.repo / self.observation_log).read_text(), "-1\n")
+
+        args = ("handoff", "--action", "observe", "--command-id", "inspect-1", "--submission-id", "submit-baseline",
+                "--handoff-operation-id", "baseline-once", "--expected-revision", before["revision"])
+        observed = self.cli(*args)["data"]
+        self.assertEqual(observed["revision"], before["revision"] + 1)
+
+        # Withhold every staged input and the native bundle before any replay.
+        offline = self.root / "offline"
+        offline.mkdir()
+        runs = self.db.with_name(self.db.name + ".runs")
+        self.assertTrue(Path(baseline["receipt"]["component_run_ref"]).is_relative_to(runs))
+        for path in (self.repo, self.root / "workflow.json", self.root / "baseline", runs):
+            path.rename(offline / path.name)
+        history = self.cli("events")["data"]["events"]
+        handoff, = [e for e in history if e["operation_id"] == "baseline-once"]
+        self.assertEqual(handoff["kind"], "dispatch.v1")
+        submission = self.retained_command(history, "native_submit.v1", submitted)
+        followup = self.retained_command(history, "native_followup.v1", observed)
+        after = self.cli("status")["data"]
+        self.assertEqual(after, before | {"revision": observed["revision"]})
+        self.assertEqual(after["handoffs_used"], 1)
+        task = self.task(after, "qualify")
+        receipt = task["receipt"]
+        self.assertFalse(Path(receipt["component_run_ref"]).exists())
+
+        self.assertEqual(submission["schema"], "sensei.manager.submission/1.0")
+        self.assertEqual(submission["acknowledgement"], "reserved")
+        self.assertEqual(submission["handoff_revision"], handoff["seq"])
+        self.assertEqual(submitted["revision"], handoff["seq"] + 1)
+        self.assertEqual(submission["behavior_digest"], before["behavior_digest"])
+        self.assertEqual(submission["command_id"], "submit-baseline")
+        self.assertEqual(submission["workflow_id"], plan["workflow_id"])
+        self.assertEqual(submission["task_id"], "qualify")
+        self.assertEqual(submission["task_revision"], task_revision)
+        self.assertEqual(submission["attempt_id"], operation["attempt_id"])
+        self.assertEqual(submission["handoff_operation_id"], operation["operation_id"])
+        self.assertRegex(submission["handoff_sha256"], r"\A[0-9a-f]{64}\Z")
+        self.assertEqual(submitted["request_sha256"], digest(original))
+        self.assertEqual(observed["request_sha256"], digest(original))
+        self.assertEqual(observed["handoff_sha256"], submitted["handoff_sha256"])
+
+        self.assertEqual(followup["workflow_id"], plan["workflow_id"])
+        self.assertEqual(followup["task_id"], "qualify")
+        self.assertEqual(followup["task_revision"], task_revision)
+        self.assertEqual(followup["command_id"], "inspect-1")
+        self.assertIs(followup["cancellation_confirmed"], False)
+        self.assertEqual(followup["attempt_id"], operation["attempt_id"])
+        raw = self.journal_projection(submission, followup, receipt)
+        projected = parse(raw)
+        validator.validate(projected)
+        self.assertEqual(projected["subject"], subject)
+        self.assertEqual(projected["component_run_ref"], followup["native_run_id"])
+        self.assertEqual(projected["effects"], receipt["effects"])
+        self.assertEqual(projected["handoff_operation_id"], receipt["handoff_operation_id"])
+        self.assertEqual(raw, canonical(expected))
+        # The projected reference must independently recover the original file.
+        restored = self.root / "restored.json"
+        self.cli("export-artifact", "--sha256", projected["request_sha256"], "--output", restored)
+        self.assertEqual(restored.read_bytes(), original)
+        self.assertEqual(self.cli(*args)["data"], observed)
+        self.assertEqual(self.cli("status")["data"], after)
+        self.assertEqual(self.cli("events")["data"]["events"], history)
+        self.assertEqual((offline / self.repo.name / self.observation_log).read_text(), "-1\n")
+
+
 class NativeCatalog(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -62,11 +202,7 @@ class NativeCatalog(unittest.TestCase):
 
     def setUp(self):
         base = ROOT / "examples/protocol-v1"
-        lock = parse(pinned(base / "projection-lock.json", PROJECTION_LOCK_SHA256))
-        raw = pinned(ROOT / "schemas/protocol-v1.schema.json", lock["schema_sha256"])
-        schema = parse(raw)
-        Draft202012Validator.check_schema(schema)
-        self.validator = Draft202012Validator(schema)
+        lock, self.validator = projection_schema()
         self.examples = parse(pinned(base / "projections.json", lock["examples_sha256"]))
         self.normalized = lock["normalized_sha256"]
         self.assertEqual(set(self.examples), set(self.normalized))
