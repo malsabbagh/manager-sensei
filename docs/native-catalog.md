@@ -110,7 +110,7 @@ the observation. Journal-only reconstruction keeps the operation unresolved.
 In the [installed pilot environment](#reproduce), point
 `QA_INVOICE_FIXTURE_SOURCE` at a local QA checkout of
 `a8d961cbe2cfd7d5b235b0330f6d197bcce1b952`. Keep `QA_SENSEI_FIXTURE_SOURCE`
-at the pilot revision. Run the three tests outside the checkouts.
+at the pilot revision. Run the four tests outside the checkouts.
 
 ```sh
 python -I -m unittest discover -s "$MANAGER_SOURCE/tests" -p qualify_catalog.py -k InstalledMixedInvoice -v
@@ -132,9 +132,11 @@ At this revision Code accepts the candidate manifest. Its
 provide no intake for a `sensei.qa/1.0` export or its per-check outcomes.
 Manager reads the verified export after the checkout is gone. Its fresh
 `report` must agree on the full candidate and preserve each task criterion.
-One test uses the same failed invoice with a task that names only the
-passing cart check. The [result projection](protocol-v1.md#mixed-invoice-results)
-keeps both QA outcomes. Delivery remains blocked.
+Both cases also run with a task that names only the passing cart check.
+The [result projection](protocol-v1.md#mixed-invoice-results) keeps both
+QA outcomes. The incomplete case keeps its
+[reconciliation obligation](protocol-v1.md#qa-reconciliation-obligation).
+Delivery remains blocked.
 
 The [independent fixture reader](../tests/read_invoice.py) uses only
 `candidate.json` and `bundle/receipt.json`. It reads QA's final `status`

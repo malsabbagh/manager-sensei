@@ -15,7 +15,7 @@ that expects its own closed input.
 | `sensei.context/1.0` | Fixture policy requests the task for a local fixture. Observed inclusion and exclusion are unknown (`null`). | Manager checks the destination and digest. A request cannot establish what a provider actually received. |
 | `sensei.operation/1.0` | Code uses the proposal binding and canonical task bytes. QA uses the retained follow-up and original settings bytes. | Installed checks cover Code `submit`, readback of `record` and QA `observe`. The `cancel` and `reconcile` projections remain proposed. A missing run ID conveys no certainty about effects. |
 | `sensei.artifact/1.0` | The pinned producer revision, logical kind, byte length and original SHA-256 replace transport paths. A QA evidence index refers to the same ordinal in the verified manifest. | Manager compares the two copies of the Code checkpoint. For QA it verifies the export, manifest, completion marker and each indexed leaf. Keep the original bytes for every reference. |
-| `sensei.result/1.0` | The Code operation completed but assessment is pending. The QA CLI and Manager agree on a completed failure and a completed success with the same criterion. Each result names its own full candidate digest. | Manager compares exact role, revision, outcome, evidence, obligations and effects. The fixture permits readback only. Token and cost usage are unknown. |
+| `sensei.result/1.0` | The Code operation completed but assessment is pending. Completed QA execution can have a passed, failed or [incomplete assessment](protocol-v1.md#qa-reconciliation-obligation). Each result names its own full candidate digest. | Manager compares exact role, revision, outcome, evidence, obligations and effects. The fixture permits readback only. Token and cost usage are unknown. |
 | [`sensei.review.request/1.0`](https://github.com/malsabbagh/review-sensei/blob/12054803528f7e9853c3a06096bffa485bcec90a/docs/protocol/review/v1/request.schema.json) | Review's pinned historical request, candidate, raw diff, inventory, configuration, context and snapshot. | Manager verifies original and normalized digests. The published Review inventory command and Manager agree on the patch. |
 | [`sensei.review/1.0`](https://github.com/malsabbagh/review-sensei/blob/12054803528f7e9853c3a06096bffa485bcec90a/docs/protocol/review/v1/review.schema.json) | The original result, outcome and invocation. The finding example also binds its candidate finding and verification. | Manager checks both historical envelopes. A held finding with exit 0 still blocks. Neither example grants App approval. |
 | `sensei.gate/1.0` | The trusted fixture policy and the Code result leave all four roles outstanding after freeze. | Manager reconstructs a blocked decision. Delivery is always unauthorized. The three product examples must never be pooled into a passing workflow. |
@@ -169,20 +169,36 @@ and failed it. Manager reports the one requested criterion and a failed
 task. The [QA mapping](https://github.com/malsabbagh/qa-sensei/blob/8e81258c45ecf58872321c43bb0cb746b710c0c6/fixtures/manager-m1/v1/README.md#proposed-result-mapping)
 requires both outcomes in the result. Its assessment stays `failed`.
 
-After restart the test matches the plan in the `native_init.v1` event to
-the original Manager plan. The mapper checks the workflow, source and QA
-task, compares every exported check with its native receipt and requires
-the task's criteria to be required QA checks. It compares the Manager
-receipt against that selection. Without the original plan the mapper
-still requires the receipt and export to name exactly the same checks.
+After restart the mapper matches the export, manifest, completion marker
+and native QA receipt to the Manager receipt by kind, producer, digest and
+byte count. It compares each exported outcome with the original QA check.
+The plan from the `native_init.v1` event identifies the workflow, source
+and QA task. Its criteria must be required QA checks. Without the plan the
+Manager receipt and export must name exactly the same checks.
 
-When the invoice observation is unavailable, QA reports `incomplete` and
-Manager records `blocked` with `unknown` effects. After checking the retained
-evidence, the example mapper refuses an `incomplete` assessment with
-`invalid_projection`. It requires matching verdict and receipt state for
-the supported `passed` and `failed` assessments. Manager retains an open
-reconciliation obligation. This example defines no protocol ID for that
-free text. The native receipt and export remain available for readback.
+### QA reconciliation obligation
+
+In `sensei.result/1.0`, `qa.resolve_evidence_or_effects` means the original
+QA observation still requires reconciliation. It maps only the exact
+Manager obligation `resolve QA evidence or effects` in this row.
+
+| QA execution | QA verdict and result assessment | Manager task | Effects | Result obligations |
+| --- | --- | --- | --- | --- |
+| `completed` | `incomplete` | `blocked` | `unknown` | `["qa.resolve_evidence_or_effects"]` |
+
+The invoice stays `blocked` and the cart stays `passed` even when the
+Manager task requests only the cart. The result retains all eight QA
+references. The original reason and obligation text remain in the Manager
+receipt. Missing, additional or unfamiliar obligations cause
+`invalid_projection`. A `passed` or `failed` verdict needs the same Manager
+state and an empty obligation list.
+
+The ID names the reason for a hold. To identify the work, use the original
+workflow, task and `handoff_operation_id` from the retained receipt.
+The [native decision](gate-decision.md#how-to-read-the-result) identifies
+that same task and operation in `unresolved_operations` and hashes the
+original obligation text. Reading the result leaves the operation open
+and delivery blocked.
 
 ## Review evidence round trip
 

@@ -17,11 +17,10 @@ The [installed Manager checks](docs/native-catalog.md#mixed-invoice-replay)
 recover an original two-check QA export from the journal. A passing cart
 calculation stays visible alongside either a failed or a blocked invoice.
 Neither case passes the workflow gate.
-The [result example](docs/protocol-v1.md#mixed-invoice-results) preserves both
-criteria for the failed invoice and holds the incomplete case for which
-the catalog has no lossless mapping.
-The cart-only task also keeps the failed invoice in the projected QA
-result, even though the task's sole criterion passed.
+The [result example](docs/protocol-v1.md#qa-reconciliation-obligation)
+keeps both criteria even for a cart-only task. An incomplete invoice
+retains unknown effects and the `qa.resolve_evidence_or_effects` obligation.
+The native receipt keeps the original text and operation ID.
 The [invoice reader checks](docs/native-catalog.md#comparing-invoice-readers)
 compare Code's local candidate observation with the subject retained by
 Manager. A separate reader compares the per-check outcomes from QA's

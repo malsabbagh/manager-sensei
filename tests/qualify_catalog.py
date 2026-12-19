@@ -392,8 +392,11 @@ class InstalledMixedInvoice(CLI):
         self.assertEqual((row["state"], row["outcomes"], row["effects"]), (state, task_outcomes, effects))
         self.assertIs(row["verified_failure"], verdict == "failed")
         self.assertEqual(decision["decision"], "failed" if verdict == "failed" else "needs_decision")
-        self.assertEqual([op["task_id"] for op in decision["unresolved_operations"]],
-                         [] if verdict == "failed" else ["qa"])
+        self.assertEqual(row["receipt_sha256"], sha(retained_receipt))
+        self.assertEqual(row["obligation_sha256"], [sha(item) for item in retained_receipt["obligations"]])
+        self.assertEqual(retained_receipt["handoff_operation_id"], "op-qa")
+        self.assertEqual([(op["task_id"], op["operation_id"]) for op in decision["unresolved_operations"]],
+                         [] if verdict == "failed" else [("qa", "op-qa")])
         self.assertIs(decision["delivery_authorized"], False)
         # Plan, receipt, two stdout logs and one shared empty stderr log.
         rebuilt = self.assert_journal_qa("qa", settings, candidate, raw, entry_count=5, task_state=state, verdict=verdict)
@@ -404,6 +407,7 @@ class InstalledMixedInvoice(CLI):
         self.assertEqual(plans, [workflow])
         self.assert_invoice_projection(retained_receipt, native, pins,
                                        (rebuilt.parent / "export.json").read_bytes(), recovered, plans[0])
+        self.assertEqual(retained_receipt, receipt)
         self.assertEqual(self.cli("events")["data"], history)
 
     def assert_invoice_projection(self, receipt, native, pins, exported, recovered, manager_plan):
@@ -412,21 +416,16 @@ class InstalledMixedInvoice(CLI):
         mapping = self.qa_mapping
         verdict = native[mapping["fields"]["assessment"]]
         assessment = mapping["by_verdict"][verdict]["assessment"]
-        if verdict == "incomplete":
-            self.assertEqual((assessment, receipt["state"], receipt["effects"]), ("incomplete", "blocked", "unknown"))
-            self.assertTrue(receipt["obligations"], "The unresolved QA observation needs reconciliation.")
-            with self.assertRaises(Refusal) as held:
-                qa_example(receipt, captured, {"sha256": pins}, PILOT_QA_REVISION, manager_plan=manager_plan)
-            self.assertEqual((held.exception.code, held.exception.exit_code), ("invalid_projection", 3))
-            return
-
         if len(receipt["criteria"]) < len(native["checks"]):
             # The receipt alone cannot explain why a check has no Manager criterion.
             with self.assertRaises(Refusal) as missing_plan:
                 qa_example(receipt, captured, {"sha256": pins}, PILOT_QA_REVISION)
             self.assertEqual((missing_plan.exception.code, missing_plan.exception.exit_code), ("native_evidence", 3))
-        projection = qa_example(receipt, captured, {"sha256": pins}, PILOT_QA_REVISION, manager_plan=manager_plan)
-        result = parse(canonical(projection))
+
+        def project(observation):
+            return qa_example(observation, captured, {"sha256": pins}, PILOT_QA_REVISION, manager_plan=manager_plan)
+
+        result = parse(canonical(project(receipt)))
         _, validator = projection_schema()
         validator.validate(result)
         self.assertEqual(result["schema"], mapping["schema"])
@@ -435,7 +434,32 @@ class InstalledMixedInvoice(CLI):
         self.assertEqual(result["candidate_sha256"], sha(native["candidate"]))
         self.assertEqual(result["execution"], native[mapping["fields"]["execution"]])
         self.assertEqual(result["assessment"], assessment)
-        self.assertEqual((result["effects"], result["obligations"]), ("confirmed", []))
+        self.assertEqual((result["publication"], result["recovery"]), ("not_requested", "readback_only"))
+        blocker = "resolve QA evidence or effects"
+        blocker_id = "qa.resolve_evidence_or_effects"
+        if verdict == "incomplete":
+            self.assertEqual(receipt["reason"], "QA execution, evidence or effects remain inconclusive.")
+            self.assertEqual(receipt["obligations"], [blocker])
+            self.assertEqual((result["effects"], result["obligations"]), ("unknown", [blocker_id]))
+            # The blocker identifies a reason shared across workflows. Keep the original task binding.
+            with self.assertRaisesRegex(Refusal, "original Manager QA task"):
+                qa_example(receipt, captured, {"sha256": pins}, PILOT_QA_REVISION,
+                           manager_plan=manager_plan | {"workflow_id": "other-workflow"})
+            invalid = [{"obligations": items} for items in ([], [blocker_id], ["other"], [blocker, "other"])]
+            invalid.extend([{"effects": "confirmed"}, {"state": "failed"}])
+        else:
+            self.assertEqual((result["effects"], result["obligations"]), ("confirmed", []))
+            invalid = [{"obligations": [blocker]}, {"obligations": ["other"]}]
+        for change in invalid:
+            with self.subTest(change=change):
+                with self.assertRaises(Refusal) as held:
+                    project(receipt | change)
+                self.assertEqual((held.exception.code, held.exception.exit_code), ("invalid_projection", 3))
+        # A different retained artifact cannot stand in for the original export.
+        other = [ref | {"sha256": pins["bundle/receipt.json"]} if ref["kind"] == "qa_export" else ref
+                 for ref in receipt["artifacts"]]
+        with self.assertRaisesRegex(Refusal, "QA receipt evidence"):
+            project(receipt | {"artifacts": other})
         self.assertEqual(result["criteria"], [{"id": c["id"], "role": "qa", "outcome": c["outcome"]}
                                                for c in native["checks"]])
         paths = {"qa_export": "export.json", "qa_bundle_manifest": "bundle/manifest.json",
@@ -459,6 +483,9 @@ class InstalledMixedInvoice(CLI):
 
     def test_incomplete_invoice_keeps_the_passing_cart_on_replay(self):
         self.verify_invoice("incomplete", "blocked", "unknown")
+
+    def test_incomplete_invoice_keeps_the_blocker_outside_the_cart_task(self):
+        self.verify_invoice("incomplete", "blocked", "unknown", cart_only=True)
 
 
 class NativeCatalog(unittest.TestCase):

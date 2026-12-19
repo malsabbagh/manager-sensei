@@ -102,12 +102,6 @@ def qa_observation(followup, receipt, request_bytes):
 
 def qa_task_outcomes(plan, export, native, outcomes):
     """Match the retained task to its required checks while preserving the complete QA verdict."""
-    validate_native_plan(plan)
-    tasks = [t for t in plan["tasks"] if t["task_id"] == export["task_id"]]
-    candidate = fields(export["candidate"], ("repository", "base_commit"), "QA candidate")
-    check(plan["workflow_id"] == export["workflow_id"] and len(tasks) == 1 and tasks[0]["role"] == "qa"
-          and all(candidate[k] == v for k, v in plan["source"].items()),
-          "Expected the original Manager QA task and source.")
     fields(native, ("workflow_id", "verdict", "checks"), "QA receipt")
     rows = native["checks"]
     check(native["workflow_id"] == export["workflow_id"] and native["verdict"] == export["verdict"]
@@ -119,9 +113,28 @@ def qa_task_outcomes(plan, export, native, outcomes):
               "QA export differs from the original check outcomes.")
         if row["required"]:
             required.add(name)
+    # Only the retained plan can explain a narrower set of Manager criteria.
+    if plan is None:
+        return outcomes
+    validate_native_plan(plan)
+    tasks = [t for t in plan["tasks"] if t["task_id"] == export["task_id"]]
+    candidate = fields(export["candidate"], ("repository", "base_commit"), "QA candidate")
+    check(plan["workflow_id"] == export["workflow_id"] and len(tasks) == 1 and tasks[0]["role"] == "qa"
+          and all(candidate[k] == v for k, v in plan["source"].items()),
+          "Expected the original Manager QA task and source.")
     ids = tasks[0]["acceptance"]
     check(set(ids) <= required, "Missing required QA criterion.")
     return {key: outcomes[key] for key in ids}
+
+
+def qa_obligations(receipt, verdict):
+    """Map the one known QA hold. Its ID identifies the reason, never the operation."""
+    if (verdict == "incomplete" and receipt["state"] == "blocked" and receipt["effects"] == "unknown"
+            and receipt["obligations"] == ["resolve QA evidence or effects"]):
+        return ["qa.resolve_evidence_or_effects"]
+    if verdict in ("passed", "failed") and receipt["state"] == verdict and not receipt["obligations"]:
+        return []
+    raise Refusal("invalid_projection", "Unmapped QA assessment or obligations.", 3)
 
 
 def qa_example(receipt, captured, case, revision, *, manager_plan=None):
@@ -156,7 +169,7 @@ def qa_example(receipt, captured, case, revision, *, manager_plan=None):
         check(ref["bytes"] == item["size"], "Incorrect QA evidence length.")
         evidence.append(ref)
     data = fields(document(blobs[pins["export.json"]]),
-                  ("checks", "manifest", "native_receipt", "execution_status", "verdict",
+                  ("schema", "checks", "manifest", "native_receipt", "execution_status", "verdict",
                    "candidate", "task_id", "workflow_id"), "QA export")
     check(type(data["checks"]) is list and 1 <= len(data["checks"]) <= 32, "Invalid QA check count.")
     for row in data["checks"]:
@@ -171,18 +184,19 @@ def qa_example(receipt, captured, case, revision, *, manager_plan=None):
           "QA outcome refers to another native receipt.")
     outcomes = {row["id"]: row["outcome"] for row in data["checks"]}
     check(len(outcomes) == len(data["checks"])
-          and data["execution_status"] == "completed"
+          and data["schema"] == "sensei.qa/1.0" and data["execution_status"] == "completed"
           and canonical(data["candidate"]) == canonical(receipt["candidate"]) and data["task_id"] == receipt["task_id"]
           and data["workflow_id"] == receipt["workflow_id"], "Inconsistent QA result.")
-    # Without the original Manager plan, require exact coverage as before.
-    expected = outcomes
-    if manager_plan is not None:
-        expected = qa_task_outcomes(manager_plan, data, document(blobs[pins["bundle/receipt.json"]]), outcomes)
+    expected = qa_task_outcomes(manager_plan, data, document(blobs[pins["bundle/receipt.json"]]), outcomes)
     check(expected == receipt["criteria"], "Inconsistent QA task criteria.")
-    # Verification can succeed even when the example cannot project the assessment.
-    if data["verdict"] == "incomplete":
-        raise Refusal("invalid_projection", "This example cannot project an incomplete QA assessment.", 3)
-    check(data["verdict"] == receipt["state"], "Inconsistent QA result.")
+    # Manager labels its own captures qa-sensei and retains QA's qasensei label on native references.
+    for kind, path, producer in (("qa_export", "export.json", "qa-sensei"),
+                                 ("qa_bundle_manifest", "bundle/manifest.json", "qasensei"),
+                                 ("qa_complete_marker", "bundle/COMPLETE", "qa-sensei"),
+                                 ("native_receipt", "bundle/receipt.json", "qasensei")):
+        refs = [(ref["producer"], ref["sha256"], ref["bytes"])
+                for ref in receipt["artifacts"] if ref["kind"] == kind]
+        check(refs == [(producer, pins[path], len(blobs[pins[path]]))], "Conflicting QA receipt evidence.")
     # Revision 1 and no publication are fixture policy, never claims by QA.
     return {"schema": "sensei.result/1.0",
             "subject": {"workflow_id": data["workflow_id"], "task_id": data["task_id"],
@@ -191,7 +205,7 @@ def qa_example(receipt, captured, case, revision, *, manager_plan=None):
             "assessment": data["verdict"], "effects": native_effect(receipt["effects"]),
             "publication": "not_requested", "recovery": "readback_only", "usage": None, "evidence": evidence,
             "criteria": [{"role": "qa", "id": key, "outcome": value} for key, value in outcomes.items()],
-            "obligations": receipt["obligations"]}
+            "obligations": qa_obligations(receipt, data["verdict"])}
 
 
 def compare(raw, expected, validator):
