@@ -135,6 +135,33 @@ These are deterministic content checks, **not** behavioral QA.
    available to check current state. Neither substitutes for GitHub CI or
    native ReviewSensei approval.
 
+## Settle Code while QA is incomplete
+
+The [installed decision test](../tests/qualify_decision.py) runs
+[candidate QA](qa-admission.md#a-completed-check-can-leave-acceptance-incomplete)
+**before** the independent fixture review. The required check reports
+`skipped`. QA records `incomplete`, and Code still reports
+`candidate_observed` after Review passes. Manager's `resume` settles
+the original Code run while keeping the QA receipt unchanged.
+
+The test compares the [Code readback](https://github.com/malsabbagh/code-sensei/blob/0b1306d925cf5dc02472ea70bf454e0acbdf40ef/docs/configured-providers.md#L505-L523)
+with the original freeze, Manager's Review receipt digest and the single
+recorded typed capture. It counts one fixture review and two QA runs
+(baseline and candidate) through a second `resume`. After moving the checkout
+and run directory aside, it uses `export-artifact` to recover the result,
+outcome and typed evidence by the digests Code returned. Each must match
+the original bytes. Code reports the digests. Manager retains the files.
+
+The decision still lists `op-qa` for reconciliation. Continuity remains
+blocked and `gate --decision` exits 3. No QA export goes to Code.
+Run this case in the [installed pilot](native-pilot.md#qualification)
+from outside the checkouts.
+
+```sh
+python -I -m unittest discover -s "$MANAGER_SOURCE/tests" -p qualify_decision.py \
+  -k test_original_review_settles_code_with_candidate_qa_already_incomplete -v
+```
+
 ## Code installation for a keyed freeze
 
 Install the selected [Code revision](native-pilot.md#current-workflow)

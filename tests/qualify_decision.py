@@ -202,6 +202,79 @@ class InstalledDecision(TransferFixture):
         self.base = self.git("rev-parse", "HEAD")
         return source
 
+    def test_original_review_settles_code_with_candidate_qa_already_incomplete(self):
+        self.start()
+        self.freeze_candidate_outcome("skipped")
+        self.propose()
+        self.dispatch("implement", self.settings)
+        read = ("manager-handoff", "read", "--run-id", self.run)
+        frozen = self.code(*read)["data"]
+        self.assertEqual(frozen["state"], "candidate_observed")
+        self.assertIs(frozen["independently_accepted"], False)
+        self.assertEqual(frozen["candidate"], self.candidate)
+        self.assertEqual(frozen["binding"]["operation_id"], "op-implement")
+
+        # QA finishes first. Its hold belongs to QA even if Code later accepts the candidate.
+        checked = self.dispatch("qa", self.qa)["data"]
+        held = self.task(checked, "qa")
+        self.assertEqual((held["state"], held["attempts"]), ("blocked", 1))
+        self.assertEqual(json.loads(self.read_qa_export(checked, "qa", self.path))["verdict"], "incomplete")
+        reviewed = self.dispatch("review", self.review)["data"]
+        review = self.task(reviewed, "review")["receipt"]
+        self.assertEqual(review["state"], "passed")
+        self.assertEqual(review["candidate"], self.candidate)
+        self.assertEqual(self.code(*read)["data"], frozen)
+        kinds = {"result": "assessment", "outcome": "native_receipt", "typed": "typed_evidence"}
+        self.assertCountEqual([a["kind"] for a in review["artifacts"]], kinds.values())
+        originals = {a["kind"]: Path(a["path"]).read_bytes() for a in review["artifacts"]}
+
+        report = self.cli("resume")["data"]
+        accepted = self.code(*read)["data"]
+        self.assertEqual((accepted["state"], accepted["run_id"]), ("accepted", self.run))
+        self.assertIs(accepted["independently_accepted"], True)
+        self.assertIsNone(accepted["publication"])
+        self.assertEqual(accepted["native_app_approval"], "not_observed")
+        self.assertEqual(accepted["binding"], frozen["binding"])
+        self.assertEqual(accepted["frozen_sha256"], digest(frozen))
+        imported = accepted["review"]
+        self.assertEqual((imported["task_id"], imported["attempt_id"]), ("review", "review.1"))
+        self.assertEqual((imported["operation_id"], imported["receipt_sha256"]),
+                         (review["handoff_operation_id"], digest(review)))
+        self.assertEqual(self.task(report, "implement")["state"], "passed")
+        self.assertEqual(self.task(report, "qa"), held)
+        self.assertEqual(self.task(report, "continuity")["state"], "blocked")
+        self.assertEqual(self.cli("resume")["data"], report)
+        calls = [json.loads(line) for line in self.calls.read_text().splitlines()]
+        self.assertEqual(sum(t == "review-sensei" and "--outcome" in a for t, a in calls), 1)
+        self.assertEqual(sum(t == "qa-sensei" and a[0] == "run" for t, a in calls), 2)
+        self.assertEqual(self.provider_calls.read_text().splitlines(), [self.settings["admission"]["request_digest"]])
+
+        # Reopen Manager without the checkout and run files. Code reads its own retained state.
+        self.manager = ["manager-sensei"]
+        self.repo.rename(self.root / "source-offline")
+        self.db.with_name(self.db.name + ".runs").rename(self.root / "runs-offline")
+        events = self.cli("events")["data"]["events"]
+        capture, = [e for e in events if e["kind"] == "native_capture.v2"]
+        self.assertEqual(capture["payload"]["operation"], imported["operation_id"])
+        self.assertEqual(imported["capture"], capture["payload"]["result"] | {"revision": capture["seq"]})
+        for name, kind in kinds.items():
+            key = imported["capture"][name]
+            self.assertEqual(key, sha(originals[kind]))
+            target = self.root / (name + ".json")
+            self.cli("export-artifact", "--sha256", key, "--output", target)
+            self.assertEqual(target.read_bytes(), originals[kind])
+        self.assertEqual(self.code(*read)["data"], accepted)
+        decision = self.cli("gate", "--decision", expected=3)["data"]
+        self.assertEqual(decision["decision"], "blocked")
+        self.assertIs(decision["delivery_authorized"], False)
+        qa = self.task(decision, "qa")
+        self.assertEqual(qa["receipt_sha256"], digest(held["receipt"]))
+        self.assertEqual((qa["outcomes"], qa["effects"]), ({"sum": "skipped"}, "unknown"))
+        self.assertIs(qa["verified_failure"], False)
+        pending, = decision["unresolved_operations"]
+        self.assertEqual((pending["task_id"], pending["operation_id"]), ("qa", "op-qa"))
+        self.assertEqual(self.cli("events")["data"]["events"], events)
+
     def test_skipped_candidate_check_stays_incomplete_on_journal_replay(self):
         self.start()
         self.manager = ["manager-sensei"]  # Use the installed launcher directly.
