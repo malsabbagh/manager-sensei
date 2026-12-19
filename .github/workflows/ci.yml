@@ -116,6 +116,11 @@ jobs:
           "$prior/bin/python" -m pip install "${code[0]}" "$wheels"/manager_sensei-*.whl "$wheels"/qa_sensei-*.whl "$previous"
           "$prior/bin/python" -m pip check
           export MANAGER_COMPARISON_BIN="$prior/bin"
+          # An independent Manager can read an existing receipt without its peers.
+          python -m venv --without-pip "$RUNNER_TEMP/manager-only"
+          export MANAGER_STANDALONE_BIN="$RUNNER_TEMP/manager-only/bin"
+          python -m pip --python "$MANAGER_STANDALONE_BIN/python" install --no-index "$wheels"/manager_sensei-*.whl
+          python -m pip --python "$MANAGER_STANDALONE_BIN/python" check
           python -I - "$tests" "$src/qa/tests" <<'PY'
           import sys
           import unittest
@@ -156,7 +161,7 @@ jobs:
               (sys.argv[1], "qualify_catalog.py", len(catalog)),
               (sys.argv[1], "qualify_transfer.py", 6),
               (sys.argv[1], "qualify_remediation.py", 3),
-              (sys.argv[1], "qualify_ownership.py", 3),
+              (sys.argv[1], "qualify_ownership.py", 5),
               (sys.argv[1], "qualify_decision.py", 7),
               (sys.argv[1], "qualify_submission.py", 9),
               (sys.argv[1], "qualify_handoff.py", 10),
@@ -171,6 +176,10 @@ jobs:
           ):
               loader = unittest.TestLoader()
               suite = loader.discover(root, pattern=pattern)
+              if pattern == "qualify_ownership.py":
+                  replay = "qualify_ownership.InstalledOwnership.test_manager_alone_refuses_new_work_but_replays_submissions"
+                  if replay not in test_ids(suite):
+                      raise SystemExit(f"Missing standalone submission check: {replay}")
               if pattern == "qualify_review_version.py":
                   refusal = "qualify_review_version.InstalledReviewVersion.test_review_094_cannot_consume_a_pending_review"
                   if refusal not in test_ids(suite):
