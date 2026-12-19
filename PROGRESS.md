@@ -20,6 +20,10 @@ Neither case passes the workflow gate.
 The [result example](docs/protocol-v1.md#mixed-invoice-results) preserves both
 criteria for the failed invoice and holds the incomplete case for which
 the catalog has no lossless mapping.
+The [invoice reader checks](docs/native-catalog.md#comparing-invoice-readers)
+compare Code's local candidate observation with the subject retained by
+Manager. A separate reader compares the per-check outcomes from QA's
+native receipt. Code has no documented QA export intake at this pin.
 
 ## Keyed Code installation
 

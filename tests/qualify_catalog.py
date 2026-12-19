@@ -4,6 +4,7 @@ import os
 import re
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -55,6 +56,18 @@ def projection_schema():
     schema = parse(pinned(ROOT / "schemas/protocol-v1.schema.json", lock["schema_sha256"]))
     Draft202012Validator.check_schema(schema)
     return lock, Draft202012Validator(schema)
+
+
+def invoice_reference(root):
+    # Run the receipt reader without site packages or the catalog's imports.
+    reader = ROOT / "tests/read_invoice.py"
+    return json.loads(subprocess.check_output([sys.executable, "-I", "-S", reader, root], timeout=30))
+
+
+def invoice_summary(receipt, verdict, candidate_pin, receipt_pin):
+    return {"candidate_file_sha256": candidate_pin, "candidate_normalized_sha256": sha(receipt["candidate"]),
+            "receipt_sha256": receipt_pin, "verdict": verdict,
+            "criteria": sorted([key, value] for key, value in receipt["criteria"].items())}
 
 
 class InstalledObservation(CLI):
@@ -192,6 +205,27 @@ class InstalledObservation(CLI):
 class InstalledMixedInvoice(CLI):
     """Replay the two-check QA #16 invoice using only the installed CLIs."""
 
+    def assert_code_candidate(self, root, subject, candidate):
+        # No Code run produced the checkout. Only the QA candidate exists at this point.
+        code = executable("code-sensei")["path"]
+        reply = parse(self.call([code, "--state-dir", root / "code-state", "candidate-receipt",
+                                 "--repository", self.repo, "--candidate", subject, "--json"], expected=3))
+        self.assertEqual((reply["kind"], reply["schema_version"], reply["command"]),
+                         ("command_result", "1.0", "candidate-receipt"))
+        self.assertIs(reply["ok"], True)
+        self.assertEqual((reply["disposition"], reply["state"], reply["errors"]), ("observed", "blocked", []))
+        data = reply["data"]
+        self.assertEqual((data["state"], data["reason_codes"]), ("blocked", ["implementation_run_not_observed"]))
+        self.assertIsNone(reply["run_id"])
+        self.assertIsNone(data["run_id"])
+        self.assertIsNone(data["implementation"])
+        self.assertEqual(data["local_review"]["status"], "not_observed")
+        self.assertIs(data["independently_accepted"], False)
+        self.assertEqual(data["native_app_approval"], "not_observed")
+        self.assertEqual(canonical(data["candidate"]), canonical(candidate))
+        payload = canonical({key: value for key, value in data.items() if key != "receipt"})
+        self.assertEqual((data["receipt"]["sha256"], data["receipt"]["bytes"]), (digest(payload), len(payload)))
+
     def freeze_invoice(self, root, incomplete):
         self.repo = root / "product"
         self.repo.mkdir()
@@ -247,16 +281,19 @@ class InstalledMixedInvoice(CLI):
                          else inputs["fixtures/invoice-v1/product/invoice.py"])
         identity = parse(self.call(["qa-sensei", "candidate", "--plan", plan, "--base-commit", base, "--out", subject]))
         candidate = parse(pinned(subject, identity["sha256"]))
+        self.assertEqual(canonical(candidate), canonical(identity["candidate"]))
         self.assertEqual((candidate["commit"], candidate["tree"]), (base, self.git("rev-parse", "HEAD^{tree}")))
         # Only the declared checker inputs contribute to this digest. The product varies above.
         fixtures = {"check_invoice.py": digest(checker), "check_cart.py": digest(cart),
                     "cart.json": inputs["fixtures/invoice-v1/product/cart.json"]}
         self.assertEqual(candidate["fixture_sha256"], sha(fixtures))
+        self.assert_code_candidate(root, subject, candidate)
+        self.assertEqual(digest(subject.read_bytes()), identity["sha256"])
         bundle = root / "bundle"
         self.call(["qa-sensei", "run", "--plan", plan, "--plan-sha256", plan_sha, "--out", bundle])
         raw = self.call(["qa-sensei", "export", "--bundle", bundle, "--candidate", subject,
                          "--task-id", "qa", "--suite", "invoice-total"])
-        return candidate, plan_sha, raw
+        return candidate, identity["sha256"], plan_sha, raw
 
     def invoice_workflow(self, candidate):
         template = pilot(str(self.repo), candidate["base_commit"])
@@ -282,7 +319,7 @@ class InstalledMixedInvoice(CLI):
             bundle, export = Path(transfer) / "bundle", Path(transfer) / "export.json"
             with tempfile.TemporaryDirectory(dir=self.root) as producer:
                 root = Path(producer)
-                candidate, plan_sha, raw = self.freeze_invoice(root, verdict == "incomplete")
+                candidate, candidate_pin, plan_sha, raw = self.freeze_invoice(root, verdict == "incomplete")
                 native = parse(raw)
                 self.assertEqual((native["execution_status"], native["verdict"]), ("completed", verdict))
                 self.assertCountEqual([(c["id"], c["execution"], c["outcome"]) for c in native["checks"]],
@@ -291,6 +328,7 @@ class InstalledMixedInvoice(CLI):
                 observed = {c["id"]: c["observed"] for c in native["checks"]}
                 self.assertEqual(observed["cart-total"], {"cart_cents": 725})
                 receipt = parse(pinned(root / "bundle/receipt.json", native["native_receipt"]["sha256"]))
+                reference = invoice_reference(root)
                 invoice, = [c for c in receipt["checks"] if c["id"] == "invoice-total"]
                 self.assertEqual(invoice["exit_code"], 0)
                 self.assertEqual(invoice["observed"], observed["invoice-total"])
@@ -338,6 +376,9 @@ class InstalledMixedInvoice(CLI):
             self.assertEqual(self.cli("resume")["data"], report)
         retained = self.cli("report")["data"]
         self.assertEqual(retained, report)
+        retained_receipt = self.task(retained, "qa")["receipt"]
+        self.assertEqual(reference, invoice_summary(retained_receipt, native["verdict"], candidate_pin,
+                                                    pins["bundle/receipt.json"]))
         self.assertEqual(self.cli("gate", expected=3)["data"], report)
         decision = self.cli("gate", "--decision", expected=3)["data"]
         row = self.task(decision, "qa")
@@ -351,7 +392,7 @@ class InstalledMixedInvoice(CLI):
         rebuilt = self.assert_journal_qa("qa", settings, candidate, raw, entry_count=5, task_state=state, verdict=verdict)
         recovered = {p.relative_to(rebuilt): p.read_bytes() for p in rebuilt.rglob("*") if p.is_file()}
         self.assertEqual(recovered, originals)
-        self.assert_invoice_projection(self.task(retained, "qa")["receipt"], native, pins,
+        self.assert_invoice_projection(retained_receipt, native, pins,
                                        (rebuilt.parent / "export.json").read_bytes(), recovered)
         self.assertEqual(self.cli("events")["data"], history)
 
@@ -701,6 +742,9 @@ class NativeCatalog(unittest.TestCase):
                 self.assertEqual(receipt["candidate"], target)
                 self.assertEqual(receipt["state"], case["verdict"])
                 self.assertEqual(receipt["criteria"], {case["check_id"]: case["outcome"]})
+                self.assertEqual(invoice_reference(root),
+                                 invoice_summary(receipt, receipt["state"], case["sha256"]["candidate.json"],
+                                                 case["sha256"]["bundle/receipt.json"]))
                 report = parse(files["bundle/receipt.json"])
                 (check,) = report["checks"]
                 self.assertEqual(check["observed"]["printed_total_cents"], case["observed_cents"])

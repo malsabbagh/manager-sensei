@@ -116,6 +116,47 @@ at the pilot revision. Run the two tests outside the checkouts.
 python -I -m unittest discover -s "$MANAGER_SOURCE/tests" -p qualify_catalog.py -k InstalledMixedInvoice -v
 ```
 
+## Comparing invoice readers
+
+The mixed tests give Code the exact `candidate.json` written by
+`qa-sensei candidate` while the disposable checkout still exists. They use
+[Code's local reference mode](https://github.com/malsabbagh/code-sensei/blob/0b1306d925cf5dc02472ea70bf454e0acbdf40ef/docs/handoff-campaign.md#L255-L281)
+before QA runs either check. With no implementation run, `candidate-receipt`
+exits 3 with `implementation_run_not_observed` and
+`independently_accepted: false`. Code checks the Git subject and carries
+the fixture and environment digests supplied by QA. The test compares the
+whole candidate and checks the digest and length of Code's receipt payload.
+
+At this revision Code accepts the candidate manifest. Its
+[documented command inputs](https://github.com/malsabbagh/code-sensei/blob/0b1306d925cf5dc02472ea70bf454e0acbdf40ef/src/code_sensei/cli.py#L93-L104)
+provide no intake for a `sensei.qa/1.0` export or its per-check outcomes.
+Manager reads the verified export after the checkout is gone. Its fresh
+`report` must agree on the full candidate and preserve each criterion.
+
+The [independent fixture reader](../tests/read_invoice.py) uses only
+`candidate.json` and `bundle/receipt.json`. It reads QA's final `status`
+for every check, including the failed invoice whose checker reported
+`passed`. It retains the native `incomplete` verdict and the blocked row
+even when the cart passes. It does not open the export or import any
+Sensei package. Use it only on the trusted fixtures. The catalog compares
+the raw file digests, normalized candidate digest, verdict and criterion
+rows against separate pins and observations. The installed QA verifier
+and gate remain responsible for evidence verification and the verdict.
+
+Use the [pilot checkouts](#reproduce) to compare the two archived cases.
+Their checkout paths are historical, so Code only observes the fresh
+mixed candidates. The archive test uses Manager's QA adapter and the
+installed QA CLI. The mixed tests exercise all three installed CLIs.
+
+```sh
+for fixture in baseline candidate
+do
+  python -I -S "$MANAGER_SOURCE/tests/read_invoice.py" "$QA_SENSEI_FIXTURE_SOURCE/fixtures/manager-m1/v1/$fixture"
+done
+python -I -m unittest discover -s "$MANAGER_SOURCE/tests" -p qualify_catalog.py \
+  -k InstalledMixedInvoice -k test_installed_qa_verification_and_manager_observation -v
+```
+
 ## Reproduce the invoice diff
 
 Before it opens either archived plan or candidate, the test rebuilds
