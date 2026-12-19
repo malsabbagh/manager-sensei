@@ -135,6 +135,19 @@ with exit 2. Restoring it lets the verifier return each original export
 byte for byte with exit 0. The separate `qa-sensei gate` still fails the
 325-cent baseline (exit 1) and passes the 725-cent candidate (exit 0).
 
+The installed `test_full_qa_result_restores_all_69_references` case uses
+the [pinned QA CLI](https://github.com/malsabbagh/qa-sensei/commit/8e81258c45ecf58872321c43bb0cb746b710c0c6)
+to run 32 local arithmetic checks once. Their distinct stdout and stderr
+logs, the plan and the receipt fill all 66 manifest entries. The export,
+manifest and completion marker bring the projected result to 69 references.
+This exercises the entry count with small files.
+
+After the original bundle and export are gone, the test validates the
+serialized result and restores the files from Manager's retained bytes.
+It supplies the frozen candidate separately. `qa-sensei verify-export`
+returns the original export byte for byte (exit 0). All 32 mismatches
+remain failures and `qa-sensei gate` exits 1 without rerunning a check.
+
 ## Review evidence round trip
 
 The [installed catalog test](../tests/qualify_catalog.py) imports the

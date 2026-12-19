@@ -104,6 +104,7 @@ jobs:
           # A new test must not hide the loss of an installed catalog check.
           catalog = {
               "qualify_catalog.InstalledObservation.test_installed_observe_projection_matches_retained_qa_receipt",
+              "qualify_catalog.InstalledQAResult.test_full_qa_result_restores_all_69_references",
               "qualify_catalog.NativeCatalog.test_proposed_records_cannot_authorize_delivery",
               "qualify_catalog.NativeCatalog.test_schema_alone_does_not_establish_provenance",
               "qualify_catalog.NativeCatalog.test_unsupported_state_or_ambiguous_bytes_cannot_be_imported",
