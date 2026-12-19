@@ -107,6 +107,15 @@ jobs:
           python -m pip install "${code[0]}[review]" "$wheels"/manager_sensei-*.whl "$wheels"/qa_sensei-*.whl "$review"
           python -m pip check
           python -I "$tests/qualify_installation.py" "$wheels" "$lock" "$GITHUB_WORKSPACE" "$src/code" "$src/qa" > "$RUNNER_TEMP/pilot-installation.json"
+          # Refusal control only. Keep the old wheel out of the qualified set and PATH.
+          prior="$RUNNER_TEMP/review-comparison"
+          python -m venv "$prior"
+          python -m pip download --no-deps --only-binary=:all: --dest "$prior" 'review-sensei==0.9.4'
+          previous="$prior/review_sensei-0.9.4-py3-none-any.whl"
+          printf '%s  %s\n' 83f64f830198ebb7f708762f9f2c8500353d978ea6f011d202c4056c16f21264 "$previous" | shasum -a 256 -c -
+          "$prior/bin/python" -m pip install "${code[0]}" "$wheels"/manager_sensei-*.whl "$wheels"/qa_sensei-*.whl "$previous"
+          "$prior/bin/python" -m pip check
+          export MANAGER_COMPARISON_BIN="$prior/bin"
           python -I - "$tests" "$src/qa/tests" <<'PY'
           import sys
           import unittest
@@ -142,6 +151,7 @@ jobs:
                       yield item.id()
 
           for root, pattern, minimum in (
+              (sys.argv[1], "qualify_review_version.py", 1),
               (sys.argv[1], "test*.py", 131),
               (sys.argv[1], "qualify_catalog.py", len(catalog)),
               (sys.argv[1], "qualify_transfer.py", 6),
@@ -161,6 +171,10 @@ jobs:
           ):
               loader = unittest.TestLoader()
               suite = loader.discover(root, pattern=pattern)
+              if pattern == "qualify_review_version.py":
+                  refusal = "qualify_review_version.InstalledReviewVersion.test_review_094_cannot_consume_a_pending_review"
+                  if refusal not in test_ids(suite):
+                      raise SystemExit(f"Missing installed version check: {refusal}")
               if pattern == "qualify_catalog.py":
                   if loader.errors:
                       raise SystemExit("\n".join(loader.errors))
