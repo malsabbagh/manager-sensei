@@ -192,16 +192,71 @@ class InstalledDecision(TransferFixture):
         self.assertEqual(self.task(recovered, "qa")["state"], "blocked")
         self.assertFalse((self.repo / self.observation_log).exists())
 
-    def test_explicit_zero_exit_qa_failure_survives_reply_loss_and_missing_review(self):
-        self.start()
-        # Freeze a separate negative control before baseline. The candidate
-        # reports failure even though the sum and process exit both look good.
+    def freeze_candidate_outcome(self, status):
+        # Freeze the same checker for baseline and candidate before either runs.
         source = self.repo / "check_sum.py"
         self.assertEqual(source.read_text().count("'status':'passed'"), 1)
         source.write_text(source.read_text().replace(
-            "'status':'passed'", "'status': ('failed' if value == 5 else 'passed')"))
-        self.git("commit", "-qam", "Freeze the deliberate failure control")
+            "'status':'passed'", f"'status': ({status!r} if value == 5 else 'passed')"))
+        self.git("commit", "-qam", f"Freeze the {status} candidate observation")
         self.base = self.git("rev-parse", "HEAD")
+        return source
+
+    def test_skipped_candidate_check_stays_incomplete_on_journal_replay(self):
+        self.start()
+        self.manager = ["manager-sensei"]  # Use the installed launcher directly.
+        self.freeze_candidate_outcome("skipped")
+        self.propose()
+        self.dispatch("implement", self.settings)
+        self.dispatch("review", self.review)
+        ready = self.cli("resume")["data"]
+        for task_id in ("qualify", "implement", "review"):
+            self.assertEqual(self.task(ready, task_id)["state"], "passed")
+
+        report = self.dispatch("qa", self.qa)["data"]
+        qa = self.task(report, "qa")
+        self.assertEqual((qa["state"], qa["attempts"]), ("blocked", 1))
+        self.assertEqual(self.task(report, "continuity")["state"], "blocked")
+        original_gate = self.call(["qa-sensei", "gate", "--bundle", qa["receipt"]["component_run_ref"]], expected=2)
+        self.assertEqual(json.loads(original_gate)["verdict"], "incomplete")
+        original = self.read_qa_export(report, "qa", self.path)
+        check, = json.loads(original)["checks"]
+        self.assertEqual((check["execution"], check["outcome"]), ("completed", "skipped"))
+        events = self.cli("events")
+        self.assertEqual(self.cli("resume")["data"], report)
+        decision = self.cli("gate", "--decision", "--require-current", expected=3)["data"]
+        self.assertEqual(decision["decision"], "blocked")
+        self.assertIs(decision["delivery_authorized"], False)
+        row = self.task(decision, "qa")
+        self.assertEqual(row["outcomes"], {"sum": "skipped"})
+        self.assertEqual(row["effects"], "unknown")
+        self.assertIs(row["verified_failure"], False)
+        pending, = decision["unresolved_operations"]
+        self.assertEqual((pending["task_id"], pending["operation_id"]), ("qa", "op-qa"))
+
+        offline = self.root / "source-offline"
+        self.repo.rename(offline)
+        self.db.with_name(self.db.name + ".runs").rename(self.root / "runs-offline")
+        bundle = self.assert_journal_qa("qa", self.qa, self.candidate, original, entry_count=4,
+                                        task_state="blocked", verdict="incomplete")
+        # The recorded gate names the original bundle. A new gate names the restored one.
+        gate_ref, = [a for a in qa["receipt"]["artifacts"] if a["kind"] == "qa_gate"]
+        retained = self.root / "original-gate.json"
+        self.cli("export-artifact", "--sha256", gate_ref["sha256"], "--output", retained)
+        self.assertEqual(retained.read_bytes(), original_gate)
+        native, = json.loads((bundle / "receipt.json").read_bytes())["checks"]
+        self.assertEqual((native["exit_code"], native["reported_status"], native["required"]), (0, "skipped", True))
+        self.assertEqual(native["observed"], native["expected"])
+        replay = json.loads(self.call(["qa-sensei", "report", "--bundle", bundle]))
+        self.assertEqual((replay["execution_status"], replay["evidence_integrity"], replay["verdict"]),
+                         ("completed", "passed", "incomplete"))
+        self.assertEqual(self.cli("gate", expected=3)["data"], report)
+        self.assertEqual(self.cli("events"), events)
+        self.assertEqual((offline / self.observation_log).read_text(), "5\n")
+
+    def test_explicit_zero_exit_qa_failure_survives_reply_loss_and_missing_review(self):
+        self.start()
+        source = self.freeze_candidate_outcome("failed")
         oracle = sha(source.read_bytes())
         self.propose()
         self.dispatch("implement", self.settings)
