@@ -49,12 +49,16 @@ The corresponding command's `data` adds `revision` from the event's `seq`.
 | Only `sensei.manager.submission/1.0` | `acknowledgement`, `behavior_digest`, `handoff_revision` |
 | Only `sensei.manager.followup/1.0` | `submission_id`, `action`, `outcome`, `component`, `native_run_id`, `effects`, `receipt_sha256`, `unresolved`, `cancellation_confirmed` |
 
-The test checks the field names and values for each command separately.
+The test requires the listed fields and checks their values for each
+command separately. Additional fields can coexist with these examples.
+It also matches the submission's `handoff_revision` to the sequence of
+the original `dispatch.v1` event for `baseline-once`.
 It compares both request digests with the original settings bytes before
 checking the projection. The projection reader only receives journal data.
 
 The [example reader](../tests/protocol_examples.py) builds the operation
-from the recovered bytes, observation and settled QA receipt. Before
+from the recovered bytes, the nested `native_followup.v1` command receipt
+and the settled QA receipt. Before
 submission the test fixes the expected subject using the plan's workflow,
 task `qualify`, revision 1 and role `qa`. Both command receipts identify the
 workflow, task and revision. Status supplies the role. Effects are

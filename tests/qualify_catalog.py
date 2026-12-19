@@ -50,7 +50,11 @@ def projection_schema():
 
 
 class InstalledObservation(CLI):
-    # Observed on this fixture at events[].payload.receipt for each command.
+    """CLI.setUp gives each test a temporary root, journal path and environment.
+
+    CLI.make_product creates the repo and baseline with CLI.observation_log.
+    """
+    # Required fields at events[].payload.receipt for these v1 commands.
     COMMON = {"schema", "command_id", "workflow_id", "task_id", "task_revision", "attempt_id",
               "handoff_operation_id", "request_sha256", "handoff_sha256"}
     RETAINED = {
@@ -61,11 +65,11 @@ class InstalledObservation(CLI):
 
     def retained_command(self, history, kind, acknowledgment):
         event, = [e for e in history if e["kind"] == kind]
-        self.assertEqual(set(event["payload"]), {"kind", "receipt"}, kind)
+        self.assertLessEqual({"kind", "receipt"}, event["payload"].keys(), kind)
         self.assertEqual(event["payload"]["kind"], kind)
         saved = event["payload"]["receipt"]
-        self.assertEqual(set(saved), self.RETAINED[kind], kind)
-        self.assertEqual(set(acknowledgment), self.RETAINED[kind] | {"revision"}, kind)
+        self.assertLessEqual(self.RETAINED[kind], saved.keys(), kind)
+        self.assertLessEqual(self.RETAINED[kind] | {"revision"}, acknowledgment.keys(), kind)
         self.assertEqual(event["operation_id"], saved["command_id"])
         self.assertEqual(event["seq"], acknowledgment["revision"])
         for key in sorted(self.RETAINED[kind]):
@@ -111,6 +115,7 @@ class InstalledObservation(CLI):
         self.assertEqual(baseline["attempts"], 1)
         self.assertEqual(operation["attempt_id"], "qualify.1")
         self.assertEqual(operation["operation_id"], "baseline-once")
+        self.assertEqual((self.repo / self.observation_log).read_text(), "-1\n")
 
         args = ("handoff", "--action", "observe", "--command-id", "inspect-1", "--submission-id", "submit-baseline",
                 "--handoff-operation-id", "baseline-once", "--expected-revision", before["revision"])
@@ -121,9 +126,12 @@ class InstalledObservation(CLI):
         offline = self.root / "offline"
         offline.mkdir()
         runs = self.db.with_name(self.db.name + ".runs")
+        self.assertTrue(Path(baseline["receipt"]["component_run_ref"]).is_relative_to(runs))
         for path in (self.repo, self.root / "workflow.json", self.root / "baseline", runs):
             path.rename(offline / path.name)
         history = self.cli("events")["data"]["events"]
+        handoff, = [e for e in history if e["operation_id"] == "baseline-once"]
+        self.assertEqual(handoff["kind"], "dispatch.v1")
         submission = self.retained_command(history, "native_submit.v1", submitted)
         followup = self.retained_command(history, "native_followup.v1", observed)
         after = self.cli("status")["data"]
@@ -135,7 +143,8 @@ class InstalledObservation(CLI):
 
         self.assertEqual(submission["schema"], "sensei.manager.submission/1.0")
         self.assertEqual(submission["acknowledgement"], "reserved")
-        self.assertEqual(submission["handoff_revision"], submitted["revision"] - 1)
+        self.assertEqual(submission["handoff_revision"], handoff["seq"])
+        self.assertEqual(submitted["revision"], handoff["seq"] + 1)
         self.assertEqual(submission["behavior_digest"], before["behavior_digest"])
         self.assertEqual(submission["command_id"], "submit-baseline")
         self.assertEqual(submission["workflow_id"], plan["workflow_id"])
@@ -155,10 +164,13 @@ class InstalledObservation(CLI):
         self.assertIs(followup["cancellation_confirmed"], False)
         self.assertEqual(followup["attempt_id"], operation["attempt_id"])
         raw = self.journal_projection(submission, followup, receipt)
+        projected = parse(raw)
+        self.assertEqual(projected["subject"], subject)
+        self.assertEqual(raw, canonical(expected))
         self.assertEqual(compare(raw, expected, validator), sha(expected))
         # The projected reference must independently recover the original file.
         restored = self.root / "restored.json"
-        self.cli("export-artifact", "--sha256", parse(raw)["request_sha256"], "--output", restored)
+        self.cli("export-artifact", "--sha256", projected["request_sha256"], "--output", restored)
         self.assertEqual(restored.read_bytes(), original)
         self.assertEqual(self.cli(*args)["data"], observed)
         self.assertEqual(self.cli("status")["data"], after)
