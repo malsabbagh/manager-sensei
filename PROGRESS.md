@@ -65,7 +65,10 @@ accepts a proposed document as delivery evidence.
 
 The [installed checkpoint round trip](docs/protocol-v1.md#code-checkpoint-round-trip)
 checks all three effect values and recovers the original Code fixture from
-an operator journal. The confirmed checkpoint still leaves assessment pending.
+an operator journal. After restart, the `record` projection keeps Manager's
+command ID distinct from the Code submission while preserving the original
+request digest, handoff and run. The confirmed checkpoint still leaves
+assessment pending.
 
 The [QA evidence round trip](docs/protocol-v1.md#qa-evidence-round-trip)
 restores both invoice bundles from the published references and retained
