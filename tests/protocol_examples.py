@@ -78,6 +78,26 @@ def code_examples(inputs, revisions):
     return {"task": task, "context": context, "operation": operation, "artifact": ref, "result": result, "gate": gate}
 
 
+def qa_observation(followup, receipt):
+    """Project a settled local QA observation from the retained Manager event."""
+    validate_receipt(receipt)
+    fields(followup, ("schema", "action", "outcome", "component", "unresolved", "receipt_sha256", "effects",
+                      "workflow_id", "task_id", "task_revision", "command_id", "handoff_operation_id",
+                      "request_sha256", "native_run_id"), "QA follow-up")
+    check(followup["schema"] == "sensei.manager.followup/1.0" and followup["action"] == "observe"
+          and followup["outcome"] == "observed" and followup["component"] == "qa-sensei"
+          and followup["unresolved"] is False and followup["native_run_id"] is None,
+          "Expected a settled QA observation.")
+    check(followup["receipt_sha256"] == sha(receipt)
+          and all(followup[k] == receipt[k] for k in ("workflow_id", "task_id", "handoff_operation_id", "effects")),
+          "Observation differs from the retained QA receipt.")
+    subject = {k: followup[k] for k in ("workflow_id", "task_id", "task_revision")} | {"role": "qa"}
+    return {"schema": "sensei.operation/1.0", "subject": subject, "command": followup["action"],
+            "command_id": followup["command_id"], "handoff_operation_id": followup["handoff_operation_id"],
+            "request_sha256": followup["request_sha256"], "component_run_ref": followup["native_run_id"],
+            "effects": native_effect(followup["effects"])}
+
+
 def qa_example(receipt, captured, case, revision):
     """Use only the completed Manager observation of QA's own verified export."""
     validate_receipt(receipt)

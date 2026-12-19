@@ -9,7 +9,8 @@ import unittest
 from jsonschema import Draft202012Validator
 
 from code_handoff_example import assess
-from protocol_examples import code_examples, compare, native_effect, qa_example
+from protocol_examples import code_examples, compare, native_effect, qa_example, qa_observation
+from test_native import CLI, pilot, save
 from manager_sensei import qa_adapter, review_adapter
 from manager_sensei.core import Refusal, build_plan, canonical, parse, sha, validate_candidate, validate_receipt
 from manager_sensei.native import Evidence, digest, executable, invoke, read
@@ -41,6 +42,68 @@ def clean_subject(candidate, source):
     return target
 
 
+def projection_schema():
+    lock = parse(pinned(ROOT / "examples/protocol-v1/projection-lock.json", PROJECTION_LOCK_SHA256))
+    schema = parse(pinned(ROOT / "schemas/protocol-v1.schema.json", lock["schema_sha256"]))
+    Draft202012Validator.check_schema(schema)
+    return lock, Draft202012Validator(schema)
+
+
+class InstalledObservation(CLI):
+    def test_installed_observe_projection_matches_retained_qa_receipt(self):
+        _, validator = projection_schema()
+        self.manager = [executable("manager-sensei")["path"]]
+        self.env.pop("PYTHONPATH", None)
+        self.make_product()
+        self.init(pilot(str(self.repo), self.base))
+        request = self.root / "baseline-settings.json"
+        save(request, self.freeze_qa("baseline"))
+        original = request.read_bytes()
+        self.assertTrue(original.endswith(b"\n"))
+        submitted = self.cli("submit", "--task-id", "qualify", "--task-revision", 1,
+                             "--command-id", "submit-baseline", "--handoff-operation-id", "baseline-once",
+                             "--expected-revision", 1, "--input", request)["data"]
+        request.unlink()
+        before = self.cli("status")["data"]
+        baseline = self.task(before, "qualify")
+        self.assertEqual((baseline["role"], baseline["state"]), ("qa", "passed"))
+        self.assertEqual(baseline["receipt"]["effects"], "confirmed")
+
+        args = ("handoff", "--action", "observe", "--command-id", "inspect-1", "--submission-id", "submit-baseline",
+                "--handoff-operation-id", "baseline-once", "--expected-revision", before["revision"])
+        observed = self.cli(*args)["data"]
+        self.assertEqual(submitted["command_id"], "submit-baseline")
+        self.assertEqual(observed["submission_id"], submitted["command_id"])
+        for key in ("workflow_id", "task_id", "task_revision", "attempt_id", "handoff_operation_id",
+                    "request_sha256", "handoff_sha256"):
+            self.assertEqual(observed[key], submitted[key], key)
+
+        # Rebuild the acknowledgment from the journal in a new process.
+        event, = self.cli("events", "--after-seq", before["revision"])["data"]["events"]
+        self.assertEqual((event["kind"], event["operation_id"]), ("native_followup.v1", "inspect-1"))
+        retained = event["payload"]["receipt"]
+        self.assertEqual(retained | {"revision": event["seq"]}, observed)
+        after = self.cli("status")["data"]
+        self.assertEqual(after["revision"], event["seq"])
+        self.assertEqual(after["handoffs_used"], 1)
+        receipt = self.task(after, "qualify")["receipt"]
+        self.assertEqual(receipt, baseline["receipt"])
+
+        # Use the original settings bytes and keep QA's local bundle path out of the run ID.
+        expected = {"schema": "sensei.operation/1.0", "command": "observe", "command_id": "inspect-1",
+                    "subject": {"workflow_id": "addition-pilot", "task_id": "qualify", "task_revision": 1, "role": "qa"},
+                    "handoff_operation_id": "baseline-once", "request_sha256": digest(original),
+                    "component_run_ref": None, "effects": "confirmed"}
+        raw = canonical(qa_observation(retained, receipt))
+        self.assertEqual(compare(raw, expected, validator), sha(expected))
+        restored = self.root / "restored.json"
+        self.cli("export-artifact", "--sha256", parse(raw)["request_sha256"], "--output", restored)
+        self.assertEqual(restored.read_bytes(), original)
+        self.assertEqual(self.cli(*args)["data"], observed)
+        self.assertEqual(self.cli("status")["data"], after)
+        self.assertEqual((self.repo / self.observation_log).read_text(), "-1\n")
+
+
 class NativeCatalog(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -59,11 +122,7 @@ class NativeCatalog(unittest.TestCase):
 
     def setUp(self):
         base = ROOT / "examples/protocol-v1"
-        lock = parse(pinned(base / "projection-lock.json", PROJECTION_LOCK_SHA256))
-        raw = pinned(ROOT / "schemas/protocol-v1.schema.json", lock["schema_sha256"])
-        schema = parse(raw)
-        Draft202012Validator.check_schema(schema)
-        self.validator = Draft202012Validator(schema)
+        lock, self.validator = projection_schema()
         self.examples = parse(pinned(base / "projections.json", lock["examples_sha256"]))
         self.normalized = lock["normalized_sha256"]
         self.assertEqual(set(self.examples), set(self.normalized))
