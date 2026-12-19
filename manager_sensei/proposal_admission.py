@@ -109,7 +109,7 @@ def _profile(settings):
 
 def _invoke(tool, args, root, timeout):
     # Pass no account configuration or inherited Python/Git settings to
-    # the installed reader. The CLI uses explicit existing State.
+    # the installed reader or fixture owner. The CLI uses explicit State.
     env = {"HOME": str(root), "PATH": os.defpath, "PYTHONNOUSERSITE": "1", "PYTHONSAFEPATH": "1",
            "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPYCACHEPREFIX": str(root / "cache"),
            "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_NO_REPLACE_OBJECTS": "1",
@@ -125,11 +125,21 @@ def _check_paths(bound, settings):
           "Restore the original Code state and checkout.")
 
 
-def call(bound, settings, command, *, handoff=None):
+def call(bound, settings, command, *, handoff=None, reservation=None, include_reservation=True):
+    if command == "run":
+        # Only propose's winner may submit. A readback or a preflight
+        # lacks the committed Manager acknowledgement.
+        check(type(reservation) is dict and reservation.get("acknowledgement") == "reserved"
+              and reservation.get("schema") == "sensei.manager.proposal-reservation/1.0"
+              and reservation["handoff_digest"] == handoff and reservation["identity_sha256"] == sha(bound)
+              and reservation["executable_sha256"] == bound["tool"]["sha256"]
+              and canonical(owner_record(bound, reservation["command_id"], reservation["handoff_operation_id"]))
+                  == canonical(settings["admission"]["proposal_owner"]),
+              "Only the original reserved proposal may submit.")
     with TemporaryDirectory() as temp:
         root = Path(temp)
-        check(command in {"providers", "prepare-provider-task", "provider-operation"},
-              "Only inspect the configured proposal.")
+        check(command in {"providers", "prepare-provider-task", "provider-operation", "run"},
+              "Use only the configured proposal route.")
         args = ["--state-dir", settings["state_dir"], "--json", command]
         if command in {"providers", "prepare-provider-task"}:
             args.append("--existing-state")
@@ -140,13 +150,15 @@ def call(bound, settings, command, *, handoff=None):
                 args.extend(["codex", "--request", path])
             else:
                 pin = settings["admission"]
-                check(command == "provider-operation" and handoff, "Only read back the original operation.")
+                check(handoff, "Use the original operation.")
                 args.extend(["--provider", "codex", "--request", path, "--key", pin["command_id"],
                              "--expected-plan-digest", pin["request_digest"],
                              "--expected-configuration-digest", pin["configuration_digest"],
                              "--handoff-digest", handoff])
+                if command == "provider-operation" and include_reservation:
+                    args.append("--include-reservation")
         _check_paths(bound, settings)
-        result = _invoke(bound["tool"], args, root, timeout=15)
+        result = _invoke(bound["tool"], args, root, timeout=75 if command == "run" else 15)
         _check_paths(bound, settings)
         return result
 
@@ -161,9 +173,11 @@ def admit(binding, handoff_id, command_id, settings):
     for command in ("run", "provider-operation"):
         with TemporaryDirectory() as private:
             status, help_text = _invoke(tool, [command, "--help"], Path(private), timeout=10)
-        check(status == 0 and all(flag in help_text.split() for flag in (
-            b"--handoff-digest", b"--expected-plan-digest", b"--expected-configuration-digest", b"--key")),
-            "Install the qualified Code CLI with keyed approval and readback.")
+        required = {b"--handoff-digest", b"--expected-plan-digest", b"--expected-configuration-digest", b"--key"}
+        if command == "provider-operation":
+            required.add(b"--include-reservation")
+        check(status == 0 and required.issubset(help_text.split()),
+              "Install the qualified Code CLI with keyed approval and reservation readback.")
     status, raw = call(original, settings, "providers")
     check(status == 0, "Could not inspect the configured Code provider.")
     providers = _observation(raw, "providers")

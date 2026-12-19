@@ -292,6 +292,10 @@ def collect(journal, handoff, *, launch=False):
 
 def resume(journal):
     for pending in journal.report()["unresolved_operations"]:
+        if pending["action"] == "read_existing_proposal":
+            from .proposal import recover
+            recover(journal, pending["operation_id"])
+            continue
         h = journal.operation(pending["operation_id"])
         if h and h.get("dispatch") == "intent_committed":
             collect(journal, h)

@@ -45,7 +45,7 @@ route. These commands establish no account, enforcement of a spending
 limit, task authority, checkout identity or approval. Continue to require
 the original inputs and checks below for any fixture operation.
 
-For an isolated [configured proposal preflight](proposal-admission.md),
+For an isolated [Manager-owned proposal](proposal-admission.md),
 bind the optional owner record before approval. Keep the manual request
 below unchanged when using the operator procedure.
 
@@ -84,7 +84,10 @@ These are deterministic content checks, **not** behavioral QA.
 
 ## Move the existing run forward
 
-1. Dispatch baseline QA. Only after qualification, use the configured
+1. Dispatch baseline QA. If the approved admission contains `proposal_owner`,
+   follow [Manager reservation and inspection](proposal-admission.md#reserve-one-original-operation)
+   and go directly to step 2 after manual application. Otherwise use the
+   following operator procedure after qualification. Use the configured
    synthetic Code owner once. Use the approved plan and configuration
    values, the original State and the same key for launch and lookup.
 
@@ -136,10 +139,10 @@ These are deterministic content checks, **not** behavioral QA.
 
 Install the selected [Code revision](native-pilot.md#current-workflow)
 from its local pip wheel in the shared virtual environment. The archive
-SHA-256 is `c91ee0ecfab58495bfe66c30d8e48894712d150fcdeffbceb9bb80458ab219b7`.
+SHA-256 is `0cbc668a87cf7369f52bb275bef8a9a28f5ae13b181b96766737863244e94015`.
 For the 218 original wheel members other than `RECORD`, the digest of the
 canonical path-to-SHA-256 map is
-`0ec2420a08f4b532c9d44b087c0b7655309f35b4bb48fc362a016105cd52f518`.
+`25ba48aa756422ead6010b78ebd858d31e055ee5fb5631797cab8b440e3100a5`.
 Use the pinned build tools, source modes and timestamp. A version string
 or equivalent help output is insufficient.
 

@@ -54,6 +54,12 @@ The [configured proposal check](docs/proposal-admission.md) reads a
 specifically approved synthetic profile, an existing Code State, the
 baseline and the current settlement policy without claiming work.
 
+[Manager-owned fixture proposals](docs/proposal-admission.md#reserve-one-original-operation)
+use the configured Code CLI once. A lost launch or reply keeps the original
+attempt. Readback can move that same operation to manual application and
+freeze. Independent Review, QA and continuity remain mandatory. This
+opt-in path does not establish a live route.
+
 ## Proposed protocol projections
 
 [Manager #8](https://github.com/malsabbagh/manager-sensei/issues/8)

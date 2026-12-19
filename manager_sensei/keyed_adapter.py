@@ -18,6 +18,11 @@ COMPONENT = "code-sensei"
 
 def prepare(h, settings, root, journal):
     c = validate_settings(h["task"], h["source"], settings)
+    if "proposal_owner" in settings["admission"]:
+        from .proposal import reservation
+        ack = reservation(journal)
+        check(ack and ack["handoff_operation_id"] == h["operation_id"],
+              "Start and observe the original managed proposal before freezing the candidate.")
     repo = admitted_checkout(h["source"], c)
     info = {"run_ref": settings["run_id"], "repository": str(repo), "git": executable("git"),
             "state_identity": directory_identity(Path(settings["state_dir"]), label="Code state"),
@@ -58,9 +63,9 @@ def _data(raw, h):
     return data
 
 
-def _common(journal, h):
+def _common(journal, h, *, implementation=None):
     return {"schema": "code-sensei.manager-handoff/1", "run_id": h["native"]["run_ref"],
-            "binding": bind(journal, h), "qualification": "synthetic",
+            "binding": bind(journal, h, implementation=implementation), "qualification": "synthetic",
             "native_app_approval": "not_observed", "publication": None}
 
 
@@ -78,7 +83,7 @@ def _frozen(journal, h, raw, evidence):
               "native_event_sha256", "reservation_sha256", "proposal_digest", "patch_sha256")),
           "The implementation differs from the admitted Code task.")
     checks = {"kind": "approved_postimages", "passed": pin["expectations"]}
-    expected = {**_common(journal, h), "state": "candidate_observed", "independently_accepted": False,
+    expected = {**_common(journal, h, implementation=impl), "state": "candidate_observed", "independently_accepted": False,
                 "implementation": impl, "candidate": c, "developer_checks": checks,
                 "snapshot_sha256": n["snapshot_sha256"], "inventory_sha256": sha(n["inventory"])}
     check(canonical(data) == canonical(expected), "The frozen Code evidence is inconsistent.")

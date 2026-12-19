@@ -473,6 +473,12 @@ class Journal:
         if table == "native_workflow" and row is not None:
             # The originating runtime owns every new operation on a retired plan.
             _require_current_native_code_route(json.loads(row["plan"]))
+            # A proposal holds its handoff ID before the dispatch intent
+            # exists. No other new command can consume that exact ID.
+            # Unrelated IDs proceed, and committed replays returned above.
+            if payload["kind"] != "dispatch.v1":
+                require(self.db.execute("SELECT 1 FROM task WHERE active_operation=?", (operation_id,)).fetchone() is None,
+                        "handoff_conflict", "That operation ID belongs to an active task.", 3)
         revision = row["revision"] if row else 0
         require(revision == expected_revision, "revision_conflict", "Refresh status before changing this workflow.", 3)
         result = action()
@@ -803,6 +809,10 @@ class Journal:
         plan, task, rows = self._claimable(task_id, native=native)
         attempt = rows[task_id]["attempts"] + 1
         self.db.execute("UPDATE task SET state='running', attempts=?, active_operation=? WHERE id=?", (attempt, operation_id, task_id))
+        return self._handoff(plan, task, rows, operation_id, attempt)
+
+    def _handoff(self, plan, task, rows, operation_id, attempt):
+        task_id = task["task_id"]
         return {"schema": "sensei.manager.handoff/1.0", "workflow_id": plan["workflow_id"],
                 "task_id": task_id, "attempt_id": f"{task_id}.{attempt}", "operation_id": operation_id,
                 "source": plan["source"], "candidate": self._candidate(rows, plan),
@@ -814,9 +824,36 @@ class Journal:
         return self._mutate(operation_id, {"kind": "claim", "task_id": task_id}, expected_revision,
                             lambda: self._reserve(task_id, operation_id, native=False))
 
-    def _prepare_intent(self, task_id, operation_id, prepare):
-        handoff = self._reserve(task_id, operation_id, native=True)
-        intent = prepare(handoff)
+    def _prepare_intent(self, task_id, operation_id, settings, prepare):
+        pin = settings.get("admission") if type(settings) is dict else None
+        if type(pin) is not dict or "proposal_owner" not in pin:
+            handoff = self._reserve(task_id, operation_id, native=True)
+            intent = prepare(handoff)
+        else:
+            from .review_exchange import validate_admission
+
+            plan, _ = self._workflow()
+            task = next((t for t in plan["tasks"] if t["task_id"] == task_id), None)
+            require(task and task["role"] == "code" and plan["routes"]["code"]["profile_ref"] == KEYED_CODE_PROFILE,
+                    "proposal_mismatch", "Use the approved keyed Code task.", 3)
+            validate_admission(task, pin, managed=True)
+            from . import proposal
+
+            prior = proposal.freeze(self, task_id, operation_id)
+            require(prior is not None, "proposal_mismatch", "Reserve the original managed proposal before freeze.", 3)
+            ack, original, observed, identity = prior
+            rows = self._rows()
+            handoff = self._handoff(plan, task, rows, operation_id, rows[task_id]["attempts"])
+            require(handoff["attempt_id"] == ack["attempt_id"], "proposal_mismatch",
+                    "Use the reserved attempt.", 3)
+            intent = prepare(handoff)
+            require(intent["run_ref"] == observed["run_id"] and intent["tool"] == identity["tool"]
+                    and intent["state_identity"] == identity["state_identity"]
+                    and intent["checkout_identity"] == identity["checkout_identity"]
+                    and intent["settings"]["state_dir"] == original["state_dir"]
+                    and canonical(intent["settings"]["admission"]) == canonical(original["admission"]),
+                    "proposal_mismatch", "Freeze the original observed proposal.", 3)
+            intent["proposal_sha256"] = sha(ack)
         return handoff | {"dispatch": "intent_committed", "native": intent,
                           "next_action": "reconcile_native_evidence"}
 
@@ -826,7 +863,7 @@ class Journal:
 
         def action():
             nonlocal launch
-            handoff = self._prepare_intent(task_id, operation_id, prepare)
+            handoff = self._prepare_intent(task_id, operation_id, settings, prepare)
             launch = True
             return handoff
 
@@ -882,7 +919,7 @@ class Journal:
                     "Use the original command to observe this handoff.", 3)
             intent = {"kind": "dispatch.v1", "task_id": task_id, "settings": settings}
             handoff = self._mutate_locked(handoff_id, intent, revision,
-                                          lambda: self._prepare_intent(task_id, handoff_id, prepare))
+                                          lambda: self._prepare_intent(task_id, handoff_id, settings, prepare))
             self._store_blob(request["request_sha256"], raw)
             receipt = {**request, "schema": "sensei.manager.submission/1.0", "acknowledgement": "reserved",
                        "handoff_sha256": sha(handoff), "workflow_id": handoff["workflow_id"],
@@ -1001,6 +1038,14 @@ class Journal:
                 original, projection = payload["operation"], payload["result"]
                 if (type(original) is not str or operation_id != "capture." + sha(original)
                         or type(projection) is not dict):
+                    return None
+            elif row["kind"] in {"native_proposal.v1", "native_proposal_observed.v1"}:
+                projection = payload["receipt"]
+                if type(projection) is not dict or type(projection.get("command_id")) is not str:
+                    return None
+                original = projection["command_id"]
+                key = original if row["kind"] == "native_proposal.v1" else "capture." + sha(original)
+                if operation_id != key:
                     return None
             elif row["kind"] == "native_followup.v1":
                 projection = payload["receipt"]
@@ -1287,6 +1332,15 @@ class Journal:
                 next_action = "none"
                 if unresolved:
                     next_action = "reconcile_existing_component"
+                    if not handoff and native_workflow and task["role"] == "code":
+                        from . import proposal
+                        ack = proposal.reservation(self)
+                        if ack and ack["handoff_operation_id"] == row["active_operation"]:
+                            saved = proposal.observed(self, ack)
+                            next_action = "awaiting_candidate_freeze" if saved else "read_existing_proposal"
+                            obligation.update(action=next_action, effects="unknown",
+                                              execution_status="proposal_ready" if saved else "indeterminate",
+                                              component_run_ref=saved["run_id"] if saved else None)
                     if self._frozen(plan, task, row):
                         next_action = ("settle_original_code" if any(
                             t["role"] == "review" and rows[t["task_id"]]["state"] == "passed"

@@ -25,7 +25,8 @@ def validate_settings(task, source, settings):
     candidate = validate_candidate(settings["candidate"], source)
     check(not candidate["dirty"] and candidate["untracked_sha256"] == sha([])
           and candidate["commit"] != source["base_commit"], "Select a clean, changed Git candidate.")
-    validate_admission(task, settings["admission"])
+    pin = settings["admission"]
+    validate_admission(task, pin, managed=type(pin) is dict and "proposal_owner" in pin)
     return candidate
 
 
@@ -60,7 +61,7 @@ def _passed(journal, plan, task, row):
     return receipt
 
 
-def bind(journal, h):
+def bind(journal, h, *, implementation=None):
     """Validate the original admitted task, not just a transient dispatch result."""
     plan, _ = journal._workflow()
     rows = journal._rows()
@@ -87,11 +88,17 @@ def bind(journal, h):
     red = _passed(journal, plan, baseline, rows[baseline["task_id"]])
     prior = journal.operation("receipt." + sha(red), kind="native_receipt.v1")
     check(prior["revision"] < h["revision"], "Baseline proof must precede Code.")
-    return {"workflow_id": h["workflow_id"], "task_id": h["task_id"], "attempt_id": h["attempt_id"],
-            "operation_id": h["operation_id"], "behavior_digest": h["behavior_digest"],
-            "approval_sha256": sha(plan["approvals"]), "baseline_sha256": sha(red),
-            "dispatch_sha256": sha(h), "admission_sha256": sha(s["admission"]),
-            "candidate_sha256": sha(s["candidate"]), "journal_sha256": n["journal_identity"]}
+    binding = {"workflow_id": h["workflow_id"], "task_id": h["task_id"], "attempt_id": h["attempt_id"],
+               "operation_id": h["operation_id"], "behavior_digest": h["behavior_digest"],
+               "approval_sha256": sha(plan["approvals"]), "baseline_sha256": sha(red),
+               "dispatch_sha256": sha(h), "admission_sha256": sha(s["admission"]),
+               "candidate_sha256": sha(s["candidate"]), "journal_sha256": n["journal_identity"]}
+    if "proposal_owner" in s["admission"]:  # validate_settings checked the closed admission.
+        from .proposal import check_history
+        check_history(journal, h, binding, prior["revision"], implementation)
+    else:
+        check("proposal_sha256" not in n, "Unexpected managed proposal.")
+    return binding
 
 
 def original_review(journal, h, freeze_sha, freeze_revision):

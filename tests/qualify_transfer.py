@@ -11,9 +11,9 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
-from manager_sensei.core import Journal, TYPED_REVIEW_PROFILE, behavior_digest, sha as hash_json
+from manager_sensei.core import Journal, Refusal, TYPED_REVIEW_PROFILE, behavior_digest, sha as hash_json
 from manager_sensei.review_install import WHEEL_SHA256
 from test_native import CLI, pilot, save, sha
 import test_pilot
@@ -177,6 +177,24 @@ class InstalledTransfer(TransferFixture):
     def test_original_review_settles_only_the_original_run(self):
         self.prepare()
         initial = self.cli("status")["data"]
+        # A manual dispatch must reserve its own attempt, even before prepare.
+        class Probe(Exception):
+            pass
+
+        prepare = Mock(side_effect=Probe)
+        with (closing(Journal(self.db)) as journal,
+              patch("manager_sensei.proposal.freeze", side_effect=AssertionError("unexpected lookup")),
+              self.assertRaises(Probe)):
+            journal.dispatch_intent("implement", "op-implement", initial["revision"], self.settings, prepare)
+        prepare.assert_called_once()
+        manual = self.settings["admission"]
+        unapproved = self.settings | {"admission": manual | {"proposal_owner": {}}}
+        with (closing(Journal(self.db)) as journal,
+              patch("manager_sensei.proposal.freeze", side_effect=AssertionError("unapproved lookup")),
+              self.assertRaises(Refusal)):
+            journal.dispatch_intent("implement", "op-implement", initial["revision"], unapproved, prepare)
+        prepare.assert_called_once()
+        self.assertEqual(self.cli("status")["data"], initial)
         for fault in ("wheel", "payload", "inventory"):
             self.env["PILOT_REVIEW_FAULT"] = fault
             with self.subTest(fault=fault):
@@ -186,6 +204,12 @@ class InstalledTransfer(TransferFixture):
         self.dispatch("implement", self.settings | {"admission": self.settings["admission"] |
                       {"command_id": "unadmitted"}}, expected=3)
         frozen = self.dispatch("implement", self.settings)["data"]
+        # A manual handoff has no Manager-owned proposal to replay.
+        from manager_sensei.review_exchange import read_handoff_v1
+        with patch("manager_sensei.proposal.check_history", side_effect=AssertionError("managed-only reader")):
+            original = read_handoff_v1(self.db, "op-implement")
+        self.assertEqual(original["settings"]["run_id"], self.run)
+        self.assertNotIn("proposal_owner", original["settings"]["admission"])
         code = self.task(frozen, "implement")
         self.assertEqual(code["next_action"], "awaiting_independent_review", code)
         self.assertNotEqual(code["state"], "passed")

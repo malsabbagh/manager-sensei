@@ -48,7 +48,7 @@ def parser():
     p.add_argument("--operation-id", required=True)
     p.add_argument("--expected-revision", required=True, type=int)
     p.add_argument("--input", required=True, help="Trusted adapter settings JSON for this task's fixed CLI.")
-    for name in ("submit", "qualify-proposal"):
+    for name in ("submit", "qualify-proposal", "propose"):
         p = command(name)
         p.add_argument("--db", required=True)
         p.add_argument("--command-id", required=True)
@@ -84,7 +84,7 @@ def capabilities():
             "qualified_review_versions": {"independent": REVIEW_VERSION, "code_sensei_fixture": REVIEW_VERSION},
             "review_wheel": review_provenance(),
             "typed_fixture_wheel": review_provenance(typed=True),
-            "operations": ["plan", "validate", "interview", "init", "claim", "dispatch", "submit", "proposal-owner", "qualify-proposal", "handoff", "record", "observe", "status", "resume", "report", "gate", "events", "export-artifact"],
+            "operations": ["plan", "validate", "interview", "init", "claim", "dispatch", "submit", "proposal-owner", "qualify-proposal", "propose", "handoff", "record", "observe", "status", "resume", "report", "gate", "events", "export-artifact"],
             "schemas": ["sensei.manager.plan/1.0", "sensei.manager.handoff/1.0", "sensei.manager.receipt/1.0", "sensei.candidate/1.0"],
             "automatic_dispatch": True, "fixed_adapters": ["cli:qa-sensei", "cli:code-sensei", "cli:code-sensei:muse-receipt", "cli:code-sensei:keyed-typed:fixture", "cli:review-sensei:typed-v1:fixture", "cli:review-sensei:fixture", "cli:review-sensei:local-ollama", "cli:review-sensei:deep-verification", "cli:manager-sensei"], "native_status_reconciliation": True,
             "resume": "inspect the original native run or retained receipt for unresolved fixed-adapter handoffs",
@@ -125,6 +125,11 @@ def execute(args):
             from .proposal_admission import inspect_proposal
             return inspect_proposal(journal, args.task_id, args.handoff_operation_id, args.command_id,
                                     args.task_revision, args.expected_revision, load_bytes(args.input)), 0
+        if cmd == "propose":
+            from .core import load_bytes
+            from .proposal import propose
+            return propose(journal, args.task_id, args.handoff_operation_id, args.command_id,
+                           args.task_revision, args.expected_revision, load_bytes(args.input)), 0
         if cmd == "submit":
             from .core import load_bytes, parse
             from .native import dispatch
