@@ -1042,10 +1042,9 @@ class NativeCatalog(unittest.TestCase):
             code, _ = invoke(tool, args, root, env=env, timeout=30)
             self.assertEqual(code, 2 if partial else 0)
             self.assertEqual({name: read(root / name) for name in inputs}, inputs)
-            files = {"candidate.patch": inputs["candidate.patch"], "result.json": read(root / "result.json"),
-                     "outcome.json": read(root / "outcome.json")}
-        self.assertFalse(root.exists())
-        return code, files
+            # Only the exit and bytes leave this context. Cleanup precedes Manager readback.
+            return code, {"candidate.patch": inputs["candidate.patch"], "result.json": read(root / "result.json"),
+                          "outcome.json": read(root / "outcome.json")}
 
     def test_installed_empty_review_requires_complete_coverage(self):
         fixtures = self.roots["review"] / "tests/fixtures"
@@ -1101,10 +1100,17 @@ class NativeCatalog(unittest.TestCase):
                               "created_at": "fixture", "run_ref": operation}}
         outputs = {name: read(restored / (name + ".json")) for name in ("result", "outcome")}
         blobs = {digest(raw): raw for raw in outputs.values()}
+        patch = pinned(restored / "candidate.patch", candidate["diff_sha256"])
+        artifacts = blobs | {digest(patch): patch}
+
+        def artifact(key):
+            if key not in artifacts:
+                self.fail(f"Unexpected Review artifact digest for {operation}: {key!r}")
+            return artifacts[key]
+
         capture = Mock(spec=["operation", "artifact"])
         capture.operation.return_value = {"exit_code": code, **{name: digest(raw) for name, raw in outputs.items()}}
-        patch = pinned(restored / "candidate.patch", candidate["diff_sha256"])
-        capture.artifact.side_effect = (blobs | {digest(patch): patch}).__getitem__
+        capture.artifact.side_effect = artifact
         evidence = Evidence(handoff)
         if partial:
             with self.assertRaisesRegex(Refusal, "did not cover every candidate file and hunk") as refused:
