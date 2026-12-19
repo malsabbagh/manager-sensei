@@ -471,14 +471,14 @@ class Journal:
             return result
         row = self.db.execute(f"SELECT plan,revision FROM {table} WHERE id=1").fetchone()
         if table == "native_workflow" and row is not None:
+            # The originating runtime owns every new operation on a retired plan.
+            _require_current_native_code_route(json.loads(row["plan"]))
             # A proposal holds its handoff ID before the dispatch intent
             # exists. No other new command can consume that exact ID.
             # Unrelated IDs proceed, and committed replays returned above.
             if payload["kind"] != "dispatch.v1":
                 require(self.db.execute("SELECT 1 FROM task WHERE active_operation=?", (operation_id,)).fetchone() is None,
                         "handoff_conflict", "That operation ID belongs to an active task.", 3)
-            # The originating runtime owns every new operation on a retired plan.
-            _require_current_native_code_route(json.loads(row["plan"]))
         revision = row["revision"] if row else 0
         require(revision == expected_revision, "revision_conflict", "Refresh status before changing this workflow.", 3)
         result = action()

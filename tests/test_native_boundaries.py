@@ -127,6 +127,23 @@ class ContractTests(CLI):
         self.assertEqual(self.db.read_bytes(), before)
         self.assertFalse(self.db.with_name(self.db.name + ".runs").exists())
 
+    def test_retired_native_code_route_precedes_active_operation_conflict(self):
+        plan = self._retired_plan()
+        with (closing(Journal(self.db, create=True)) as journal,
+              patch("manager_sensei.core.validate_native_plan", side_effect=validate),
+              patch("manager_sensei.core._require_current_native_code_route")):
+            journal.init(plan, "init", native=True)
+            with journal._write_transaction():
+                journal.db.execute(
+                    "UPDATE task SET state='running', attempts=1, active_operation='reserved-only' WHERE id='qualify'"
+                )
+        before = self.db.read_bytes()
+        with closing(Journal(self.db)) as journal:
+            with self.assertRaises(Refusal) as refusal:
+                journal.claim("qualify", "reserved-only", 1)
+            self.assertEqual(refusal.exception.code, "retired_native_code_route")
+        self.assertEqual(self.db.read_bytes(), before)
+
     def test_retired_native_journal_replays_only_the_original_observation(self):
         plan = self._retired_plan()
         receipt = {"schema": "sensei.manager.receipt/1.0", "workflow_id": plan["workflow_id"],
