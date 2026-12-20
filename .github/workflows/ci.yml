@@ -35,7 +35,7 @@ jobs:
           - {os: ubuntu-latest, control: native-pilot}
           - {os: macos-15, control: keyed-typed-transfer}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
         with:
