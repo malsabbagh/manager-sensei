@@ -1641,6 +1641,46 @@ def validate_initiative_plan(
                                 exit_code=3,
                             )
 
+        # Cross-check predecessor_output inputs against declared story dependencies & outputs.
+        for sid, st in stories_by_id.items():
+            ancestors = story_ancestors.get(sid, set())
+            for inp_idx, inp in enumerate(st.get("inputs", ())):
+                if type(inp) is not dict or inp.get("kind") != "predecessor_output":
+                    continue
+                pred_id = inp.get("predecessor_story_id")
+                if not _is_ident(pred_id) or pred_id not in stories_by_id:
+                    collector.add(
+                        "invalid_predecessor_input",
+                        "malformed",
+                        "predecessor_output_binding",
+                        f"stories.{sid}.inputs[{inp_idx}].predecessor_story_id",
+                        f"Story {sid} references unknown predecessor story {pred_id!r}.",
+                        affected_work=[sid],
+                        exit_code=2,
+                    )
+                elif pred_id not in ancestors:
+                    collector.add(
+                        "invalid_predecessor_input",
+                        "policy_refusal",
+                        "predecessor_output_binding",
+                        f"stories.{sid}.inputs[{inp_idx}].predecessor_story_id",
+                        f"Story {sid} consumes predecessor_output from {pred_id!r} without depending on it.",
+                        affected_work=[sid, pred_id],
+                        exit_code=3,
+                    )
+                elif _is_nonempty_str(inp.get("output_name")):
+                    pred_outputs = stories_by_id[pred_id].get("expected_outputs") or ()
+                    if inp["output_name"] not in pred_outputs:
+                        collector.add(
+                            "invalid_predecessor_input",
+                            "policy_refusal",
+                            "predecessor_output_binding",
+                            f"stories.{sid}.inputs[{inp_idx}].output_name",
+                            f"Story {sid} references output {inp['output_name']!r} not declared in {pred_id}.expected_outputs.",
+                            affected_work=[sid, pred_id],
+                            exit_code=3,
+                        )
+
     # Baseline plan
     baseline = plan["baseline_plan"]
     if policy_ok and policy["baseline_required"]:
@@ -2119,7 +2159,7 @@ def validate_initiative_plan(
         valid = False
     elif unresolved_q_ids or has_missing_oracle or has_draft_oracle:
         state = "draft"
-        valid = not (for_admission and (unresolved_q_ids or has_missing_oracle))
+        valid = not (for_admission and (unresolved_q_ids or has_missing_oracle or has_draft_oracle))
     elif collector.missing_authority:
         state = "awaiting_approval"
         valid = True

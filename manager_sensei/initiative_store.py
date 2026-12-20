@@ -269,9 +269,9 @@ def _missing_authority(plan: dict, eff_digest: str, approval_rows: list[dict] | 
         if row["kind"] in {"behavior", "implementation", "baseline"} and row["target_digest"] == eff_digest:
             active_by_kind_scope.add((row["kind"], "initiative"))
         elif row["kind"] in CHILD_APPROVAL_KINDS:
-            parts = row["decision_key"].split(":", 3)
-            if len(parts) == 4:
-                active_by_kind_scope.add((row["kind"], parts[1]))
+            row_scope = row.get("scope")
+            if isinstance(row_scope, str) and row_scope.startswith("story:"):
+                active_by_kind_scope.add((row["kind"], row_scope.removeprefix("story:")))
 
     approvals = plan.get("approvals") if isinstance(plan.get("approvals"), dict) else {}
     missing: list[str] = []
@@ -715,6 +715,12 @@ class InitiativeJournal:
 
         effective_scope = scope if scope is not None else (f"story:{story_id}" if is_child else "initiative")
         string(effective_scope, "scope")
+        if is_child:
+            require(
+                effective_scope == f"story:{story_id}",
+                "invalid_approval",
+                f"Child approval scope must be 'story:{story_id}', got {effective_scope!r}.",
+            )
 
         payload = {
             "kind": "initiative.approve.v1",

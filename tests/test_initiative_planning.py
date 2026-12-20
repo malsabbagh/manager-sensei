@@ -548,6 +548,37 @@ class InitiativePlanningTests(unittest.TestCase):
         self.assertFalse(res2["valid"])
         self.assertIn("embedded_directive", {d["code"] for d in res2["diagnostics"]})
 
+        # Draft oracle must never pass for_admission=True (RS-F8CC91).
+        m3 = copy.deepcopy(base)
+        m3["obligations"][0]["oracle_ref"] = None
+        m3["obligations"][0]["oracle_sha256"] = None
+        m3 = with_computed_digests(m3)
+        res3 = validate_initiative_plan(m3, trusted_profiles=KNOWN_INITIATIVE_PROFILES, for_admission=True, return_diagnostics=True)
+        self.assertFalse(res3["valid"])
+        self.assertEqual(res3["state"], "draft")
+
+        # predecessor_output input without declared dependency or matching output refused (RS-7314B5).
+        m4 = copy.deepcopy(base)
+        m4["stories"][1]["inputs"].append({"kind": "predecessor_output", "ref": "S1:nonexistent", "predecessor_story_id": "S1", "output_name": "nonexistent"})
+        m4 = with_computed_digests(m4)
+        res4 = validate_initiative_plan(m4, trusted_profiles=KNOWN_INITIATIVE_PROFILES, for_admission=True, return_diagnostics=True)
+        self.assertFalse(res4["valid"])
+        self.assertIn("invalid_predecessor_input", {d["code"] for d in res4["diagnostics"]})
+
+        # Child approval scope mismatch refused (RS-6B609C).
+        with TemporaryDirectory() as tmp:
+            j = InitiativeJournal(Path(tmp) / "init.sqlite", create=True)
+            try:
+                j.admit(base, "cmd-admit-scope", expected_seq=0, trusted_profiles=KNOWN_INITIATIVE_PROFILES)
+                d_s1 = derive_story_native_plan(base, "S1", "a" * 40)
+                with self.assertRaises(Refusal) as ctx:
+                    j.approve("cmd-cb-badscope", 1, "child_behavior", "auth:b", base["decision_owner"],
+                              d_s1["child_behavior_digest"], story_id="S1", resolved_base_commit="a" * 40,
+                              scope="story:S1-alias")
+                self.assertEqual(ctx.exception.code, "invalid_approval")
+            finally:
+                j.close()
+
 
 if __name__ == "__main__":
     unittest.main()

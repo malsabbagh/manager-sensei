@@ -107,7 +107,7 @@ def _normalize_request(request: dict[str, Any]) -> dict[str, Any]:
     base_commit = str(request.get("base_commit") or _DEFAULT_BASE_COMMIT)
     decision_owner = str(request.get("decision_owner") or "initiative-owner")
     requirement_ref = str(request.get("requirement_ref") or f"docs/requirements/{initiative_id}.md")
-    raw_req = request.get("requirement_text") or request.get("requirements") or [goal]
+    raw_req = request.get("requirement_text") or request.get("requirements") or request.get("supplied_requirements") or [goal]
     if isinstance(raw_req, str):
         supplied_requirements = [raw_req.strip()] if raw_req.strip() else [goal]
     elif isinstance(raw_req, list) and all(type(x) is str and x.strip() for x in raw_req) and raw_req:
@@ -1086,8 +1086,7 @@ def build_initiative_plan(
 ) -> dict[str, Any]:
     """Normalize a request, invoke the proposal source, and return the plan with computed digests."""
     planner = source if source is not None else DeterministicProposalSource()
-    norm = _normalize_request(request)
-    plan = planner.propose(norm, trusted_profiles=trusted_profiles)
+    plan = planner.propose(request, trusted_profiles=trusted_profiles)
     return with_computed_digests(plan)
 
 
