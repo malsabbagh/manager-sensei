@@ -679,29 +679,86 @@ def run_stage_1(work_dir: Path | None = None, manager_cmd: list[str] | None = No
             owned.cleanup()
 
 
+def _probe_qa_v2_capabilities(qa_bin: str | None) -> dict[str, Any]:
+    """Probe optional QA-Sensei v2 capabilities without altering v1 pins."""
+    empty = {"available": False, "schema": None, "has_oracle": False, "profiles": {}}
+    if not qa_bin:
+        return empty
+    try:
+        proc = subprocess.run(
+            [qa_bin, "capabilities", "--profiles", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return empty
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return empty
+    try:
+        payload = json.loads(proc.stdout)
+    except ValueError:
+        return empty
+    if not isinstance(payload, dict) or payload.get("schema") != "sensei.qa.capabilities/2.0":
+        return empty
+    raw_profiles = payload.get("profiles") if isinstance(payload.get("profiles"), list) else []
+    profiles = {
+        p["id"]: p
+        for p in raw_profiles
+        if isinstance(p, dict) and isinstance(p.get("id"), str)
+    }
+    schema_digests = payload.get("schema_digests") if isinstance(payload.get("schema_digests"), dict) else {}
+    return {
+        "available": True,
+        "schema": payload["schema"],
+        "has_oracle": "oracle" in schema_digests,
+        "profiles": profiles,
+    }
+
+
 def run_stage_2(work_dir: Path | None = None, manager_cmd: list[str] | None = None) -> tuple[dict[str, Any], int]:
     """Honest Stage 2 prerequisite probe; never fabricates passes and exits 3."""
     _ = work_dir
     cmd = _parse_manager_cmd(manager_cmd)
+    qa_bin = shutil.which("qa-sensei")
+    qa_v2 = _probe_qa_v2_capabilities(qa_bin)
+    qa_profiles = qa_v2["profiles"]
+    container_p = qa_profiles.get("container-service/1") or {}
+    browser_p = qa_profiles.get("browser-journey/1") or {}
+
     has_browser = any(shutil.which(b) for b in ("chromium", "google-chrome", "playwright"))
     has_container = any(shutil.which(c) for c in ("docker", "podman"))
     unit_q = qualify_qa_adapter(UNIT_QA_PROFILE, ["local_runner", "receipt_export"])
     browser_q = qualify_qa_adapter(BROWSER_QA_PROFILE, ["browser_runtime", "dom_capture", "receipt_export"] if has_browser else ["receipt_export"])
     container_q = qualify_qa_adapter(CONTAINER_QA_PROFILE, ["container_runtime", "isolated_network", "receipt_export"] if has_container else ["receipt_export"])
+    container_ready = bool(container_q["qualified"] or (container_p.get("qualified") and container_p.get("available")))
+    browser_ready = bool(browser_q["qualified"] or (browser_p.get("qualified") and browser_p.get("available")))
+    container_detail = (
+        "qa-sensei v2 container-service/1 qualified and available"
+        if (container_p.get("qualified") and container_p.get("available"))
+        else f"Container/dependency lifecycle runtime: {container_q.get('hold_reason') or 'present'}"
+    )
+    browser_detail = (
+        "qa-sensei v2 browser-journey/1 qualified and available"
+        if (browser_p.get("qualified") and browser_p.get("available"))
+        else f"Real browser assertions runtime: {browser_q.get('hold_reason') or 'present'}"
+    )
     prerequisites = [
         {"id": "code-sensei-cli", "available": bool(shutil.which("code-sensei")), "owner": "malsabbagh/code-sensei#100", "detail": "Build provenance receipt route (Code #100)"},
         {"id": "code-requirement-route", "available": False, "owner": "malsabbagh/code-sensei#101", "detail": "Requirement-driven non-hash-pinned Code route (Code #101)"},
-        {"id": "qa-sensei-cli", "available": bool(shutil.which("qa-sensei")), "owner": "malsabbagh/qa-sensei#19", "detail": "Verifiable QA evidence route (QA #19)"},
-        {"id": "qa-container-runtime", "available": bool(container_q["qualified"]), "owner": "malsabbagh/qa-sensei#20", "detail": f"Container/dependency lifecycle runtime: {container_q.get('hold_reason') or 'present'}"},
-        {"id": "qa-frozen-checks", "available": False, "owner": "malsabbagh/qa-sensei#21", "detail": "Frozen QA checks contract (QA #21)"},
-        {"id": "qa-browser-runtime", "available": bool(browser_q["qualified"]), "owner": "malsabbagh/qa-sensei#23", "detail": f"Real browser assertions runtime: {browser_q.get('hold_reason') or 'present'}"},
+        {"id": "qa-sensei-cli", "available": bool(qa_bin), "owner": "malsabbagh/qa-sensei#19", "detail": "Verifiable QA evidence route (QA #19)" + (" [v2 capabilities detected]" if qa_v2["available"] else "")},
+        {"id": "qa-container-runtime", "available": container_ready, "owner": "malsabbagh/qa-sensei#20", "detail": container_detail},
+        {"id": "qa-frozen-checks", "available": bool(qa_v2["has_oracle"]), "owner": "malsabbagh/qa-sensei#21", "detail": "Frozen QA checks contract (QA #21)" + (" [oracle schema detected]" if qa_v2["has_oracle"] else "")},
+        {"id": "qa-browser-runtime", "available": browser_ready, "owner": "malsabbagh/qa-sensei#23", "detail": browser_detail},
         {"id": "review-sensei-cli", "available": bool(shutil.which("review-sensei")), "owner": "malsabbagh/review-sensei#681", "detail": "Complete coverage assessment (Review #681)"},
         {"id": "review-app-approval-separation", "available": False, "owner": "malsabbagh/review-sensei#682", "detail": "Native App approval separation (Review #682)"},
         {"id": "qa-unit-adapter", "available": bool(unit_q["qualified"]), "owner": "malsabbagh/manager-sensei#81", "detail": "Local unit QA adapter capability snapshot"},
     ]
     return _redact({
         "stage": 2, "stage2_status": "held_missing_external_prerequisites", "recorded_at": _now_iso(),
-        "delivery_authorized": False, "manager_cmd": cmd, "prerequisites": prerequisites,
+        "delivery_authorized": False, "manager_cmd": cmd, "qa_v2_capabilities": qa_v2["schema"],
+        "prerequisites": prerequisites,
         "missing_external_routes": [p["id"] for p in prerequisites if not p["available"]],
         "owners": STAGE2_OWNERS, "fabricated_passes": 0,
     }), 3

@@ -484,3 +484,55 @@ class NotesRehearsalRunnerTests(unittest.TestCase):
                         "malsabbagh/qa-sensei#19", "malsabbagh/qa-sensei#20",
                         "malsabbagh/qa-sensei#21", "malsabbagh/qa-sensei#23"):
                 self.assertIn(ref, rendered)
+
+    def test_stage_2_qa_v2_capabilities_detection_and_v1_fallback(self) -> None:
+        script_path = str(REPO_ROOT / "examples" / "notes-rehearsal" / "run_rehearsal.py")
+        probe_code = """
+import importlib.util, json, subprocess, sys
+from unittest import mock
+
+spec = importlib.util.spec_from_file_location("run_rehearsal_probe_test", sys.argv[1])
+assert spec and spec.loader
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+with mock.patch("shutil.which", side_effect=lambda name: "/usr/bin/qa-sensei" if name == "qa-sensei" else None):
+    with mock.patch.object(mod.subprocess, "run", return_value=subprocess.CompletedProcess([], 2, stdout="", stderr="unrecognized")):
+        report_v1, code_v1 = mod.run_stage_2()
+assert code_v1 == 3
+assert report_v1["qa_v2_capabilities"] is None
+by_id_v1 = {p["id"]: p for p in report_v1["prerequisites"]}
+assert not by_id_v1["qa-frozen-checks"]["available"]
+
+v2_payload = {
+    "schema": "sensei.qa.capabilities/2.0",
+    "schema_digests": {"oracle": "a" * 64},
+    "profiles": [
+        {"id": "container-service/1", "qualified": True, "available": True},
+        {"id": "browser-journey/1", "qualified": True, "available": True},
+    ],
+}
+with mock.patch("shutil.which", side_effect=lambda name: "/usr/bin/qa-sensei" if name == "qa-sensei" else None):
+    with mock.patch.object(mod.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=json.dumps(v2_payload), stderr="")):
+        report_v2, code_v2 = mod.run_stage_2()
+assert code_v2 == 3
+assert report_v2["qa_v2_capabilities"] == "sensei.qa.capabilities/2.0"
+assert report_v2["delivery_authorized"] is False
+by_id_v2 = {p["id"]: p for p in report_v2["prerequisites"]}
+assert by_id_v2["qa-sensei-cli"]["available"]
+assert by_id_v2["qa-frozen-checks"]["available"]
+assert by_id_v2["qa-container-runtime"]["available"]
+assert by_id_v2["qa-browser-runtime"]["available"]
+assert not by_id_v2["code-requirement-route"]["available"]
+assert not by_id_v2["review-app-approval-separation"]["available"]
+print("STAGE2_PROBE_OK")
+"""
+        proc = subprocess.run(
+            [sys.executable, "-I", "-c", probe_code, script_path],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+        self.assertIn("STAGE2_PROBE_OK", proc.stdout)
