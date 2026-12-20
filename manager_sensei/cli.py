@@ -125,6 +125,41 @@ def execute(args):
     if cmd in {"validate", "interview"}:
         plan = validate(load(args.plan))
         return interview(plan) | {"valid": True}, 0
+    if cmd in {"events", "report", "export-artifact"}:
+        from .initiative_store import INITIATIVE_JOURNAL_VERSION, InitiativeJournal, journal_user_version
+        version = journal_user_version(args.db)
+        if version == INITIATIVE_JOURNAL_VERSION:
+            ijournal = InitiativeJournal(args.db, create=False)
+            try:
+                if cmd == "events":
+                    return {"history_mode": "retained_readback", "events": ijournal.events(args.after_seq)}, 0
+                if cmd == "export-artifact":
+                    import hashlib
+                    content = ijournal.artifact(args.sha256)
+                    require(
+                        hashlib.sha256(content).hexdigest() == args.sha256,
+                        "artifact_integrity",
+                        "Stored artifact digest does not match requested SHA-256.",
+                        3,
+                    )
+                    with Path(args.output).open("xb") as stream:
+                        stream.write(content)
+                    return {
+                        "history_mode": "retained_readback",
+                        "sha256": args.sha256,
+                        "bytes": len(content),
+                        "output": args.output,
+                    }, 0
+                summary = ijournal.status_summary()
+                return dict(summary, history_mode="retained_readback"), 0
+            finally:
+                ijournal.close()
+        require(
+            version in (None, 0, 1),
+            "unsupported_journal",
+            f"Unsupported journal user_version {version}.",
+            3,
+        )
     journal = Journal(args.db, create=cmd == "init")
     try:
         if cmd == "init": return journal.init(load(args.plan), args.operation_id, args.expected_revision, native=args.native), 0

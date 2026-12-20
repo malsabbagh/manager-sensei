@@ -1,0 +1,103 @@
+# Initiative execution, recovery, and scoped gates (Issue #80)
+
+Initiative execution coordinates multi-story and multi-phase work over the
+opt-in **v2 coordinator journal** (`initiative.sqlite`) while running each story
+revision inside a standard **v1 native child journal** (`children/<story_id>.rev<N>.sqlite`).
+It preserves append-only history, enforces single-writer safety, verifies build
+provenance, recovers across five crash windows, and never grants merge, release,
+or PR approval (`delivery_authorized` is always `false`).
+
+## Two-file journal layout
+
+| File | Schema / version | Role |
+| --- | --- | --- |
+| `initiative.sqlite` | v2 (`PRAGMA user_version = 2`) | Coordinator plan revisions, approvals, handoffs, evidence, budget ledger, writer lock, and child bindings. |
+| `children/<story_id>.rev<N>.sqlite` | v1 (`PRAGMA user_version = 1`) | Per-story native workflow journal (`sensei.manager.plan/1.0`) pinned by regular-file checks, `(dev, ino)`, and behavior digest. |
+
+Guards:
+- Symlinks and byte-identical replacement copies of bound child journals are rejected.
+- Only one active Code writer lock may be held across the initiative at a time.
+- Disposable child or producer directories may be deleted after receipts are retained;
+  content-addressed artifacts and events stay readable offline from `initiative.sqlite`.
+
+## CLI commands and exit codes
+
+All execution commands live under `manager-sensei initiative`:
+
+| Command | Purpose |
+| --- | --- |
+| `initiative status --db <v2>` | Read-only status summary, allowances, holds, and next actions. |
+| `initiative advance --db <v2> ...` | Prepare and optionally dispatch the next role handoff (baseline, story, integration, or release). |
+| `initiative record --db <v2> ...` | Record and validate a role receipt, bound evidence, and child snapshot. |
+| `initiative handoff --db <v2> --action observe\|cancel\|reconcile ...` | Inspect, refuse unsupported cancel (`cancellation_unsupported`, exit `3`), or reconcile a handoff. |
+| `initiative resume --db <v2>` | Idempotently reconcile interrupted handoffs without double-charging allowances. |
+| `initiative gate --db <v2> --scope <scope> [--require-current]` | Evaluate scoped readiness (`story:ID`, `feature:ID`, `phase:ID`, `pre-merge`, `release`, `initiative`). |
+| `initiative supersede --db <v2> --commit ...` | Commit a superseding revision (e.g., `S2.rev2.sqlite`) while preserving prior revisions and deduplicating on `(parent_revision_digest, decision_digest)`. |
+
+Exit codes follow the Manager CLI contract: `0` passed/ok, `2` malformed input
+or scope violation, `3` refused/held/disabled/unsupported, `4` local I/O or
+SQLite failure.
+
+### Top-level v2 read-only dispatch
+
+Existing v1 callers (`manager_sensei.core.Journal`) still reject v2 databases
+with `unsupported_journal` (exit `3`). Top-level CLI read-only commands
+(`events`, `report`, and `status`) dispatch on `PRAGMA user_version == 2` and
+return `retained_readback` evidence from `initiative.sqlite` without mutating state.
+
+## Profiles, freeze checks, and evidence bounds
+
+- **Requirement-driven Code (#101):** admission rejects preselected answer hashes;
+  freeze verification requires `proposal_sha256 != diff_sha256` and `publication: null`.
+- **QA adapters:** browser (`cli:qa-sensei:browser-v1`) and container
+  (`cli:qa-sensei:container-v1`) profiles qualify required capabilities up front;
+  missing capabilities produce a hold with explicit `missing_capabilities`.
+- **Evidence bounds:** receipts enforce `MAX_BYTES` (1 MiB per artifact) and
+  `MAX_ARTIFACTS` (16 per receipt).
+- **Tampering checks:** cross-role, wrong-story, stale-base, and copied
+  pre-merge-at-release receipts are refused.
+
+## Build provenance
+
+`verify_build_provenance(build_receipt, qa_observation)` separates artifact
+identity from lineage and behavior:
+
+| Field | Values | Meaning |
+| --- | --- | --- |
+| `artifact_match` | `true` / `false` | Whether the observed artifact digest matches the built artifact digest. |
+| `lineage_status` | `verified` / `unverified` / `mismatch` | Commit-to-artifact provenance status (never conflated with `artifact_match`). |
+| `behavioral_outcome` | string | Standalone QA behavioral result preserved independently of lineage status. |
+
+## Crash windows and recovery
+
+Five crash windows are modeled via `InjectedCrash` and `fault_hook`:
+
+| Window | Boundary | Recovery guarantee |
+| --- | --- | --- |
+| `1a` | Before intent commit | Safe to retry; no charge or child mutation exists. |
+| `1b` | After intent commit, before launch | `resume` reconciles pending intent with zero duplicate charge. |
+| `2` | After launch, before receipt record | `resume` probes producer/retained state and advances once. |
+| `3` | After child snapshot, before parent evidence | `resume` completes parent recording without re-running producer. |
+| `4` | Concurrent dual `resume` race | Single DB transaction promotes exactly once; 0 extra charges, 0 repeated checks. |
+| `5` | After commit, before caller ack | Exact `command_id` replay returns saved ack (`replayed: true`); mutated payload refuses. |
+
+Failures with unresolved cleanup retain both the failure outcome and an open
+cleanup hold.
+
+## Scoped gate precedence and rollback
+
+Supported scopes: `story:ID`, `feature:ID`, `phase:ID`, `pre-merge`, `release`,
+and `initiative`. Malformed scopes exit `2`. Precedence is strictly:
+
+`failed` > `needs_decision` > `blocked` > `passed`
+
+- `delivery_authorized` is always `false`.
+- `pre-merge` can pass (`0`) while `release` and `initiative` remain held (`3`).
+- Authorized deferred criteria allow scoped feature passes (`0`) while holding
+  `initiative` (`3`) with the deferred ID and decision owner surfaced.
+- `--require-current` blocks `passed` on checkout/policy drift or inaccessible checkouts.
+
+Setting `MANAGER_INITIATIVE_DISABLED=1` blocks fresh `advance` and
+`supersede --commit` mutations (`initiative_disabled`, exit `3`) while keeping
+`status`, `resume`, `record`, `gate`, and top-level read-only `events`/`report`
+operational.

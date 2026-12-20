@@ -92,12 +92,65 @@ def register_initiative_parser(sub) -> None:
 
     p = init_sub.add_parser(
         "supersede",
-        help="Preview the impact of a change request (committing arrives in #80).",
+        help="Preview or commit the impact of a change request against an initiative journal.",
     )
     _add_common_flags(p)
     p.add_argument("--db", required=True)
     p.add_argument("--change", required=True)
-    p.add_argument("--commit", action="store_true", help="Reserved for #80; refused in preview-only mode.")
+    p.add_argument("--commit", action="store_true", help="Atomically commit the superseding revision.")
+    p.add_argument("--command-id")
+    p.add_argument("--expected-seq", type=int)
+    p.add_argument("--decision-digest")
+    p.add_argument("--reason")
+    p.add_argument("--render-out")
+
+    p = init_sub.add_parser("status", help="Show current initiative status summary.")
+    _add_common_flags(p)
+    p.add_argument("--db", required=True)
+    p.add_argument("--render-out")
+
+    p = init_sub.add_parser("advance", help="Advance a baseline, story, or obligation step.")
+    _add_common_flags(p)
+    p.add_argument("--db", required=True)
+    p.add_argument("--command-id", required=True)
+    p.add_argument("--expected-seq", type=int, required=True)
+    p.add_argument("--handoff-id", required=True)
+    p.add_argument("--step", choices=("baseline", "story", "obligation"), required=True)
+    p.add_argument("--story-id")
+    p.add_argument("--obligation-id")
+    p.add_argument("--resolved-base-commit")
+    p.add_argument("--code-admission-sha256")
+    p.add_argument("--render-out")
+
+    p = init_sub.add_parser("record", help="Record a verified receipt against an initiative handoff.")
+    _add_common_flags(p)
+    p.add_argument("--db", required=True)
+    p.add_argument("--command-id", required=True)
+    p.add_argument("--expected-seq", type=int, required=True)
+    p.add_argument("--handoff-id", required=True)
+    p.add_argument("--receipt", required=True)
+    p.add_argument("--render-out")
+
+    p = init_sub.add_parser("handoff", help="Observe, cancel, or reconcile an initiative handoff.")
+    _add_common_flags(p)
+    p.add_argument("--db", required=True)
+    p.add_argument("--command-id", required=True)
+    p.add_argument("--expected-seq", type=int, required=True)
+    p.add_argument("--handoff-id", required=True)
+    p.add_argument("--action", choices=("observe", "cancel", "reconcile"), required=True)
+    p.add_argument("--render-out")
+
+    p = init_sub.add_parser("resume", help="Reconcile pending, unknown, and staged handoffs.")
+    _add_common_flags(p)
+    p.add_argument("--db", required=True)
+    p.add_argument("--render-out")
+
+    p = init_sub.add_parser("gate", help="Evaluate initiative gate completion and optional decision.")
+    _add_common_flags(p)
+    p.add_argument("--db", required=True)
+    p.add_argument("--scope", default="initiative")
+    p.add_argument("--decision", action="store_true")
+    p.add_argument("--require-current", action="store_true")
     p.add_argument("--render-out")
 
 
@@ -284,15 +337,27 @@ def _cmd_approve(args) -> tuple[dict, int]:
 
 
 def _cmd_supersede(args) -> tuple[dict, int]:
-    if getattr(args, "commit", False):
-        raise Refusal(
-            "supersede_commit_unavailable",
-            "Committing superseding revisions is introduced in #80; omit --commit for preview.",
-            3,
-        )
     change_request = load(args.change)
     journal = InitiativeJournal(args.db, create=False)
     try:
+        if getattr(args, "commit", False):
+            from .initiative_exec import commit_supersede
+            require(
+                bool(args.command_id) and args.expected_seq is not None and bool(args.decision_digest) and bool(args.reason),
+                "invalid_cli",
+                "--commit requires --command-id, --expected-seq, --decision-digest, and --reason.",
+            )
+            result = commit_supersede(
+                journal,
+                command_id=args.command_id,
+                expected_seq=args.expected_seq,
+                change_request=change_request,
+                decision_digest=args.decision_digest,
+                reason=args.reason,
+            )
+            if args.render_out and isinstance(result.get("summary_markdown"), str):
+                _maybe_render(args.render_out, result["summary_markdown"], _protected_paths(args.db, args.change))
+            return result, 0
         result = journal.preview_supersede_plan(change_request)
         if args.render_out:
             summary = result.get("summary_markdown") if isinstance(result, dict) else None
@@ -307,6 +372,107 @@ def _cmd_supersede(args) -> tuple[dict, int]:
     return result, 0
 
 
+def _cmd_status(args) -> tuple[dict, int]:
+    journal = InitiativeJournal(args.db, create=False)
+    try:
+        result = journal.status_summary()
+        if args.render_out:
+            _maybe_render(args.render_out, result["summary_markdown"], _protected_paths(args.db))
+    finally:
+        journal.close()
+    return result, 0
+
+
+def _cmd_advance(args) -> tuple[dict, int]:
+    from .initiative_exec import advance_initiative
+    journal = InitiativeJournal(args.db, create=False)
+    try:
+        result = advance_initiative(
+            journal,
+            command_id=args.command_id,
+            expected_seq=args.expected_seq,
+            handoff_id=args.handoff_id,
+            step=args.step,
+            story_id=args.story_id,
+            obligation_id=args.obligation_id,
+            resolved_base_commit=args.resolved_base_commit,
+            code_admission_sha256=args.code_admission_sha256,
+        )
+        if args.render_out:
+            _maybe_render(args.render_out, journal.status_summary()["summary_markdown"], _protected_paths(args.db))
+    finally:
+        journal.close()
+    return result, 0
+
+
+def _cmd_record(args) -> tuple[dict, int]:
+    from .initiative_exec import record_initiative_receipt
+    receipt = load(args.receipt)
+    journal = InitiativeJournal(args.db, create=False)
+    try:
+        result = record_initiative_receipt(
+            journal,
+            command_id=args.command_id,
+            expected_seq=args.expected_seq,
+            handoff_id=args.handoff_id,
+            receipt=receipt,
+        )
+        if args.render_out:
+            _maybe_render(args.render_out, journal.status_summary()["summary_markdown"], _protected_paths(args.db, args.receipt))
+    finally:
+        journal.close()
+    return result, 0
+
+
+def _cmd_handoff(args) -> tuple[dict, int]:
+    from .initiative_exec import handoff_action
+    journal = InitiativeJournal(args.db, create=False)
+    try:
+        result, exit_code = handoff_action(
+            journal,
+            command_id=args.command_id,
+            expected_seq=args.expected_seq,
+            handoff_id=args.handoff_id,
+            action=args.action,
+        )
+        if args.render_out:
+            _maybe_render(args.render_out, journal.status_summary()["summary_markdown"], _protected_paths(args.db))
+    finally:
+        journal.close()
+    return result, exit_code
+
+
+def _cmd_resume(args) -> tuple[dict, int]:
+    from .initiative_exec import resume_initiative
+    journal = InitiativeJournal(args.db, create=False)
+    try:
+        result = resume_initiative(journal)
+        if args.render_out:
+            _maybe_render(args.render_out, result["status"]["summary_markdown"], _protected_paths(args.db))
+    finally:
+        journal.close()
+    return result, 0
+
+
+def _cmd_gate(args) -> tuple[dict, int]:
+    from .initiative_gate import evaluate_initiative_gate
+    journal = InitiativeJournal(args.db, create=False)
+    try:
+        result, exit_code = evaluate_initiative_gate(
+            journal,
+            scope=args.scope,
+            require_current=args.require_current,
+        )
+        if args.render_out:
+            summary = result.get("summary_markdown") if isinstance(result, dict) else None
+            if not summary:
+                summary = journal.status_summary()["summary_markdown"]
+            _maybe_render(args.render_out, summary, _protected_paths(args.db))
+    finally:
+        journal.close()
+    return result, exit_code
+
+
 _DISPATCH = {
     "plan": _cmd_plan,
     "validate": _cmd_validate,
@@ -314,6 +480,12 @@ _DISPATCH = {
     "admit": _cmd_admit,
     "approve": _cmd_approve,
     "supersede": _cmd_supersede,
+    "status": _cmd_status,
+    "advance": _cmd_advance,
+    "record": _cmd_record,
+    "handoff": _cmd_handoff,
+    "resume": _cmd_resume,
+    "gate": _cmd_gate,
 }
 
 

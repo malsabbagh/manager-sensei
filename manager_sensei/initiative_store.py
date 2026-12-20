@@ -799,14 +799,45 @@ class InitiativeJournal:
                         )
 
             if _baseline_required(plan) and kind in {"behavior", "implementation"} and baseline_digest is not None:
-                for row in active_rows:
-                    if row["kind"] == "baseline" and row["baseline_digest"] is not None:
-                        require(
-                            row["baseline_digest"] == baseline_digest,
-                            "stale_approval",
-                            "baseline_digest does not match the recorded baseline approval.",
-                            3,
-                        )
+                evidence_rows = self.db.execute(
+                    "SELECT receipt_sha256, receipt_json FROM evidence "
+                    "WHERE obligation_id='OB-baseline' OR scope='baseline' ORDER BY recorded_seq DESC"
+                ).fetchall()
+                baseline_approval_digests = [
+                    row["baseline_digest"]
+                    for row in active_rows
+                    if row["kind"] == "baseline" and row["baseline_digest"] is not None
+                ]
+                verified_digests: set[str] = set()
+                for er in evidence_rows:
+                    if er["receipt_sha256"]:
+                        verified_digests.add(er["receipt_sha256"])
+                    try:
+                        rdata = json.loads(er["receipt_json"])
+                    except (ValueError, TypeError):
+                        rdata = None
+                    if isinstance(rdata, dict) and isinstance(rdata.get("baseline_digest"), str):
+                        verified_digests.add(rdata["baseline_digest"])
+                if not verified_digests and not baseline_approval_digests:
+                    raise Refusal(
+                        "baseline_unverified",
+                        "baseline_digest cannot be accepted without recorded baseline evidence or an active baseline approval.",
+                        3,
+                    )
+                if verified_digests:
+                    require(
+                        baseline_digest in verified_digests,
+                        "stale_approval",
+                        "baseline_digest does not match recorded baseline evidence.",
+                        3,
+                    )
+                if baseline_approval_digests:
+                    require(
+                        baseline_digest in baseline_approval_digests,
+                        "stale_approval",
+                        "baseline_digest does not match the recorded baseline approval.",
+                        3,
+                    )
 
             recorded_at = now()
             new_revision = meta["active_revision"] + 1
