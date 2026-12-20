@@ -20,7 +20,7 @@ from .initiative_schema import (
     revision_digest,
     validate_initiative_plan,
 )
-from .initiative_store import InitiativeJournal, _check_journal_path
+from .initiative_store import InitiativeJournal, check_journal_path
 
 
 def _add_common_flags(cmd: argparse.ArgumentParser) -> None:
@@ -90,10 +90,14 @@ def register_initiative_parser(sub) -> None:
     p.add_argument("--scope")
     p.add_argument("--render-out")
 
-    p = init_sub.add_parser("supersede", help="Preview the impact of a change request (non-committing).")
+    p = init_sub.add_parser(
+        "supersede",
+        help="Preview the impact of a change request (committing arrives in #80).",
+    )
     _add_common_flags(p)
     p.add_argument("--db", required=True)
     p.add_argument("--change", required=True)
+    p.add_argument("--commit", action="store_true", help="Reserved for #80; refused in preview-only mode.")
     p.add_argument("--render-out")
 
 
@@ -111,6 +115,19 @@ def _load_optional(path: str | None):
     return load(path) if path else None
 
 
+def _diagnostics_exit_code(result: dict) -> int:
+    if result.get("valid"):
+        return 0
+    for item in result.get("diagnostics") or ():
+        if not isinstance(item, dict):
+            continue
+        if item.get("exit_code") == 2 or item.get("category") == "malformed":
+            return 2
+        if item.get("code") in {"invalid_contract", "invalid_json", "unsupported_schema", "limit_exceeded", "duplicate_key"}:
+            return 2
+    return 3
+
+
 def _diagnostics_result(plan: dict, *, trusted_profiles, for_admission: bool) -> dict:
     try:
         outcome = validate_initiative_plan(
@@ -122,9 +139,15 @@ def _diagnostics_result(plan: dict, *, trusted_profiles, for_admission: bool) ->
     except Refusal as exc:
         return {
             "valid": False,
-            "diagnostics": [{"code": exc.code, "message": exc.message, "severity": "error"}],
-            "effective_plan_digest": effective_plan_digest(plan) if isinstance(plan, dict) else None,
-            "revision_digest": revision_digest(plan) if isinstance(plan, dict) else None,
+            "diagnostics": [{
+                "code": exc.code,
+                "category": "malformed" if exc.exit_code == 2 else "policy_refusal",
+                "reason": exc.message,
+                "severity": "error",
+                "exit_code": exc.exit_code,
+            }],
+            "effective_plan_digest": None,
+            "revision_digest": None,
         }
     if isinstance(outcome, dict) and "valid" in outcome and "diagnostics" in outcome:
         return outcome
@@ -163,29 +186,33 @@ def _cmd_plan(args) -> tuple[dict, int]:
         else AlternateDraftProposalSource()
     )
     plan = build_initiative_plan(request, source=source, trusted_profiles=trusted_profiles)
-    eff_digest = effective_plan_digest(plan)
-    rev_digest = revision_digest(plan)
-    summary = render_summary_markdown(plan)
     diag = _diagnostics_result(plan, trusted_profiles=trusted_profiles, for_admission=False)
-    _maybe_render(args.render_out, summary, _protected_paths(args.input, args.trusted_profiles))
+    exit_code = _diagnostics_exit_code(diag)
+    eff_digest = diag.get("effective_plan_digest")
+    rev_digest = diag.get("revision_digest")
+    summary = render_summary_markdown(plan) if diag.get("valid") else ""
+    if diag.get("valid"):
+        _maybe_render(args.render_out, summary, _protected_paths(args.input, args.trusted_profiles))
     result = {
+        "valid": bool(diag.get("valid")),
         "plan": plan,
         "effective_plan_digest": eff_digest,
         "revision_digest": rev_digest,
         "summary_markdown": summary,
         "diagnostics": diag.get("diagnostics", []),
     }
-    return result, 0
+    return result, exit_code
 
 
 def _cmd_validate(args) -> tuple[dict, int]:
     plan = load(args.plan)
     trusted_profiles = _load_optional(args.trusted_profiles)
     result = _diagnostics_result(plan, trusted_profiles=trusted_profiles, for_admission=args.for_admission)
-    if args.render_out:
+    exit_code = _diagnostics_exit_code(result)
+    if args.render_out and result.get("valid"):
         summary = render_summary_markdown(plan)
         _maybe_render(args.render_out, summary, _protected_paths(args.plan, args.trusted_profiles))
-    return result, 0 if result["valid"] else 3
+    return result, exit_code
 
 
 def _cmd_interview(args) -> tuple[dict, int]:
@@ -203,7 +230,7 @@ def _cmd_interview(args) -> tuple[dict, int]:
 def _cmd_admit(args) -> tuple[dict, int]:
     plan = load(args.plan)
     trusted_profiles = _load_optional(args.trusted_profiles)
-    db_path, st = _check_journal_path(args.db)
+    db_path, st = check_journal_path(args.db)
     enabled = initiative_starts_enabled()
     if not enabled and st is None:
         raise Refusal(
@@ -233,6 +260,8 @@ def _cmd_admit(args) -> tuple[dict, int]:
 
 
 def _cmd_approve(args) -> tuple[dict, int]:
+    # Exact replay of an already-recorded approval stays allowed while disabled;
+    # fresh mutations are refused inside InitiativeJournal.approve().
     journal = InitiativeJournal(args.db, create=False)
     try:
         result = journal.approve(
@@ -255,6 +284,12 @@ def _cmd_approve(args) -> tuple[dict, int]:
 
 
 def _cmd_supersede(args) -> tuple[dict, int]:
+    if getattr(args, "commit", False):
+        raise Refusal(
+            "supersede_commit_unavailable",
+            "Committing superseding revisions is introduced in #80; omit --commit for preview.",
+            3,
+        )
     change_request = load(args.change)
     journal = InitiativeJournal(args.db, create=False)
     try:

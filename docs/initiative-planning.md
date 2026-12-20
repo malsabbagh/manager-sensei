@@ -96,7 +96,7 @@ All initiative commands are exposed under `manager-sensei initiative`:
 | `manager-sensei initiative interview` | Emit targeted unresolved questions for ambiguous outcomes, missing non-goals, unbound checks, or unauthorized deferrals. |
 | `manager-sensei initiative admit` | Persist an immutable validated revision into the opt-in `initiative.sqlite` coordinator journal. |
 | `manager-sensei initiative approve` | Record an owner authority reference bound to the exact `effective_plan_digest` / `revision_digest`. |
-| `manager-sensei initiative supersede` | Create a new revision superseding an earlier revision while preserving full history and invalidating prior approvals on the changed scope. |
+| `manager-sensei initiative supersede` | Preview the impact of a change request against the active revision (`committed: false`). Committing superseding revisions is introduced in #80; passing `--commit` here refuses with `supersede_commit_unavailable` (exit 3). |
 
 Optional output flag:
 
@@ -114,10 +114,13 @@ Exit codes match the existing Manager CLI contract:
 
 ### Rollback kill switch
 
-Setting `MANAGER_INITIATIVE_DISABLED=1` disables initiative coordinator
-mutations and planning commands without affecting existing v0 or v1 workflows.
-Commands refuse cleanly with exit code `3` while leaving `initiative.sqlite`
-and any child journals intact for read-only inspection.
+Setting `MANAGER_INITIATIVE_DISABLED=1` disables new initiative planning and
+fresh coordinator mutations (`plan`, new `admit`, and fresh `approve`) without
+affecting existing v0 or v1 workflows. Exact command replays on existing
+journals remain allowed so callers can recover lost acknowledgments, while
+fresh mutations refuse cleanly with `initiative_disabled` (exit code `3`).
+`initiative.sqlite` and any child journals remain intact for read-only
+inspection.
 
 ## Lifecycle
 

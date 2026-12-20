@@ -204,6 +204,9 @@ def _check_journal_path(path: str | Path) -> tuple[Path, os.stat_result | None]:
     return p, st
 
 
+check_journal_path = _check_journal_path
+
+
 def journal_user_version(path: str | Path) -> int | None:
     """Read-only peek at a SQLite journal's PRAGMA user_version; rejects symlinks."""
     p, st = _check_journal_path(path)
@@ -356,8 +359,19 @@ def _apply_approval_to_plan(
                     "child_behavior_digest": target_digest,
                 }
                 child_map[story_id] = story_slot
-            story_slot["resolved_base_commit"] = resolved_base_commit
-            story_slot["child_behavior_digest"] = target_digest
+            else:
+                require(
+                    story_slot.get("resolved_base_commit") == resolved_base_commit,
+                    "stale_approval",
+                    f"Existing child approval slot for {story_id} is bound to a different resolved_base_commit.",
+                    3,
+                )
+                require(
+                    story_slot.get("child_behavior_digest") == target_digest,
+                    "stale_approval",
+                    f"Existing child approval slot for {story_id} is bound to a different child_behavior_digest.",
+                    3,
+                )
             story_slot[kind.removeprefix("child_")] = record
 
     history = updated.get("history")
@@ -537,9 +551,18 @@ class InitiativeJournal:
             )
             if not report.get("valid", False):
                 first = next(iter(report.get("diagnostics") or ()), None)
-                message = first.get("message", "Initiative plan failed admission validation.") if isinstance(first, dict) else "Initiative plan failed admission validation."
-                code = first.get("code", "invalid_initiative_plan") if isinstance(first, dict) else "invalid_initiative_plan"
-                exit_code = first.get("exit_code", 3) if isinstance(first, dict) else 3
+                if isinstance(first, dict):
+                    code = first.get("code", "invalid_initiative_plan")
+                    reason = first.get("reason") or first.get("message") or "Initiative plan failed admission validation."
+                    rule = first.get("rule")
+                    field_or_id = first.get("field_or_id")
+                    detail = f" ({rule}: {field_or_id})" if rule and field_or_id else ""
+                    message = f"{reason}{detail}"
+                    exit_code = 2 if first.get("category") == "malformed" or first.get("exit_code") == 2 else 3
+                else:
+                    code = "invalid_initiative_plan"
+                    message = "Initiative plan failed admission validation."
+                    exit_code = 3
                 raise Refusal(code, message, exit_code)
             admitted = with_computed_digests(copy.deepcopy(plan))
             require(
@@ -711,6 +734,13 @@ class InitiativeJournal:
             if replayed is not None:
                 return replayed
 
+            require(
+                initiative_starts_enabled(),
+                "initiative_disabled",
+                f"Initiative mutations are disabled via {INITIATIVE_DISABLED_ENV}.",
+                3,
+            )
+
             plan, meta = self._active_plan_locked()
             require(
                 expected_seq == meta["seq"],
@@ -721,7 +751,8 @@ class InitiativeJournal:
 
             if is_child:
                 derived = derive_story_native_plan(plan, story_id, resolved_base_commit)
-                expected_target = behavior_digest(derived)
+                child_plan = derived["child_plan"] if isinstance(derived, dict) and "child_plan" in derived else derived
+                expected_target = behavior_digest(child_plan)
                 require(
                     target_digest == expected_target,
                     "stale_approval",
@@ -902,13 +933,25 @@ class InitiativeJournal:
             children = [dict(r) for r in self.db.execute("SELECT * FROM child_binding").fetchall()]
             evidence_rows = [dict(r) for r in self.db.execute("SELECT * FROM evidence").fetchall()]
             ledger = [dict(r) for r in self.db.execute("SELECT * FROM budget_ledger").fetchall()]
+        evidence_by_obligation: dict[str, list[dict]] = {}
+        for row in evidence_rows:
+            evidence_by_obligation.setdefault(row["obligation_id"], []).append(row)
+        used_handoffs = sum(int(r["handoffs_delta"]) for r in ledger if r.get("status") in ("consumed", "charged"))
+        reserved_handoffs = max(0, sum(int(r["handoffs_delta"]) for r in ledger if r.get("status") == "reserved"))
+        unknown_usage = any(r.get("status") == "unknown" for r in ledger) or any(
+            h.get("dispatch_state") == "unknown" for h in handoffs
+        )
         existing_state = {
             "meta": meta,
             "approvals": approvals,
             "handoffs": handoffs,
             "children": children,
             "evidence": evidence_rows,
+            "evidence_by_obligation": evidence_by_obligation,
             "budget_ledger": ledger,
+            "used_handoffs": used_handoffs,
+            "reserved_handoffs": reserved_handoffs,
+            "unknown_usage": unknown_usage,
         }
         return preview_supersede(plan, change_request, existing_state=existing_state)
 

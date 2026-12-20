@@ -600,6 +600,26 @@ def _check_prompt_guards(collector: _Collector, plan: dict[str, Any]) -> None:
                         for j, item in enumerate(st[key]):
                             scan_text(item, f"stories[{i}].{key}[{j}]")
 
+    for section, keys in (
+        ("original_criteria", ("description", "observable_outcome")),
+        ("features", ("name", "outcome")),
+        ("modules", ("responsibility",)),
+        ("interfaces", ("failure_behavior",)),
+        ("phases", ("title", "outcome")),
+    ):
+        entries = plan.get(section)
+        if type(entries) is list:
+            for i, item in enumerate(entries):
+                if type(item) is dict:
+                    for key in keys:
+                        scan_text(item.get(key), f"{section}[{i}].{key}")
+
+    for list_key in ("supplied_requirements", "constraints", "examples", "non_goals"):
+        values = plan.get(list_key)
+        if type(values) is list:
+            for i, item in enumerate(values):
+                scan_text(item, f"{list_key}[{i}]")
+
 
 def _detect_cycle(graph: dict[str, list[str]]) -> list[str] | None:
     seen: set[str] = set()
@@ -2001,8 +2021,13 @@ def validate_initiative_plan(
     if _check_closed(collector, history, ("effective_plan_digest", "revision_digest", "recorded_at", "change_summary", "carried_obligations", "invalidated_evidence"), "history"):
         if not _is_sha256(history["effective_plan_digest"]):
             collector.add("invalid_contract", "malformed", "sha256", "history.effective_plan_digest", "history.effective_plan_digest must be a 64-hex SHA-256.", exit_code=2)
-        if history["revision_digest"] is not None and not _is_sha256(history["revision_digest"]):
-            collector.add("invalid_contract", "malformed", "sha256", "history.revision_digest", "history.revision_digest must be a 64-hex SHA-256 or null.", exit_code=2)
+        elif eff_digest is not None and not collector.diagnostics and history["effective_plan_digest"] != eff_digest:
+            collector.add("digest_mismatch", "policy_refusal", "history_digest", "history.effective_plan_digest", "history.effective_plan_digest does not match computed effective_plan_digest.", exit_code=3)
+        if history["revision_digest"] is not None:
+            if not _is_sha256(history["revision_digest"]):
+                collector.add("invalid_contract", "malformed", "sha256", "history.revision_digest", "history.revision_digest must be a 64-hex SHA-256 or null.", exit_code=2)
+            elif rev_digest is not None and not collector.diagnostics and history["revision_digest"] != rev_digest:
+                collector.add("digest_mismatch", "policy_refusal", "history_digest", "history.revision_digest", "history.revision_digest does not match computed revision_digest.", exit_code=3)
         _check_nonempty_str(collector, history["recorded_at"], "history.recorded_at")
         _check_nonempty_str(collector, history["change_summary"], "history.change_summary")
         _check_string_list(collector, history["carried_obligations"], "history.carried_obligations")

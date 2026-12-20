@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:sensei:manager:initiative:1.0",
-  "$comment": "Closed structural contracts for multi-phase initiatives. Runtime validation enforces digests, graph acyclicity, scope coverage, write-path isolation, profile qualification, budget enforcement, and authority rules.",
+  "$comment": "Structural JSON Schema only. Semantic invariants (digests, graph acyclicity, scope coverage, write-path isolation, profile qualification, budget enforcement, and authority rules) are enforced at runtime by manager_sensei.initiative_schema.validate_initiative_plan.",
   "oneOf": [
     {
       "$ref": "#/$defs/initiative_plan"

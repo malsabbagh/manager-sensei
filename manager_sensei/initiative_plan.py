@@ -1228,15 +1228,19 @@ def write_render_exclusive(
         raise Refusal("output_exists", f"Refusing to overwrite existing file: {target}.", 3)
 
     norm_target = os.path.normpath(os.path.abspath(str(target)))
-    resolved_target = target.resolve(strict=False)
+    real_parent = os.path.realpath(str(target.parent))
+    real_target = os.path.join(real_parent, target.name)
+    resolved_target = Path(real_target)
     for protected in protected_paths:
         p = Path(protected)
         norm_p = os.path.normpath(os.path.abspath(str(p)))
-        resolved_p = p.resolve(strict=False)
-        if norm_target == norm_p or resolved_target == resolved_p:
+        real_p = os.path.realpath(str(p))
+        if norm_target == norm_p or real_target == real_p or str(resolved_target) == real_p:
             raise Refusal("protected_path", f"Refusing to write to protected path: {target}.", 3)
 
     data = content.encode("utf-8") if isinstance(content, str) else bytes(content)
+    if target.parent.is_symlink():
+        raise Refusal("unsafe_path", f"Refusing to follow symlinked parent directory: {target.parent}.", 3)
     target.parent.mkdir(parents=True, exist_ok=True)
     try:
         with open(target, "xb") as stream:
