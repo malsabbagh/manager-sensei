@@ -225,9 +225,7 @@ def advance_initiative(
     ident(command_id, "command_id")
     ident(handoff_id, "handoff_id")
     _require_seq(expected_seq)
-    if step not in _VALID_STEPS:
-        require(story_id is not None, "invalid_step", f"Unsupported step {step!r}; expected one of {sorted(_VALID_STEPS)}.", 2)
-        step = "story"
+    require(step in _VALID_STEPS, "invalid_step", f"Unsupported step {step!r}; expected one of {sorted(_VALID_STEPS)}.", 2)
     payload_digest = sha({
         "kind": "initiative.advance.v1", "expected_seq": expected_seq, "handoff_id": handoff_id,
         "step": step, "story_id": story_id, "obligation_id": obligation_id,
@@ -417,6 +415,9 @@ def advance_initiative(
             with journal._write_transaction():
                 new_seq, ts = _bump_seq(journal)
                 journal.db.execute("UPDATE handoff SET state='failed', dispatch_state='not_sent', updated_seq=? WHERE handoff_id=?", (new_seq, handoff_id))
+                journal.db.execute("UPDATE budget_ledger SET status='released', reason='not_sent' WHERE handoff_id=?", (handoff_id,))
+                if story_id is not None and story_rev is not None:
+                    journal.db.execute("UPDATE child_binding SET state='not_sent' WHERE story_id=? AND story_revision=?", (story_id, story_rev))
                 journal.db.execute("DELETE FROM writer_lock WHERE handoff_id=?", (handoff_id,))
                 ack.update(state="failed", dispatch_state="not_sent", seq=new_seq)
                 journal.db.execute("UPDATE operation SET result_json=?, seq=? WHERE command_id=?", (canonical(ack).decode(), new_seq, command_id))
@@ -486,10 +487,24 @@ def _promote_receipt_locked(
 ) -> dict[str, Any]:
     hrow = journal.db.execute("SELECT * FROM handoff WHERE handoff_id=?", (handoff_id,)).fetchone()
     require(hrow is not None, "handoff_missing", f"Unknown handoff_id: {handoff_id!r}.", 3)
+    if hrow["dispatch_state"] == "confirmed" and hrow["receipt_sha256"] == receipt_sha:
+        return {
+            "handoff_id": handoff_id, "evidence_id": f"EV-{handoff_id}", "obligation_id": hrow["obligation_id"],
+            "story_id": hrow["story_id"], "outcome": hrow["state"], "dispatch_state": "confirmed",
+            "receipt_sha256": receipt_sha, "seq": hrow["updated_seq"], "state": hrow["state"],
+        }
     new_seq, _ = _bump_seq(journal)
     cleanup_status = receipt.get("cleanup_status", "resolved")
     effects_status = receipt.get("effects_status", "confirmed")
-    outcome = "passed" if (receipt.get("outcome") or receipt.get("state")) in ("passed", "pass") and cleanup_status != "unresolved" else "failed"
+    raw_outcome = receipt.get("outcome") or receipt.get("state")
+    if raw_outcome in ("failed", "fail"):
+        outcome = "failed"
+    elif raw_outcome == "needs_decision":
+        outcome = "needs_decision"
+    elif raw_outcome in ("passed", "pass") and cleanup_status != "unresolved":
+        outcome = "passed"
+    else:
+        outcome = "blocked"
     hstate = outcome if effects_status == "confirmed" else "running"
     disp = "confirmed" if effects_status == "confirmed" else "unknown"
     enriched = dict(receipt, provenance_verification=prov_info) if prov_info else copy.deepcopy(receipt)
@@ -636,28 +651,40 @@ def resume_initiative(journal: InitiativeJournal, *, probe_fn: Callable[[dict[st
                         verify_child_journal(dict(brow))
                 arow = journal.db.execute("SELECT content FROM artifact WHERE sha256=?", (hrow["receipt_sha256"],)).fetchone()
                 if arow is not None:
-                    receipt = json.loads(bytes(arow["content"]).decode())
-                    prov = _validate_receipt_binding(journal, hrow, json.loads(hrow["request_json"]), receipt, hrow["receipt_sha256"])
-                    _promote_receipt_locked(journal, command_id=f"resume-promote-{hid}-{hrow['updated_seq']}", handoff_id=hid,
-                                            receipt=receipt, receipt_sha=hrow["receipt_sha256"], prov_info=prov, ts=now())
-                    promoted.append(hid)
-                    continue
+                    try:
+                        receipt = json.loads(bytes(arow["content"]).decode())
+                        prov = _validate_receipt_binding(journal, hrow, json.loads(hrow["request_json"]), receipt, hrow["receipt_sha256"])
+                        _promote_receipt_locked(journal, command_id=f"resume-promote-{hid}-{hrow['updated_seq']}", handoff_id=hid,
+                                                receipt=receipt, receipt_sha=hrow["receipt_sha256"], prov_info=prov, ts=now())
+                        promoted.append(hid)
+                        continue
+                    except (Refusal, ValueError, TypeError):
+                        held_unknown.append(hid)
+                        continue
 
             probed = probe_fn(dict(hrow)) if probe_fn is not None else None
             if isinstance(probed, dict) and probed.get("not_sent") is True and probed.get("status") == "not_sent":
                 new_seq, ts = _bump_seq(journal)
                 journal.db.execute("UPDATE handoff SET state='failed', dispatch_state='not_sent', updated_seq=? WHERE handoff_id=?", (new_seq, hid))
+                journal.db.execute("UPDATE budget_ledger SET status='released', reason='not_sent' WHERE handoff_id=?", (hid,))
+                if hrow["story_id"] is not None and hrow["story_revision"] is not None:
+                    journal.db.execute("UPDATE child_binding SET state='not_sent' WHERE story_id=? AND story_revision=?", (hrow["story_id"], hrow["story_revision"]))
                 journal.db.execute("DELETE FROM writer_lock WHERE handoff_id=?", (hid,))
                 _append_event(journal, new_seq, f"resume-not-sent-{hid}-{new_seq}", "initiative.resume_not_sent.v1", {"handoff_id": hid}, ts)
                 already_settled.append(hid)
                 continue
             if isinstance(probed, dict) and isinstance(probed.get("receipt"), dict):
-                receipt = probed["receipt"]
-                rsha = sha(receipt)
-                prov = _validate_receipt_binding(journal, hrow, json.loads(hrow["request_json"]), receipt, rsha)
-                _promote_receipt_locked(journal, command_id=f"resume-probe-{hid}-{hrow['updated_seq']}", handoff_id=hid,
-                                        receipt=receipt, receipt_sha=rsha, prov_info=prov, ts=now())
-                promoted.append(hid)
+                try:
+                    receipt = probed["receipt"]
+                    rsha = sha(receipt)
+                    prov = _validate_receipt_binding(journal, hrow, json.loads(hrow["request_json"]), receipt, rsha)
+                    _promote_receipt_locked(journal, command_id=f"resume-probe-{hid}-{hrow['updated_seq']}", handoff_id=hid,
+                                            receipt=receipt, receipt_sha=rsha, prov_info=prov, ts=now())
+                    promoted.append(hid)
+                    continue
+                except (Refusal, ValueError, TypeError):
+                    held_unknown.append(hid)
+                    continue
                 continue
 
             if ds != "unknown":
@@ -697,6 +724,7 @@ def commit_supersede(
         plan, meta = journal._active_plan_locked()
         active_rev_digest = meta["active_revision_digest"]
         target_parent = parent_revision_digest if parent_revision_digest is not None else active_rev_digest
+        require(expected_seq == meta["seq"], "stale_sequence", f"Expected sequence {expected_seq}, current sequence is {meta['seq']}.", 3)
         dedup = journal.db.execute(
             "SELECT payload_json FROM event WHERE kind='initiative.supersede.v1' "
             "AND json_extract(payload_json, '$.decision_digest')=? "
@@ -706,7 +734,6 @@ def commit_supersede(
         ).fetchone()
         if dedup is not None:
             return dict(json.loads(dedup["payload_json"]), committed=True, deduplicated=True, replayed=False)
-        require(expected_seq == meta["seq"], "stale_sequence", f"Expected sequence {expected_seq}, current sequence is {meta['seq']}.", 3)
         parent_rev_digest = active_rev_digest
 
         lock = journal.db.execute("SELECT handoff_id FROM writer_lock WHERE id=1").fetchone()

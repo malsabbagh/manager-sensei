@@ -134,7 +134,14 @@ def execute(args):
                 if cmd == "events":
                     return {"history_mode": "retained_readback", "events": ijournal.events(args.after_seq)}, 0
                 if cmd == "export-artifact":
+                    import hashlib
                     content = ijournal.artifact(args.sha256)
+                    require(
+                        hashlib.sha256(content).hexdigest() == args.sha256,
+                        "artifact_integrity",
+                        "Stored artifact digest does not match requested SHA-256.",
+                        3,
+                    )
                     with Path(args.output).open("xb") as stream:
                         stream.write(content)
                     return {

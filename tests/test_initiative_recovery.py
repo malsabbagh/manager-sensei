@@ -181,3 +181,38 @@ class InitiativeRecoveryTests(unittest.TestCase):
                 self.assertEqual(j.status_summary()["journal_sequence"], sup["seq"])
             finally:
                 j.close()
+
+    def test_invalid_step_not_sent_release_needs_decision_and_poison_resume(self):
+        with TemporaryDirectory() as tmp:
+            j, seq, _eff = _ready_journal(Path(tmp) / "initiative.sqlite")
+            try:
+                # RS-9113AF: invalid step never silently coerces to "story".
+                with self.assertRaises(Refusal) as ctx:
+                    advance_initiative(j, command_id="cmd-bad-step", expected_seq=seq, handoff_id="H-bad",
+                                       step="bogus", story_id="S1", resolved_base_commit=COMMIT_O)
+                self.assertEqual((ctx.exception.code, ctx.exception.exit_code), ("invalid_step", 2))
+
+                # RS-37B4B2: not_sent releases reserved budget_ledger and writer lock.
+                ns = advance_initiative(j, command_id="cmd-ns", expected_seq=seq, handoff_id="H-ns",
+                                        step="story", story_id="S1", resolved_base_commit=COMMIT_O,
+                                        launch_fn=lambda _req: {"not_sent": True, "status": "not_sent"})
+                self.assertEqual(ns["dispatch_state"], "not_sent")
+                st = j.db.execute("SELECT status FROM budget_ledger WHERE handoff_id='H-ns'").fetchone()[0]
+                self.assertEqual(st, "released")
+                self.assertIsNone(j.db.execute("SELECT 1 FROM writer_lock WHERE id=1").fetchone())
+
+                # RS-608D96: needs_decision outcome preserved (not coerced to failed).
+                adv = advance_initiative(j, command_id="cmd-nd-adv", expected_seq=ns["seq"], handoff_id="H-nd",
+                                         step="story", story_id="S1", resolved_base_commit=COMMIT_O)
+                rec = record_initiative_receipt(j, command_id="cmd-nd-rec", expected_seq=adv["seq"],
+                                                handoff_id="H-nd", receipt=_story_rcpt("H-nd", outcome="needs_decision"))
+                self.assertEqual(rec["outcome"], "needs_decision")
+
+                # RS-9468AB: poison staged receipt in resume is held instead of aborting.
+                j.db.execute("UPDATE handoff SET dispatch_state='child_receipt_recorded', receipt_sha256=? WHERE handoff_id='H-nd'",
+                             (sha({"poison": True}),))
+                j.db.execute("INSERT INTO artifact VALUES (?, ?)", (sha({"poison": True}), b"{not-json"))
+                res = resume_initiative(j)
+                self.assertIn("H-nd", res["held_unknown"])
+            finally:
+                j.close()
