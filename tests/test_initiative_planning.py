@@ -520,6 +520,17 @@ class InitiativePlanningTests(unittest.TestCase):
                 prev = j.preview_supersede_plan({"story_ids": ["S1"], "reason": "fix", "decision_ref": "ADR-X"})
                 self.assertEqual(prev["remaining_allowances"]["used_handoffs"], 2)
                 self.assertIn("OB-S1-qa", prev["invalidated_evidence"])
+                # Unknown budget/handoff state propagates to both status_summary and preview.
+                j.db.execute(
+                    "INSERT INTO budget_ledger (handoff_id, logical_task_id, handoffs_delta, attempt_delta, status, reason, recorded_seq) "
+                    "VALUES ('h-unk', 'S1', 1, 1, 'unknown', 'lost_reply', 3)"
+                )
+                status = j.status_summary()
+                self.assertTrue(status["allowances"]["unknown_usage"])
+                self.assertIsNone(status["allowances"]["remaining_handoffs"])
+                prev_unk = j.preview_supersede_plan({"story_ids": ["S1"], "reason": "fix", "decision_ref": "ADR-X"})
+                self.assertTrue(prev_unk["remaining_allowances"]["unknown_usage"])
+                self.assertIsNone(prev_unk["remaining_allowances"]["remaining_handoffs"])
             finally:
                 j.close()
 

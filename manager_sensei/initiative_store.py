@@ -360,6 +360,8 @@ def _apply_approval_to_plan(
                 }
                 child_map[story_id] = story_slot
             else:
+                # approve() already re-derived child_plan for (story_id, resolved_base_commit)
+                # and verified target_digest == behavior_digest(child_plan).
                 require(
                     story_slot.get("resolved_base_commit") == resolved_base_commit,
                     "stale_approval",
@@ -925,30 +927,36 @@ class InitiativeJournal:
             )
             return result
 
+    def _budget_usage(self) -> tuple[int, int, bool]:
+        """Compute (used_handoffs, reserved_handoffs, unknown_usage) consistently."""
+        used_row = self.db.execute(
+            "SELECT COALESCE(SUM(handoffs_delta), 0) AS used FROM budget_ledger WHERE status IN ('consumed', 'charged')"
+        ).fetchone()
+        reserved_row = self.db.execute(
+            "SELECT COALESCE(SUM(handoffs_delta), 0) AS reserved FROM budget_ledger WHERE status = 'reserved'"
+        ).fetchone()
+        unknown_ledger = self.db.execute(
+            "SELECT 1 FROM budget_ledger WHERE status = 'unknown' LIMIT 1"
+        ).fetchone()
+        unknown_handoff = self.db.execute(
+            "SELECT 1 FROM handoff WHERE dispatch_state = 'unknown' LIMIT 1"
+        ).fetchone()
+        used = int(used_row["used"]) if used_row is not None else 0
+        reserved = max(0, int(reserved_row["reserved"]) if reserved_row is not None else 0)
+        return used, reserved, (unknown_ledger is not None or unknown_handoff is not None)
+
     def preview_supersede_plan(self, change_request: dict) -> dict:
         with self._read_transaction():
-            plan, meta = self._active_plan_locked()
-            approvals = _active_approval_rows(self.db)
-            handoffs = [dict(r) for r in self.db.execute("SELECT * FROM handoff").fetchall()]
-            children = [dict(r) for r in self.db.execute("SELECT * FROM child_binding").fetchall()]
-            evidence_rows = [dict(r) for r in self.db.execute("SELECT * FROM evidence").fetchall()]
-            ledger = [dict(r) for r in self.db.execute("SELECT * FROM budget_ledger").fetchall()]
+            plan, _meta = self._active_plan_locked()
+            evidence_rows = self.db.execute(
+                "SELECT obligation_id, outcome, receipt_sha256 FROM evidence"
+            ).fetchall()
+            used_handoffs, reserved_handoffs, unknown_usage = self._budget_usage()
         evidence_by_obligation: dict[str, list[dict]] = {}
         for row in evidence_rows:
-            evidence_by_obligation.setdefault(row["obligation_id"], []).append(row)
-        used_handoffs = sum(int(r["handoffs_delta"]) for r in ledger if r.get("status") in ("consumed", "charged"))
-        reserved_handoffs = max(0, sum(int(r["handoffs_delta"]) for r in ledger if r.get("status") == "reserved"))
-        unknown_usage = any(r.get("status") == "unknown" for r in ledger) or any(
-            h.get("dispatch_state") == "unknown" for h in handoffs
-        )
+            evidence_by_obligation.setdefault(row["obligation_id"], []).append(dict(row))
         existing_state = {
-            "meta": meta,
-            "approvals": approvals,
-            "handoffs": handoffs,
-            "children": children,
-            "evidence": evidence_rows,
             "evidence_by_obligation": evidence_by_obligation,
-            "budget_ledger": ledger,
             "used_handoffs": used_handoffs,
             "reserved_handoffs": reserved_handoffs,
             "unknown_usage": unknown_usage,
@@ -990,14 +998,7 @@ class InitiativeJournal:
                     "WHERE state NOT IN ('passed', 'failed', 'cancelled') ORDER BY created_seq ASC"
                 ).fetchall()
             ]
-            used_row = self.db.execute(
-                "SELECT COALESCE(SUM(handoffs_delta), 0) AS used FROM budget_ledger WHERE status IN ('consumed', 'charged')"
-            ).fetchone()
-            reserved_row = self.db.execute(
-                "SELECT COALESCE(SUM(handoffs_delta), 0) AS reserved FROM budget_ledger WHERE status = 'reserved'"
-            ).fetchone()
-            handoffs_used = int(used_row["used"]) if used_row is not None else 0
-            handoffs_reserved = max(0, int(reserved_row["reserved"]) if reserved_row is not None else 0)
+            handoffs_used, handoffs_reserved, unknown_usage = self._budget_usage()
 
         eff_digest = meta["active_effective_digest"]
         missing = _missing_authority(plan, eff_digest, approvals)
@@ -1005,9 +1006,8 @@ class InitiativeJournal:
         limits = plan.get("limits") if isinstance(plan.get("limits"), dict) else {}
         max_handoffs = limits.get("max_handoffs")
         remaining = (
-            max(0, max_handoffs - handoffs_used - handoffs_reserved)
-            if type(max_handoffs) is int
-            else None
+            None if (type(max_handoffs) is not int or unknown_usage)
+            else max(0, max_handoffs - handoffs_used - handoffs_reserved)
         )
         baseline_status = "pending" if _baseline_required(plan) else "not_required"
         pending_effects = [
@@ -1060,7 +1060,7 @@ class InitiativeJournal:
                 "used_handoffs": handoffs_used,
                 "reserved_handoffs": handoffs_reserved,
                 "remaining_handoffs": remaining,
-                "unknown_usage": False,
+                "unknown_usage": unknown_usage,
                 "tokens": None,
                 "provider_cost": None,
                 "provider_time": None,
