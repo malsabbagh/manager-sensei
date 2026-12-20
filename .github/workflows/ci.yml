@@ -230,3 +230,115 @@ jobs:
           name: shared-review-qualification-${{ matrix.os }}
           path: ${{ runner.temp }}/shared-review-evidence/
           if-no-files-found: error
+
+  stage2-rehearsal:
+    name: stage2-rehearsal
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: '3.12'
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          repository: malsabbagh/code-sensei
+          ref: 2d2ce96b2344f7e1d63c74ad5aa2edb93d43b7bc
+          path: stage2-src/code
+          persist-credentials: false
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          repository: malsabbagh/review-sensei
+          ref: 599ea813f7cd0e813e2b4e40125f08bfc44f7c13
+          path: stage2-src/review
+          persist-credentials: false
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          repository: malsabbagh/qa-sensei
+          ref: c585e389a47aa3e5b4b4676cba6c3778953752b3
+          path: stage2-src/qa
+          persist-credentials: false
+      - name: Install all four Sensei wheels and Playwright Chromium
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker info --format '{{.ServerVersion}} {{.OSType}}/{{.Architecture}}'
+          python -m pip install "build>=1.2,<2" "setuptools>=77,<85" wheel playwright
+          python -m playwright install --with-deps chromium
+          mkdir -p "$RUNNER_TEMP/stage2-wheels"
+          python -m pip wheel --no-deps --no-build-isolation --wheel-dir "$RUNNER_TEMP/stage2-wheels" \
+            . stage2-src/code stage2-src/qa stage2-src/review
+          python -m pip install "$RUNNER_TEMP/stage2-wheels"/*.whl
+          code-sensei requirement-handoff-policy --json
+          code-sensei build-receipt --help >/dev/null
+          review-sensei envelope --help >/dev/null
+          qa-sensei capabilities --profiles --json
+      - name: Run Stage 2 end-to-end rehearsal (real Docker + Playwright + Ollama Cloud when configured)
+        shell: bash
+        env:
+          QA_SENSEI_FIXTURE_SOURCE: ${{ github.workspace }}/stage2-src/qa
+          OLLAMA_API_KEY: ${{ secrets.OLLAMA_API_KEY }}
+          REVIEWSENSEI_CLOUD_MODEL: glm-5.3-flash:cloud
+        run: |
+          set -euo pipefail
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          if [ -n "${OLLAMA_API_KEY:-}" ]; then
+            export REVIEWSENSEI_PROVIDER_MODE=cloud
+          fi
+          rc=0
+          python examples/notes-rehearsal/run_rehearsal.py \
+            --stage 2 \
+            --max-provider-calls 64 \
+            --work-dir "$RUNNER_TEMP/stage2-work" \
+            --output "$RUNNER_TEMP/stage2-report.json" || rc=$?
+          if [ -f "$RUNNER_TEMP/stage2-report.json" ]; then
+            cat "$RUNNER_TEMP/stage2-report.json"
+          fi
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; then
+            exit "$rc"
+          fi
+          python - "$RUNNER_TEMP/stage2-report.json" <<'PY'
+          import json, sys
+          rep = json.loads(open(sys.argv[1], encoding="utf-8").read())
+          assert rep["stage"] == 2
+          assert rep["stage2_status"] in ("passed", "completed_with_findings"), rep
+          assert rep["delivery_authorized"] is False
+          assert rep["fabricated_passes"] == 0
+          assert rep["build_receipts"]["distinct_identities"] is True
+          assert rep["build_receipts"]["pre_merge"]["lineage_status"] == "verified"
+          assert rep["build_receipts"]["landed"]["lineage_status"] == "verified"
+          assert rep["qa_matrix"]["O"]["verdict"] == "failed" and rep["qa_matrix"]["O"]["cleanup_status"] == "clean"
+          assert rep["qa_matrix"]["B"]["verdict"] == "passed" and rep["qa_matrix"]["B"]["cleanup_status"] == "clean" and len(rep["qa_matrix"]["B"]["captures"]) >= 2
+          assert rep["qa_matrix"]["faulty_memory"]["verdict"] == "failed" and rep["qa_matrix"]["faulty_memory"]["cleanup_status"] == "clean"
+          assert rep["qa_matrix"]["B_landed"]["verdict"] == "passed" and rep["qa_matrix"]["B_landed"]["cleanup_status"] == "clean" and len(rep["qa_matrix"]["B_landed"]["captures"]) >= 2
+          assert all(r["exit_code"] == 0 and r["result_envelope"]["coverage_complete"] is True for r in rep["reviews"].values()), rep["reviews"]
+          if rep["stage2_status"] == "completed_with_findings":
+              for sid, s in rep["stories"].items():
+                  if s["review_verdict"] != "approved":
+                      assert s["settled_state"] == "unsettled_review_not_approved", (sid, s)
+          print("STAGE2_LIVE_CI_VERIFIED", json.dumps(rep["metrics"], sort_keys=True))
+          PY
+          # Verify full end-to-end code-sensei settle -> accepted path deterministically as well.
+          python examples/notes-rehearsal/run_rehearsal.py \
+            --stage 2 \
+            --no-live-llm \
+            --work-dir "$RUNNER_TEMP/stage2-work-offline" \
+            --output "$RUNNER_TEMP/stage2-offline-report.json"
+          python - "$RUNNER_TEMP/stage2-offline-report.json" <<'PY'
+          import json, sys
+          rep = json.loads(open(sys.argv[1], encoding="utf-8").read())
+          assert rep["stage2_status"] == "passed", rep
+          assert rep["metrics"]["all_stories_settled"] is True
+          assert rep["metrics"]["all_reviews_approved"] is True
+          assert rep["metrics"]["provider_calls"] == 0
+          assert rep["delivery_authorized"] is False
+          print("STAGE2_SETTLE_CI_VERIFIED", json.dumps(rep["metrics"], sort_keys=True))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: stage2-rehearsal-report
+          path: ${{ runner.temp }}/stage2-report.json
+          if-no-files-found: warn

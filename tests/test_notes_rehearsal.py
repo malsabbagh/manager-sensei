@@ -536,3 +536,77 @@ print("STAGE2_PROBE_OK")
         )
         self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
         self.assertIn("STAGE2_PROBE_OK", proc.stdout)
+
+    def test_stage_2_dynamic_peer_probes_and_provider_budget_validation(self) -> None:
+        script_path = str(REPO_ROOT / "examples" / "notes-rehearsal" / "run_rehearsal.py")
+        driver_path = str(REPO_ROOT / "examples" / "notes-rehearsal" / "stage2_driver.py")
+        probe_code = """
+import importlib.util, json, subprocess, sys
+from unittest import mock
+
+spec = importlib.util.spec_from_file_location("run_rehearsal_peer_probe", sys.argv[1])
+assert spec and spec.loader
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+# Invalid max_provider_calls rejected cleanly.
+try:
+    mod.run_stage_2(max_provider_calls=0)
+    raise AssertionError("expected ValueError for max_provider_calls=0")
+except ValueError:
+    pass
+
+def fake_run(cmd, *args, **kwargs):
+    if cmd[0].endswith("code-sensei") and cmd[1:3] == ["build-receipt", "--help"]:
+        return subprocess.CompletedProcess(cmd, 0, stdout="usage: build-receipt", stderr="")
+    if cmd[0].endswith("code-sensei") and cmd[1:3] == ["requirement-handoff-policy", "--json"]:
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({
+            "data": {
+                "schema": "code-sensei.requirement-handoff-policy/1",
+                "profile": "code-sensei.requirement-handoff/1",
+                "preselected_hashes": False,
+            }
+        }), stderr="")
+    if cmd[0].endswith("review-sensei") and cmd[1:3] == ["envelope", "--help"]:
+        return subprocess.CompletedProcess(cmd, 0, stdout="usage: envelope", stderr="")
+    return subprocess.CompletedProcess(cmd, 2, stdout="", stderr="unavailable")
+
+with mock.patch("shutil.which", side_effect=lambda name: f"/usr/bin/{name}" if name in ("code-sensei", "review-sensei") else None):
+    with mock.patch.object(mod.subprocess, "run", side_effect=fake_run):
+        report, code = mod.run_stage_2()
+assert code == 3
+assert report["stage2_status"] == "held_missing_external_prerequisites"
+assert report["delivery_authorized"] is False
+assert report["fabricated_passes"] == 0
+by_id = {p["id"]: p for p in report["prerequisites"]}
+assert by_id["code-sensei-cli"]["available"]
+assert by_id["code-requirement-route"]["available"]
+assert by_id["review-sensei-cli"]["available"]
+assert not by_id["review-app-approval-separation"]["available"]
+assert by_id["review-app-approval-separation"]["required"] is False
+assert by_id["review-app-approval-separation"]["status"] == "tracked_separately_on_product_pr"
+assert not by_id["qa-sensei-cli"]["available"]
+
+dspec = importlib.util.spec_from_file_location("stage2_driver_unit", sys.argv[2])
+assert dspec and dspec.loader
+dmod = importlib.util.module_from_spec(dspec)
+dspec.loader.exec_module(dmod)
+b = dmod.ProviderBudget(max_calls=2)
+b.consume("call-1")
+b.consume("call-2")
+try:
+    b.consume("call-3")
+    raise AssertionError("expected cap enforcement")
+except RuntimeError:
+    pass
+print("STAGE2_PEER_PROBE_OK")
+"""
+        proc = subprocess.run(
+            [sys.executable, "-I", "-c", probe_code, script_path, driver_path],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+        self.assertIn("STAGE2_PEER_PROBE_OK", proc.stdout)
