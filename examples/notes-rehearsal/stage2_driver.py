@@ -319,6 +319,93 @@ def _run_dev_check_s2(repo: Path) -> tuple[bool, str]:
     return (proc.returncode == 0 and "CHK-save-unit:PASS" in proc.stdout), combined
 
 
+def _build_story_prompts(
+    *,
+    story_id: str,
+    allowed_paths: list[str],
+    context_src: str,
+    review_feedback: list[str] | None = None,
+    round_idx: int = 1,
+    max_review_rounds: int = 3,
+) -> tuple[str, str]:
+    """Build requirement/interface prompts for S1/S2 without preselected hashes or answer patches."""
+    allowed_json = json.dumps(allowed_paths)
+    sys_prompt = (
+        "You are a concise Python 3.11+ engineer. Return ONLY a JSON object mapping "
+        "each allowed relative path to its complete valid Python module source. No prose."
+    )
+    if story_id == "S1":
+        base_user = (
+            "Implement durable SQLite persistence in `src/storage/sqlite_store.py` defining "
+            "`class SqliteNoteStore` that implements the `NoteStore` protocol below using only "
+            "Python stdlib (`sqlite3`, `threading`, `uuid`, `hashlib`, `datetime`, `pathlib`).\n"
+            "Requirements:\n"
+            "- `__init__(self, db_path: str | Path)` validates `db_path` is a non-empty durable "
+            "filesystem path (raise `ValueError` for empty/whitespace strings or `:memory:`), "
+            "creates parent dirs, uses SQLite WAL mode with `PRAGMA busy_timeout=5000`, "
+            "`check_same_thread=False`, persists a stable `datastore_id` in a `meta` table "
+            "(format `sqlite-<hex>`), and creates a "
+            "`notes(note_id TEXT PRIMARY KEY, text TEXT NOT NULL, created_at TEXT NOT NULL, "
+            "updated_at TEXT NOT NULL)` table storing UTC ISO-8601 timestamps.\n"
+            "- `save(text, note_id=None) -> str` validates `text` is a non-empty string, generates "
+            "a UTC ISO-8601 timestamp, inserts new rows with `created_at = updated_at = now`, "
+            "and on conflict (`ON CONFLICT(note_id) DO UPDATE`) updates `text = excluded.text` "
+            "and `updated_at = excluded.updated_at` while preserving the original `created_at` "
+            "value; commits under lock and returns `note_id`.\n"
+            "- `get(note_id) -> str | None` returns text or None under lock.\n"
+            "- `list_notes() -> list[dict[str, str]]` returns `[{'note_id': ..., 'text': ...}]` under lock.\n"
+            "- `integrity_digest(note_id) -> str | None` returns SHA-256 hex of `f'{note_id}\\x00{text}'` or None.\n"
+            "- `close() -> None` closes the SQLite connection safely and idempotently under lock.\n"
+            "- Ensure docstrings and comments match the durable on-disk SQLite contract; do NOT "
+            "mention or advertise `:memory:` as a supported path or fallback.\n"
+            "- Keep the module strictly production code: do NOT include `unittest`, `pytest`, "
+            "`tempfile`, test classes, or `if __name__ == '__main__'` runners.\n"
+            "- Avoid bare `except`, SQL string interpolation, and unsafe dynamic code.\n"
+            f"- Output JSON keys MUST be exactly {allowed_json}.\n\n"
+            "Existing `src/storage/store.py`:\n```python\n"
+            f"{context_src}```\n"
+        )
+    else:
+        base_user = (
+            "Wire the notes service and UI to `SqliteNoteStore`.\n"
+            "Requirements:\n"
+            "- `src/service/app.py`: set `APP_MODE = \"sqlite\"`, import `SqliteNoteStore` from "
+            "`src.storage.sqlite_store`, and define `create_store(db_path: str | None = None) -> SqliteNoteStore` "
+            "validating `isinstance(db_path, str) and bool(db_path.strip())` and rejecting `':memory:'` "
+            "(raising `ValueError` otherwise), returning `SqliteNoteStore(db_path)`.\n"
+            "- All docstrings and comments in `src/service/app.py` MUST accurately describe durable "
+            "on-disk SQLite storage; do NOT advertise `create_store(':memory:')`, mention `:memory:` "
+            "as a supported example, or imply in-memory fallback.\n"
+            "- `src/browser/ui.py`: set `UI_BACKEND = \"sqlite\"` and define "
+            "`render_banner() -> str` returning `'Notes (sqlite)'`.\n"
+            "- Keep both modules strictly production code: do NOT include `unittest`, `pytest`, "
+            "`TestCase` subclasses, `tempfile`, or `if __name__ == '__main__'` runners.\n"
+            "- Use clean Python 3.11+ type annotations and explicit validation.\n"
+            f"- Output JSON keys MUST be exactly {allowed_json}.\n\n"
+            "Existing `src/storage/sqlite_store.py`:\n```python\n"
+            f"{context_src}```\n"
+        )
+    if review_feedback:
+        bullets = "\n".join(f"- {item}" for item in review_feedback[:8])
+        story_specific = (
+            "- Preserve `created_at` on `ON CONFLICT(note_id) DO UPDATE` and update `updated_at`.\n"
+            if story_id == "S1"
+            else "- Keep `src/service/app.py` docstrings/comments strictly non-`:memory:` and durable.\n"
+        )
+        base_user += (
+            f"\nBounded remediation revision {round_idx} of {max_review_rounds}: "
+            "address every blocking code review finding below with the minimal change "
+            "needed inside the allowed production module(s):\n"
+            f"{bullets}\n"
+            "Remediation rules:\n"
+            "- Directly fix each blocking finding above; avoid unrelated refactors or new features.\n"
+            "- Keep every allowed file strictly production code (no `unittest`, `pytest`, `tempfile`, test classes, or `if __name__ == '__main__'` runners).\n"
+            "- Keep docstrings, comments, and validation errors consistent with durable on-disk SQLite storage (no `:memory:` examples).\n"
+            f"{story_specific}"
+        )
+    return sys_prompt, base_user
+
+
 def _implement_story_files(
     *,
     story_id: str,
@@ -329,6 +416,8 @@ def _implement_story_files(
     budget: ProviderBudget,
     notes_app: Any,
     review_feedback: list[str] | None = None,
+    round_idx: int = 1,
+    max_review_rounds: int = 3,
 ) -> tuple[dict[str, str], str, list[dict[str, Any]]]:
     """Generate story files via live Ollama Cloud (when enabled) or local deterministic impl."""
     attempts: list[dict[str, Any]] = []
@@ -343,58 +432,16 @@ def _implement_story_files(
         return files, "fixture", attempts
 
     check_fn = _run_dev_check_s1 if story_id == "S1" else _run_dev_check_s2
-    if story_id == "S1":
-        interface_src = (repo / "src/storage/store.py").read_text(encoding="utf-8")
-        sys_prompt = (
-            "You are a concise Python 3.11+ engineer. Return ONLY a JSON object mapping "
-            "each allowed relative path to its complete valid Python module source. No prose."
-        )
-        base_user = (
-            "Implement durable SQLite persistence in `src/storage/sqlite_store.py` defining "
-            "`class SqliteNoteStore` that implements the `NoteStore` protocol below using only "
-            "Python stdlib (`sqlite3`, `threading`, `uuid`, `hashlib`, `datetime`, `pathlib`).\n"
-            "Requirements:\n"
-            "- `__init__(self, db_path: str | Path)` validates `db_path`, creates parent dirs, "
-            "uses SQLite WAL mode with `PRAGMA busy_timeout=5000`, `check_same_thread=False`, "
-            "persists a stable `datastore_id` in a `meta` table (format `sqlite-<hex>`), and "
-            "creates a `notes(note_id PRIMARY KEY, text NOT NULL, created_at NOT NULL)` table.\n"
-            "- `save(text, note_id=None) -> str` validates `text` is a non-empty string, upserts and "
-            "commits under lock, returning `note_id`.\n"
-            "- `get(note_id) -> str | None` returns text or None under lock.\n"
-            "- `list_notes() -> list[dict[str, str]]` returns `[{'note_id': ..., 'text': ...}]` under lock.\n"
-            "- `integrity_digest(note_id) -> str | None` returns SHA-256 hex of `f'{note_id}\\x00{text}'` or None.\n"
-            "- `close() -> None` closes the SQLite connection safely and idempotently under lock.\n"
-            "- Avoid bare `except`, SQL string interpolation, and unsafe dynamic code.\n"
-            f"- Output JSON keys MUST be exactly {json.dumps(allowed_paths)}.\n\n"
-            "Existing `src/storage/store.py`:\n```python\n"
-            f"{interface_src}```\n"
-        )
-    else:
-        sqlite_src = (repo / "src/storage/sqlite_store.py").read_text(encoding="utf-8")
-        sys_prompt = (
-            "You are a concise Python 3.11+ engineer. Return ONLY a JSON object mapping "
-            "each allowed relative path to its complete valid Python module source. No prose."
-        )
-        base_user = (
-            "Wire the notes service and UI to `SqliteNoteStore`.\n"
-            "Requirements:\n"
-            "- `src/service/app.py`: set `APP_MODE = \"sqlite\"`, import `SqliteNoteStore` from "
-            "`src.storage.sqlite_store`, and define `create_store(db_path: str | None = None) -> SqliteNoteStore` "
-            "validating `isinstance(db_path, str) and bool(db_path.strip())` (raising `ValueError` otherwise), "
-            "returning `SqliteNoteStore(db_path)`.\n"
-            "- `src/browser/ui.py`: set `UI_BACKEND = \"sqlite\"` and define "
-            "`render_banner() -> str` returning `'Notes (sqlite)'`.\n"
-            "- Use clean Python 3.11+ type annotations and explicit validation.\n"
-            f"- Output JSON keys MUST be exactly {json.dumps(allowed_paths)}.\n\n"
-            "Existing `src/storage/sqlite_store.py`:\n```python\n"
-            f"{sqlite_src}```\n"
-        )
-    if review_feedback:
-        bullets = "\n".join(f"- {item}" for item in review_feedback[:8])
-        base_user += (
-            "\nAddress every blocking code review finding from the previous revision:\n"
-            f"{bullets}\n"
-        )
+    context_rel = "src/storage/store.py" if story_id == "S1" else "src/storage/sqlite_store.py"
+    context_src = (repo / context_rel).read_text(encoding="utf-8")
+    sys_prompt, base_user = _build_story_prompts(
+        story_id=story_id,
+        allowed_paths=allowed_paths,
+        context_src=context_src,
+        review_feedback=review_feedback,
+        round_idx=round_idx,
+        max_review_rounds=max_review_rounds,
+    )
 
     last_err = ""
     for attempt_idx in range(1, 4):
@@ -584,7 +631,7 @@ def _build_and_validate_review(
                 )
                 cpath = str(cm.get("path") or (inventory["paths"][0] if inventory["paths"] else "unknown"))[:4096]
                 cline = cm.get("line")
-                cbody = _redact(str(cm.get("body") or "")[:300])
+                cbody = _redact(str(cm.get("body") or "")[:600])
                 if is_blocking and cbody:
                     loc = f"{cpath}:{cline}" if cline is not None else cpath
                     blocking_feedback.append(f"{loc} [{sev}] {cbody}")
@@ -1077,6 +1124,8 @@ def run_stage_2_live(
                     budget=budget,
                     notes_app=notes_app,
                     review_feedback=review_feedback,
+                    round_idx=round_idx,
+                    max_review_rounds=max_review_rounds,
                 )
                 all_llm_attempts.extend(llm_attempts)
                 for rel, content in files.items():
