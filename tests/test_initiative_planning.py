@@ -255,7 +255,11 @@ class InitiativePlanningTests(unittest.TestCase):
 
     def test_admit_race_replay_approvals_and_v1_rejection(self):
         plan = _load_json("notes-initiative-plan.json")
-        alt_plan = _load_json("alternate-draft-plan.json")
+        alt_plan = build_initiative_plan(
+            _load_json("notes-prd-request.json"),
+            source=AlternateDraftProposalSource(),
+            trusted_profiles=KNOWN_INITIATIVE_PROFILES,
+        )
         eff = effective_plan_digest(plan)
 
         with TemporaryDirectory() as tmp:
@@ -578,6 +582,15 @@ class InitiativePlanningTests(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, "invalid_approval")
             finally:
                 j.close()
+
+    def test_multi_phase_honors_custom_write_paths(self):
+        req = _load_json("notes-prd-request.json")
+        req["write_paths"] = ["src/custom"]
+        plan = build_initiative_plan(req, trusted_profiles=KNOWN_INITIATIVE_PROFILES)
+        self.assertEqual(plan["stories"][0]["write_paths"], ["src/custom/storage"])
+        self.assertEqual(plan["stories"][1]["write_paths"], ["src/custom/browser", "src/custom/service"])
+        res = validate_initiative_plan(plan, trusted_profiles=KNOWN_INITIATIVE_PROFILES, for_admission=True, return_diagnostics=True)
+        self.assertTrue(res["valid"], res["diagnostics"])
 
 
 if __name__ == "__main__":

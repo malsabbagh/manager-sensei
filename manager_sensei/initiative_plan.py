@@ -707,7 +707,15 @@ def _build_multi_phase_plan(
             _make_obligation("OB-F-save-landed-int", "C-landed", "F-save", qa_p, "verify_candidate", "pre-merge", "Pre-merge check confirms C-landed.", "CHK-F-save-landed", "pre_merge_candidate", oref, osha)
         )
 
-    p2_outcome = reverse_phase_note or "Deliver browser and service save flow integrated with storage."
+    p2_outcome = reverse_phase_note or f"Deliver browser and service save flow integrated with storage for {norm['title']}."
+    req_paths = list(norm["write_paths"])
+    if req_paths == ["src/app"]:
+        storage_paths, service_paths, browser_paths = ["src/storage"], ["src/service"], ["src/browser"]
+    else:
+        base_root = req_paths[0].rstrip("/")
+        storage_paths = [f"{base_root}/storage"]
+        service_paths = [f"{base_root}/service"]
+        browser_paths = [f"{base_root}/browser"]
     plan: dict[str, Any] = {
         "schema": PLAN_SCHEMA,
         "initiative_id": norm["initiative_id"],
@@ -787,21 +795,21 @@ def _build_multi_phase_plan(
                 "responsibility": "Browser UI controls for submitting and displaying saved records.",
                 "feature_ids": ["F-save"],
                 "interface_ids": ["I-save-api"],
-                "owned_paths": ["src/browser"],
+                "owned_paths": browser_paths,
             },
             {
                 "module_id": "M-service",
                 "responsibility": "Service API orchestrating validation and storage persistence.",
                 "feature_ids": ["F-save"],
                 "interface_ids": ["I-save-api", "I-storage-rw"],
-                "owned_paths": ["src/service"],
+                "owned_paths": service_paths,
             },
             {
                 "module_id": "M-storage",
                 "responsibility": "Shared durable storage module used by save and audit features.",
                 "feature_ids": ["F-save", "F-audit"],
                 "interface_ids": ["I-storage-rw"],
-                "owned_paths": ["src/storage"],
+                "owned_paths": storage_paths,
             },
         ],
         "interfaces": [
@@ -891,7 +899,7 @@ def _build_multi_phase_plan(
                     }
                 ],
                 "expected_outputs": ["storage-schema-v1"],
-                "write_paths": ["src/storage"],
+                "write_paths": storage_paths,
                 "permitted_effects": ["read_source", "workspace_write", "local_test"],
                 "excluded_scope": ["No browser UI edits in S1."],
                 "route_profile_id": code_p["profile_id"],
@@ -936,7 +944,7 @@ def _build_multi_phase_plan(
                     }
                 ],
                 "expected_outputs": ["save-flow-v1"],
-                "write_paths": ["src/browser", "src/service"],
+                "write_paths": browser_paths + service_paths,
                 "permitted_effects": ["read_source", "workspace_write", "local_test"],
                 "excluded_scope": ["No direct storage mutations outside I-storage-rw."],
                 "route_profile_id": code_p["profile_id"],
