@@ -104,8 +104,9 @@ assessment pending.
 The [QA evidence round trip](docs/protocol-v1.md#qa-evidence-round-trip)
 restores both invoice bundles from the published references and retained
 bytes. The installed QA CLI reproduces both original exports and verdicts.
-An additional 32-check fixture fills the QA index and verifies all 69
-references in a serialized result after the original bundle is gone.
+An additional 32-check fixture fills the QA index and the 1 MiB combined
+log allowance per check. After removing the original bundle, the installed
+test restores 32 MiB of logs and verifies all 69 result references.
 
 The [Review evidence round trip](docs/protocol-v1.md#review-evidence-round-trip)
 recovers both historical examples from separate Manager journals. The

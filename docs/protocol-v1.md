@@ -140,11 +140,16 @@ the [pinned QA CLI](https://github.com/malsabbagh/qa-sensei/commit/8e81258c45ecf
 to run 32 local arithmetic checks once. Their distinct stdout and stderr
 logs, the plan and the receipt fill all 66 manifest entries. The export,
 manifest and completion marker bring the projected result to 69 references.
-This exercises the entry count with small files.
+Each check writes its JSON answer to stdout and fills the rest of its
+[1 MiB combined log allowance](https://github.com/malsabbagh/qa-sensei/blob/8e81258c45ecf58872321c43bb0cb746b710c0c6/docs/native-evidence.md#storage-and-qualification)
+with synthetic diagnostics on stderr. The 32 MiB total counts only logs.
+The plan, receipt, manifest, export and marker all require separate storage.
 
 After the original bundle and export are gone, the test validates the
 serialized result and restores the files from Manager's retained bytes.
-It supplies the frozen candidate separately. `qa-sensei verify-export`
+It measures each restored pair against `qa-sensei capabilities --json`
+and counts every log once. It supplies the frozen candidate separately.
+`qa-sensei verify-export`
 returns the original export byte for byte (exit 0). All 32 mismatches
 remain failures and `qa-sensei gate` exits 1 without rerunning a check.
 
