@@ -1322,7 +1322,14 @@
           "minimum": 0
         },
         "settlement_target": {
-          "$ref": "#/$defs/nonempty_string"
+          "oneOf": [
+            {
+              "$ref": "#/$defs/nonempty_string"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "shared_scopes": {
           "$ref": "#/$defs/id_list"

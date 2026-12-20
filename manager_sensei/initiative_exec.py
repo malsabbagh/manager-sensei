@@ -293,7 +293,7 @@ def advance_initiative(
             role, purpose, resolved_ob_id = "code", "propose_patch", obligation_id
             hcp = story.get("handoff_charge_plan") or ()
             charge = int(hcp[0].get("charged_handoffs", 1)) if hcp and isinstance(hcp[0], dict) else 1
-            logical_task_id = f"story:{story_id}:implement"
+            logical_task_id = f"story:{story_id}:implement" if story_rev == 1 else f"story:{story_id}:rev{story_rev}:implement"
             _check_budget_locked(journal, plan, charge, logical_task_id, int(story.get("max_attempts", 1)))
             subject = {"repository": repo, "base_commit": effective_base_commit, "story_id": story_id, "story_revision": story_rev, "scope": f"story:{story_id}"}
         else:
@@ -326,7 +326,8 @@ def advance_initiative(
                     require(_story_passed_locked(journal, sid, srev), "predecessor_incomplete", f"Obligation {obligation_id} requires story {sid} rev{srev} to pass first.", 3)
             if role == "code":
                 _check_writer_lock_free_locked(journal)
-            charge, logical_task_id = int(ob.get("handoff_charge", 1)), f"obligation:{obligation_id}"
+            charge = int(ob.get("handoff_charge", 1))
+            logical_task_id = f"obligation:{obligation_id}" if story_rev in (None, 1) else f"obligation:{obligation_id}:rev{story_rev}"
             max_att = int(stories[owning].get("max_attempts", 1)) if owning in stories else max(1, int((plan.get("limits") or {}).get("max_handoffs") or 1))
             _check_budget_locked(journal, plan, charge, logical_task_id, max_att)
             subject = {"repository": repo, "base_commit": effective_base_commit, "obligation_id": obligation_id, "gate_stage": gate_stage, "scope": owning}
@@ -766,14 +767,27 @@ def commit_supersede(
         for st in updated.get("stories", ()):
             if st["story_id"] in affected_stories:
                 st["story_revision"] = int(st["story_revision"]) + 1
+        updated = with_computed_digests(updated)
+        new_eff = effective_plan_digest(updated)
+        prev_eff = meta["active_effective_digest"]
+        eff_changed = new_eff != prev_eff
         approvals = updated.setdefault("approvals", {"behavior": None, "implementation": None, "baseline": None, "child_approvals": {}})
         rebind = set(blast["approvals_to_rebind"])
-        for k in ("behavior", "implementation", "baseline"):
-            if f"approvals.{k}" in rebind:
+        for k in ("baseline", "behavior", "implementation"):
+            if f"approvals.{k}" in rebind or eff_changed:
                 approvals[k] = None
+                journal.db.execute(
+                    "UPDATE approval_history SET status='superseded' WHERE status='active' AND kind=? AND target_digest=?",
+                    (k, prev_eff),
+                )
         if isinstance(approvals.get("child_approvals"), dict):
             for sid in affected_stories:
                 approvals["child_approvals"].pop(sid, None)
+                journal.db.execute(
+                    "UPDATE approval_history SET status='superseded' "
+                    "WHERE status='active' AND kind IN ('child_behavior', 'child_implementation') AND scope=?",
+                    (f"story:{sid}",),
+                )
         if isinstance(updated.get("history"), dict):
             updated["history"].update(
                 recorded_at=ts, change_summary=reason,
@@ -783,6 +797,10 @@ def commit_supersede(
 
         updated = with_computed_digests(updated)
         new_eff, new_rev_digest = effective_plan_digest(updated), revision_digest(updated)
+        remaining_active = [dict(r) for r in journal.db.execute(
+            "SELECT kind, scope, target_digest, status FROM approval_history WHERE status='active'"
+        ).fetchall()]
+        missing_after = _missing_authority(updated, new_eff, remaining_active)
         result = {
             "command_id": command_id, "initiative_id": meta["initiative_id"], "plan_revision": new_revision,
             "parent_revision_digest": parent_rev_digest, "effective_plan_digest": new_eff, "revision_digest": new_rev_digest,
@@ -794,7 +812,7 @@ def commit_supersede(
         }
         result["summary_markdown"] = render_summary_markdown(updated, status={
             "initiative_id": meta["initiative_id"], "plan_revision": new_revision, "journal_sequence": new_seq,
-            "state": "awaiting_approval", "missing_authority": _missing_authority(updated, new_eff, []),
+            "state": "awaiting_approval" if missing_after else "ready", "missing_authority": missing_after,
             "active_effective_digest": new_eff, "active_revision_digest": new_rev_digest,
         })
         journal.db.execute("INSERT INTO plan_revision VALUES (?, ?, ?, ?, ?, ?)",

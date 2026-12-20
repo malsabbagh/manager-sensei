@@ -588,7 +588,8 @@ def _check_prompt_guards(collector: _Collector, plan: dict[str, Any]) -> None:
         for i, ob in enumerate(obligations):
             if type(ob) is dict:
                 scan_text(ob.get("expected_observation"), f"obligations[{i}].expected_observation")
-                scan_text(ob.get("settlement_target"), f"obligations[{i}].settlement_target")
+                if ob.get("settlement_target") is not None:
+                    scan_text(ob.get("settlement_target"), f"obligations[{i}].settlement_target")
 
     stories = plan.get("stories")
     if type(stories) is list:
@@ -1802,7 +1803,11 @@ def validate_initiative_plan(
                 collector.add("invalid_budget", "malformed", "budget_type", f"obligations.{oid}.handoff_charge", "handoff_charge must be a nonnegative integer.", exit_code=2)
             else:
                 planned_handoffs += ob["handoff_charge"]
-            _check_nonempty_str(collector, ob["settlement_target"], f"obligations.{oid}.settlement_target")
+            if ob["settlement_target"] is None:
+                if ob["gate_stage"] == "story":
+                    collector.add("invalid_contract", "malformed", "nonempty_string", f"obligations.{oid}.settlement_target", "Story obligations require a non-empty settlement_target.", exit_code=2)
+            else:
+                _check_nonempty_str(collector, ob["settlement_target"], f"obligations.{oid}.settlement_target")
             _check_id_list(collector, ob["shared_scopes"], f"obligations.{oid}.shared_scopes", allow_empty=True)
 
             oref = ob["oracle_ref"]
