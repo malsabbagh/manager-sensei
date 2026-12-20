@@ -336,20 +336,69 @@ The workflow reruns on every push. No package-registry release is claimed.
   separation, five crash-window recovery, scoped gate evaluation (`delivery_authorized: false`),
   and `initiative supersede` ([guide](docs/initiative-execution.md)).
 - **#81 Notes persistence rehearsal — Stage 1 vs Stage 2** ([guide](docs/notes-rehearsal.md)):
-  - **Stage 1 (fixture-backed orchestration):** implemented deterministic
-    fixture runner and standalone `qa_oracle.py` (no `manager_sensei` import)
-    covering `O`/`B`/`B_bad`/`B_landed`, three Reviews (including Review 3
-    with `settlement_target: null`), negative/tampering controls, release
-    separation, uncertain cleanup, build provenance lineage states, authorized
-    deferral (`C-search`), `supersede` to `S2.rev2.sqlite`, all five crash
-    windows, and offline readback. Synthetic fixture results prove only the
-    orchestration branch.
-  - **Stage 2 (requirement-driven execution):** **held open** (exit `3`,
-    `held_missing_external_prerequisites`, `fabricated_passes: 0`) pending
-    external prerequisites `malsabbagh/code-sensei#100`, `#101`,
-    `malsabbagh/qa-sensei#19`, `#20`, `#21`, `#23`, and Review
-    `malsabbagh/review-sensei#681`, `#682`. Live qualification and delivery
-    authority are not claimed.
+  - **Stage 1 (fixture-backed orchestration):**
+    - PR [#84](https://github.com/malsabbagh/manager-sensei/pull/84) (merged `a7e802cd56b9999e1eaa31a080374052ddb56c49`):
+      implemented deterministic fixture runner, standalone `qa_oracle.py` (no
+      `manager_sensei` import), and Stage 2 prerequisite probe covering
+      `O`/`B`/`B_bad`/`B_landed`, three Reviews (including Review 3 with
+      `settlement_target: null`), negative/tampering controls, release
+      separation, uncertain cleanup, build provenance lineage states, authorized
+      deferral (`C-search`), `supersede` to `S2.rev2.sqlite`, all five crash
+      windows, and offline readback.
+    - PR [#85](https://github.com/malsabbagh/manager-sensei/pull/85) (merged `7dc03496c6c6beba5d5faa6ac16b371863b6f337`):
+      wired dynamic `qa-sensei` v2 capability probing (`sensei.qa.capabilities/2.0`)
+      with v1 fallback into the Stage 2 probe.
+    - Synthetic fixture results prove only the orchestration branch;
+      `delivery_authorized: false`, `fabricated_passes: 0`.
+  - **Stage 2 (requirement-driven execution):**
+    - PR [#86](https://github.com/malsabbagh/manager-sensei/pull/86) (merged `44ca28de5db6028c5caeddfc1fa16e349f5e115f`):
+      wired `examples/notes-rehearsal/stage2_driver.py` and the CI
+      `stage2-rehearsal` job over all four installed Sensei wheels with real
+      Docker + Playwright Chromium (`linux/amd64`), Code `#100` build receipts,
+      Code `#101` requirement-driven handoffs (`preselected_hashes: false`),
+      Review `#681` closed envelopes, and bounded live `cloud-ollama`
+      (`glm-5.3-flash:cloud`, `max_provider_calls: 64`) review/remediation.
+      Locally without peer routes installed, `--stage 2` still fails closed
+      with exit `3` (`held_missing_external_prerequisites`,
+      `fabricated_passes: 0`).
+    - **Deterministic `--no-live-llm` CI results** (runs
+      [`50660514826`](https://github.com/malsabbagh/manager-sensei/actions/runs/50660514826) / job
+      `156322007082`, and
+      [`50660510171`](https://github.com/malsabbagh/manager-sensei/actions/runs/50660510171) / job
+      `156329943428`): `stage2_status: "passed"`, `provider_calls: 0`,
+      `qa_ok: true`, `regressions_caught: 1`, `all_stories_settled: true`,
+      `all_reviews_approved: true`, `delivery_authorized: false`,
+      `fabricated_passes: 0`.
+    - **Live `actual` (`cloud-ollama` / `glm-5.3-flash:cloud`) CI results**
+      (reported separately from deterministic offline results):
+      - PR [#86](https://github.com/malsabbagh/manager-sensei/pull/86) run
+        [`50660514826`](https://github.com/malsabbagh/manager-sensei/actions/runs/50660514826)
+        (job `156322007082`): `stage2_status: "completed_with_findings"`,
+        `provider_calls: 7`, `qa_ok: true`, `regressions_caught: 1`,
+        `all_stories_settled: true` (`R-S1` approved in 1 round, `R-S2` approved
+        in 2 rounds), `all_reviews_approved: false`. Combined `R-int-OB` raised
+        2 blocking findings: a `:memory:` example docstring in
+        `src/service/app.py:62` vs the durable store contract, and `save()`
+        upsert `created_at` semantics in `src/storage/sqlite_store.py:107`.
+      - Push rerun
+        [`50660510171`](https://github.com/malsabbagh/manager-sensei/actions/runs/50660510171)
+        (job `156329943428`): `stage2_status: "completed_with_findings"`,
+        `provider_calls: 13`, `qa_ok: true`, `regressions_caught: 1`,
+        `all_stories_settled: false` (`R-S1` approved in 3 rounds; `R-S2`
+        finished `changes_requested` / `unsettled_review_not_approved` after 3
+        rounds), `all_reviews_approved: false`. `R-S2` and `R-int-OB` both
+        flagged `unittest`/`tempfile` test scaffolding placed inside production
+        `src/service/app.py`.
+    - **Stage 2 prompt hardening & doc sync (`feat/81-stage2-hardening-and-docs`):**
+      tightens requirement/interface prompts in `stage2_driver.py` (without
+      preselected hashes or answer patches) to require non-`:memory:` durable
+      docstrings/validation, explicit `created_at` preservation / `updated_at`
+      update upsert semantics, production-only module output (no embedded
+      `unittest`/`tempfile` runners), and bounded remediation guidance (plus
+      wider 600-character redacted blocking-finding feedback). Live
+      qualification, Review `#682` native App approval separation, and delivery
+      authority remain open (`delivery_authorized: false`,
+      `fabricated_passes: 0`).
 
 ## Not implemented or not qualified
 

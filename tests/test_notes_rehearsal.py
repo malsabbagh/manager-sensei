@@ -610,3 +610,59 @@ print("STAGE2_PEER_PROBE_OK")
         )
         self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
         self.assertIn("STAGE2_PEER_PROBE_OK", proc.stdout)
+
+    def test_stage_2_story_prompt_contracts_and_bounded_remediation(self) -> None:
+        driver_path = str(REPO_ROOT / "examples" / "notes-rehearsal" / "stage2_driver.py")
+        probe_code = """
+import importlib.util, sys
+
+dspec = importlib.util.spec_from_file_location("stage2_driver_prompts", sys.argv[1])
+assert dspec and dspec.loader
+dmod = importlib.util.module_from_spec(dspec)
+dspec.loader.exec_module(dmod)
+
+_, s1_user = dmod._build_story_prompts(
+    story_id="S1",
+    allowed_paths=["src/storage/sqlite_store.py"],
+    context_src="class NoteStore: ...",
+)
+assert "updated_at TEXT NOT NULL" in s1_user
+assert "preserving the original `created_at`" in s1_user
+assert "updated_at = excluded.updated_at" in s1_user
+assert "raise `ValueError` for empty/whitespace strings or `:memory:`" in s1_user
+assert "do NOT include `unittest`" in s1_user
+
+_, s2_user = dmod._build_story_prompts(
+    story_id="S2",
+    allowed_paths=["src/service/app.py", "src/browser/ui.py"],
+    context_src="class SqliteNoteStore: ...",
+)
+assert "rejecting `':memory:'`" in s2_user
+assert "do NOT advertise `create_store(':memory:')`" in s2_user
+assert "do NOT include `unittest`" in s2_user
+
+feedback = [f"finding-{i}" for i in range(12)]
+_, rem_s2 = dmod._build_story_prompts(
+    story_id="S2",
+    allowed_paths=["src/service/app.py", "src/browser/ui.py"],
+    context_src="class SqliteNoteStore: ...",
+    review_feedback=feedback,
+    round_idx=2,
+    max_review_rounds=3,
+)
+assert "Bounded remediation revision 2 of 3" in rem_s2
+assert "finding-0" in rem_s2 and "finding-7" in rem_s2
+assert "finding-8" not in rem_s2
+assert "strictly production code" in rem_s2
+assert "strictly non-`:memory:`" in rem_s2
+print("STAGE2_PROMPTS_OK")
+"""
+        proc = subprocess.run(
+            [sys.executable, "-I", "-c", probe_code, driver_path],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+        self.assertIn("STAGE2_PROMPTS_OK", proc.stdout)
