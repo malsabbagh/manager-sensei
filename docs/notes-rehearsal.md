@@ -14,7 +14,7 @@ and application restart.”**
 | Stage | Scope | Status / exit | What it proves |
 | --- | --- | --- | --- |
 | Stage 1 · Fixture-backed orchestration | Installed Manager + disposable Git repo (`O`, `A`, `B`, `B_bad`, `B_landed`) + standalone `qa_oracle.py` + controlled producer responses | Implemented, exit `0` | Deterministic schema, approvals, two v1 child journals, three Reviews (Review 3 with `settlement_target: null`), negative/tampering controls, `supersede`, crash windows, cleanup, and offline readback. |
-| Stage 2 · Requirement-driven execution | Live [Code #101](https://github.com/malsabbagh/code-sensei/issues/101), actual [Code #100](https://github.com/malsabbagh/code-sensei/issues/100) build receipts, independent Review [#681](https://github.com/malsabbagh/review-sensei/issues/681), real browser/container/datastore QA | **Held**, exit `3` (`held_missing_external_prerequisites`, `fabricated_passes: 0`) | End-to-end requirement-driven delivery with zero fabricated passes once external routes are available. |
+| Stage 2 · Requirement-driven execution | Live [Code #101](https://github.com/malsabbagh/code-sensei/issues/101), actual [Code #100](https://github.com/malsabbagh/code-sensei/issues/100) build receipts, independent Review [#681](https://github.com/malsabbagh/review-sensei/issues/681) (plus live `cloud-ollama` CLI when `OLLAMA_API_KEY` is configured), real Docker + Playwright QA ([#19](https://github.com/malsabbagh/qa-sensei/issues/19)–[#23](https://github.com/malsabbagh/qa-sensei/issues/23)) | Dynamically probed; exits `3` (`held_missing_external_prerequisites`, `fabricated_passes: 0`) when prerequisites are absent, or runs end-to-end via `stage2_driver.py` on qualified `linux/amd64` | End-to-end requirement-driven delivery with zero preselected output hashes, real OCI build provenance, and real browser + container + datastore verification. |
 
 ## Prerequisites
 
@@ -31,10 +31,12 @@ WORK=$(mktemp -d)
 python3 examples/notes-rehearsal/run_rehearsal.py --stage 1 --work-dir "$WORK" --output "$WORK/stage1.json"
 ```
 
-Run Stage 2 readiness check (fails closed with exit `3` while external routes are missing):
+Run Stage 2 (dynamically probes all peer prerequisites; fails closed with exit `3` when any prerequisite is missing, otherwise runs `examples/notes-rehearsal/stage2_driver.py` with live Ollama Cloud when `OLLAMA_API_KEY` is configured, capped by `--max-provider-calls` defaulting to `64`):
 
 ```bash
-python3 examples/notes-rehearsal/run_rehearsal.py --stage 2 --work-dir "$WORK" --output "$WORK/stage2.json"
+python3 examples/notes-rehearsal/run_rehearsal.py --stage 2 --work-dir "$WORK" --max-provider-calls 64 --output "$WORK/stage2.json"
+# Optional deterministic offline mode (no live LLM calls):
+python3 examples/notes-rehearsal/run_rehearsal.py --stage 2 --work-dir "$WORK" --no-live-llm --output "$WORK/stage2-offline.json"
 ```
 
 Run the standalone QA oracle **without Manager installed**:

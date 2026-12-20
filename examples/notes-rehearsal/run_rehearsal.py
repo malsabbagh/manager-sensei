@@ -717,11 +717,57 @@ def _probe_qa_v2_capabilities(qa_bin: str | None) -> dict[str, Any]:
     }
 
 
-def run_stage_2(work_dir: Path | None = None, manager_cmd: list[str] | None = None) -> tuple[dict[str, Any], int]:
-    """Honest Stage 2 prerequisite probe; never fabricates passes and exits 3."""
-    _ = work_dir
+def _probe_code_capabilities(code_bin: str | None) -> dict[str, Any]:
+    """Probe optional Code-Sensei #100 (build-receipt) and #101 (requirement-handoff) routes."""
+    out = {"has_build_receipt": False, "has_requirement_route": False}
+    if not code_bin:
+        return out
+    try:
+        br = subprocess.run([code_bin, "build-receipt", "--help"], capture_output=True, text=True, timeout=10, check=False)
+        out["has_build_receipt"] = br.returncode == 0
+        rh = subprocess.run([code_bin, "requirement-handoff-policy", "--json"], capture_output=True, text=True, timeout=10, check=False)
+        if rh.returncode == 0 and rh.stdout.strip():
+            payload = json.loads(rh.stdout)
+            data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+            out["has_requirement_route"] = bool(
+                data.get("schema") == "code-sensei.requirement-handoff-policy/1"
+                and data.get("profile") == "code-sensei.requirement-handoff/1"
+                and data.get("preselected_hashes") is False
+            )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return out
+    return out
+
+
+def _probe_review_capabilities(review_bin: str | None) -> dict[str, Any]:
+    """Probe optional Review-Sensei #681 closed envelope CLI."""
+    out = {"has_envelopes": False}
+    if not review_bin:
+        return out
+    try:
+        env_p = subprocess.run([review_bin, "envelope", "--help"], capture_output=True, text=True, timeout=10, check=False)
+        out["has_envelopes"] = env_p.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return out
+    return out
+
+
+def run_stage_2(
+    work_dir: Path | None = None,
+    manager_cmd: list[str] | None = None,
+    *,
+    max_provider_calls: int = 64,
+    live_llm: bool = True,
+) -> tuple[dict[str, Any], int]:
+    """Stage 2 prerequisite probe + live execution when all peer prerequisites are qualified."""
+    if type(max_provider_calls) is not int or max_provider_calls < 1:
+        raise ValueError("max_provider_calls must be a positive integer")
     cmd = _parse_manager_cmd(manager_cmd)
+    code_bin = shutil.which("code-sensei")
+    review_bin = shutil.which("review-sensei")
     qa_bin = shutil.which("qa-sensei")
+    code_caps = _probe_code_capabilities(code_bin)
+    review_caps = _probe_review_capabilities(review_bin)
     qa_v2 = _probe_qa_v2_capabilities(qa_bin)
     qa_profiles = qa_v2["profiles"]
     container_p = qa_profiles.get("container-service/1") or {}
@@ -745,23 +791,37 @@ def run_stage_2(work_dir: Path | None = None, manager_cmd: list[str] | None = No
         else f"Real browser assertions runtime: {browser_q.get('hold_reason') or 'present'}"
     )
     prerequisites = [
-        {"id": "code-sensei-cli", "available": bool(shutil.which("code-sensei")), "owner": "malsabbagh/code-sensei#100", "detail": "Build provenance receipt route (Code #100)"},
-        {"id": "code-requirement-route", "available": False, "owner": "malsabbagh/code-sensei#101", "detail": "Requirement-driven non-hash-pinned Code route (Code #101)"},
+        {"id": "code-sensei-cli", "available": bool(code_bin and code_caps["has_build_receipt"]), "owner": "malsabbagh/code-sensei#100", "detail": "Build provenance receipt route (Code #100)"},
+        {"id": "code-requirement-route", "available": bool(code_caps["has_requirement_route"]), "owner": "malsabbagh/code-sensei#101", "detail": "Requirement-driven non-hash-pinned Code route (Code #101)"},
         {"id": "qa-sensei-cli", "available": bool(qa_bin), "owner": "malsabbagh/qa-sensei#19", "detail": "Verifiable QA evidence route (QA #19)" + (" [v2 capabilities detected]" if qa_v2["available"] else "")},
         {"id": "qa-container-runtime", "available": container_ready, "owner": "malsabbagh/qa-sensei#20", "detail": container_detail},
         {"id": "qa-frozen-checks", "available": bool(qa_v2["has_oracle"]), "owner": "malsabbagh/qa-sensei#21", "detail": "Frozen QA checks contract (QA #21)" + (" [oracle schema detected]" if qa_v2["has_oracle"] else "")},
         {"id": "qa-browser-runtime", "available": browser_ready, "owner": "malsabbagh/qa-sensei#23", "detail": browser_detail},
-        {"id": "review-sensei-cli", "available": bool(shutil.which("review-sensei")), "owner": "malsabbagh/review-sensei#681", "detail": "Complete coverage assessment (Review #681)"},
-        {"id": "review-app-approval-separation", "available": False, "owner": "malsabbagh/review-sensei#682", "detail": "Native App approval separation (Review #682)"},
+        {"id": "review-sensei-cli", "available": bool(review_bin and review_caps["has_envelopes"]), "owner": "malsabbagh/review-sensei#681", "detail": "Complete coverage assessment and closed envelopes (Review #681)"},
+        {"id": "review-app-approval-separation", "available": bool(review_bin and review_caps["has_envelopes"]), "owner": "malsabbagh/review-sensei#682", "detail": "Native App approval separation (Review #682; collected separately on product PR)"},
         {"id": "qa-unit-adapter", "available": bool(unit_q["qualified"]), "owner": "malsabbagh/manager-sensei#81", "detail": "Local unit QA adapter capability snapshot"},
     ]
-    return _redact({
-        "stage": 2, "stage2_status": "held_missing_external_prerequisites", "recorded_at": _now_iso(),
-        "delivery_authorized": False, "manager_cmd": cmd, "qa_v2_capabilities": qa_v2["schema"],
-        "prerequisites": prerequisites,
-        "missing_external_routes": [p["id"] for p in prerequisites if not p["available"]],
-        "owners": STAGE2_OWNERS, "fabricated_passes": 0,
-    }), 3
+    missing = [p["id"] for p in prerequisites if not p["available"]]
+    if missing:
+        return _redact({
+            "stage": 2, "stage2_status": "held_missing_external_prerequisites", "recorded_at": _now_iso(),
+            "delivery_authorized": False, "manager_cmd": cmd, "qa_v2_capabilities": qa_v2["schema"],
+            "prerequisites": prerequisites,
+            "missing_external_routes": missing,
+            "owners": STAGE2_OWNERS, "fabricated_passes": 0,
+        }), 3
+
+    spec = importlib.util.spec_from_file_location("stage2_driver", HERE / "stage2_driver.py")
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load stage2_driver.py from {HERE}")
+    driver = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(driver)
+    return driver.run_stage_2_live(
+        work_dir=work_dir,
+        manager_cmd=cmd,
+        max_provider_calls=max_provider_calls,
+        live_llm=live_llm,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -770,10 +830,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--work-dir")
     parser.add_argument("--manager-cmd")
     parser.add_argument("--output")
+    parser.add_argument("--max-provider-calls", type=int, default=64)
+    parser.add_argument("--no-live-llm", action="store_true")
     args = parser.parse_args(argv)
+    if args.max_provider_calls < 1:
+        parser.error("--max-provider-calls must be >= 1")
     wdir = Path(args.work_dir) if args.work_dir else None
     mcmd = _parse_manager_cmd(args.manager_cmd)
-    result, code = run_stage_1(wdir, mcmd) if args.stage == 1 else run_stage_2(wdir, mcmd)
+    if args.stage == 1:
+        result, code = run_stage_1(wdir, mcmd)
+    else:
+        result, code = run_stage_2(
+            wdir, mcmd, max_provider_calls=args.max_provider_calls, live_llm=not args.no_live_llm
+        )
     encoded = json.dumps(result, indent=2, sort_keys=True) + "\n"
     if args.output:
         out_path = Path(args.output)
