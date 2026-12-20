@@ -324,6 +324,33 @@ Hosted Linux CI on Python 3.11 and 3.14 passed controls, source/wheel builds and
 installed-wheel checks for the initial publication ([verified run](https://github.com/malsabbagh/manager-sensei/actions/runs/42575202854)).
 The workflow reruns on every push. No package-registry release is claimed.
 
+## Initiative planning, execution, and notes rehearsal
+
+- **#79 Initiative planning** (PR [#82](https://github.com/malsabbagh/manager-sensei/pull/82), merged `ac35cbd03e63b2994e53d70e237565bc93367f7e`):
+  added the closed `sensei.manager.initiative.plan/1.0` schema, deterministic
+  validator/planner, opt-in v2 coordinator journal (`PRAGMA user_version = 2`),
+  and `manager-sensei initiative` planning CLI ([guide](docs/initiative-planning.md)).
+- **#80 Initiative execution and recovery** (PR [#83](https://github.com/malsabbagh/manager-sensei/pull/83), merged `ab6a8e9011f3ea11013a774d685de6453da22f5a`):
+  added two-file execution (v2 coordinator + v1 native child journals),
+  requirement-driven Code (#101) and QA adapter profiles, build provenance
+  separation, five crash-window recovery, scoped gate evaluation (`delivery_authorized: false`),
+  and `initiative supersede` ([guide](docs/initiative-execution.md)).
+- **#81 Notes persistence rehearsal — Stage 1 vs Stage 2** ([guide](docs/notes-rehearsal.md)):
+  - **Stage 1 (fixture-backed orchestration):** implemented deterministic
+    fixture runner and standalone `qa_oracle.py` (no `manager_sensei` import)
+    covering `O`/`B`/`B_bad`/`B_landed`, three Reviews (including Review 3
+    with `settlement_target: null`), negative/tampering controls, release
+    separation, uncertain cleanup, build provenance lineage states, authorized
+    deferral (`C-search`), `supersede` to `S2.rev2.sqlite`, all five crash
+    windows, and offline readback. Synthetic fixture results prove only the
+    orchestration branch.
+  - **Stage 2 (requirement-driven execution):** **held open** (exit `3`,
+    `held_missing_external_prerequisites`, `fabricated_passes: 0`) pending
+    external prerequisites `malsabbagh/code-sensei#100`, `#101`,
+    `malsabbagh/qa-sensei#19`, `#20`, `#21`, `#23`, and Review
+    `malsabbagh/review-sensei#681`, `#682`. Live qualification and delivery
+    authority are not claimed.
+
 ## Not implemented or not qualified
 
 The provider-driven four-tool pilot, native App approval, provider accounting,
