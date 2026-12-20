@@ -484,3 +484,45 @@ class NotesRehearsalRunnerTests(unittest.TestCase):
                         "malsabbagh/qa-sensei#19", "malsabbagh/qa-sensei#20",
                         "malsabbagh/qa-sensei#21", "malsabbagh/qa-sensei#23"):
                 self.assertIn(ref, rendered)
+
+    def test_stage_2_qa_v2_capabilities_detection_and_v1_fallback(self) -> None:
+        from importlib.util import module_from_spec, spec_from_file_location
+        import subprocess
+        from unittest import mock
+
+        spec = spec_from_file_location("run_rehearsal_probe_test", REPO_ROOT / "examples" / "notes-rehearsal" / "run_rehearsal.py")
+        assert spec and spec.loader
+        mod = module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # v1-only CLI failing --profiles falls back cleanly without error
+        with mock.patch("shutil.which", side_effect=lambda name: "/usr/bin/qa-sensei" if name == "qa-sensei" else None):
+            with mock.patch.object(mod.subprocess, "run", return_value=subprocess.CompletedProcess([], 2, stdout="", stderr="unrecognized")):
+                report_v1, code_v1 = mod.run_stage_2()
+        self.assertEqual(code_v1, 3)
+        self.assertIsNone(report_v1["qa_v2_capabilities"])
+        by_id_v1 = {p["id"]: p for p in report_v1["prerequisites"]}
+        self.assertFalse(by_id_v1["qa-frozen-checks"]["available"])
+
+        # Qualified v2 capabilities flip qa-* prerequisites while keeping Stage 2 honestly held
+        v2_payload = {
+            "schema": "sensei.qa.capabilities/2.0",
+            "schema_digests": {"oracle": "a" * 64},
+            "profiles": [
+                {"id": "container-service/1", "qualified": True, "available": True},
+                {"id": "browser-journey/1", "qualified": True, "available": True},
+            ],
+        }
+        with mock.patch("shutil.which", side_effect=lambda name: "/usr/bin/qa-sensei" if name == "qa-sensei" else None):
+            with mock.patch.object(mod.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=json.dumps(v2_payload), stderr="")):
+                report_v2, code_v2 = mod.run_stage_2()
+        self.assertEqual(code_v2, 3)
+        self.assertEqual(report_v2["qa_v2_capabilities"], "sensei.qa.capabilities/2.0")
+        self.assertIs(report_v2["delivery_authorized"], False)
+        by_id_v2 = {p["id"]: p for p in report_v2["prerequisites"]}
+        self.assertTrue(by_id_v2["qa-sensei-cli"]["available"])
+        self.assertTrue(by_id_v2["qa-frozen-checks"]["available"])
+        self.assertTrue(by_id_v2["qa-container-runtime"]["available"])
+        self.assertTrue(by_id_v2["qa-browser-runtime"]["available"])
+        self.assertFalse(by_id_v2["code-requirement-route"]["available"])
+        self.assertFalse(by_id_v2["review-app-approval-separation"]["available"])
