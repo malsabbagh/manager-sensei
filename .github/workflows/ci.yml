@@ -280,18 +280,25 @@ jobs:
         env:
           QA_SENSEI_FIXTURE_SOURCE: ${{ github.workspace }}/stage2-src/qa
           OLLAMA_API_KEY: ${{ secrets.OLLAMA_API_KEY }}
-          REVIEWSENSEI_CLOUD_MODEL: deepseek-v4-flash:cloud
+          REVIEWSENSEI_CLOUD_MODEL: glm-5.3-flash:cloud
         run: |
           set -euo pipefail
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           if [ -n "${OLLAMA_API_KEY:-}" ]; then
             export REVIEWSENSEI_PROVIDER_MODE=cloud
           fi
+          rc=0
           python examples/notes-rehearsal/run_rehearsal.py \
             --stage 2 \
             --max-provider-calls 64 \
             --work-dir "$RUNNER_TEMP/stage2-work" \
-            --output "$RUNNER_TEMP/stage2-report.json"
+            --output "$RUNNER_TEMP/stage2-report.json" || rc=$?
+          if [ -f "$RUNNER_TEMP/stage2-report.json" ]; then
+            cat "$RUNNER_TEMP/stage2-report.json"
+          fi
+          if [ "$rc" -ne 0 ]; then
+            exit "$rc"
+          fi
           python - "$RUNNER_TEMP/stage2-report.json" <<'PY'
           import json, sys
           rep = json.loads(open(sys.argv[1], encoding="utf-8").read())

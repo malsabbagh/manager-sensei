@@ -20,6 +20,7 @@ import os
 import platform
 import re
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -37,7 +38,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 OLLAMA_CHAT_URL = "https://ollama.com/api/chat"
-DEFAULT_OLLAMA_MODEL = "deepseek-v4-flash:cloud"
+DEFAULT_OLLAMA_MODEL = "glm-5.3-flash:cloud"
 DEFAULT_MAX_PROVIDER_CALLS = 64
 QUALIFICATION_PLATFORM = "linux/amd64"
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
@@ -231,8 +232,15 @@ def _call_ollama_cloud(
         method="POST",
     )
     t0 = time.monotonic()
+    ssl_ctx = None
     try:
-        with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
+        import certifi
+
+        ssl_ctx = ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+        pass
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_seconds, context=ssl_ctx) as resp:
             raw = resp.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace")[:400]
@@ -540,6 +548,7 @@ def _build_and_validate_review(
                 "--head-sha", head_sha,
                 "--format", "json",
                 "--output", str(out_json),
+                "--exit-semantics", "operational",
                 "--allow-unqualified-profile",
             ],
             cwd=repo,
@@ -549,6 +558,8 @@ def _build_and_validate_review(
         if out_json.is_file():
             cli_doc = _parse_json_obj(out_json.read_text(encoding="utf-8"))
             raw_review_summary = str(cli_doc.get("summary") or "")[:300]
+            if exit_code != 0 and not raw_review_summary:
+                raw_review_summary = _redact((rev_proc.stderr or rev_proc.stdout)[:300])
             for idx, cm in enumerate(cli_doc.get("comments") or []):
                 if not isinstance(cm, dict):
                     continue
@@ -626,7 +637,14 @@ def _build_and_validate_review(
     # Build a CodeSensei-bound receipt using exact Git binary diff_sha256 so
     # `code-sensei requirement-handoff settle` verifies the retained blob cleanly.
     cs_receipt = dict(res_envelope)
-    assert cs_receipt["candidate"]["diff_sha256"] == inventory["diff_sha256"] == diff_sha256
+    if not (
+        cs_receipt["candidate"]["diff_sha256"]
+        == inventory["diff_sha256"]
+        == diff_sha256
+    ):
+        raise RuntimeError(
+            f"Candidate diff_sha256 mismatch across receipt/inventory/git diff for {review_id}"
+        )
     return {
         "review_id": review_id,
         "mode": mode,
