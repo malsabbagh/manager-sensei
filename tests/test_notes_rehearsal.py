@@ -582,7 +582,9 @@ by_id = {p["id"]: p for p in report["prerequisites"]}
 assert by_id["code-sensei-cli"]["available"]
 assert by_id["code-requirement-route"]["available"]
 assert by_id["review-sensei-cli"]["available"]
-assert by_id["review-app-approval-separation"]["available"]
+assert not by_id["review-app-approval-separation"]["available"]
+assert by_id["review-app-approval-separation"]["required"] is False
+assert by_id["review-app-approval-separation"]["status"] == "tracked_separately_on_product_pr"
 assert not by_id["qa-sensei-cli"]["available"]
 
 dspec = importlib.util.spec_from_file_location("stage2_driver_unit", sys.argv[2])

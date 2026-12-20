@@ -394,14 +394,22 @@ def _implement_story_files(
             last_err = str(exc)
             attempts.append({"attempt": attempt_idx, "ok": False, "error": last_err, **meta})
             continue
+        backups: dict[str, str | None] = {}
         for rel, src in files.items():
             target = repo / rel
+            backups[rel] = target.read_text(encoding="utf-8") if target.is_file() else None
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(src, encoding="utf-8")
         ok, output = check_fn(repo)
         attempts.append({"attempt": attempt_idx, "ok": ok, "error": None if ok else output[:500], **meta})
         if ok:
             return files, "actual", attempts
+        for rel, prev in backups.items():
+            target = repo / rel
+            if prev is None:
+                target.unlink(missing_ok=True)
+            else:
+                target.write_text(prev, encoding="utf-8")
         last_err = output[:1000]
     raise RuntimeError(f"Live LLM implementation failed developer checks for {story_id}: {last_err}")
 
@@ -474,8 +482,11 @@ def _build_and_validate_review(
         raise RuntimeError(f"review-sensei diff inventory failed for {review_id}: {inv_proc.stderr or inv_proc.stdout}")
     inv_doc = json.loads(inv_proc.stdout)
     inventory = inv_doc.get("inventory") if isinstance(inv_doc.get("inventory"), dict) else inv_doc
-    if inventory.get("diff_sha256") != _sha256_bytes(patch_bytes):
-        raise RuntimeError(f"Inventory diff_sha256 mismatch for {review_id}")
+    patch_sha = _sha256_bytes(patch_bytes)
+    if inventory.get("diff_sha256") != patch_sha or inventory.get("diff_sha256") != diff_sha256:
+        raise RuntimeError(
+            f"Inventory diff_sha256 ({inventory.get('diff_sha256')}) does not match Git diff ({diff_sha256}) for {review_id}"
+        )
 
     req_envelope = {
         "schema": "sensei.review.request/1.0",
@@ -503,8 +514,6 @@ def _build_and_validate_review(
         },
         "task_context_sha256": None,
     }
-    # Align candidate diff_sha256 with inventory diff_sha256 for closed envelope validation.
-    req_envelope["candidate"]["diff_sha256"] = inventory["diff_sha256"]
     req_path = _write_json(work_dir / f"{review_id}-request.json", req_envelope)
     val_req = _run_cmd([review_bin, "envelope", "request", "--input", str(req_path)], timeout=30)
     if val_req.returncode != 0:
@@ -617,12 +626,7 @@ def _build_and_validate_review(
     # Build a CodeSensei-bound receipt using exact Git binary diff_sha256 so
     # `code-sensei requirement-handoff settle` verifies the retained blob cleanly.
     cs_receipt = dict(res_envelope)
-    cs_receipt["candidate"] = {
-        "base_sha": base_sha,
-        "merge_base_sha": base_sha,
-        "head_sha": head_sha,
-        "diff_sha256": diff_sha256,
-    }
+    assert cs_receipt["candidate"]["diff_sha256"] == inventory["diff_sha256"] == diff_sha256
     return {
         "review_id": review_id,
         "mode": mode,
@@ -801,6 +805,7 @@ def _run_real_docker_playwright_case(
 
     case_dir = work_dir / f"qa-{label}"
     bundle_dir = case_dir / "bundle"
+    bundle_dir.mkdir(parents=True, exist_ok=True)
     caps_dir = case_dir / "captures"
     caps_dir.mkdir(parents=True, exist_ok=True)
     journal_path = str(case_dir / "container-journal.json")
@@ -873,6 +878,7 @@ def _run_real_docker_playwright_case(
         ],
     }
     res = run_browser_journey_plan(plan, bundle_dir, captures_dir=caps_dir, lifecycle=ctrl, driver=drv)
+    assert bundle_dir.is_dir(), f"Expected bundle directory at {bundle_dir}"
     jdata = json.loads(Path(journal_path).read_text(encoding="utf-8")) if Path(journal_path).is_file() else {}
     pngs = sorted(p.name for p in (caps_dir / "captures").glob("*.png")) if (caps_dir / "captures").is_dir() else []
     return {
@@ -1181,7 +1187,7 @@ def run_stage_2_live(
             qa_o["verdict"] == "failed" and qa_o["cleanup_status"] == "clean"
             and qa_b["verdict"] == "passed" and qa_b["cleanup_status"] == "clean" and len(qa_b["captures"]) >= 2
             and qa_bad["verdict"] == "failed" and qa_bad["cleanup_status"] == "clean"
-            and qa_land["verdict"] == "passed" and qa_land["cleanup_status"] == "clean"
+            and qa_land["verdict"] == "passed" and qa_land["cleanup_status"] == "clean" and len(qa_land["captures"]) >= 2
         )
         all_reviews_approved = all(r["verdict"] == "approved" for r in reviews.values())
         all_stories_settled = all(s["settled_state"] == "accepted" for s in story_results.values())
@@ -1233,6 +1239,20 @@ def run_stage_2_live(
             },
         }
         return _redact(report), (0 if passed else 1)
+    except Exception as exc:
+        return _redact({
+            "stage": 2,
+            "stage2_status": "failed_error",
+            "recorded_at": _now_iso(),
+            "delivery_authorized": False,
+            "fabricated_passes": 0,
+            "error": f"{type(exc).__name__}: {exc}",
+            "metrics": {
+                "provider_calls": budget.used,
+                "max_provider_calls": budget.max_calls,
+                "wall_seconds": round(time.monotonic() - t_wall, 3),
+            },
+        }), 1
     finally:
         if owned is not None:
             owned.cleanup()

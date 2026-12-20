@@ -281,9 +281,12 @@ jobs:
           QA_SENSEI_FIXTURE_SOURCE: ${{ github.workspace }}/stage2-src/qa
           OLLAMA_API_KEY: ${{ secrets.OLLAMA_API_KEY }}
           REVIEWSENSEI_CLOUD_MODEL: deepseek-v4-flash:cloud
-          REVIEWSENSEI_PROVIDER_MODE: cloud
         run: |
           set -euo pipefail
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          if [ -n "${OLLAMA_API_KEY:-}" ]; then
+            export REVIEWSENSEI_PROVIDER_MODE=cloud
+          fi
           python examples/notes-rehearsal/run_rehearsal.py \
             --stage 2 \
             --max-provider-calls 64 \

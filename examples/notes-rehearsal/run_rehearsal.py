@@ -797,11 +797,11 @@ def run_stage_2(
         {"id": "qa-container-runtime", "available": container_ready, "owner": "malsabbagh/qa-sensei#20", "detail": container_detail},
         {"id": "qa-frozen-checks", "available": bool(qa_v2["has_oracle"]), "owner": "malsabbagh/qa-sensei#21", "detail": "Frozen QA checks contract (QA #21)" + (" [oracle schema detected]" if qa_v2["has_oracle"] else "")},
         {"id": "qa-browser-runtime", "available": browser_ready, "owner": "malsabbagh/qa-sensei#23", "detail": browser_detail},
-        {"id": "review-sensei-cli", "available": bool(review_bin and review_caps["has_envelopes"]), "owner": "malsabbagh/review-sensei#681", "detail": "Complete coverage assessment and closed envelopes (Review #681)"},
-        {"id": "review-app-approval-separation", "available": bool(review_bin and review_caps["has_envelopes"]), "owner": "malsabbagh/review-sensei#682", "detail": "Native App approval separation (Review #682; collected separately on product PR)"},
-        {"id": "qa-unit-adapter", "available": bool(unit_q["qualified"]), "owner": "malsabbagh/manager-sensei#81", "detail": "Local unit QA adapter capability snapshot"},
+        {"id": "review-sensei-cli", "required": True, "available": bool(review_bin and review_caps["has_envelopes"]), "owner": "malsabbagh/review-sensei#681", "detail": "Complete coverage assessment and closed envelopes (Review #681)"},
+        {"id": "review-app-approval-separation", "required": False, "available": False, "status": "tracked_separately_on_product_pr", "owner": "malsabbagh/review-sensei#682", "detail": "Native GitHub App approval is collected separately on the product PR outside Code's local handoff (Review #682; not satisfied by #681 envelopes)"},
+        {"id": "qa-unit-adapter", "required": True, "available": bool(unit_q["qualified"]), "owner": "malsabbagh/manager-sensei#81", "detail": "Local unit QA adapter capability snapshot"},
     ]
-    missing = [p["id"] for p in prerequisites if not p["available"]]
+    missing = [p["id"] for p in prerequisites if p.get("required", True) and not p["available"]]
     if missing:
         return _redact({
             "stage": 2, "stage2_status": "held_missing_external_prerequisites", "recorded_at": _now_iso(),
