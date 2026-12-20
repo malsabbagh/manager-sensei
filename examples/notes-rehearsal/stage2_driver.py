@@ -328,6 +328,7 @@ def _implement_story_files(
     model: str,
     budget: ProviderBudget,
     notes_app: Any,
+    review_feedback: list[str] | None = None,
 ) -> tuple[dict[str, str], str, list[dict[str, Any]]]:
     """Generate story files via live Ollama Cloud (when enabled) or local deterministic impl."""
     attempts: list[dict[str, Any]] = []
@@ -353,14 +354,17 @@ def _implement_story_files(
             "`class SqliteNoteStore` that implements the `NoteStore` protocol below using only "
             "Python stdlib (`sqlite3`, `threading`, `uuid`, `hashlib`, `datetime`, `pathlib`).\n"
             "Requirements:\n"
-            "- `__init__(self, db_path: str | Path)` creates parent dirs, uses SQLite WAL mode, "
+            "- `__init__(self, db_path: str | Path)` validates `db_path`, creates parent dirs, "
+            "uses SQLite WAL mode with `PRAGMA busy_timeout=5000`, `check_same_thread=False`, "
             "persists a stable `datastore_id` in a `meta` table (format `sqlite-<hex>`), and "
-            "creates a `notes(note_id PRIMARY KEY, text, created_at)` table.\n"
-            "- `save(text, note_id=None) -> str` upserts and commits, returning `note_id`.\n"
-            "- `get(note_id) -> str | None` returns text or None.\n"
-            "- `list_notes() -> list[dict[str, str]]` returns `[{'note_id': ..., 'text': ...}]`.\n"
+            "creates a `notes(note_id PRIMARY KEY, text NOT NULL, created_at NOT NULL)` table.\n"
+            "- `save(text, note_id=None) -> str` validates `text` is a non-empty string, upserts and "
+            "commits under lock, returning `note_id`.\n"
+            "- `get(note_id) -> str | None` returns text or None under lock.\n"
+            "- `list_notes() -> list[dict[str, str]]` returns `[{'note_id': ..., 'text': ...}]` under lock.\n"
             "- `integrity_digest(note_id) -> str | None` returns SHA-256 hex of `f'{note_id}\\x00{text}'` or None.\n"
-            "- `close() -> None` closes the SQLite connection under lock.\n"
+            "- `close() -> None` closes the SQLite connection safely and idempotently under lock.\n"
+            "- Avoid bare `except`, SQL string interpolation, and unsafe dynamic code.\n"
             f"- Output JSON keys MUST be exactly {json.dumps(allowed_paths)}.\n\n"
             "Existing `src/storage/store.py`:\n```python\n"
             f"{interface_src}```\n"
@@ -375,13 +379,21 @@ def _implement_story_files(
             "Wire the notes service and UI to `SqliteNoteStore`.\n"
             "Requirements:\n"
             "- `src/service/app.py`: set `APP_MODE = \"sqlite\"`, import `SqliteNoteStore` from "
-            "`src.storage.sqlite_store`, and define `create_store(db_path: str | None = None)` "
-            "raising `ValueError` if `not db_path`, else returning `SqliteNoteStore(db_path)`.\n"
+            "`src.storage.sqlite_store`, and define `create_store(db_path: str | None = None) -> SqliteNoteStore` "
+            "validating `isinstance(db_path, str) and bool(db_path.strip())` (raising `ValueError` otherwise), "
+            "returning `SqliteNoteStore(db_path)`.\n"
             "- `src/browser/ui.py`: set `UI_BACKEND = \"sqlite\"` and define "
             "`render_banner() -> str` returning `'Notes (sqlite)'`.\n"
+            "- Use clean Python 3.11+ type annotations and explicit validation.\n"
             f"- Output JSON keys MUST be exactly {json.dumps(allowed_paths)}.\n\n"
             "Existing `src/storage/sqlite_store.py`:\n```python\n"
             f"{sqlite_src}```\n"
+        )
+    if review_feedback:
+        bullets = "\n".join(f"- {item}" for item in review_feedback[:8])
+        base_user += (
+            "\nAddress every blocking code review finding from the previous revision:\n"
+            f"{bullets}\n"
         )
 
     last_err = ""
@@ -528,6 +540,7 @@ def _build_and_validate_review(
         raise RuntimeError(f"review-sensei envelope request failed for {review_id}: {val_req.stderr or val_req.stdout}")
 
     findings: list[dict[str, Any]] = []
+    blocking_feedback: list[str] = []
     exit_code = 0
     mode = "fixture"
     cli_calls = 0
@@ -564,15 +577,21 @@ def _build_and_validate_review(
                 if not isinstance(cm, dict):
                     continue
                 sev = str(cm.get("severity") or "medium").lower()
-                is_blocking = bool(
-                    cm.get("blocking") is True
-                    or cm.get("category") == "required_fix"
-                    or sev in ("critical", "high")
+                is_blocking = (
+                    bool(cm["blocking"])
+                    if "blocking" in cm
+                    else bool(cm.get("category") == "required_fix" or sev in ("critical", "high"))
                 )
+                cpath = str(cm.get("path") or (inventory["paths"][0] if inventory["paths"] else "unknown"))[:4096]
+                cline = cm.get("line")
+                cbody = _redact(str(cm.get("body") or "")[:300])
+                if is_blocking and cbody:
+                    loc = f"{cpath}:{cline}" if cline is not None else cpath
+                    blocking_feedback.append(f"{loc} [{sev}] {cbody}")
                 findings.append(
                     {
                         "fingerprint": str(cm.get("fingerprint") or f"{review_id}-{idx}")[:256],
-                        "path": str(cm.get("path") or (inventory["paths"][0] if inventory["paths"] else "unknown"))[:4096],
+                        "path": cpath,
                         "severity": sev[:32],
                         "blocking": is_blocking,
                         "status": "open" if is_blocking else "advisory",
@@ -599,8 +618,20 @@ def _build_and_validate_review(
     result_bytes = _canonical_bytes(result_obj)
     outcome_bytes = _canonical_bytes(outcome_obj)
     unresolved_blocking = sum(1 for f in findings if f["blocking"] and f["status"] == "open")
-    ver_status = "failed" if exit_code != 0 else "verified"
-    verdict = "failed" if exit_code != 0 else ("changes_requested" if unresolved_blocking > 0 else "approved")
+    if exit_code != 0:
+        coverage_complete = False
+        covered_paths: list[str] = []
+        covered_hunks = 0
+        ver_status = "incomplete"
+        verdict = "incomplete"
+        obligations = ["complete_coverage"]
+    else:
+        coverage_complete = True
+        covered_paths = list(inventory["paths"])
+        covered_hunks = len(inventory["hunks"])
+        ver_status = "verified"
+        verdict = "changes_requested" if unresolved_blocking > 0 else "approved"
+        obligations = []
 
     res_envelope = {
         "schema": "sensei.review/1.0",
@@ -611,9 +642,9 @@ def _build_and_validate_review(
         "result_sha256": _sha256_bytes(result_bytes),
         "outcome_sha256": _sha256_bytes(outcome_bytes),
         "exit_code": exit_code,
-        "coverage_complete": True,
-        "covered_paths": list(inventory["paths"]),
-        "covered_hunks": len(inventory["hunks"]),
+        "coverage_complete": coverage_complete,
+        "covered_paths": covered_paths,
+        "covered_hunks": covered_hunks,
         "findings": findings,
         "verification": {
             "status": ver_status,
@@ -621,7 +652,7 @@ def _build_and_validate_review(
             "unresolved_blocking": unresolved_blocking,
         },
         "verdict": verdict,
-        "obligations": [],
+        "obligations": obligations,
         "publication_status": "not_requested",
         "effect_certainty": "none",
         "recovery_state": "none",
@@ -651,8 +682,9 @@ def _build_and_validate_review(
         "verdict": verdict,
         "exit_code": exit_code,
         "unresolved_blocking": unresolved_blocking,
-        "covered_paths": list(inventory["paths"]),
-        "covered_hunks": len(inventory["hunks"]),
+        "blocking_feedback": blocking_feedback,
+        "covered_paths": covered_paths,
+        "covered_hunks": covered_hunks,
         "request_sha256": res_envelope["request_sha256"],
         "result_envelope": res_envelope,
         "cs_receipt_bytes": _canonical_bytes(cs_receipt),
@@ -992,156 +1024,180 @@ def run_stage_2_live(
         }
         ev_mode = "actual" if use_live else "fixture"
 
+        max_review_rounds = 3 if use_live else 1
         for story_id, allowed_paths, check_id, criterion in (
             ("S1", ["src/storage/sqlite_store.py"], "CHK-store-unit", "C-store"),
             ("S2", ["src/service/app.py", "src/browser/ui.py"], "CHK-save-unit", "C-save"),
         ):
-            run_id = str(uuid.uuid4())
-            op_key = f"op-s2-{story_id}-{uuid.uuid4().hex[:8]}"
-            admit_req = {
-                "run_id": run_id,
-                "operation_key": op_key,
-                "workflow_id": "wf-notes-81-stage2",
-                "story_id": story_id,
-                "story_revision": 1,
-                "task_id": f"task-{story_id}",
-                "handoff_id": f"H-{story_id}",
-                "repository": str(repo.resolve()),
-                "base_commit": prev_commit,
-                "allowed_paths": allowed_paths,
-                "criteria": [criterion],
-                "permitted_effects": ["write_allowed_paths", "local_test"],
-                "developer_checks": [check_id],
-                "policy_sha256": policy_sha,
-                "authority_refs": ["auth:behavior:stage2", "auth:impl:stage2"],
-                "model_profile": model_profile,
-                "limits": {"max_submissions": 1},
-                "evidence_mode": ev_mode,
-            }
-            admit_p = _write_json(root / f"{story_id}-admit.json", admit_req)
-            adm_proc = _run_cmd(
-                [code_bin, "--state-dir", str(code_state), "requirement-handoff", "admit", "--request", str(admit_p), "--json"],
-                timeout=60,
-            )
-            if adm_proc.returncode != 0:
-                raise RuntimeError(f"code-sensei admit failed for {story_id}: {adm_proc.stderr or adm_proc.stdout}")
-
-            files, code_mode, llm_attempts = _implement_story_files(
-                story_id=story_id,
-                repo=repo,
-                allowed_paths=allowed_paths,
-                live_llm=use_live,
-                model=model,
-                budget=budget,
-                notes_app=notes_app,
-            )
-            for rel, content in files.items():
-                notes_app._write_repo_file(repo, rel, content)
-            check_fn = _run_dev_check_s1 if story_id == "S1" else _run_dev_check_s2
-            chk_ok, chk_out = check_fn(repo)
-            if not chk_ok:
-                raise RuntimeError(f"Developer check {check_id} failed for {story_id}: {chk_out}")
-
-            _git(repo, "add", *allowed_paths)
-            _git(repo, "commit", "-m", f"{story_id}: implement {criterion} ({code_mode})")
-            curr_commit = _git(repo, "rev-parse", "HEAD")
-            curr_tree = _git(repo, "rev-parse", f"{curr_commit}^{{tree}}")
-            diff_bytes = _git(
-                repo, "diff", "--no-ext-diff", "--no-textconv", "--binary", prev_commit, curr_commit, "--",
-                binary=True,
-            )
-            diff_sha = _sha256_bytes(diff_bytes)
-            commits["A" if story_id == "S1" else "B"] = curr_commit
-
-            freeze_req = {
-                "run_id": run_id,
-                "operation_key": op_key,
-                "commit": curr_commit,
-                "proposal_sha256": _sha256_bytes(f"proposal:{run_id}:{curr_commit}".encode("utf-8")),
-                "model_profile": model_profile,
-                "developer_check_results": [
-                    {
-                        "check_id": check_id,
-                        "passed": True,
-                        "evidence_sha256": _sha256_bytes(chk_out.encode("utf-8")),
-                        "run_id": run_id,
-                        "commit": curr_commit,
-                        "tree": curr_tree,
-                    }
-                ],
-            }
-            freeze_p = _write_json(root / f"{story_id}-freeze.json", freeze_req)
-            frz_proc = _run_cmd(
-                [code_bin, "--state-dir", str(code_state), "requirement-handoff", "freeze", "--request", str(freeze_p), "--json"],
-                timeout=60,
-            )
-            if frz_proc.returncode != 0:
-                raise RuntimeError(f"code-sensei freeze failed for {story_id}: {frz_proc.stderr or frz_proc.stdout}")
-            frozen = json.loads(frz_proc.stdout)["data"]
-
-            rev = _build_and_validate_review(
-                review_bin=review_bin,
-                repo=repo,
-                base_sha=prev_commit,
-                head_sha=curr_commit,
-                diff_sha256=diff_sha,
-                policy_sha256=policy_sha,
-                work_dir=root / "reviews",
-                review_id=f"R-{story_id}",
-                live_llm=use_live,
-                model=model,
-                budget=budget,
-            )
-            reviews[f"R-{story_id}"] = {k: v for k, v in rev.items() if not k.endswith("_bytes")}
-            settled_state = "unsettled_review_not_approved"
-            if rev["verdict"] == "approved":
-                rcpt_sha, res_sha, out_sha = _retain_blobs_in_code_store(
-                    code_state,
-                    receipt_bytes=rev["cs_receipt_bytes"],
-                    result_bytes=rev["result_bytes"],
-                    outcome_bytes=rev["outcome_bytes"],
-                )
-                settle_req = {
+            review_feedback: list[str] | None = None
+            all_llm_attempts: list[dict[str, Any]] = []
+            final_rev: dict[str, Any] | None = None
+            final_entry: dict[str, Any] | None = None
+            final_commit = prev_commit
+            for round_idx in range(1, max_review_rounds + 1):
+                if round_idx > 1:
+                    _git(repo, "reset", "--hard", prev_commit)
+                    _git(repo, "clean", "-fd")
+                run_id = str(uuid.uuid4())
+                op_key = f"op-s2-{story_id}-r{round_idx}-{uuid.uuid4().hex[:8]}"
+                admit_req = {
                     "run_id": run_id,
                     "operation_key": op_key,
-                    "frozen_sha256": frozen["frozen_sha256"],
-                    "base_commit": prev_commit,
-                    "commit": curr_commit,
-                    "diff_sha256": diff_sha,
+                    "workflow_id": "wf-notes-81-stage2",
                     "story_id": story_id,
-                    "review": {
-                        "review_receipt_sha256": rcpt_sha,
-                        "result_sha256": res_sha,
-                        "outcome_sha256": out_sha,
-                        "settlement_target": f"journal:{story_id}:review_candidate",
-                        "coverage_complete": True,
-                        "unresolved_blocking_findings": 0,
-                        "verdict": "approved",
-                        "covered_paths": rev["covered_paths"],
-                        "covered_hunks": rev["covered_hunks"],
-                    },
+                    "story_revision": round_idx,
+                    "task_id": f"task-{story_id}",
+                    "handoff_id": f"H-{story_id}-r{round_idx}",
+                    "repository": str(repo.resolve()),
+                    "base_commit": prev_commit,
+                    "allowed_paths": allowed_paths,
+                    "criteria": [criterion],
+                    "permitted_effects": ["write_allowed_paths", "local_test"],
+                    "developer_checks": [check_id],
+                    "policy_sha256": policy_sha,
+                    "authority_refs": ["auth:behavior:stage2", "auth:impl:stage2"],
+                    "model_profile": model_profile,
+                    "limits": {"max_submissions": 1},
+                    "evidence_mode": ev_mode,
                 }
-                settle_p = _write_json(root / f"{story_id}-settle.json", settle_req)
-                stl_proc = _run_cmd(
-                    [code_bin, "--state-dir", str(code_state), "requirement-handoff", "settle", "--request", str(settle_p), "--json"],
+                admit_p = _write_json(root / f"{story_id}-r{round_idx}-admit.json", admit_req)
+                adm_proc = _run_cmd(
+                    [code_bin, "--state-dir", str(code_state), "requirement-handoff", "admit", "--request", str(admit_p), "--json"],
                     timeout=60,
                 )
-                if stl_proc.returncode != 0:
-                    raise RuntimeError(f"code-sensei settle failed for {story_id}: {stl_proc.stderr or stl_proc.stdout}")
-                settled_state = json.loads(stl_proc.stdout)["data"]["state"]
-            story_results[story_id] = {
-                "run_id": run_id,
-                "mode": code_mode,
-                "commit": curr_commit,
-                "tree": curr_tree,
-                "preselected_hashes": False,
-                "observed_postimages": frozen["observed_postimages"],
-                "developer_check": check_id,
-                "llm_attempts": llm_attempts,
-                "settled_state": settled_state,
-                "review_verdict": rev["verdict"],
-            }
-            prev_commit = curr_commit
+                if adm_proc.returncode != 0:
+                    raise RuntimeError(f"code-sensei admit failed for {story_id} r{round_idx}: {adm_proc.stderr or adm_proc.stdout}")
+
+                files, code_mode, llm_attempts = _implement_story_files(
+                    story_id=story_id,
+                    repo=repo,
+                    allowed_paths=allowed_paths,
+                    live_llm=use_live,
+                    model=model,
+                    budget=budget,
+                    notes_app=notes_app,
+                    review_feedback=review_feedback,
+                )
+                all_llm_attempts.extend(llm_attempts)
+                for rel, content in files.items():
+                    notes_app._write_repo_file(repo, rel, content)
+                check_fn = _run_dev_check_s1 if story_id == "S1" else _run_dev_check_s2
+                chk_ok, chk_out = check_fn(repo)
+                if not chk_ok:
+                    raise RuntimeError(f"Developer check {check_id} failed for {story_id} r{round_idx}: {chk_out}")
+
+                _git(repo, "add", *allowed_paths)
+                _git(repo, "commit", "-m", f"{story_id} r{round_idx}: implement {criterion} ({code_mode})")
+                curr_commit = _git(repo, "rev-parse", "HEAD")
+                curr_tree = _git(repo, "rev-parse", f"{curr_commit}^{{tree}}")
+                diff_bytes = _git(
+                    repo, "diff", "--no-ext-diff", "--no-textconv", "--binary", prev_commit, curr_commit, "--",
+                    binary=True,
+                )
+                diff_sha = _sha256_bytes(diff_bytes)
+
+                freeze_req = {
+                    "run_id": run_id,
+                    "operation_key": op_key,
+                    "commit": curr_commit,
+                    "proposal_sha256": _sha256_bytes(f"proposal:{run_id}:{curr_commit}".encode("utf-8")),
+                    "model_profile": model_profile,
+                    "developer_check_results": [
+                        {
+                            "check_id": check_id,
+                            "passed": True,
+                            "evidence_sha256": _sha256_bytes(chk_out.encode("utf-8")),
+                            "run_id": run_id,
+                            "commit": curr_commit,
+                            "tree": curr_tree,
+                        }
+                    ],
+                }
+                freeze_p = _write_json(root / f"{story_id}-r{round_idx}-freeze.json", freeze_req)
+                frz_proc = _run_cmd(
+                    [code_bin, "--state-dir", str(code_state), "requirement-handoff", "freeze", "--request", str(freeze_p), "--json"],
+                    timeout=60,
+                )
+                if frz_proc.returncode != 0:
+                    raise RuntimeError(f"code-sensei freeze failed for {story_id} r{round_idx}: {frz_proc.stderr or frz_proc.stdout}")
+                frozen = json.loads(frz_proc.stdout)["data"]
+
+                rev = _build_and_validate_review(
+                    review_bin=review_bin,
+                    repo=repo,
+                    base_sha=prev_commit,
+                    head_sha=curr_commit,
+                    diff_sha256=diff_sha,
+                    policy_sha256=policy_sha,
+                    work_dir=root / "reviews",
+                    review_id=f"R-{story_id}-r{round_idx}" if round_idx > 1 else f"R-{story_id}",
+                    live_llm=use_live,
+                    model=model,
+                    budget=budget,
+                )
+                settled_state = "unsettled_review_not_approved"
+                if rev["verdict"] == "approved":
+                    rcpt_sha, res_sha, out_sha = _retain_blobs_in_code_store(
+                        code_state,
+                        receipt_bytes=rev["cs_receipt_bytes"],
+                        result_bytes=rev["result_bytes"],
+                        outcome_bytes=rev["outcome_bytes"],
+                    )
+                    settle_req = {
+                        "run_id": run_id,
+                        "operation_key": op_key,
+                        "frozen_sha256": frozen["frozen_sha256"],
+                        "base_commit": prev_commit,
+                        "commit": curr_commit,
+                        "diff_sha256": diff_sha,
+                        "story_id": story_id,
+                        "review": {
+                            "review_receipt_sha256": rcpt_sha,
+                            "result_sha256": res_sha,
+                            "outcome_sha256": out_sha,
+                            "settlement_target": f"journal:{story_id}:review_candidate",
+                            "coverage_complete": True,
+                            "unresolved_blocking_findings": 0,
+                            "verdict": "approved",
+                            "covered_paths": rev["covered_paths"],
+                            "covered_hunks": rev["covered_hunks"],
+                        },
+                    }
+                    settle_p = _write_json(root / f"{story_id}-r{round_idx}-settle.json", settle_req)
+                    stl_proc = _run_cmd(
+                        [code_bin, "--state-dir", str(code_state), "requirement-handoff", "settle", "--request", str(settle_p), "--json"],
+                        timeout=60,
+                    )
+                    if stl_proc.returncode != 0:
+                        raise RuntimeError(f"code-sensei settle failed for {story_id} r{round_idx}: {stl_proc.stderr or stl_proc.stdout}")
+                    settled_state = json.loads(stl_proc.stdout)["data"]["state"]
+                final_rev = rev
+                final_commit = curr_commit
+                final_entry = {
+                    "run_id": run_id,
+                    "mode": code_mode,
+                    "commit": curr_commit,
+                    "tree": curr_tree,
+                    "preselected_hashes": False,
+                    "observed_postimages": frozen["observed_postimages"],
+                    "developer_check": check_id,
+                    "llm_attempts": all_llm_attempts,
+                    "review_rounds": round_idx,
+                    "settled_state": settled_state,
+                    "review_verdict": rev["verdict"],
+                }
+                if rev["verdict"] == "approved":
+                    break
+                if rev["verdict"] == "changes_requested" and rev.get("blocking_feedback"):
+                    review_feedback = rev["blocking_feedback"]
+                else:
+                    break
+
+            assert final_rev is not None and final_entry is not None
+            reviews[f"R-{story_id}"] = {k: v for k, v in final_rev.items() if not k.endswith("_bytes")}
+            story_results[story_id] = final_entry
+            commits["A" if story_id == "S1" else "B"] = final_commit
+            prev_commit = final_commit
 
         # 5. Combined Review 3 (O -> B, settlement_target: null).
         ob_diff_bytes = _git(repo, "diff", "--no-ext-diff", "--no-textconv", "--binary", commits["O"], commits["B"], "--", binary=True)
