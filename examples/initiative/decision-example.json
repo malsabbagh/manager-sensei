@@ -1,0 +1,61 @@
+{
+  "current_candidate": null,
+  "decision": "needs_decision",
+  "deferred_criteria": [],
+  "delivery_authorized": false,
+  "effective_plan_digest": "942fbd5b6e59e6e573753ea1abe1e4fcddb4ea9cdb8df96a47e62e4ecd6304c5",
+  "evaluated_at": "2026-12-20T00:00:00+00:00",
+  "exit_code": 3,
+  "initiative_id": "notes-persistence-81",
+  "plan_revision": 1,
+  "policy_sha256": "3a3633d3cd2135eb391bbe067ef0c020ceacfbeced76466e0d38fad91648a675",
+  "requested_scope": "initiative",
+  "revision_digest": "8d44cbcc640f3047da80e09eaaf49ad84e574d91ebb0cf444e0ea6b5e879bbf4",
+  "schema": "sensei.manager.initiative.decision/1.0",
+  "scopes": [
+    {
+      "blockers": [
+        "missing_behavior_authority",
+        "missing_implementation_authority"
+      ],
+      "kind": "initiative",
+      "missing_evidence": [
+        "OB-S1-review",
+        "OB-S1-qa",
+        "OB-S1-continuity",
+        "OB-S2-review",
+        "OB-S2-qa",
+        "OB-S2-continuity",
+        "OB-F-save-save-int",
+        "OB-F-save-restart-int",
+        "OB-release-landed"
+      ],
+      "obligations": [
+        "OB-S1-review",
+        "OB-S1-qa",
+        "OB-S1-continuity",
+        "OB-S2-review",
+        "OB-S2-qa",
+        "OB-S2-continuity",
+        "OB-F-save-save-int",
+        "OB-F-save-restart-int",
+        "OB-release-landed"
+      ],
+      "scope_id": "initiative",
+      "status": "needs_decision"
+    }
+  ],
+  "summary_markdown": "# Decision: needs_decision (delivery_authorized: false)",
+  "unrequested_gates": [],
+  "unresolved_operations": [],
+  "usage": {
+    "handoffs_remaining": 24,
+    "handoffs_reserved": 0,
+    "handoffs_used": 0,
+    "max_handoffs": 24,
+    "provider_cost": null,
+    "provider_time": null,
+    "tokens": null,
+    "unknown_usage": false
+  }
+}

@@ -1,0 +1,40 @@
+{
+  "active_effective_digest": "942fbd5b6e59e6e573753ea1abe1e4fcddb4ea9cdb8df96a47e62e4ecd6304c5",
+  "active_revision_digest": "8d44cbcc640f3047da80e09eaaf49ad84e574d91ebb0cf444e0ea6b5e879bbf4",
+  "allowances": {
+    "max_handoffs": 24,
+    "provider_cost": null,
+    "provider_time": null,
+    "remaining_handoffs": 24,
+    "reserved_handoffs": 0,
+    "tokens": null,
+    "unknown_usage": false,
+    "used_handoffs": 0
+  },
+  "baseline_status": "pending",
+  "completed_scopes": [],
+  "held_scopes": [],
+  "initiative_id": "notes-persistence-81",
+  "journal_sequence": 1,
+  "missing_authority": [
+    "baseline",
+    "behavior",
+    "implementation"
+  ],
+  "next_actions": [
+    "approve:baseline",
+    "approve:behavior",
+    "approve:implementation"
+  ],
+  "pending_effects": [],
+  "plan_revision": 1,
+  "ready_scopes": [],
+  "schema": "sensei.manager.initiative.status/1.0",
+  "state": "awaiting_approval",
+  "summary_markdown": "# Initiative `notes-persistence-81` (rev 1)\n\n- Effective plan digest: `942fbd5b6e59e6e573753ea1abe1e4fcddb4ea9cdb8df96a47e62e4ecd6304c5`\n- Selected proposal: `prop-primary-multiphase` (deterministic_local / `deterministic-planner-v1`)\n- First slice rationale: Deliver durable storage foundation (P1/S1) before browser/service save integration (P2/S2).\n- Current state: `awaiting_approval`\n\n## Alternatives\n- `prop-alt-monolith`: Implement browser, service, and storage in one combined story. \u2014 Not selected: Reduces isolation and prevents incremental verification of I-storage-rw.\n\n## Blocking Decisions & Approvals\n- `behavior`: pending\n- `implementation`: pending\n- `baseline`: pending\n\n## Phases & Stories\n- `P1` (order 1, deps: none): Storage foundation\n  - `S1` rev 1 (deps: none, route: `cli:code-sensei`): Implement durable storage module satisfying C-store.\n- `P2` (order 2, deps: P1): Save API and browser flow\n  - `S2` rev 1 (deps: S1, route: `cli:code-sensei`): Implement browser and service save flow satisfying C-save.\n\n## Criterion Coverage\n| Criterion | Status | Owner | Decision / Notes |\n| --- | --- | --- | --- |\n| `C-store` | selected | product-owner | Saved records survive write/read cycles with integrity digest. |\n| `C-save` | selected | product-owner | Submitting save persists record via I-save-api and I-storage-rw. |\n| `C-restart` | selected | product-owner | Integrated check confirms saved record is returned after restart. |\n| `C-landed` | selected | product-owner | Release verification passes on the landed candidate. |\n\n## Unresolved Questions\n- None.\n",
+  "unresolved_operations": [],
+  "waiting_scopes": [
+    "story:S1",
+    "story:S2"
+  ]
+}

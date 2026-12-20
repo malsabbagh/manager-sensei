@@ -1,0 +1,22 @@
+{
+  "initiative_id": "notes-ambiguous-intake",
+  "input_kind": "feature_request",
+  "slice_mode": "single_story",
+  "title": "Improve note handling",
+  "goal": "Make note saving feel better and work reliably as expected.",
+  "requirement_ref": "docs/requirements/notes-ambiguous-intake.md",
+  "requirements": [
+    "Note saving feels fast and behaves appropriately."
+  ],
+  "decision_owner": "product-owner",
+  "repository": "synthetic/notes",
+  "base_commit": "4444444444444444444444444444444444444444",
+  "ambiguous_outcomes": [
+    "Define measurable latency bound and exact saved-state assertion for C-primary."
+  ],
+  "missing_oracle": true,
+  "baseline_required": true,
+  "release_check_required": false,
+  "max_handoffs": 8,
+  "per_task_attempts": 1
+}
