@@ -1,0 +1,33 @@
+{
+  "initiative_id": "notes-workspace-bizreq",
+  "input_kind": "business_requirement",
+  "slice_mode": "multi_phase",
+  "title": "Reliable local notes workspace with deferred search",
+  "goal": "Operators retain saved notes across reloads and restarts in Phase 1; keyword search is explicitly deferred.",
+  "requirement_ref": "docs/requirements/notes-workspace-bizreq.md",
+  "requirements": [
+    "Persist notes across reloads and restarts.",
+    "Record keyword search (C-search) as an authorized deferral owned by product-director."
+  ],
+  "non_goals": [
+    "No multi-device replication.",
+    "No search indexing delivered inside Phase 1."
+  ],
+  "constraints": [
+    "Whole initiative remains held while any original criterion is deferred."
+  ],
+  "decision_owner": "product-director",
+  "repository": "synthetic/notes",
+  "base_commit": "3333333333333333333333333333333333333333",
+  "defer_search": true,
+  "defer_decision_ref": "ADR-DEFER-SEARCH-001",
+  "baseline_required": true,
+  "release_check_required": true,
+  "code_profile": "cli:code-sensei",
+  "review_profile": "cli:review-sensei:fixture",
+  "qa_profile": "cli:qa-sensei",
+  "manager_profile": "cli:manager-sensei",
+  "oracle_ref": "tests/oracles/notes-workspace-bizreq.json",
+  "max_handoffs": 24,
+  "per_task_attempts": 1
+}

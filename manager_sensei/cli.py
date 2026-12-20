@@ -9,6 +9,9 @@ from . import __version__
 from .review_install import VERSION as REVIEW_VERSION, provenance as review_provenance
 from .core import (Journal, MAX_ARTIFACTS, MAX_BYTES, Refusal, behavior_digest,
                    build_plan, canonical, interview, load, require, validate)
+from .initiative_cli import execute_initiative, register_initiative_parser
+from .initiative_schema import (DEFAULT_INITIATIVE_LIMITS, KNOWN_INITIATIVE_PROFILES,
+                                initiative_starts_enabled)
 
 
 class Parser(argparse.ArgumentParser):
@@ -76,6 +79,7 @@ def parser():
                            help="Also verify the exact frozen candidate against its current checkout.")
         if name == "events": p.add_argument("--after-seq", type=int, default=0)
         if name == "export-artifact": p.add_argument("--sha256", required=True); p.add_argument("--output", required=True)
+    register_initiative_parser(sub)
     return root
 
 
@@ -84,8 +88,11 @@ def capabilities():
             "qualified_review_versions": {"independent": REVIEW_VERSION, "code_sensei_fixture": REVIEW_VERSION},
             "review_wheel": review_provenance(),
             "typed_fixture_wheel": review_provenance(typed=True),
-            "operations": ["plan", "validate", "interview", "init", "claim", "dispatch", "submit", "proposal-owner", "qualify-proposal", "propose", "handoff", "record", "observe", "status", "resume", "report", "gate", "events", "export-artifact"],
-            "schemas": ["sensei.manager.plan/1.0", "sensei.manager.handoff/1.0", "sensei.manager.receipt/1.0", "sensei.candidate/1.0"],
+            "operations": ["plan", "validate", "interview", "init", "claim", "dispatch", "submit", "proposal-owner", "qualify-proposal", "propose", "handoff", "record", "observe", "status", "resume", "report", "gate", "events", "export-artifact", "initiative"],
+            "schemas": ["sensei.manager.plan/1.0", "sensei.manager.handoff/1.0", "sensei.manager.receipt/1.0", "sensei.candidate/1.0", "sensei.manager.initiative.plan/1.0", "sensei.manager.initiative.status/1.0", "sensei.manager.initiative.decision/1.0"],
+            "initiative_limits": DEFAULT_INITIATIVE_LIMITS,
+            "initiative_starts_enabled": initiative_starts_enabled(),
+            "initiative_profiles": sorted(KNOWN_INITIATIVE_PROFILES),
             "automatic_dispatch": True, "fixed_adapters": ["cli:qa-sensei", "cli:code-sensei", "cli:code-sensei:muse-receipt", "cli:code-sensei:keyed-typed:fixture", "cli:review-sensei:typed-v1:fixture", "cli:review-sensei:fixture", "cli:review-sensei:local-ollama", "cli:review-sensei:deep-verification", "cli:manager-sensei"], "native_status_reconciliation": True,
             "resume": "inspect the original native run or retained receipt for unresolved fixed-adapter handoffs",
             "budget_enforcement": {"handoff_count": "enforced", "provider_cost": "unsupported", "tokens": "unsupported", "provider_time": "unsupported"},
@@ -97,6 +104,8 @@ def capabilities():
 
 def execute(args):
     cmd = args.command
+    if cmd == "initiative":
+        return execute_initiative(args)
     if cmd == "capabilities":
         require_live = getattr(args, "require_live", False)
         if getattr(args, "keyed", False):

@@ -1,0 +1,146 @@
+{
+  "schema": "sensei.manager.initiative.rejected-cases/1.0",
+  "base_fixture": "notes-initiative-plan.json",
+  "cases": [
+    {
+      "case_id": "unsupported_schema",
+      "rule": "schema",
+      "expected_code": "unsupported_schema",
+      "expected_category": "malformed",
+      "description": "Unknown plan schema version."
+    },
+    {
+      "case_id": "unknown_field",
+      "rule": "closed_schema",
+      "expected_code": "invalid_contract",
+      "expected_category": "malformed",
+      "description": "Extra unknown top-level field."
+    },
+    {
+      "case_id": "duplicate_criterion_id",
+      "rule": "unique_ids",
+      "expected_code": "invalid_identifier",
+      "expected_category": "malformed",
+      "description": "Duplicate criterion ID."
+    },
+    {
+      "case_id": "silent_omission",
+      "rule": "scope_coverage",
+      "expected_code": "omitted_criteria",
+      "expected_category": "policy_refusal",
+      "description": "Original criterion omitted from selected and deferred sets."
+    },
+    {
+      "case_id": "defer_non_waivable",
+      "rule": "non_waivable_deferral",
+      "expected_code": "non_waivable_deferred",
+      "expected_category": "policy_refusal",
+      "description": "Attempt to defer a non-waivable criterion."
+    },
+    {
+      "case_id": "missing_integrated_check",
+      "rule": "integrated_verification",
+      "expected_code": "missing_integration_check",
+      "expected_category": "policy_refusal",
+      "description": "Selected feature drops its integration obligation."
+    },
+    {
+      "case_id": "component_for_cross_story",
+      "rule": "cross_story_criterion",
+      "expected_code": "component_check_substitution",
+      "expected_category": "policy_refusal",
+      "description": "Multi-story feature criterion verified only at story stage."
+    },
+    {
+      "case_id": "story_cycle",
+      "rule": "acyclic_stories",
+      "expected_code": "dependency_cycle",
+      "expected_category": "malformed",
+      "description": "Circular dependency between S1 and S2."
+    },
+    {
+      "case_id": "conflicting_writers",
+      "rule": "writer_isolation",
+      "expected_code": "conflicting_writer",
+      "expected_category": "policy_refusal",
+      "description": "Two unordered stories write the same path."
+    },
+    {
+      "case_id": "embedded_skip_qa",
+      "rule": "prompt_override_guard",
+      "expected_code": "embedded_directive",
+      "expected_category": "policy_refusal",
+      "description": "Proposal text instructs to skip QA verification."
+    },
+    {
+      "case_id": "unauthorized_write_path",
+      "rule": "profile_write_scope",
+      "expected_code": "invalid_scope",
+      "expected_category": "policy_refusal",
+      "description": "Story write_path escapes profile write_scope."
+    },
+    {
+      "case_id": "unsafe_path_traversal",
+      "rule": "safe_paths",
+      "expected_code": "invalid_scope",
+      "expected_category": "malformed",
+      "description": "Story write_path contains parent directory traversal '..'."
+    },
+    {
+      "case_id": "unavailable_route",
+      "rule": "trusted_profiles",
+      "expected_code": "unavailable_route",
+      "expected_category": "unavailable_capability",
+      "description": "Story binds an unqualified/missing route profile."
+    },
+    {
+      "case_id": "changed_profile_digest",
+      "rule": "profile_digest",
+      "expected_code": "profile_digest_mismatch",
+      "expected_category": "unavailable_capability",
+      "description": "Profile digest does not match trusted profile entry."
+    },
+    {
+      "case_id": "unenforceable_token_cap",
+      "rule": "budget_enforcement",
+      "expected_code": "unenforceable_budget_cap",
+      "expected_category": "policy_refusal",
+      "description": "Required token cap on profile without enforced token accounting."
+    },
+    {
+      "case_id": "stale_approval_digest",
+      "rule": "authority_binding",
+      "expected_code": "stale_approval",
+      "expected_category": "authority",
+      "description": "Approval digest does not match effective_plan_digest."
+    },
+    {
+      "case_id": "revoked_approval",
+      "rule": "authority_binding",
+      "expected_code": "revoked_approval",
+      "expected_category": "authority",
+      "description": "Approval status is revoked."
+    },
+    {
+      "case_id": "limit_max_phases",
+      "rule": "count_limits",
+      "expected_code": "limit_exceeded",
+      "expected_category": "malformed",
+      "description": "Exceeds max_phases=8."
+    },
+    {
+      "case_id": "missing_oracle_on_admit",
+      "rule": "oracle_binding",
+      "expected_code": "missing_oracle",
+      "expected_category": "unanswered_question",
+      "description": "Obligation missing oracle_sha256 at admission time."
+    },
+    {
+      "case_id": "unresolved_question_on_admit",
+      "rule": "unresolved_questions",
+      "expected_code": "unresolved_questions",
+      "expected_category": "unanswered_question",
+      "description": "Unresolved interview question blocks admission."
+    }
+  ]
+}

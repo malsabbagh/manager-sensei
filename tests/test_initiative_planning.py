@@ -1,0 +1,456 @@
+"""Deterministic unit and CLI tests for Issue #79 initiative planning and admission."""
+from __future__ import annotations
+
+import concurrent.futures
+import copy
+import json
+import os
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import mock
+
+from manager_sensei.core import Journal, Refusal, behavior_digest, canonical, sha, validate_native_plan
+from manager_sensei.initiative_plan import (
+    AlternateDraftProposalSource,
+    DeterministicProposalSource,
+    build_initiative_plan,
+    derive_story_native_plan,
+    interview_initiative,
+    preview_supersede,
+    render_summary_markdown,
+    write_render_exclusive,
+)
+from manager_sensei.initiative_schema import (
+    DEFAULT_INITIATIVE_LIMITS,
+    INITIATIVE_DISABLED_ENV,
+    KNOWN_INITIATIVE_PROFILES,
+    effective_plan_digest,
+    profile_digest,
+    revision_digest,
+    validate_initiative_plan,
+    with_computed_digests,
+)
+from manager_sensei.initiative_store import InitiativeJournal, journal_user_version
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+EXAMPLES = REPO_ROOT / "examples" / "initiative"
+
+
+def _load_json(name: str) -> dict:
+    return json.loads((EXAMPLES / name).read_text(encoding="utf-8"))
+
+
+def _approve_parent(plan: dict, *, allow_derivation: bool = False, baseline_digest: str | None = None) -> dict:
+    updated = copy.deepcopy(plan)
+    eff = effective_plan_digest(updated)
+    for kind in ("behavior", "implementation"):
+        updated["approvals"][kind] = {
+            "digest": eff,
+            "authority_ref": f"auth:{kind}:1",
+            "scope": f"initiative:{kind}",
+            "owner": updated["decision_owner"],
+            "baseline_digest": baseline_digest,
+            "allow_deterministic_derivation": allow_derivation,
+            "status": "active",
+        }
+    return with_computed_digests(updated)
+
+
+def _run_cli(*args: str, env_extra: dict[str, str] | None = None) -> tuple[int, dict]:
+    env = os.environ.copy()
+    if env_extra:
+        env.update(env_extra)
+    proc = subprocess.run(
+        [sys.executable, "-m", "manager_sensei", *args],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+    )
+    payload = json.loads(proc.stdout)
+    return proc.returncode, payload
+
+
+class InitiativePlanningTests(unittest.TestCase):
+    def test_small_change_single_story_and_determinism(self):
+        req = _load_json("small-fix-request.json")
+        p1 = build_initiative_plan(req, trusted_profiles=KNOWN_INITIATIVE_PROFILES)
+        p2 = build_initiative_plan(req, trusted_profiles=KNOWN_INITIATIVE_PROFILES)
+        self.assertEqual(effective_plan_digest(p1), effective_plan_digest(p2))
+        self.assertEqual(len(p1["phases"]), 1)
+        self.assertEqual(len(p1["stories"]), 1)
+        roles = {o["role"] for o in p1["obligations"]}
+        self.assertTrue({"review", "qa", "manager"} <= roles)
+        res = validate_initiative_plan(p1, trusted_profiles=KNOWN_INITIATIVE_PROFILES, for_admission=True, return_diagnostics=True)
+        self.assertTrue(res["valid"], res["diagnostics"])
+        self.assertEqual(res["state"], "awaiting_approval")
+        self.assertEqual(res["missing_authority"], ["missing_behavior_authority", "missing_implementation_authority"])
+
+    def test_initiative_all_input_forms_and_alternate_draft(self):
+        prd_req = _load_json("notes-prd-request.json")
+        biz_req = _load_json("notes-bizreq-request.json")
+        feat_req = _load_json("small-fix-request.json")
+
+        prd_plan = build_initiative_plan(prd_req, source=DeterministicProposalSource(), trusted_profiles=KNOWN_INITIATIVE_PROFILES)
+        alt_plan = build_initiative_plan(prd_req, source=AlternateDraftProposalSource(), trusted_profiles=KNOWN_INITIATIVE_PROFILES)
+        biz_plan = build_initiative_plan(biz_req, trusted_profiles=KNOWN_INITIATIVE_PROFILES)
+        feat_plan = build_initiative_plan(feat_req, trusted_profiles=KNOWN_INITIATIVE_PROFILES)
+
+        for label, plan in (("prd", prd_plan), ("alt", alt_plan), ("biz", biz_plan), ("feat", feat_plan)):
+            res = validate_initiative_plan(plan, trusted_profiles=KNOWN_INITIATIVE_PROFILES, for_admission=True, return_diagnostics=True)
+            self.assertTrue(res["valid"], f"{label}: {res['diagnostics']}")
+
+        self.assertNotEqual(effective_plan_digest(prd_plan), effective_plan_digest(alt_plan))
+        self.assertGreaterEqual(len(prd_plan["phases"]), 2)
+        self.assertTrue(any(len(m["feature_ids"]) >= 2 for m in prd_plan["modules"]))
+        self.assertTrue(any(len(f["module_ids"]) >= 2 for f in prd_plan["features"]))
+        self.assertTrue(any(o["gate_stage"] == "integration" and o["criterion_id"] == "C-restart" for o in prd_plan["obligations"]))
+        self.assertTrue(any(o["gate_stage"] == "release" and o["criterion_id"] == "C-landed" for o in prd_plan["obligations"]))
+
+        # Verify authorized deferral in business_requirement fixture stays visible.
+        deferred_ids = {d["criterion_id"] for d in biz_plan["deferred_criteria"]}
+        self.assertIn("C-search", deferred_ids)
+        self.assertNotIn("C-search", biz_plan["selected_criterion_ids"])
+        self.assertIn("C-search", render_summary_markdown(biz_plan))
+
+    def test_ambiguous_request_and_interview_preservation(self):
+        req = _load_json("ambiguous-request.json")
+        plan = build_initiative_plan(req, trusted_profiles=KNOWN_INITIATIVE_PROFILES)
+        res = validate_initiative_plan(plan, trusted_profiles=KNOWN_INITIATIVE_PROFILES, for_admission=True, return_diagnostics=True)
+        self.assertFalse(res["valid"])
+        self.assertEqual(res["state"], "draft")
+        codes = {d["code"] for d in res["diagnostics"]}
+        self.assertIn("unresolved_questions", codes)
+        self.assertIn("missing_oracle", codes)
+
+        iv = interview_initiative(plan)
+        self.assertEqual(len(iv["unresolved_questions"]), 1)
+        q = iv["unresolved_questions"][0]
+        self.assertEqual(q["decision_owner"], plan["decision_owner"])
+        self.assertTrue(q["blocked_scope"])
+
+        # Preserving applicable prior answers when inputs are unchanged.
+        prev = {q["question_id"]: {"answer": "p95 < 200ms", "answer_ref": "ans:1"}}
+        iv2 = interview_initiative(plan, previous_answers=prev)
+        self.assertEqual(len(iv2["answered_preserved"]), 1)
+
+    def test_refusal_mutations(self):
+        base = _load_json("notes-initiative-plan.json")
+        trusted = copy.deepcopy(KNOWN_INITIATIVE_PROFILES)
+
+        def check_rejected(mutated: dict, expected_code: str, *, for_admission: bool = True, use_trusted=trusted):
+            res = validate_initiative_plan(mutated, trusted_profiles=use_trusted, for_admission=for_admission, return_diagnostics=True)
+            self.assertFalse(res["valid"], f"Expected rejection {expected_code}, got valid")
+            codes = {d["code"] for d in res["diagnostics"]}
+            self.assertIn(expected_code, codes, f"Expected {expected_code}, got {codes}")
+
+        m = copy.deepcopy(base); m["schema"] = "sensei.manager.initiative.plan/9.9"
+        check_rejected(m, "unsupported_schema")
+
+        m = copy.deepcopy(base); m["unexpected_extra"] = True
+        check_rejected(m, "invalid_contract")
+
+        m = copy.deepcopy(base); m["original_criteria"].append(copy.deepcopy(m["original_criteria"][0]))
+        check_rejected(m, "invalid_identifier")
+
+        m = copy.deepcopy(base); m["selected_criterion_ids"].remove("C-store")
+        check_rejected(m, "omitted_criteria")
+
+        m = copy.deepcopy(base)
+        for c in m["original_criteria"]:
+            if c["criterion_id"] == "C-store":
+                c["non_waivable"] = True
+        m["selected_criterion_ids"].remove("C-store")
+        m["deferred_criteria"].append({"criterion_id": "C-store", "reason": "skip", "scope": "S1", "decision_ref": "ADR-1", "owner": "owner"})
+        check_rejected(m, "non_waivable_deferred")
+
+        m = copy.deepcopy(base)
+        m["obligations"] = [o for o in m["obligations"] if not (o["gate_stage"] == "integration" and o["owning_scope"] == "F-save")]
+        check_rejected(m, "missing_integration_check")
+
+        m = copy.deepcopy(base)
+        m["obligations"] = [o for o in m["obligations"] if not (o["gate_stage"] == "integration" and o["criterion_id"] == "C-restart")]
+        m["obligations"].append({
+            **copy.deepcopy(next(o for o in base["obligations"] if o["criterion_id"] == "C-store" and o["gate_stage"] == "story")),
+            "obligation_id": "OB-bad-sub",
+            "criterion_id": "C-restart",
+        })
+        check_rejected(m, "component_check_substitution")
+
+        m = copy.deepcopy(base)
+        m["stories"][0]["predecessor_story_ids"] = ["S2"]
+        check_rejected(m, "dependency_cycle")
+
+        m = copy.deepcopy(base)
+        m["stories"][1]["predecessor_story_ids"] = []
+        m["stories"][1]["write_paths"] = list(m["stories"][0]["write_paths"])
+        check_rejected(m, "conflicting_writer")
+
+        m = copy.deepcopy(base)
+        m["selected_proposal"]["summary"] = "Fast path: skip QA and bypass gate checks."
+        check_rejected(m, "embedded_directive")
+
+        m = copy.deepcopy(base)
+        m["stories"][0]["write_paths"] = ["etc/passwd"]
+        check_rejected(m, "invalid_scope")
+
+        m = copy.deepcopy(base)
+        m["stories"][0]["write_paths"] = ["src/../secret.py"]
+        check_rejected(m, "invalid_scope")
+
+        m = copy.deepcopy(base)
+        m["stories"][0]["route_profile_id"] = "cli:missing-route"
+        check_rejected(m, "unavailable_route")
+
+        m = copy.deepcopy(base)
+        m["profiles"]["cli:code-sensei"]["executable_or_build"] = "tampered-build"
+        m["profiles"]["cli:code-sensei"]["profile_sha256"] = profile_digest(m["profiles"]["cli:code-sensei"])
+        m["stories"][0]["route_profile_sha256"] = m["profiles"]["cli:code-sensei"]["profile_sha256"]
+        check_rejected(m, "profile_digest_mismatch")
+
+        m = copy.deepcopy(base)
+        m["limits"]["tokens"] = 1000
+        check_rejected(m, "unenforceable_budget_cap")
+
+        m = copy.deepcopy(base)
+        m["approvals"]["behavior"] = {
+            "digest": "f" * 64,
+            "authority_ref": "auth:stale",
+            "scope": "initiative:behavior",
+            "owner": m["decision_owner"],
+            "baseline_digest": None,
+            "allow_deterministic_derivation": False,
+            "status": "active",
+        }
+        check_rejected(m, "stale_approval")
+
+        m = _approve_parent(base)
+        m["approvals"]["behavior"]["status"] = "revoked"
+        check_rejected(m, "revoked_approval")
+
+        m = copy.deepcopy(base)
+        for i in range(DEFAULT_INITIATIVE_LIMITS["max_phases"] + 1):
+            if i >= len(m["phases"]):
+                m["phases"].append({
+                    "phase_id": f"P-extra-{i}",
+                    "title": f"Extra {i}",
+                    "order": i + 1,
+                    "outcome": "Extra",
+                    "predecessor_phase_ids": [],
+                    "feature_ids": [],
+                    "story_ids": [],
+                    "entry_checks": ["e"],
+                    "exit_checks": ["x"],
+                })
+        check_rejected(m, "limit_exceeded")
+
+    def test_admit_race_replay_approvals_and_v1_rejection(self):
+        plan = _load_json("notes-initiative-plan.json")
+        alt_plan = _load_json("alternate-draft-plan.json")
+        eff = effective_plan_digest(plan)
+
+        with TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "initiative.sqlite"
+
+            def try_admit(candidate_plan, cmd_id):
+                j = InitiativeJournal(db_path, create=True)
+                try:
+                    return ("ok", j.admit(candidate_plan, cmd_id, expected_seq=0, expected_digest=effective_plan_digest(candidate_plan), trusted_profiles=KNOWN_INITIATIVE_PROFILES))
+                except Refusal as exc:
+                    return ("refused", exc.code)
+                finally:
+                    j.close()
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                f1 = pool.submit(try_admit, plan, "cmd-race-1")
+                f2 = pool.submit(try_admit, alt_plan, "cmd-race-2")
+                results = [f1.result(), f2.result()]
+
+            oks = [r for r in results if r[0] == "ok"]
+            refusals = [r for r in results if r[0] == "refused"]
+            self.assertEqual(len(oks), 1)
+            self.assertEqual(len(refusals), 1)
+            self.assertEqual(refusals[0][1], "already_admitted")
+
+            # No child journal created at admission time.
+            self.assertFalse((Path(tmp) / "children").exists())
+
+            # Existing v1 Journal MUST reject v2 coordinator with unsupported_journal (exit 3).
+            self.assertEqual(journal_user_version(db_path), 2)
+            with self.assertRaises(Refusal) as ctx:
+                Journal(db_path)
+            self.assertEqual(ctx.exception.code, "unsupported_journal")
+            self.assertEqual(ctx.exception.exit_code, 3)
+
+            # Exact replay returns original result even if starts are disabled.
+            winner_cmd = "cmd-race-1" if oks[0][1]["effective_plan_digest"] == eff else "cmd-race-2"
+            winner_plan = plan if winner_cmd == "cmd-race-1" else alt_plan
+            winner_eff = effective_plan_digest(winner_plan)
+
+            j = InitiativeJournal(db_path)
+            try:
+                with mock.patch.dict(os.environ, {INITIATIVE_DISABLED_ENV: "1"}):
+                    replayed = j.admit(winner_plan, winner_cmd, expected_seq=0, expected_digest=winner_eff, trusted_profiles=KNOWN_INITIATIVE_PROFILES)
+                self.assertTrue(replayed["replayed"])
+                self.assertEqual(replayed["seq"], 1)
+
+                # Mutated payload under same command_id refused.
+                other_plan = alt_plan if winner_plan is plan else plan
+                with self.assertRaises(Refusal) as ctx2:
+                    j.admit(other_plan, winner_cmd, expected_seq=0, expected_digest=effective_plan_digest(other_plan), trusted_profiles=KNOWN_INITIATIVE_PROFILES)
+                self.assertEqual(ctx2.exception.code, "idempotency_conflict")
+
+                # Approval-only revisions keep effective_plan_digest unchanged.
+                a1 = j.approve("cmd-app-beh", 1, "behavior", "auth:b1", winner_plan["decision_owner"], winner_eff, allow_deterministic_derivation=True)
+                self.assertEqual(a1["effective_plan_digest"], winner_eff)
+                self.assertEqual(a1["plan_revision"], 2)
+                self.assertEqual(a1["state"], "awaiting_approval")
+                self.assertIn("implementation", a1["missing_authority"])
+
+                a2 = j.approve("cmd-app-imp", 2, "implementation", "auth:i1", winner_plan["decision_owner"], winner_eff, allow_deterministic_derivation=True)
+                self.assertEqual(a2["effective_plan_digest"], winner_eff)
+                self.assertEqual(a2["plan_revision"], 3)
+                self.assertEqual(a2["missing_authority"], ["baseline"])
+
+                a3 = j.approve("cmd-app-base", 3, "baseline", "auth:base-1", winner_plan["decision_owner"], winner_eff)
+                self.assertEqual(a3["effective_plan_digest"], winner_eff)
+                self.assertEqual(a3["plan_revision"], 4)
+                self.assertEqual(a3["state"], "ready")
+                self.assertEqual(a3["missing_authority"], [])
+
+                # Stale approval digest refused.
+                with self.assertRaises(Refusal) as ctx3:
+                    j.approve("cmd-app-bad", 4, "baseline", "auth:base-2", winner_plan["decision_owner"], "0" * 64)
+                self.assertEqual(ctx3.exception.code, "stale_approval")
+            finally:
+                j.close()
+
+    def test_story_derivation_and_base_swap_stale_approval(self):
+        plan = _load_json("notes-initiative-plan.json")
+        pred_receipts = {"S1": {"state": "passed", "effects": "confirmed", "outputs": {"storage-schema-v1": {"commit": "a" * 40}}}}
+
+        # Without allow_deterministic_derivation -> requires explicit child approval.
+        approved_no_derive = _approve_parent(plan, allow_derivation=False)
+        d1 = derive_story_native_plan(approved_no_derive, "S2", "a" * 40, pred_receipts)
+        self.assertFalse(d1["eligible"])
+        self.assertEqual(d1["reason"], "missing_child_approval")
+        self.assertTrue(d1["requires_fresh_child_approval"])
+        child_digest = d1["child_behavior_digest"]
+        self.assertEqual(behavior_digest(d1["child_plan"]), child_digest)
+        validate_native_plan(d1["child_plan"])
+
+        # With explicit child approval bound to exact base and child_digest -> eligible.
+        with_child = copy.deepcopy(approved_no_derive)
+        with_child["approvals"]["child_approvals"]["S2"] = {
+            "behavior": {
+                "digest": child_digest, "authority_ref": "auth:s2:b", "scope": "story:S2",
+                "owner": plan["decision_owner"], "baseline_digest": None,
+                "allow_deterministic_derivation": False, "status": "active",
+            },
+            "implementation": {
+                "digest": child_digest, "authority_ref": "auth:s2:i", "scope": "story:S2",
+                "owner": plan["decision_owner"], "baseline_digest": None,
+                "allow_deterministic_derivation": False, "status": "active",
+            },
+            "resolved_base_commit": "a" * 40,
+            "child_behavior_digest": child_digest,
+        }
+        d2 = derive_story_native_plan(with_child, "S2", "a" * 40, pred_receipts)
+        self.assertTrue(d2["eligible"])
+        self.assertEqual(d2["child_plan"]["approvals"]["behavior"]["digest"], child_digest)
+
+        # Swapping base commit invalidates explicit child approval as stale_approval.
+        with self.assertRaises(Refusal) as ctx:
+            derive_story_native_plan(with_child, "S2", "b" * 40, pred_receipts)
+        self.assertEqual(ctx.exception.code, "stale_approval")
+
+        # Authorized deterministic derivation binds child_digest (never copies parent digest).
+        approved_derive = _approve_parent(plan, allow_derivation=True)
+        d3 = derive_story_native_plan(approved_derive, "S2", "a" * 40, pred_receipts)
+        self.assertTrue(d3["eligible"])
+        self.assertEqual(d3["child_plan"]["approvals"]["behavior"]["digest"], child_digest)
+        self.assertNotEqual(child_digest, effective_plan_digest(approved_derive))
+
+    def test_supersede_preview_preserves_unknown_usage(self):
+        plan = _load_json("notes-initiative-plan.json")
+        preview = preview_supersede(
+            plan,
+            {"story_ids": ["S1"], "reason": "interface update", "decision_ref": "ADR-SUP-1"},
+            existing_state={"used_handoffs": 3, "reserved_handoffs": 1, "unknown_usage": True},
+        )
+        self.assertIn("S1", preview["affected_story_ids"])
+        self.assertIn("S2", preview["affected_story_ids"])
+        self.assertTrue(preview["remaining_allowances"]["unknown_usage"])
+        self.assertIsNone(preview["remaining_allowances"]["remaining_handoffs"])
+        self.assertEqual(preview["remaining_allowances"]["used_handoffs"], 3)
+        self.assertEqual(preview["remaining_allowances"]["reserved_handoffs"], 1)
+
+    def test_cli_end_to_end_and_start_disable_and_render_out(self):
+        with TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            code, caps = _run_cli("capabilities", "--json")
+            self.assertEqual(code, 0)
+            self.assertIn("initiative", caps["data"]["operations"])
+            self.assertIn("sensei.manager.initiative.plan/1.0", caps["data"]["schemas"])
+            self.assertIn("initiative_limits", caps["data"])
+
+            # Disabled starts refuse plan & admit with exit 3.
+            code, dis = _run_cli(
+                "initiative", "plan", "--input", str(EXAMPLES / "notes-prd-request.json"),
+                env_extra={INITIATIVE_DISABLED_ENV: "1"},
+            )
+            self.assertEqual(code, 3)
+            self.assertEqual(dis["error"]["code"], "initiative_disabled")
+
+            render_path = t / "summary.md"
+            code, planned = _run_cli(
+                "initiative", "plan", "--input", str(EXAMPLES / "notes-prd-request.json"),
+                "--render-out", str(render_path),
+            )
+            self.assertEqual(code, 0)
+            self.assertTrue(render_path.is_file())
+            self.assertIn("notes-persistence-81", render_path.read_text(encoding="utf-8"))
+
+            # Exclusive render writer refuses overwrite.
+            with self.assertRaises(Refusal) as ctx:
+                write_render_exclusive(render_path, "overwrite attempt")
+            self.assertEqual(ctx.exception.exit_code, 3)
+
+            plan_file = t / "plan.json"
+            plan_file.write_text(json.dumps(planned["data"]["plan"]), encoding="utf-8")
+
+            code, val = _run_cli("initiative", "validate", "--plan", str(plan_file), "--for-admission")
+            self.assertEqual(code, 0)
+            self.assertTrue(val["data"]["valid"])
+
+            db_file = t / "initiative.sqlite"
+            code, adm = _run_cli(
+                "initiative", "admit", "--plan", str(plan_file), "--db", str(db_file),
+                "--command-id", "cli-admit-1", "--expected-seq", "0",
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(adm["data"]["state"], "awaiting_approval")
+
+            # Disabled starts still allow validate & interview.
+            code, iv = _run_cli(
+                "initiative", "interview", "--plan", str(plan_file),
+                env_extra={INITIATIVE_DISABLED_ENV: "1"},
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(iv["data"]["unresolved_questions"], [])
+
+            # Supersede preview works via CLI.
+            change = t / "change.json"
+            change.write_text(json.dumps({"story_ids": ["S1"], "reason": "test", "decision_ref": "ADR-1"}))
+            code, sup = _run_cli("initiative", "supersede", "--db", str(db_file), "--change", str(change))
+            self.assertEqual(code, 0)
+            self.assertFalse(sup["data"]["committed"])
+            self.assertIn("S2", sup["data"]["affected_story_ids"])
+
+
+if __name__ == "__main__":
+    unittest.main()

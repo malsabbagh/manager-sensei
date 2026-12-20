@@ -1,0 +1,2247 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:sensei:manager:initiative:1.0",
+  "$comment": "Closed structural contracts for multi-phase initiatives. Runtime validation enforces digests, graph acyclicity, scope coverage, write-path isolation, profile qualification, budget enforcement, and authority rules.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/initiative_plan"
+    },
+    {
+      "$ref": "#/$defs/initiative_status"
+    },
+    {
+      "$ref": "#/$defs/initiative_decision"
+    },
+    {
+      "$ref": "#/$defs/candidate"
+    }
+  ],
+  "$defs": {
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "commit": {
+      "type": "string",
+      "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"
+    },
+    "nonempty_string": {
+      "type": "string",
+      "minLength": 1
+    },
+    "string_list": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/nonempty_string"
+      },
+      "uniqueItems": true
+    },
+    "id_list": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/id"
+      },
+      "uniqueItems": true
+    },
+    "role": {
+      "enum": [
+        "manager",
+        "code",
+        "review",
+        "qa"
+      ]
+    },
+    "effect": {
+      "enum": [
+        "read_source",
+        "workspace_write",
+        "local_test"
+      ]
+    },
+    "capability": {
+      "enum": [
+        "qualify_route",
+        "propose_patch",
+        "review_candidate",
+        "verify_candidate",
+        "prove_continuity",
+        "build_provenance",
+        "verify_release"
+      ]
+    },
+    "gate_stage": {
+      "enum": [
+        "baseline",
+        "story",
+        "integration",
+        "pre-merge",
+        "release"
+      ]
+    },
+    "purpose": {
+      "enum": [
+        "qualify_route",
+        "propose_patch",
+        "review_candidate",
+        "verify_candidate",
+        "prove_continuity",
+        "build_provenance",
+        "verify_release"
+      ]
+    },
+    "candidate": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "sensei.candidate/1.0"
+        },
+        "repository": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "base_commit": {
+          "$ref": "#/$defs/commit"
+        },
+        "commit": {
+          "$ref": "#/$defs/commit"
+        },
+        "tree": {
+          "$ref": "#/$defs/commit"
+        },
+        "diff_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "dirty": {
+          "type": "boolean"
+        },
+        "untracked_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "fixture_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "environment_sha256": {
+          "$ref": "#/$defs/sha256"
+        }
+      },
+      "required": [
+        "schema",
+        "repository",
+        "base_commit",
+        "commit",
+        "tree",
+        "diff_sha256",
+        "dirty",
+        "untracked_sha256",
+        "fixture_sha256",
+        "environment_sha256"
+      ],
+      "additionalProperties": false
+    },
+    "source": {
+      "type": "object",
+      "properties": {
+        "input_kind": {
+          "enum": [
+            "prd",
+            "business_requirement",
+            "feature_request"
+          ]
+        },
+        "requirement_ref": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "requirement_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "repository": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "base_commit": {
+          "$ref": "#/$defs/commit"
+        },
+        "input_digests": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/sha256"
+          }
+        }
+      },
+      "required": [
+        "input_kind",
+        "requirement_ref",
+        "requirement_sha256",
+        "repository",
+        "base_commit",
+        "input_digests"
+      ],
+      "additionalProperties": false
+    },
+    "alternative": {
+      "type": "object",
+      "properties": {
+        "proposal_id": {
+          "$ref": "#/$defs/id"
+        },
+        "summary": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "reason_not_selected": {
+          "$ref": "#/$defs/nonempty_string"
+        }
+      },
+      "required": [
+        "proposal_id",
+        "summary",
+        "reason_not_selected"
+      ],
+      "additionalProperties": false
+    },
+    "selected_proposal": {
+      "type": "object",
+      "properties": {
+        "proposal_id": {
+          "$ref": "#/$defs/id"
+        },
+        "source_kind": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "source_id": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "summary": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "first_slice_rationale": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "alternatives": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/alternative"
+          }
+        }
+      },
+      "required": [
+        "proposal_id",
+        "source_kind",
+        "source_id",
+        "summary",
+        "first_slice_rationale",
+        "alternatives"
+      ],
+      "additionalProperties": false
+    },
+    "role_decision": {
+      "type": "object",
+      "properties": {
+        "role": {
+          "enum": [
+            "product",
+            "architect",
+            "tech_lead"
+          ]
+        },
+        "decision_owner": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "summary": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "rationale": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "trade_offs": {
+          "$ref": "#/$defs/string_list"
+        },
+        "risks": {
+          "$ref": "#/$defs/string_list"
+        }
+      },
+      "required": [
+        "role",
+        "decision_owner",
+        "summary",
+        "rationale",
+        "trade_offs",
+        "risks"
+      ],
+      "additionalProperties": false
+    },
+    "role_decisions": {
+      "type": "object",
+      "properties": {
+        "product": {
+          "$ref": "#/$defs/role_decision"
+        },
+        "architect": {
+          "$ref": "#/$defs/role_decision"
+        },
+        "tech_lead": {
+          "$ref": "#/$defs/role_decision"
+        }
+      },
+      "required": [
+        "product",
+        "architect",
+        "tech_lead"
+      ],
+      "additionalProperties": false
+    },
+    "decision_reference": {
+      "type": "object",
+      "properties": {
+        "decision_id": {
+          "$ref": "#/$defs/id"
+        },
+        "kind": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "owner": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "authority_ref": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "scope": {
+          "$ref": "#/$defs/nonempty_string"
+        }
+      },
+      "required": [
+        "decision_id",
+        "kind",
+        "owner",
+        "authority_ref",
+        "scope"
+      ],
+      "additionalProperties": false
+    },
+    "policy_snapshot": {
+      "type": "object",
+      "properties": {
+        "policy_id": {
+          "$ref": "#/$defs/id"
+        },
+        "policy_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "baseline_required": {
+          "type": "boolean"
+        },
+        "baseline_exemption_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hosted_review_required": {
+          "type": "boolean"
+        },
+        "release_check_required": {
+          "type": "boolean"
+        },
+        "require_independent_review": {
+          "type": "boolean"
+        },
+        "require_independent_qa": {
+          "type": "boolean"
+        },
+        "require_continuity": {
+          "type": "boolean"
+        },
+        "allow_shared_single_story_check": {
+          "type": "boolean"
+        },
+        "non_waivable_gates": {
+          "$ref": "#/$defs/string_list"
+        }
+      },
+      "required": [
+        "policy_id",
+        "policy_sha256",
+        "baseline_required",
+        "baseline_exemption_reason",
+        "hosted_review_required",
+        "release_check_required",
+        "require_independent_review",
+        "require_independent_qa",
+        "require_continuity",
+        "allow_shared_single_story_check",
+        "non_waivable_gates"
+      ],
+      "additionalProperties": false
+    },
+    "capability_snapshot": {
+      "type": "object",
+      "properties": {
+        "schema_versions": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/nonempty_string"
+          }
+        },
+        "limits": {
+          "type": "object",
+          "additionalProperties": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1
+          }
+        },
+        "qualified_profiles": {
+          "$ref": "#/$defs/string_list"
+        },
+        "starts_enabled": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "schema_versions",
+        "limits",
+        "qualified_profiles",
+        "starts_enabled"
+      ],
+      "additionalProperties": false
+    },
+    "evidence_policy": {
+      "type": "object",
+      "properties": {
+        "required_evidence": {
+          "$ref": "#/$defs/string_list",
+          "minItems": 1
+        },
+        "retention": {
+          "$ref": "#/$defs/nonempty_string"
+        }
+      },
+      "required": [
+        "required_evidence",
+        "retention"
+      ],
+      "additionalProperties": false
+    },
+    "budget_enforcement": {
+      "type": "object",
+      "properties": {
+        "max_handoffs": {
+          "enum": [
+            "enforced",
+            "unenforced"
+          ]
+        },
+        "tokens": {
+          "enum": [
+            "enforced",
+            "unenforced"
+          ]
+        },
+        "provider_cost": {
+          "enum": [
+            "enforced",
+            "unenforced"
+          ]
+        },
+        "provider_time": {
+          "enum": [
+            "enforced",
+            "unenforced"
+          ]
+        }
+      },
+      "required": [
+        "max_handoffs",
+        "tokens",
+        "provider_cost",
+        "provider_time"
+      ],
+      "additionalProperties": false
+    },
+    "profile": {
+      "type": "object",
+      "properties": {
+        "profile_id": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "profile_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "role": {
+          "$ref": "#/$defs/role"
+        },
+        "implementation": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "executable_or_build": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/capability"
+          },
+          "uniqueItems": true
+        },
+        "allowed_effects": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/effect"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "disclosure_scope": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "write_scope": {
+          "$ref": "#/$defs/string_list"
+        },
+        "evidence_policy": {
+          "$ref": "#/$defs/evidence_policy"
+        },
+        "budget_enforcement": {
+          "$ref": "#/$defs/budget_enforcement"
+        },
+        "qualified": {
+          "type": "boolean"
+        },
+        "qa_stage": {
+          "enum": [
+            "none",
+            "local",
+            "browser",
+            "container",
+            "release",
+            null
+          ]
+        }
+      },
+      "required": [
+        "profile_id",
+        "profile_sha256",
+        "role",
+        "implementation",
+        "executable_or_build",
+        "model",
+        "capabilities",
+        "allowed_effects",
+        "disclosure_scope",
+        "write_scope",
+        "evidence_policy",
+        "budget_enforcement",
+        "qualified",
+        "qa_stage"
+      ],
+      "additionalProperties": false
+    },
+    "limits": {
+      "type": "object",
+      "properties": {
+        "max_handoffs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        },
+        "per_task_attempts": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        },
+        "max_phases": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_stories": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_features": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_criteria": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_profiles": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_obligations": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "input_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1048576
+        },
+        "artifact_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1048576
+        },
+        "artifacts_per_receipt": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16
+        },
+        "tokens": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        },
+        "provider_cost": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "provider_time": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        }
+      },
+      "required": [
+        "max_handoffs",
+        "per_task_attempts",
+        "max_phases",
+        "max_stories",
+        "max_features",
+        "max_criteria",
+        "max_profiles",
+        "max_obligations",
+        "input_bytes",
+        "artifact_bytes",
+        "artifacts_per_receipt",
+        "tokens",
+        "provider_cost",
+        "provider_time"
+      ],
+      "additionalProperties": false
+    },
+    "baseline_plan": {
+      "type": "object",
+      "properties": {
+        "obligation_id": {
+          "$ref": "#/$defs/id"
+        },
+        "profile_id": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "profile_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "role": {
+          "const": "qa"
+        },
+        "capability": {
+          "const": "qualify_route"
+        },
+        "write_paths": {
+          "type": "array",
+          "maxItems": 0
+        },
+        "permitted_effects": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "read_source",
+              "local_test"
+            ]
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "budget_handoffs": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "oracle_ref": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "oracle_sha256": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/sha256"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "expected_observation": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "check_id": {
+          "$ref": "#/$defs/id"
+        }
+      },
+      "required": [
+        "obligation_id",
+        "profile_id",
+        "profile_sha256",
+        "role",
+        "capability",
+        "write_paths",
+        "permitted_effects",
+        "budget_handoffs",
+        "oracle_ref",
+        "oracle_sha256",
+        "expected_observation",
+        "check_id"
+      ],
+      "additionalProperties": false
+    },
+    "criterion": {
+      "type": "object",
+      "properties": {
+        "criterion_id": {
+          "$ref": "#/$defs/id"
+        },
+        "description": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "observable_outcome": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "priority": {
+          "enum": [
+            "must",
+            "should",
+            "could",
+            "p0",
+            "p1",
+            "p2",
+            "p3"
+          ]
+        },
+        "origin": {
+          "enum": [
+            "supplied",
+            "suggested",
+            "policy",
+            "derived"
+          ]
+        },
+        "non_waivable": {
+          "type": "boolean"
+        },
+        "scope_kind": {
+          "enum": [
+            "story",
+            "feature",
+            "integration",
+            "pre-merge",
+            "release",
+            "continuity"
+          ]
+        }
+      },
+      "required": [
+        "criterion_id",
+        "description",
+        "observable_outcome",
+        "priority",
+        "origin",
+        "non_waivable",
+        "scope_kind"
+      ],
+      "additionalProperties": false
+    },
+    "deferred_criterion": {
+      "type": "object",
+      "properties": {
+        "criterion_id": {
+          "$ref": "#/$defs/id"
+        },
+        "reason": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "scope": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "decision_ref": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "owner": {
+          "$ref": "#/$defs/nonempty_string"
+        }
+      },
+      "required": [
+        "criterion_id",
+        "reason",
+        "scope",
+        "decision_ref",
+        "owner"
+      ],
+      "additionalProperties": false
+    },
+    "criterion_change": {
+      "type": "object",
+      "properties": {
+        "criterion_id": {
+          "$ref": "#/$defs/id"
+        },
+        "previous_outcome": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "new_outcome": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "previous_priority": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "new_priority": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "reason": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "decision_ref": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "owner": {
+          "$ref": "#/$defs/nonempty_string"
+        }
+      },
+      "required": [
+        "criterion_id",
+        "previous_outcome",
+        "new_outcome",
+        "previous_priority",
+        "new_priority",
+        "reason",
+        "decision_ref",
+        "owner"
+      ],
+      "additionalProperties": false
+    },
+    "feature": {
+      "type": "object",
+      "properties": {
+        "feature_id": {
+          "$ref": "#/$defs/id"
+        },
+        "name": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "outcome": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "criterion_ids": {
+          "$ref": "#/$defs/id_list"
+        },
+        "module_ids": {
+          "$ref": "#/$defs/id_list"
+        },
+        "interface_ids": {
+          "$ref": "#/$defs/id_list"
+        },
+        "decision_ids": {
+          "$ref": "#/$defs/id_list"
+        },
+        "integrated_check_required": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "feature_id",
+        "name",
+        "outcome",
+        "criterion_ids",
+        "module_ids",
+        "interface_ids",
+        "decision_ids",
+        "integrated_check_required"
+      ],
+      "additionalProperties": false
+    },
+    "module": {
+      "type": "object",
+      "properties": {
+        "module_id": {
+          "$ref": "#/$defs/id"
+        },
+        "responsibility": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "feature_ids": {
+          "$ref": "#/$defs/id_list"
+        },
+        "interface_ids": {
+          "$ref": "#/$defs/id_list"
+        },
+        "owned_paths": {
+          "$ref": "#/$defs/string_list"
+        }
+      },
+      "required": [
+        "module_id",
+        "responsibility",
+        "feature_ids",
+        "interface_ids",
+        "owned_paths"
+      ],
+      "additionalProperties": false
+    },
+    "interface": {
+      "type": "object",
+      "properties": {
+        "interface_id": {
+          "$ref": "#/$defs/id"
+        },
+        "producer_module_id": {
+          "$ref": "#/$defs/id"
+        },
+        "consumer_module_ids": {
+          "$ref": "#/$defs/id_list"
+        },
+        "feature_ids": {
+          "$ref": "#/$defs/id_list"
+        },
+        "inputs": {
+          "$ref": "#/$defs/string_list"
+        },
+        "outputs": {
+          "$ref": "#/$defs/string_list"
+        },
+        "failure_behavior": {
+          "$ref": "#/$defs/nonempty_string"
+        }
+      },
+      "required": [
+        "interface_id",
+        "producer_module_id",
+        "consumer_module_ids",
+        "feature_ids",
+        "inputs",
+        "outputs",
+        "failure_behavior"
+      ],
+      "additionalProperties": false
+    },
+    "design_decision": {
+      "type": "object",
+      "properties": {
+        "decision_id": {
+          "$ref": "#/$defs/id"
+        },
+        "title": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "rationale": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "trade_offs": {
+          "$ref": "#/$defs/string_list"
+        },
+        "feature_ids": {
+          "$ref": "#/$defs/id_list"
+        },
+        "module_ids": {
+          "$ref": "#/$defs/id_list"
+        },
+        "interface_ids": {
+          "$ref": "#/$defs/id_list"
+        }
+      },
+      "required": [
+        "decision_id",
+        "title",
+        "rationale",
+        "trade_offs",
+        "feature_ids",
+        "module_ids",
+        "interface_ids"
+      ],
+      "additionalProperties": false
+    },
+    "phase": {
+      "type": "object",
+      "properties": {
+        "phase_id": {
+          "$ref": "#/$defs/id"
+        },
+        "title": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "order": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "outcome": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "predecessor_phase_ids": {
+          "$ref": "#/$defs/id_list"
+        },
+        "feature_ids": {
+          "$ref": "#/$defs/id_list"
+        },
+        "story_ids": {
+          "$ref": "#/$defs/id_list"
+        },
+        "entry_checks": {
+          "$ref": "#/$defs/string_list"
+        },
+        "exit_checks": {
+          "$ref": "#/$defs/string_list"
+        }
+      },
+      "required": [
+        "phase_id",
+        "title",
+        "order",
+        "outcome",
+        "predecessor_phase_ids",
+        "feature_ids",
+        "story_ids",
+        "entry_checks",
+        "exit_checks"
+      ],
+      "additionalProperties": false
+    },
+    "story_input": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "enum": [
+            "baseline",
+            "predecessor_output",
+            "requirement",
+            "code_admission",
+            "fixture"
+          ]
+        },
+        "ref": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "predecessor_story_id": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "output_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "ref",
+        "predecessor_story_id",
+        "output_name"
+      ],
+      "additionalProperties": false
+    },
+    "handoff_charge": {
+      "type": "object",
+      "properties": {
+        "operation": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "role": {
+          "$ref": "#/$defs/role"
+        },
+        "capability": {
+          "$ref": "#/$defs/capability"
+        },
+        "profile_id": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "charged_handoffs": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "operation",
+        "role",
+        "capability",
+        "profile_id",
+        "charged_handoffs"
+      ],
+      "additionalProperties": false
+    },
+    "derivation_rule": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "enum": [
+            "deterministic_predecessor_output",
+            "base_commit"
+          ]
+        },
+        "predecessor_story_id": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "output_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "require_explicit_child_approval": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "mode",
+        "predecessor_story_id",
+        "output_name",
+        "require_explicit_child_approval"
+      ],
+      "additionalProperties": false
+    },
+    "story": {
+      "type": "object",
+      "properties": {
+        "story_id": {
+          "$ref": "#/$defs/id"
+        },
+        "phase_id": {
+          "$ref": "#/$defs/id"
+        },
+        "story_revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "outcome": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "owner": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "predecessor_story_ids": {
+          "$ref": "#/$defs/id_list"
+        },
+        "feature_ids": {
+          "$ref": "#/$defs/id_list"
+        },
+        "module_ids": {
+          "$ref": "#/$defs/id_list"
+        },
+        "interface_ids": {
+          "$ref": "#/$defs/id_list"
+        },
+        "criterion_ids": {
+          "$ref": "#/$defs/id_list",
+          "minItems": 1
+        },
+        "entry_checks": {
+          "$ref": "#/$defs/string_list"
+        },
+        "exit_checks": {
+          "$ref": "#/$defs/string_list"
+        },
+        "inputs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/story_input"
+          },
+          "minItems": 1
+        },
+        "expected_outputs": {
+          "$ref": "#/$defs/string_list"
+        },
+        "write_paths": {
+          "$ref": "#/$defs/string_list"
+        },
+        "permitted_effects": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/effect"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "excluded_scope": {
+          "$ref": "#/$defs/string_list"
+        },
+        "route_profile_id": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "route_profile_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "max_attempts": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        },
+        "handoff_charge_plan": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/handoff_charge"
+          }
+        },
+        "stop_conditions": {
+          "$ref": "#/$defs/string_list"
+        },
+        "derivation_rule": {
+          "$ref": "#/$defs/derivation_rule"
+        }
+      },
+      "required": [
+        "story_id",
+        "phase_id",
+        "story_revision",
+        "outcome",
+        "owner",
+        "predecessor_story_ids",
+        "feature_ids",
+        "module_ids",
+        "interface_ids",
+        "criterion_ids",
+        "entry_checks",
+        "exit_checks",
+        "inputs",
+        "expected_outputs",
+        "write_paths",
+        "permitted_effects",
+        "excluded_scope",
+        "route_profile_id",
+        "route_profile_sha256",
+        "max_attempts",
+        "handoff_charge_plan",
+        "stop_conditions",
+        "derivation_rule"
+      ],
+      "additionalProperties": false
+    },
+    "obligation": {
+      "type": "object",
+      "properties": {
+        "obligation_id": {
+          "$ref": "#/$defs/id"
+        },
+        "criterion_id": {
+          "$ref": "#/$defs/id"
+        },
+        "owning_scope": {
+          "$ref": "#/$defs/id"
+        },
+        "role": {
+          "$ref": "#/$defs/role"
+        },
+        "producer": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "purpose": {
+          "$ref": "#/$defs/purpose"
+        },
+        "gate_stage": {
+          "$ref": "#/$defs/gate_stage"
+        },
+        "expected_observation": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "check_id": {
+          "$ref": "#/$defs/id"
+        },
+        "profile_id": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "profile_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "oracle_ref": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "oracle_sha256": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/sha256"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "subject_selection": {
+          "enum": [
+            "baseline",
+            "base_commit",
+            "candidate",
+            "story_candidate",
+            "integrated_candidate",
+            "pre_merge_candidate",
+            "release_artifact",
+            "predecessor_output"
+          ]
+        },
+        "mandatory_evidence": {
+          "$ref": "#/$defs/string_list",
+          "minItems": 1
+        },
+        "handoff_charge": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "settlement_target": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "shared_scopes": {
+          "$ref": "#/$defs/id_list"
+        }
+      },
+      "required": [
+        "obligation_id",
+        "criterion_id",
+        "owning_scope",
+        "role",
+        "producer",
+        "purpose",
+        "gate_stage",
+        "expected_observation",
+        "check_id",
+        "profile_id",
+        "profile_sha256",
+        "oracle_ref",
+        "oracle_sha256",
+        "subject_selection",
+        "mandatory_evidence",
+        "handoff_charge",
+        "settlement_target",
+        "shared_scopes"
+      ],
+      "additionalProperties": false
+    },
+    "unresolved_question": {
+      "type": "object",
+      "properties": {
+        "question_id": {
+          "$ref": "#/$defs/id"
+        },
+        "question": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "decision_owner": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "blocked_scope": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "kind": {
+          "enum": [
+            "outcome_ambiguity",
+            "policy",
+            "scope",
+            "oracle",
+            "route",
+            "budget",
+            "approval",
+            "design"
+          ]
+        },
+        "resolved": {
+          "type": "boolean"
+        },
+        "answer": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "answer_ref": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "question_id",
+        "question",
+        "decision_owner",
+        "blocked_scope",
+        "kind",
+        "resolved",
+        "answer",
+        "answer_ref"
+      ],
+      "additionalProperties": false
+    },
+    "approval": {
+      "type": "object",
+      "properties": {
+        "digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "authority_ref": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "scope": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "owner": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "baseline_digest": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/sha256"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "allow_deterministic_derivation": {
+          "type": "boolean"
+        },
+        "status": {
+          "enum": [
+            "active",
+            "revoked"
+          ]
+        }
+      },
+      "required": [
+        "digest",
+        "authority_ref",
+        "scope",
+        "owner",
+        "baseline_digest",
+        "allow_deterministic_derivation",
+        "status"
+      ],
+      "additionalProperties": false
+    },
+    "nullable_approval": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/approval"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "child_approval": {
+      "type": "object",
+      "properties": {
+        "behavior": {
+          "$ref": "#/$defs/nullable_approval"
+        },
+        "implementation": {
+          "$ref": "#/$defs/nullable_approval"
+        },
+        "resolved_base_commit": {
+          "$ref": "#/$defs/commit"
+        },
+        "child_behavior_digest": {
+          "$ref": "#/$defs/sha256"
+        }
+      },
+      "required": [
+        "behavior",
+        "implementation",
+        "resolved_base_commit",
+        "child_behavior_digest"
+      ],
+      "additionalProperties": false
+    },
+    "approvals": {
+      "type": "object",
+      "properties": {
+        "behavior": {
+          "$ref": "#/$defs/nullable_approval"
+        },
+        "implementation": {
+          "$ref": "#/$defs/nullable_approval"
+        },
+        "baseline": {
+          "$ref": "#/$defs/nullable_approval"
+        },
+        "child_approvals": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/child_approval"
+          }
+        }
+      },
+      "required": [
+        "behavior",
+        "implementation",
+        "baseline",
+        "child_approvals"
+      ],
+      "additionalProperties": false
+    },
+    "history": {
+      "type": "object",
+      "properties": {
+        "effective_plan_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "revision_digest": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/sha256"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "recorded_at": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "change_summary": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "carried_obligations": {
+          "$ref": "#/$defs/string_list"
+        },
+        "invalidated_evidence": {
+          "$ref": "#/$defs/string_list"
+        }
+      },
+      "required": [
+        "effective_plan_digest",
+        "revision_digest",
+        "recorded_at",
+        "change_summary",
+        "carried_obligations",
+        "invalidated_evidence"
+      ],
+      "additionalProperties": false
+    },
+    "initiative_plan": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "sensei.manager.initiative.plan/1.0"
+        },
+        "initiative_id": {
+          "$ref": "#/$defs/id"
+        },
+        "plan_revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "parent_revision_digest": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/sha256"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "source": {
+          "$ref": "#/$defs/source"
+        },
+        "selected_proposal": {
+          "$ref": "#/$defs/selected_proposal"
+        },
+        "role_decisions": {
+          "$ref": "#/$defs/role_decisions"
+        },
+        "decision_references": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/decision_reference"
+          }
+        },
+        "policy_snapshot": {
+          "$ref": "#/$defs/policy_snapshot"
+        },
+        "capability_snapshot": {
+          "$ref": "#/$defs/capability_snapshot"
+        },
+        "profiles": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": {
+            "$ref": "#/$defs/profile"
+          }
+        },
+        "limits": {
+          "$ref": "#/$defs/limits"
+        },
+        "stop_conditions": {
+          "$ref": "#/$defs/string_list",
+          "minItems": 1
+        },
+        "baseline_plan": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/baseline_plan"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "goals": {
+          "$ref": "#/$defs/string_list",
+          "minItems": 1
+        },
+        "examples": {
+          "$ref": "#/$defs/string_list",
+          "minItems": 1
+        },
+        "non_goals": {
+          "$ref": "#/$defs/string_list"
+        },
+        "constraints": {
+          "$ref": "#/$defs/string_list"
+        },
+        "decision_owner": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "supplied_requirements": {
+          "$ref": "#/$defs/string_list",
+          "minItems": 1
+        },
+        "suggested_additions": {
+          "$ref": "#/$defs/string_list"
+        },
+        "assumptions": {
+          "$ref": "#/$defs/string_list"
+        },
+        "original_criteria": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/criterion"
+          },
+          "minItems": 1
+        },
+        "selected_criterion_ids": {
+          "$ref": "#/$defs/id_list",
+          "minItems": 1
+        },
+        "deferred_criteria": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/deferred_criterion"
+          }
+        },
+        "criterion_changes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/criterion_change"
+          }
+        },
+        "features": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/feature"
+          },
+          "minItems": 1
+        },
+        "modules": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/module"
+          },
+          "minItems": 1
+        },
+        "interfaces": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/interface"
+          }
+        },
+        "design_decisions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/design_decision"
+          }
+        },
+        "phases": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/phase"
+          },
+          "minItems": 1
+        },
+        "stories": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/story"
+          },
+          "minItems": 1
+        },
+        "obligations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/obligation"
+          },
+          "minItems": 1
+        },
+        "unresolved_questions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/unresolved_question"
+          }
+        },
+        "approvals": {
+          "$ref": "#/$defs/approvals"
+        },
+        "history": {
+          "$ref": "#/$defs/history"
+        }
+      },
+      "required": [
+        "schema",
+        "initiative_id",
+        "plan_revision",
+        "parent_revision_digest",
+        "source",
+        "selected_proposal",
+        "role_decisions",
+        "decision_references",
+        "policy_snapshot",
+        "capability_snapshot",
+        "profiles",
+        "limits",
+        "stop_conditions",
+        "baseline_plan",
+        "goals",
+        "examples",
+        "non_goals",
+        "constraints",
+        "decision_owner",
+        "supplied_requirements",
+        "suggested_additions",
+        "assumptions",
+        "original_criteria",
+        "selected_criterion_ids",
+        "deferred_criteria",
+        "criterion_changes",
+        "features",
+        "modules",
+        "interfaces",
+        "design_decisions",
+        "phases",
+        "stories",
+        "obligations",
+        "unresolved_questions",
+        "approvals",
+        "history"
+      ],
+      "additionalProperties": false
+    },
+    "allowances": {
+      "type": "object",
+      "properties": {
+        "max_handoffs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        },
+        "used_handoffs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "reserved_handoffs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "remaining_handoffs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "unknown_usage": {
+          "type": "boolean"
+        },
+        "tokens": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "provider_cost": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "provider_time": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        }
+      },
+      "required": [
+        "max_handoffs",
+        "used_handoffs",
+        "reserved_handoffs",
+        "remaining_handoffs",
+        "unknown_usage",
+        "tokens",
+        "provider_cost",
+        "provider_time"
+      ],
+      "additionalProperties": false
+    },
+    "pending_effect": {
+      "type": "object",
+      "properties": {
+        "operation_id": {
+          "$ref": "#/$defs/id"
+        },
+        "scope": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "role": {
+          "$ref": "#/$defs/role"
+        },
+        "state": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "effects": {
+          "enum": [
+            "confirmed",
+            "not_sent",
+            "unknown",
+            "pending"
+          ]
+        }
+      },
+      "required": [
+        "operation_id",
+        "scope",
+        "role",
+        "state",
+        "effects"
+      ],
+      "additionalProperties": false
+    },
+    "unresolved_operation": {
+      "type": "object",
+      "properties": {
+        "operation_id": {
+          "$ref": "#/$defs/id"
+        },
+        "scope": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "role": {
+          "$ref": "#/$defs/role"
+        },
+        "reason": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "effects": {
+          "enum": [
+            "confirmed",
+            "not_sent",
+            "unknown",
+            "pending"
+          ]
+        }
+      },
+      "required": [
+        "operation_id",
+        "scope",
+        "role",
+        "reason",
+        "effects"
+      ],
+      "additionalProperties": false
+    },
+    "initiative_status": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "sensei.manager.initiative.status/1.0"
+        },
+        "initiative_id": {
+          "$ref": "#/$defs/id"
+        },
+        "plan_revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "active_effective_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "active_revision_digest": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/sha256"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "journal_sequence": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "state": {
+          "enum": [
+            "draft",
+            "awaiting_approval",
+            "ready",
+            "running",
+            "blocked",
+            "needs_decision",
+            "passed",
+            "failed",
+            "cancelled",
+            "superseded"
+          ]
+        },
+        "completed_scopes": {
+          "$ref": "#/$defs/string_list"
+        },
+        "ready_scopes": {
+          "$ref": "#/$defs/string_list"
+        },
+        "waiting_scopes": {
+          "$ref": "#/$defs/string_list"
+        },
+        "held_scopes": {
+          "$ref": "#/$defs/string_list"
+        },
+        "missing_authority": {
+          "$ref": "#/$defs/string_list"
+        },
+        "baseline_status": {
+          "enum": [
+            "not_required",
+            "pending",
+            "passed",
+            "failed",
+            "blocked",
+            "stale"
+          ]
+        },
+        "allowances": {
+          "$ref": "#/$defs/allowances"
+        },
+        "pending_effects": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/pending_effect"
+          }
+        },
+        "unresolved_operations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/unresolved_operation"
+          }
+        },
+        "next_actions": {
+          "$ref": "#/$defs/string_list"
+        },
+        "summary_markdown": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "schema",
+        "initiative_id",
+        "plan_revision",
+        "active_effective_digest",
+        "active_revision_digest",
+        "journal_sequence",
+        "state",
+        "completed_scopes",
+        "ready_scopes",
+        "waiting_scopes",
+        "held_scopes",
+        "missing_authority",
+        "baseline_status",
+        "allowances",
+        "pending_effects",
+        "unresolved_operations",
+        "next_actions",
+        "summary_markdown"
+      ],
+      "additionalProperties": false
+    },
+    "decision_scope": {
+      "type": "object",
+      "properties": {
+        "scope_id": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "kind": {
+          "enum": [
+            "baseline",
+            "story",
+            "feature",
+            "integration",
+            "pre-merge",
+            "release",
+            "initiative"
+          ]
+        },
+        "status": {
+          "enum": [
+            "passed",
+            "failed",
+            "blocked",
+            "needs_decision",
+            "incomplete",
+            "pending",
+            "not_ready"
+          ]
+        },
+        "obligations": {
+          "$ref": "#/$defs/string_list"
+        },
+        "missing_evidence": {
+          "$ref": "#/$defs/string_list"
+        },
+        "blockers": {
+          "$ref": "#/$defs/string_list"
+        }
+      },
+      "required": [
+        "scope_id",
+        "kind",
+        "status",
+        "obligations",
+        "missing_evidence",
+        "blockers"
+      ],
+      "additionalProperties": false
+    },
+    "usage": {
+      "type": "object",
+      "properties": {
+        "max_handoffs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        },
+        "handoffs_used": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "handoffs_reserved": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "handoffs_remaining": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "unknown_usage": {
+          "type": "boolean"
+        },
+        "tokens": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "provider_cost": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "provider_time": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        }
+      },
+      "required": [
+        "max_handoffs",
+        "handoffs_used",
+        "handoffs_reserved",
+        "handoffs_remaining",
+        "unknown_usage",
+        "tokens",
+        "provider_cost",
+        "provider_time"
+      ],
+      "additionalProperties": false
+    },
+    "initiative_decision": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "sensei.manager.initiative.decision/1.0"
+        },
+        "initiative_id": {
+          "$ref": "#/$defs/id"
+        },
+        "plan_revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "effective_plan_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "revision_digest": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/sha256"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "policy_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "requested_scope": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "decision": {
+          "enum": [
+            "passed",
+            "failed",
+            "blocked",
+            "needs_decision",
+            "incomplete",
+            "pending",
+            "not_ready"
+          ]
+        },
+        "exit_code": {
+          "type": "integer",
+          "enum": [
+            0,
+            2,
+            3
+          ]
+        },
+        "scopes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/decision_scope"
+          }
+        },
+        "deferred_criteria": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/deferred_criterion"
+          }
+        },
+        "unrequested_gates": {
+          "$ref": "#/$defs/string_list"
+        },
+        "unresolved_operations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/unresolved_operation"
+          }
+        },
+        "usage": {
+          "$ref": "#/$defs/usage"
+        },
+        "current_candidate": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/candidate"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "delivery_authorized": {
+          "const": false
+        },
+        "evaluated_at": {
+          "$ref": "#/$defs/nonempty_string"
+        },
+        "summary_markdown": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "schema",
+        "initiative_id",
+        "plan_revision",
+        "effective_plan_digest",
+        "revision_digest",
+        "policy_sha256",
+        "requested_scope",
+        "decision",
+        "exit_code",
+        "scopes",
+        "deferred_criteria",
+        "unrequested_gates",
+        "unresolved_operations",
+        "usage",
+        "current_candidate",
+        "delivery_authorized",
+        "evaluated_at",
+        "summary_markdown"
+      ],
+      "additionalProperties": false
+    }
+  }
+}
