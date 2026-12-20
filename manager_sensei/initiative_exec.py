@@ -769,24 +769,24 @@ def commit_supersede(
                 st["story_revision"] = int(st["story_revision"]) + 1
         updated = with_computed_digests(updated)
         new_eff = effective_plan_digest(updated)
-        eff_changed = new_eff != meta["active_effective_digest"]
+        prev_eff = meta["active_effective_digest"]
+        eff_changed = new_eff != prev_eff
         approvals = updated.setdefault("approvals", {"behavior": None, "implementation": None, "baseline": None, "child_approvals": {}})
         rebind = set(blast["approvals_to_rebind"])
         for k in ("baseline", "behavior", "implementation"):
             if f"approvals.{k}" in rebind or eff_changed:
                 approvals[k] = None
                 journal.db.execute(
-                    "UPDATE approval_history SET status='superseded' WHERE status='active' AND kind=? AND decision_key LIKE ?",
-                    (k, f"{k}:initiative:%"),
+                    "UPDATE approval_history SET status='superseded' WHERE status='active' AND kind=? AND target_digest=?",
+                    (k, prev_eff),
                 )
         if isinstance(approvals.get("child_approvals"), dict):
             for sid in affected_stories:
                 approvals["child_approvals"].pop(sid, None)
                 journal.db.execute(
                     "UPDATE approval_history SET status='superseded' "
-                    "WHERE status='active' AND kind IN ('child_behavior', 'child_implementation') "
-                    "AND (scope=? OR decision_key LIKE ? OR decision_key LIKE ?)",
-                    (f"story:{sid}", f"child_behavior:{sid}:%", f"child_implementation:{sid}:%"),
+                    "WHERE status='active' AND kind IN ('child_behavior', 'child_implementation') AND scope=?",
+                    (f"story:{sid}",),
                 )
         if isinstance(updated.get("history"), dict):
             updated["history"].update(

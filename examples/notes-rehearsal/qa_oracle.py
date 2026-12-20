@@ -83,7 +83,10 @@ def _artifact_digest(repo: Path, commit: str) -> str:
         if not raw:
             continue
         meta, path_b = raw.split(b"\t", 1)
-        entries.append((path_b.decode("utf-8"), meta.decode("ascii").split(" ")[2]))
+        fields = meta.decode("ascii").split(" ")
+        if len(fields) < 3 or fields[1] != "blob":
+            raise RuntimeError(f"Unsupported non-blob git tree entry: {path_b.decode('utf-8', errors='replace')}")
+        entries.append((path_b.decode("utf-8"), fields[2]))
     for rel_path, blob_sha in sorted(entries):
         blob = _git_stdout(repo, ["cat-file", "blob", blob_sha])
         hasher.update(f"file:{rel_path}:{blob_sha}:{len(blob)}\n".encode("utf-8"))
@@ -98,10 +101,10 @@ def _extract_commit(repo: Path, commit: str, dest: Path) -> None:
     with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as tf:
         for member in tf.getmembers():
             target = (root / member.name).resolve()
-            if not str(target).startswith(str(root) + os.sep) and target != root:
+            if not target.is_relative_to(root):
                 raise RuntimeError(f"Unsafe archive entry: {member.name}")
-            if member.issym() or member.islnk():
-                raise RuntimeError(f"Refusing link archive entry: {member.name}")
+            if not (member.isreg() or member.isdir()):
+                raise RuntimeError(f"Refusing non-regular archive entry: {member.name}")
             tf.extract(member, path=root)
 
 

@@ -338,6 +338,19 @@ class NotesRehearsalControlsAndRecoveryTests(unittest.TestCase):
             j, seq, _ = _ready_journal(Path(tmp) / "initiative.sqlite", plan)
             try:
                 seq = _run_story(j, seq, "S1")
+                # Seed active sibling/prefix child approvals to verify supersede only touches exact affected scopes.
+                for sid, scope_val, dkey in (
+                    ("S1", "story:S1", "child_behavior:S1:aaa:sib"),
+                    ("S2", "story:S2", "child_behavior:S2:bbb:aff"),
+                    ("S20", "story:S20", "child_behavior:S20:ccc:pfx"),
+                ):
+                    j.db.execute(
+                        "INSERT INTO approval_history (plan_revision, kind, scope, target_digest, authority_ref, "
+                        "owner, baseline_digest, allow_deterministic_derivation, status, decision_key, recorded_at) "
+                        "VALUES (1, 'child_behavior', ?, ?, ?, 'product-owner', NULL, 0, 'active', ?, '2026-12-20T00:00:00+00:00')",
+                        (scope_val, "1" * 64, f"auth:test:{sid}", dkey),
+                    )
+                j.db.commit()
                 sup = commit_supersede(j, command_id="cmd-sup-s2", expected_seq=seq,
                                        change_request={"story_ids": ["S2"]}, decision_digest="4" * 64,
                                        reason="Replace memory-wired S2 with durable storage wiring")
@@ -346,11 +359,14 @@ class NotesRehearsalControlsAndRecoveryTests(unittest.TestCase):
                 self.assertEqual(next(s for s in active["stories"] if s["story_id"] == "S2")["story_revision"], 2)
                 sup_rows = [
                     dict(r) for r in j.db.execute(
-                        "SELECT kind, status, baseline_digest FROM approval_history ORDER BY id ASC"
+                        "SELECT kind, scope, status, baseline_digest FROM approval_history ORDER BY id ASC"
                     ).fetchall()
                 ]
-                self.assertTrue(all(r["status"] == "superseded" for r in sup_rows))
-                bsha = next(r["baseline_digest"] for r in sup_rows if r["baseline_digest"])
+                parent_rows = [r for r in sup_rows if r["kind"] in ("baseline", "behavior", "implementation")]
+                self.assertTrue(all(r["status"] == "superseded" for r in parent_rows))
+                child_status = {r["scope"]: r["status"] for r in sup_rows if r["kind"] == "child_behavior"}
+                self.assertEqual(child_status, {"story:S1": "active", "story:S2": "superseded", "story:S20": "active"})
+                bsha = next(r["baseline_digest"] for r in parent_rows if r["baseline_digest"])
                 re_seq = int(sup["seq"])
                 for kind in ("baseline", "behavior", "implementation"):
                     re_seq = j.approve(
