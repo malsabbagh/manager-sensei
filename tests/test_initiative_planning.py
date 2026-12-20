@@ -461,8 +461,8 @@ class InitiativePlanningTests(unittest.TestCase):
             self.assertIn("S2", sup["data"]["affected_story_ids"])
 
             code, sup_c = _run_cli("initiative", "supersede", "--db", str(db_file), "--change", str(change), "--commit")
-            self.assertEqual(code, 3)
-            self.assertEqual(sup_c["error"]["code"], "supersede_commit_unavailable")
+            self.assertEqual(code, 2)
+            self.assertEqual(sup_c["error"]["code"], "invalid_cli")
 
             # Malformed plan exits 2 on validate (not 3).
             bad_plan = t / "bad.json"
