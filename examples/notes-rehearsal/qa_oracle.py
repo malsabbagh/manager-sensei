@@ -135,7 +135,10 @@ def _read_sanitized_logs(log_paths: list[Path], replacements: list[tuple[str, st
 
 
 def _fresh_opener() -> urllib.request.OpenerDirector:
-    return urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()),
+    )
 
 
 def _http_request(
@@ -182,7 +185,7 @@ def _launch_server(
     artifact_sha256: str,
     procs: list[subprocess.Popen[bytes]],
     *,
-    readiness_timeout: float = 5.0,
+    readiness_timeout: float = 20.0,
 ) -> tuple[dict[str, object] | None, str | None, subprocess.Popen[bytes]]:
     cmd = [
         sys.executable,
@@ -214,7 +217,7 @@ def _launch_server(
             try:
                 ready = json.loads(ready_file.read_text(encoding="utf-8"))
                 url = str(ready["url"])
-                status, body = _http_request(_fresh_opener(), f"{url}/health", timeout=1.0)
+                status, body = _http_request(_fresh_opener(), f"{url}/health", timeout=2.0)
                 if status == 200:
                     health = json.loads(body)
                     health["url"] = url

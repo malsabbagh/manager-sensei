@@ -128,7 +128,12 @@ def _run_stage_cli(stage: int, work_dir: Path) -> tuple[int, dict]:
         [sys.executable, str(RUN_REHEARSAL), "--stage", str(stage), "--work-dir", str(work_dir), "--output", str(out_path)],
         cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=120,
     )
-    data = json.loads(out_path.read_text(encoding="utf-8")) if out_path.is_file() else json.loads(proc.stdout)
+    if out_path.is_file():
+        data = json.loads(out_path.read_text(encoding="utf-8"))
+    elif proc.stdout.strip():
+        data = json.loads(proc.stdout)
+    else:
+        raise AssertionError(f"stage {stage} rc={proc.returncode} stderr={proc.stderr!r}")
     return proc.returncode, data
 
 
@@ -233,7 +238,7 @@ class NotesStandaloneOracleTests(unittest.TestCase):
 
             # O baseline witness fails C-restart with healthy 404.
             rc_o, out_o = _run_oracle("C-restart", repo_dir, commits["O"], t / "o-restart")
-            self.assertEqual((rc_o, out_o["outcome"]), (1, "failed"))
+            self.assertEqual((rc_o, out_o["outcome"]), (1, "failed"), out_o)
             self.assertEqual(out_o["witness"]["api_status"], 404)
             self.assertEqual(out_o["witness"]["html_status"], 404)
 

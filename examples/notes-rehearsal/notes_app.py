@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import socketserver
 import sqlite3
 import subprocess
 import sys
@@ -542,13 +543,23 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+class _LocalThreadingHTTPServer(ThreadingHTTPServer):
+    """Avoid socket.getfqdn() reverse-DNS stalls on macOS CI runners."""
+
+    def server_bind(self) -> None:
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
     instance_id = args.instance_id or f"inst-{uuid.uuid4().hex[:12]}"
     artifact_sha256 = args.artifact_sha256 or _file_sha256(Path(__file__))
     store = _create_store(args.mode, args.db)
     handler = _make_handler(store, args.mode, instance_id, artifact_sha256)
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), handler)
+    server = _LocalThreadingHTTPServer(("127.0.0.1", args.port), handler)
     server.daemon_threads = True
     server.allow_reuse_address = True
     port = int(server.server_address[1])
