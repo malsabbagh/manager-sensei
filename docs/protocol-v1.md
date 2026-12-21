@@ -13,12 +13,12 @@ that expects its own closed input.
 | --- | --- | --- |
 | `sensei.task/1.0` | The [Code example](../examples/code-handoff/observations.json) binds the immutable task, role, revision, base and criterion. Only its scoped `propose_patch` maps to `implement`. The fixture requires Code, Review, QA and continuity. | Manager's example adapter compares the exact checkpoint and original task hash. The approved write scope and developer check IDs stay in those bytes. |
 | `sensei.context/1.0` | Fixture policy requests the task for a local fixture. Observed inclusion and exclusion are unknown (`null`). | Manager checks the destination and digest. A request cannot establish what a provider actually received. |
-| `sensei.operation/1.0` | Code uses the proposal binding and canonical task bytes. QA uses the retained follow-up and original settings bytes. | Installed checks cover Code `submit`, readback of `record` and QA `observe`. The `cancel` and `reconcile` projections remain proposed. A missing run ID conveys no certainty about effects. |
+| `sensei.operation/1.0` | Code uses the proposal binding and canonical task bytes. QA and keyed Code follow-ups use `sensei.manager.followup/1.0` and the retained request bytes. | Checks cover Code `submit`, readback of `record`, and follow-up `observe`, `cancel` and `reconcile` (pending `reconciliation_requested`, settled `already_recorded`, `cancellation_unsupported`, `not_sent` and `unknown`). `cancellation_unsupported` and `cancellation_confirmed: false` stay in the native follow-up record; the projection never manufactures confirmation. A missing run ID conveys no certainty about effects. |
 | `sensei.artifact/1.0` | The pinned producer revision, logical kind, byte length and original SHA-256 replace transport paths. A QA evidence index refers to the same ordinal in the verified manifest. | Manager compares the two copies of the Code checkpoint. For QA it verifies the export, manifest, completion marker and each indexed leaf. Keep the original bytes for every reference. |
 | `sensei.result/1.0` | The Code operation completed but assessment is pending. Completed QA execution can have a passed, failed or [incomplete assessment](protocol-v1.md#qa-reconciliation-obligation). Each result names its own full candidate digest. | Manager compares exact role, revision, outcome, evidence, obligations and effects. The fixture permits readback only. Token and cost usage are unknown. |
 | [`sensei.review.request/1.0`](https://github.com/malsabbagh/review-sensei/blob/12054803528f7e9853c3a06096bffa485bcec90a/docs/protocol/review/v1/request.schema.json) | Review's pinned historical request, candidate, raw diff, inventory, configuration, context and snapshot. | Manager verifies original and normalized digests. The published Review inventory command and Manager agree on the patch. |
 | [`sensei.review/1.0`](https://github.com/malsabbagh/review-sensei/blob/12054803528f7e9853c3a06096bffa485bcec90a/docs/protocol/review/v1/review.schema.json) | The original result, outcome and invocation. The finding example also binds its candidate finding and verification. | Manager checks both historical envelopes. A held finding with exit 0 still blocks. Neither example grants App approval. |
-| `sensei.gate/1.0` | The trusted fixture policy and the Code result leave all four roles outstanding after freeze. | Manager reconstructs a blocked decision. Delivery is always unauthorized. The three product examples must never be pooled into a passing workflow. |
+| `sensei.gate/1.0` | Either the Code checkpoint fixture policy (blocked) or a complete `sensei.manager.decision/1.0` snapshot bound to one common candidate across Code, Review, QA and continuity (`gate_projection`). | Manager checks both the blocked checkpoint gate and the passing common-subject gate (plus checkout-drift blocking and tampering refusals). Delivery is always unauthorized (`delivery_authorized: false`). |
 
 ## QA observation after restart
 
@@ -236,6 +236,37 @@ this check outside the source trees.
 ```sh
 python -I -m unittest discover -s "$MANAGER_SOURCE/tests" -p qualify_catalog.py -k test_installed_review_round_trip -v
 ```
+
+## Follow-up operation projections (`observe`, `cancel`, `reconcile`)
+
+`followup_operation` in [`tests/protocol_examples.py`](../tests/protocol_examples.py)
+projects `sensei.manager.followup/1.0` events to closed `sensei.operation/1.0`
+records for `observe`, `cancel` and `reconcile` across `code`, `review` and `qa`:
+
+- `cancel` requires `outcome: "cancellation_unsupported"` and
+  `cancellation_confirmed: false`; any manufactured confirmation is refused.
+- `reconcile` requires `outcome: "reconciliation_requested"` when unresolved or
+  `"already_recorded"` when settled against a retained receipt.
+- `effects` accepts only native `confirmed`, `not_sent` or `unknown`. When no
+  receipt exists, `effects` must be `unknown` or `not_sent` and `unresolved` must
+  be `true`. Both lack a `component_run_ref` without collapsing into each other.
+- Non-Code roles (`qa-sensei`, `review-sensei`) reject any non-null
+  `native_run_id`. Keyed Code follow-ups retain the bound `native_run_id`.
+- `sensei.operation/1.0` does not carry `outcome` or `cancellation_confirmed`;
+  those remain in the native `sensei.manager.followup/1.0` record (with exit 3 on
+  `cancel`).
+
+## Common-subject passing gate projection
+
+`gate_projection` in [`tests/protocol_examples.py`](../tests/protocol_examples.py)
+projects `sensei.manager.decision/1.0` plus the retained report and native plan
+to closed `sensei.gate/1.0`. It verifies `plan_sha256`, `policy_sha256`,
+`behavior_sha256`, `evidence_sha256` and `candidate_sha256`, confirms all four
+roles (`code`, `review`, `qa`, `manager`) bind the one common candidate subject
+when passing (while `qualify` retains the distinct baseline subject), requires
+empty obligations and verified `current_candidate` (when checked) on `passed`,
+turns checkout drift into `blocked` with `obligations: ["current_candidate"]`,
+and enforces `delivery_authorized: false`.
 
 ## Evidence and refusal rules
 

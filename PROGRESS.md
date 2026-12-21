@@ -113,6 +113,19 @@ recovers both historical examples from separate Manager journals. The
 installed Review CLI reproduces the original inventory from each exported
 patch. Only the advisory retains an unresolved finding.
 
+Offline follow-up and common-subject gate projections
+([Manager #8](https://github.com/malsabbagh/manager-sensei/issues/8),
+[Manager #18](https://github.com/malsabbagh/manager-sensei/issues/18))
+add `followup_operation` (`observe`, `cancel`, `reconcile` from
+`sensei.manager.followup/1.0` to `sensei.operation/1.0`) and `gate_projection`
+(passing `sensei.gate/1.0` for one common candidate subject across Code,
+Review, QA and continuity, plus checkout-drift blocking and tampering refusals)
+in `tests/protocol_examples.py`, `tests/test_protocol_projections.py` and
+`tests/qualify_catalog.py`. `cancellation_unsupported`, `cancellation_confirmed: false`,
+`not_sent` and `unknown` are preserved without manufacturing confirmation, and
+`delivery_authorized` remains `false`. Live-route replay across interruption
+windows remains open in [Manager #10](https://github.com/malsabbagh/manager-sensei/issues/10).
+
 The [empty Review comparison](docs/native-catalog.md#empty-review-results)
 uses the installed 0.9.5 fixture CLI on the same patch with two stages
 tested separately. Manager's legacy reader accepts the complete assessment
