@@ -622,34 +622,60 @@ class M2LiveLockQualification(unittest.TestCase):
                 )
             self.assertEqual(err.exception.code, "review_import_conflict")
 
-            # Verify valid not_requested+none pair also passes both review-sensei 33910cc7 CLI & code-sensei import.
+            # Verify valid not_requested+none pair also passes both review-sensei 33910cc7 CLI & code-sensei import
+            # without overwriting the already-settled run_id.
             nr_req_file = root / "rs-nr-req.json"
             nr_res_file = root / "rs-nr-res.json"
+            nr_result_bytes_file = root / "rs-nr-result-bytes.json"
+            nr_outcome_bytes_file = root / "rs-nr-outcome-bytes.json"
+            nr_diff_file = root / "rs-nr.diff"
+            nr_caps_file = root / "rs-nr-caps.json"
+            nr_cand_file = root / "rs-nr-cand.json"
+            nr_route_file = root / "rs-nr-route.json"
             nr_req_file.write_bytes(canonical(conflict["request_envelope"]))
             nr_res_file.write_bytes(canonical(conflict["result_envelope"]))
+            nr_result_bytes_file.write_bytes(conflict["result_bytes"])
+            nr_outcome_bytes_file.write_bytes(conflict["outcome_bytes"])
+            nr_diff_file.write_bytes(diff_bytes)
+            nr_caps_file.write_bytes(canonical(caps))
+            nr_cand_file.write_bytes(canonical(candidate))
+            nr_route_file.write_bytes(canonical({
+                "provider": lp["review_provider"],
+                "model": lp["review_model"],
+                "mode": "live",
+            }))
             nr_chk = subprocess.run(
                 [str(src_review), "envelope", "result", "--input", str(nr_res_file), "--request", str(nr_req_file)],
                 capture_output=True, text=True, timeout=20,
             )
             self.assertEqual(nr_chk.returncode, 0, f"not_requested+none result: {nr_chk.stdout} {nr_chk.stderr}")
             self.assertTrue(json.loads(nr_chk.stdout)["ok"])
-            nr_outcome = lkp.freeze_and_settle_live_candidate(
-                state_dir=state,
-                run_id=run_record["run_id"],
-                live_profile=lp,
-                freeze_packet=freeze_packet,
-                diff_bytes=diff_bytes,
-                review_request_envelope=conflict["request_envelope"],
-                review_result_envelope=conflict["result_envelope"],
-                review_result_bytes=conflict["result_bytes"],
-                review_outcome_bytes=conflict["outcome_bytes"],
-                review_wheel_sha256=review_install.WHEEL_SHA256,
-                review_capabilities=caps,
-                import_key="m2-imp-not-requested",
+            nr_imp_proc = subprocess.run(
+                [
+                    "code-sensei", "--state-dir", str(state), "review-envelope-import",
+                    "--request", str(nr_req_file),
+                    "--result", str(nr_res_file),
+                    "--diff", str(nr_diff_file),
+                    "--result-bytes", str(nr_result_bytes_file),
+                    "--outcome-bytes", str(nr_outcome_bytes_file),
+                    "--wheel-sha256", review_install.WHEEL_SHA256,
+                    "--capabilities", str(nr_caps_file),
+                    "--expected-candidate", str(nr_cand_file),
+                    "--expected-policy-sha256", lp["review_policy_sha256"],
+                    "--expected-route", str(nr_route_file),
+                    "--import-key", "m2-imp-not-requested",
+                    "--json",
+                ],
+                capture_output=True, text=True, env=env, cwd=root, timeout=20,
             )
-            self.assertEqual(nr_outcome["review_import"]["publication_status"], "not_requested")
-            self.assertEqual(nr_outcome["review_import"]["effect_certainty"], "none")
-            self.assertTrue(nr_outcome["settled"]["independently_accepted"])
+            self.assertEqual(nr_imp_proc.returncode, 0, f"not_requested+none import: {nr_imp_proc.stdout} {nr_imp_proc.stderr}")
+            nr_imp = json.loads(nr_imp_proc.stdout)["data"]
+            self.assertTrue(nr_imp["accepted"])
+            self.assertEqual(nr_imp["publication_status"], "not_requested")
+            self.assertEqual(nr_imp["effect_certainty"], "none")
+            self.assertTrue(nr_imp["zero_inference"])
+            self.assertEqual(nr_imp["reviews_started"], 0)
+            self.assertEqual(lkp.read_live_handoff(state_dir=state, run_id=run_record["run_id"]), outcome["settled"])
 
             # Verify zero additional Code submissions.
             self.assertEqual(len(calls.read_text().splitlines()), 1)
