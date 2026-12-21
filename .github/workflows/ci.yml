@@ -421,6 +421,8 @@ jobs:
           if loader.errors:
               raise SystemExit("\n".join(loader.errors))
           result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if result.testsRun == 0:
+              raise SystemExit("M2 live lock discovered zero tests in qualify_m2_live_lock.py")
           if result.testsRun < 4 or result.skipped or not result.wasSuccessful():
               raise SystemExit(
                   f"M2 live lock failed: ran={result.testsRun} skipped={len(result.skipped)}"

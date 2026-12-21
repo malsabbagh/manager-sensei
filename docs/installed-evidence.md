@@ -117,3 +117,13 @@ In addition to the preserved `native-pilot`, `keyed-typed-transfer`, and
 All checks preserve `delivery_authorized: false`, `publication: null`, and
 `fabricated_passes: 0`. Live provider execution and native App approval remain
 open in [Manager #10](https://github.com/malsabbagh/manager-sensei/issues/10).
+
+> **Cross-package `#772` envelope finding surfaced by `m2-live-lock`:**
+> `review-sensei` `2bc7239b` rejects `effect_certainty: "confirmed"` paired with
+> `publication_status: "not_requested"` (`review_envelopes.py`), whereas
+> `code-sensei` `0accfa7c` requires `effect_certainty: "confirmed"` on
+> mandatory imports (`review_envelope_import.py`). The unified lock uses
+> `publication_status: "unpublished"` + `effect_certainty: "confirmed"`, which
+> passes both validators unchanged; aligning the `not_requested` combination is
+> tracked as a cross-package follow-up between `code-sensei#74` and
+> `review-sensei#681`.

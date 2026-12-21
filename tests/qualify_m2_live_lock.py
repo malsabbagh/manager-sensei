@@ -7,6 +7,12 @@ Runs with ZERO skips against the installed wheels pinned in CI job ``m2-live-loc
 - review-sensei==0.9.5 (published wheel c3c32333... in main 4-wheel env)
 - review-sensei (2bc7239bef3fa5afedfb739827a35fda8127ab7a source wheel in isolated
   venv pointed to by ``M2_REVIEW_SOURCE_BIN`` for #772/#773 CLI & module checks)
+
+Required environment variables (fail closed, zero skips):
+- ``M2_QUALIFICATION_WHEELS``: directory holding the four pinned main-env wheels
+- ``M2_REVIEW_SOURCE_BIN``: ``bin/`` of the isolated ``review-sensei`` ``2bc7239b`` venv
+- ``QA_SENSEI_SOURCE``: pinned ``qa-sensei`` ``b65715fe`` checkout
+- ``REVIEW_SENSEI_SOURCE``: pinned ``review-sensei`` ``2bc7239b`` checkout
 """
 from __future__ import annotations
 
@@ -149,7 +155,7 @@ def _build_envelope_bundle(
     ver_status: str = "verified",
     verdict: str = "approved",
     obligations=None,
-    publication_status: str = "not_requested",
+    publication_status: str = "unpublished",
     effect_certainty: str = "confirmed",
     recovery_state: str = "none",
 ):
@@ -370,13 +376,6 @@ class M2LiveLockQualification(unittest.TestCase):
     def test_03_end_to_end_live_freeze_review_envelope_import_settle_qa_and_gate(self):
         review_source_bin = self._require_env("M2_REVIEW_SOURCE_BIN")
         src_review = review_source_bin / "review-sensei"
-        code_src = self._require_env("CODE_SENSEI_SOURCE")
-        # Reuse code-sensei's own configuration helper so the synthetic provider matches exact schema.
-        sys.path.insert(0, str(code_src / "tests"))
-        try:
-            from test_local_provider_adapters import configuration as cs_configuration
-        finally:
-            sys.path.pop(0)
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -398,9 +397,30 @@ class M2LiveLockQualification(unittest.TestCase):
             exe.chmod(0o700)
 
             state = root / "state"
-            cfg = cs_configuration("codex")
-            cfg["adapter_configuration"]["executable"] = {
-                "path": str(exe), "version": "synthetic", "sha256": _sha(exe.read_bytes()),
+            # Inline public configured-provider-profile/1 schema (no peer test-module import, RS-E46638).
+            cfg = {
+                "format": "configured-provider-profile/1",
+                "provider": "codex",
+                "adapter_configuration": {
+                    "format": "codex-local/1",
+                    "executable": {
+                        "path": str(exe),
+                        "version": "synthetic",
+                        "sha256": _sha(exe.read_bytes()),
+                    },
+                    "model": "synthetic-model",
+                    "effort": "high",
+                    "context": "include",
+                    "runtime_closure": {"kind": "native"},
+                },
+                "limits": {
+                    "attempt_seconds": 720,
+                    "max_output_bytes": 4 * 1024 * 1024,
+                    "max_protocol_records": 8192,
+                    "max_record_bytes": 1024 * 1024,
+                    "max_proposal_bytes": 65536,
+                    "max_controller_submissions": 1,
+                },
             }
             cfg_path = root / "cfg.json"
             cfg_path.write_bytes(canonical(cfg))
@@ -497,7 +517,8 @@ class M2LiveLockQualification(unittest.TestCase):
                 ["envelope", "request", "--input", str(req_env_file)],
                 ["envelope", "result", "--input", str(res_env_file), "--request", str(req_env_file)],
             ):
-                chk = subprocess.run([str(src_review), *args], capture_output=True, text=True, check=True, timeout=20)
+                chk = subprocess.run([str(src_review), *args], capture_output=True, text=True, timeout=20)
+                self.assertEqual(chk.returncode, 0, f"{args}: stdout={chk.stdout} stderr={chk.stderr}")
                 self.assertTrue(json.loads(chk.stdout)["ok"])
 
             # Snapshot frozen checkout BEFORE verification (#21).
@@ -576,7 +597,7 @@ class M2LiveLockQualification(unittest.TestCase):
                 self.assertEqual(lkp.read_live_handoff(state_dir=state, run_id=run_record["run_id"]), outcome["settled"])
 
             # Conflicting payload under SAME import_key is refused.
-            conflict = _build_envelope_bundle(base_sha=base_sha, head_sha=head_sha, raw_diff=diff_bytes, inventory=inventory, publication_status="unpublished")
+            conflict = _build_envelope_bundle(base_sha=base_sha, head_sha=head_sha, raw_diff=diff_bytes, inventory=inventory, model="different-review-model")
             with self.assertRaises(Refusal) as err:
                 lkp.freeze_and_settle_live_candidate(
                     state_dir=state,

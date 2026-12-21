@@ -10,6 +10,7 @@ publication.
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -286,7 +287,7 @@ def _validate_admission_metadata(*, disclosure, requested_context, observed_cont
                         "invalid_accounting", f"accounting.{key} must be a non-negative integer or null.", 3)
         if "cost_usd" in accounting and accounting["cost_usd"] is not None:
             val = accounting["cost_usd"]
-            require(type(val) in (int, float) and val >= 0 and val == val and val != float("inf"),
+            require(type(val) in (int, float) and math.isfinite(val) and val >= 0,
                     "invalid_accounting", "accounting.cost_usd must be finite non-negative or null.", 3)
         checked["accounting"] = dict(accounting)
     else:
@@ -850,21 +851,25 @@ def evaluate_live_gate_readiness(
     qa_failed = False
     if type(qa_verdict) is dict:
         qa_cand_sha = qa_verdict.get("candidate_sha256")
-        if qa_cand_sha != candidate_sha256:
+        subject_matches = qa_cand_sha == candidate_sha256
+        if not subject_matches:
             obligations.append("qa.subject_mismatch")
-        elif qa_verdict.get("verdict") == "failed":
+        if qa_verdict.get("verdict") == "failed":
+            # Never mask a verified QA failure behind a candidate-digest mismatch (RS-806100).
             qa_failed = True
             obligations.append("qa.verified_failure")
-            evidence["roles"]["qa"] = _digest_no_digest_key(qa_verdict)
-        elif (
-            qa_verdict.get("verdict") == "passed"
-            and qa_verdict.get("execution_status") == "completed"
-            and qa_verdict.get("effects") == "confirmed"
-            and not qa_verdict.get("obligations")
-        ):
-            evidence["roles"]["qa"] = _digest_no_digest_key(qa_verdict)
-        else:
-            obligations.append("qa.incomplete")
+            if subject_matches:
+                evidence["roles"]["qa"] = _digest_no_digest_key(qa_verdict)
+        elif subject_matches:
+            if (
+                qa_verdict.get("verdict") == "passed"
+                and qa_verdict.get("execution_status") == "completed"
+                and qa_verdict.get("effects") == "confirmed"
+                and not qa_verdict.get("obligations")
+            ):
+                evidence["roles"]["qa"] = _digest_no_digest_key(qa_verdict)
+            else:
+                obligations.append("qa.incomplete")
     else:
         obligations.append("qa.missing")
 

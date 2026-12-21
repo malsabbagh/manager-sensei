@@ -440,6 +440,21 @@ class TestLiveGateReadiness(unittest.TestCase):
         self.assertIn("qa.verified_failure", failed_gate["obligations"])
         self.assertFalse(failed_gate["delivery_authorized"])
 
+        # Verified failure on a mismatched candidate digest must not be masked as blocked (RS-806100).
+        mismatched_fail = lkp.evaluate_live_gate_readiness(
+            workflow_id="wf-live",
+            policy_sha256=POLICY_SHA,
+            candidate_sha256=self.cand_sha,
+            code_settled=self.code_settled,
+            review_import=self.review_imp,
+            qa_verdict={**self.qa_pass, "verdict": "failed", "candidate_sha256": "e" * 64},
+            continuity_verified=True,
+        )
+        self.assertEqual(mismatched_fail["decision"], "failed")
+        self.assertIn("qa.subject_mismatch", mismatched_fail["obligations"])
+        self.assertIn("qa.verified_failure", mismatched_fail["obligations"])
+        self.assertFalse(mismatched_fail["delivery_authorized"])
+
         drifted = lkp.evaluate_live_gate_readiness(
             workflow_id="wf-live",
             policy_sha256=POLICY_SHA,
