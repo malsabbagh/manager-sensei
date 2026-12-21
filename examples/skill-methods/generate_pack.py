@@ -1,0 +1,74 @@
+"""Deterministic generator and offline selection example for optional Sensei methods (#98).
+
+Stdlib-only; zero network calls; zero peer package imports.
+Usage:
+    python3 examples/skill-methods/generate_pack.py --output <dir>
+    python3 examples/skill-methods/generate_pack.py --select pstack.principle-prove-it-works --role qa
+"""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import sys
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from manager_sensei.skill_qualification import (
+    PSTACK_0_15_49_ADOPTED_TEXTS,
+    build_opt_in_method_pack,
+    build_pstack_0_15_49_catalog,
+    select_opt_in_method,
+)
+
+
+def write_pack(output_dir: Path) -> dict[str, str]:
+    pack = build_opt_in_method_pack()
+    written: dict[str, str] = {}
+    for rel_path in sorted(pack["files"]):
+        dest = output_dir / rel_path
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(pack["files"][rel_path])
+        written[rel_path] = str(dest)
+    return written
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Generate or offline-select optional Sensei methods (#98).")
+    parser.add_argument("--output", type=Path, help="Write deterministic versioned method pack to this directory.")
+    parser.add_argument("--select", type=str, help="Offline-select one method skill_id subject to receiver policy.")
+    parser.add_argument("--role", type=str, default="code", choices=("code", "qa", "review", "manager"))
+    parser.add_argument("--required", action="store_true", help="Treat the requested method as required.")
+    parser.add_argument("--without-pack", action="store_true", help="Simulate invocation with the optional pack absent.")
+    args = parser.parse_args(argv)
+
+    if args.output is not None:
+        written = write_pack(args.output)
+        print(json.dumps({"written": sorted(written)}, sort_keys=True))
+        return 0
+
+    if args.select is not None or args.without_pack:
+        if args.without_pack:
+            cat, texts = {}, {}
+        else:
+            full_cat = build_pstack_0_15_49_catalog()
+            cat = {sid: full_cat[sid] for sid in PSTACK_0_15_49_ADOPTED_TEXTS}
+            texts = dict(PSTACK_0_15_49_ADOPTED_TEXTS)
+        result = select_opt_in_method(
+            role=args.role,
+            requested_skill_id=args.select,
+            required=args.required,
+            pack_catalog=cat,
+            pack_texts=texts,
+        )
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return 0 if result["dispatch_allowed"] else 2
+
+    parser.print_help()
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

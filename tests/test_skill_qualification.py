@@ -12,21 +12,28 @@ from manager_sensei.skill_qualification import (
     ADMISSION_SCHEMA,
     DECISION_SCHEMA,
     FORBIDDEN_EFFECT_CATEGORIES,
+    METHOD_PACK_INDEX_SCHEMA,
+    METHOD_PACK_MATRIX_SCHEMA,
+    METHOD_PACK_SELECTION_SCHEMA,
     PIN_CHANGE_REVIEW_SCHEMA,
     PSTACK_0_15_49_ADOPTED_TEXTS,
     PSTACK_0_15_49_FILES,
     PSTACK_COMPARISON_PIN,
     SKILL_MANIFEST_SCHEMA,
     VERIFICATION_RECIPE_REVIEW_SCHEMA,
+    build_opt_in_method_pack,
     build_pstack_0_15_49_catalog,
     build_reviewed_catalog_decisions,
     check_non_escalation,
     compute_adaptation_digest,
     default_policy,
+    default_role_policy,
     evaluate_admission,
+    evaluate_opt_in_role_matrix,
     manifest_digest,
     parse_manifest,
     record_decision,
+    select_opt_in_method,
     validate_manifest,
     verify_admission_digest,
     verify_decision_digest,
@@ -1381,6 +1388,171 @@ class ContentIntegrityBindingTests(unittest.TestCase):
                 expected_effective_sha256=forged_sha,
             )
         self.assertEqual(ctx_forged_rec.exception.code, "content_digest_mismatch")
+
+
+class OptionalMethodPackTests(unittest.TestCase):
+    """Verification suite for #98: deterministic opt-in method pack and 12-cell role matrix."""
+
+    def test_twelve_role_method_matrix_and_pending_human_review_honesty(self):
+        matrix = evaluate_opt_in_role_matrix()
+        self.assertEqual(matrix["schema"], METHOD_PACK_MATRIX_SCHEMA)
+        self.assertIs(matrix["agent_loaded"], False)
+        self.assertIs(matrix["activated"], False)
+        self.assertIs(matrix["grants_authority"], False)
+        self.assertIs(matrix["delivery_authorized"], False)
+        self.assertEqual(len(matrix["evaluations"]), 12)
+
+        expected = {
+            ("pstack.principle-prove-it-works", "code"): ("eligible", "adopted_passive_opt_in"),
+            ("pstack.principle-prove-it-works", "qa"): ("eligible", "pending_human_review"),
+            ("pstack.principle-prove-it-works", "review"): ("eligible", "pending_human_review"),
+            ("pstack.principle-prove-it-works", "manager"): ("blocked", "blocked_by_policy"),
+            ("pstack.principle-test-behavior-not-implementation", "code"): ("eligible", "adopted_passive_opt_in"),
+            ("pstack.principle-test-behavior-not-implementation", "qa"): ("eligible", "pending_human_review"),
+            ("pstack.principle-test-behavior-not-implementation", "review"): ("blocked", "blocked_by_policy"),
+            ("pstack.principle-test-behavior-not-implementation", "manager"): ("blocked", "blocked_by_policy"),
+            ("pstack.tdd", "code"): ("eligible", "adopted_passive_opt_in"),
+            ("pstack.tdd", "qa"): ("blocked", "blocked_by_policy"),
+            ("pstack.tdd", "review"): ("blocked", "blocked_by_policy"),
+            ("pstack.tdd", "manager"): ("blocked", "blocked_by_policy"),
+        }
+        observed = {
+            (ev["skill_id"], ev["role"]): (ev["result"], ev["review_decision"])
+            for ev in matrix["evaluations"]
+        }
+        self.assertEqual(observed, expected)
+        for ev in matrix["evaluations"]:
+            self.assertIs(ev["agent_loaded"], False)
+            self.assertIs(ev["activated"], False)
+            self.assertEqual(ev["effective_text_sha256"], ev["content_sha256"])
+
+    def test_deterministic_pack_generation_matches_checked_in_files_byte_for_byte(self):
+        pack1 = build_opt_in_method_pack()
+        pack2 = build_opt_in_method_pack()
+        self.assertEqual(pack1["index"]["schema"], METHOD_PACK_INDEX_SCHEMA)
+        self.assertEqual(pack1["files"], pack2["files"])
+        self.assertIs(pack1["index"]["auto_load"], False)
+        self.assertIs(pack1["index"]["background_install"], False)
+        self.assertEqual(len(pack1["index"]["methods"]), 3)
+        self.assertEqual(len(pack1["index"]["excluded_methods"]), 7)
+
+        pack_dir = ROOT / "examples" / "skill-methods" / "pack"
+        for rel_path, expected_bytes in pack1["files"].items():
+            disk_path = pack_dir / rel_path
+            self.assertTrue(disk_path.is_file(), f"Missing generated file: {rel_path}")
+            self.assertEqual(disk_path.read_bytes(), expected_bytes, f"Byte drift in {rel_path}")
+
+    def test_clean_copy_isolation_and_negative_controls(self):
+        import json
+        import shutil
+        import tempfile
+
+        pack_dir = ROOT / "examples" / "skill-methods" / "pack"
+        with tempfile.TemporaryDirectory() as tmp:
+            copied = Path(tmp) / "prove-it-works"
+            shutil.copytree(pack_dir / "methods" / "prove-it-works", copied)
+            manifest = parse_manifest((copied / "manifest.json").read_bytes())
+            method_text = (copied / "METHOD.md").read_text(encoding="utf-8")
+            notice = (copied / "LICENSE.upstream.txt").read_text(encoding="utf-8")
+            self.assertIn("Copyright (c) 2026 Lauren Tan", notice)
+            self.assertIn("MIT License", notice)
+
+            cat = {manifest["skill_id"]: manifest}
+            texts = {manifest["skill_id"]: method_text}
+
+            # 1. Clean-copy eligible selection for QA.
+            sel_ok = select_opt_in_method(
+                role="qa",
+                requested_skill_id=manifest["skill_id"],
+                pack_catalog=cat,
+                pack_texts=texts,
+            )
+            self.assertEqual(sel_ok["schema"], METHOD_PACK_SELECTION_SCHEMA)
+            self.assertEqual(sel_ok["decision"], "selected")
+            self.assertEqual([i["skill_id"] for i in sel_ok["included"]], [manifest["skill_id"]])
+            self.assertEqual(sel_ok["observed"], [])
+            self.assertIs(sel_ok["authority_unchanged"], True)
+
+            # 2. Changed bytes refused when required, omitted when optional.
+            tampered_texts = {manifest["skill_id"]: method_text + "\nTampered.\n"}
+            sel_tampered = select_opt_in_method(
+                role="qa",
+                requested_skill_id=manifest["skill_id"],
+                required=True,
+                pack_catalog=cat,
+                pack_texts=tampered_texts,
+            )
+            self.assertEqual(sel_tampered["decision"], "refused")
+            self.assertIn("content_digest_mismatch", {r["code"] for r in sel_tampered["reasons"]})
+
+            # 3. Stale dependency refused when required.
+            stale_dep = _make_manifest("dep.stale", version="0.1.0")
+            sel_stale = select_opt_in_method(
+                role="qa",
+                requested_skill_id=manifest["skill_id"],
+                required=True,
+                pack_catalog=dict(cat, **{"dep.stale": dict(stale_dep, version="0.2.0")}),
+                pack_texts=texts,
+                optional_methods=[{
+                    "skill_id": stale_dep["skill_id"],
+                    "version": stale_dep["version"],
+                    "content_sha256": stale_dep["content_sha256"],
+                    "adaptation_sha256": stale_dep["adaptation_sha256"],
+                }],
+            )
+            self.assertEqual(sel_stale["decision"], "refused")
+            self.assertIn("changed_dependency", {r["code"] for r in sel_stale["reasons"]})
+
+            # 4. Changed role (manager) refused when required, omitted when optional.
+            sel_mgr_req = select_opt_in_method(
+                role="manager",
+                requested_skill_id=manifest["skill_id"],
+                required=True,
+                pack_catalog=cat,
+                pack_texts=texts,
+            )
+            self.assertEqual(sel_mgr_req["decision"], "refused")
+            self.assertIn("unsupported_role", {r["code"] for r in sel_mgr_req["reasons"]})
+
+            # 5. Prohibited effect under stricter policy refused when required.
+            no_report_policy = default_role_policy("qa")
+            no_report_policy["permitted_effects"] = ["read_source"]
+            sel_eff = select_opt_in_method(
+                role="qa",
+                requested_skill_id=manifest["skill_id"],
+                required=True,
+                policy=no_report_policy,
+                pack_catalog=cat,
+                pack_texts=texts,
+            )
+            self.assertEqual(sel_eff["decision"], "refused")
+            self.assertIn("forbidden_effect", {r["code"] for r in sel_eff["reasons"]})
+
+            # 6. Invocation without the pack leaves base job usable for optional, refuses for required.
+            sel_no_pack_opt = select_opt_in_method(
+                role="review",
+                requested_skill_id=manifest["skill_id"],
+                required=False,
+                pack_catalog={},
+                pack_texts={},
+            )
+            self.assertEqual(sel_no_pack_opt["decision"], "base_job_usable")
+            self.assertIs(sel_no_pack_opt["dispatch_allowed"], True)
+            self.assertEqual(len(sel_no_pack_opt["omitted"]), 1)
+
+            sel_no_pack_req = select_opt_in_method(
+                role="review",
+                requested_skill_id=manifest["skill_id"],
+                required=True,
+                pack_catalog={},
+                pack_texts={},
+            )
+            self.assertEqual(sel_no_pack_req["decision"], "refused")
+            self.assertIs(sel_no_pack_req["blocked_pre_dispatch"], True)
+
+            # Verify role-evidence.json is valid finite JSON.
+            role_ev = json.loads((copied / "role-evidence.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(role_ev["evaluations"]), 4)
 
 
 if __name__ == "__main__":
