@@ -114,15 +114,50 @@ def _require_regular_non_symlink(path: Path, code: str = "unsafe_path") -> os.st
 
 
 def _require_quiescent_sqlite(path: Path) -> None:
-    wal = Path(f"{path}-wal")
-    if wal.exists():
-        wal_st = os.lstat(wal)
+    for suffix in ("-wal", "-shm", "-journal"):
+        sidecar = Path(f"{path}{suffix}")
+        try:
+            st = os.lstat(sidecar)
+        except FileNotFoundError:
+            continue
         require(
-            not stat.S_ISLNK(wal_st.st_mode) and wal_st.st_size == 0,
+            not stat.S_ISLNK(st.st_mode),
             "journal_active_wal",
-            "Refusing to snapshot SQLite journal with an active non-empty WAL sidecar.",
+            f"Refusing SQLite journal with symlink {suffix} sidecar.",
             3,
         )
+        require(
+            stat.S_ISREG(st.st_mode) and st.st_size == 0,
+            "journal_active_wal",
+            f"Refusing SQLite journal with active non-empty {suffix} sidecar.",
+            3,
+        )
+
+
+def _clear_stale_sidecars(path: Path) -> list[str]:
+    removed: list[str] = []
+    for suffix in ("-wal", "-shm", "-journal"):
+        sidecar = Path(f"{path}{suffix}")
+        try:
+            st = os.lstat(sidecar)
+        except FileNotFoundError:
+            continue
+        require(
+            not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode),
+            "unsafe_path",
+            f"Refusing rollback with non-regular or symlink {suffix} sidecar.",
+            3,
+        )
+        sidecar.unlink()
+        removed.append(sidecar.name)
+    for suffix in ("-wal", "-shm", "-journal"):
+        sidecar = Path(f"{path}{suffix}")
+        try:
+            os.lstat(sidecar)
+        except FileNotFoundError:
+            continue
+        raise Refusal("rollback_verification_failed", f"Stale {suffix} sidecar remains after rollback.", 3)
+    return removed
 
 
 def _require_hex64(value: Any, where: str) -> str:
@@ -295,7 +330,7 @@ def inspect_journal(path: str | Path) -> dict[str, Any]:
                 row = conn.execute(f"SELECT plan FROM {wf_table} WHERE id=1").fetchone()
                 if row is not None:
                     wf_plan = json.loads(row["plan"])
-                    max_h = (wf_plan.get("limits") or {}).get("max_handoffs")
+                    max_h = (wf_plan.get("limits") or {}).get("max_handoffs") if isinstance(wf_plan, dict) else None
             used_h = 0
             attempts_hash = sha([])
             if "task" in tables:
@@ -318,6 +353,8 @@ def inspect_journal(path: str | Path) -> dict[str, Any]:
                 "handoffs_used": used_h,
                 "task_attempts_sha256": attempts_hash,
             }
+    except (sqlite3.DatabaseError, ValueError, TypeError, KeyError, IndexError) as exc:
+        raise Refusal("invalid_journal", "Journal structure or retained JSON is malformed.", 3) from exc
     finally:
         conn.close()
 
@@ -715,6 +752,14 @@ def migrate_journal_explicit(
             3,
         )
         _fire_fault(fault_hook, "before_atomic_swap")
+        _require_regular_non_symlink(src)
+        _require_quiescent_sqlite(src)
+        require(
+            _file_sha256(src) == before["journal_sha256"],
+            "journal_changed",
+            "Source journal changed during migration; refusing to overwrite concurrent edits.",
+            3,
+        )
         os.replace(staged, src)
     except BaseException:
         if staged.exists():
@@ -767,6 +812,7 @@ def rollback_migration(migration_receipt: dict[str, Any], target_path: str | Pat
     )
     backup = Path(migration_receipt["backup_path"])
     _require_regular_non_symlink(backup)
+    _require_quiescent_sqlite(backup)
     actual_backup_sha = _file_sha256(backup)
     require(
         actual_backup_sha == migration_receipt["backup_sha256"] == migration_receipt["before_sha256"],
@@ -776,6 +822,7 @@ def rollback_migration(migration_receipt: dict[str, Any], target_path: str | Pat
     )
     target = Path(target_path)
     require(not target.is_symlink(), "unsafe_path", "Rollback target must not be a symlink.", 3)
+    removed_sidecars = _clear_stale_sidecars(target)
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".rollback-journal-", dir=str(target.parent))
     os.close(fd)
@@ -788,6 +835,7 @@ def rollback_migration(migration_receipt: dict[str, Any], target_path: str | Pat
             staged.unlink()
         raise
 
+    removed_sidecars.extend(_clear_stale_sidecars(target))
     restored = inspect_journal(target)
     require(
         restored["journal_sha256"] == migration_receipt["before_sha256"]

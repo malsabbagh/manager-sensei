@@ -445,8 +445,8 @@ def validate_candidate_v2(
 
 def project_v1_to_sha256(candidate_v1: dict[str, Any], source: dict[str, Any]) -> str:
     """Validate an untouched sensei.candidate/1.0 record and return its canonical SHA-256."""
-    validated = validate_candidate(candidate_v1, source)
-    return sha(validated)
+    validate_candidate(candidate_v1, source)
+    return sha(candidate_v1)
 
 
 def verify_matching_portable_identity(

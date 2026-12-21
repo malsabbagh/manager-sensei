@@ -170,6 +170,32 @@ class TransportV2Tests(unittest.TestCase):
                 extract_transfer_from_dir(tmp, manifest)
             self.assertEqual((ctx.exception.code, ctx.exception.exit_code), ("extra_artifact", 3))
 
+        # Missing required file inside transfer directory.
+        with TemporaryDirectory() as tmp:
+            materialize_transfer(manifest, blobs, tmp)
+            (Path(tmp) / "bundle" / "COMPLETE").unlink()
+            with self.assertRaises(Refusal) as ctx:
+                extract_transfer_from_dir(tmp, manifest)
+            self.assertEqual((ctx.exception.code, ctx.exception.exit_code), ("missing_artifact", 3))
+
+        # Refuses materializing into a non-empty directory.
+        with TemporaryDirectory() as tmp:
+            (Path(tmp) / "existing.txt").write_bytes(b"keep")
+            with self.assertRaises(Refusal) as ctx:
+                materialize_transfer(manifest, blobs, tmp)
+            self.assertEqual((ctx.exception.code, ctx.exception.exit_code), ("destination_exists", 3))
+
+        # Duplicate unindexed artifact kind rejected.
+        dup_manifest = copy.deepcopy(manifest)
+        extra_marker = copy.deepcopy(next(r for r in dup_manifest["artifacts"] if r["kind"] == "qa_complete_marker"))
+        extra_marker["artifact_id"] = "qa_complete_marker_dup"
+        extra_marker["logical_path"] = "bundle/COMPLETE_DUP"
+        dup_manifest["artifacts"].append(extra_marker)
+        dup_manifest["transfer_sha256"] = sha({k: v for k, v in dup_manifest.items() if k != "transfer_sha256"})
+        with self.assertRaises(Refusal) as ctx:
+            verify_transfer(dup_manifest, blobs)
+        self.assertEqual((ctx.exception.code, ctx.exception.exit_code), ("artifact_integrity", 3))
+
     def test_reject_tampered_complete_marker(self):
         manifest, blobs = _make_qa_fixture(num_checks=1)
         bad_marker = canonical(

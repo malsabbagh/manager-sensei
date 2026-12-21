@@ -10,7 +10,9 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import shutil
 import stat
+import tempfile
 from contextlib import ExitStack
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -579,6 +581,12 @@ def verify_transfer(
         if ref["indexed_ordinal"] is not None:
             indexed.append(ref)
         else:
+            require(
+                ref["kind"] not in unindexed,
+                "artifact_integrity",
+                f"Duplicate unindexed artifact kind: {ref['kind']}.",
+                3,
+            )
             unindexed[ref["kind"]] = ref
 
     # Reject missing or extra blobs strictly.
@@ -776,36 +784,51 @@ def materialize_transfer(
     )
     root = Path(target_dir)
     require(not root.is_symlink(), "unsafe_path", "target_dir must not be a symlink.", 3)
-    root.mkdir(parents=True, exist_ok=True)
-    resolved_root = root.resolve()
-    for ref in transfer_manifest["artifacts"]:
-        rel = validate_logical_path(ref["logical_path"])
-        parts = rel.split("/")
-        cur = resolved_root
-        for part in parts[:-1]:
-            cur = cur / part
-            require(not cur.is_symlink(), "unsafe_path", f"Refusing to traverse symlink directory: {rel}.", 3)
-            cur.mkdir(exist_ok=True)
-        dest = cur / parts[-1]
-        resolved_dest = dest.resolve()
+    if root.exists():
+        require(root.is_dir(), "unsafe_path", "target_dir must be a directory.", 3)
         require(
-            resolved_dest.is_relative_to(resolved_root),
-            "unsafe_path",
-            f"Materialized path escapes target directory: {rel}.",
+            not any(root.iterdir()),
+            "destination_exists",
+            "Refusing to materialize transfer into a non-empty directory.",
             3,
         )
-        require(
-            not dest.is_symlink(),
-            "unsafe_path",
-            f"Refusing to overwrite symlink: {rel}.",
-            3,
-        )
-        content = blobs[ref["sha256"]]
-        fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(content)
-        readback = _safe_read_relative(resolved_root, rel)
-        require(readback == content, "artifact_integrity", f"Readback mismatch for {rel}.", 3)
+    root.parent.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix=".materialize-v2-", dir=str(root.parent)))
+    try:
+        resolved_stage = stage.resolve()
+        for ref in transfer_manifest["artifacts"]:
+            rel = validate_logical_path(ref["logical_path"])
+            parts = rel.split("/")
+            cur = resolved_stage
+            for part in parts[:-1]:
+                cur = cur / part
+                require(not cur.is_symlink(), "unsafe_path", f"Refusing to traverse symlink directory: {rel}.", 3)
+                cur.mkdir(exist_ok=True)
+            dest = cur / parts[-1]
+            resolved_dest = dest.resolve()
+            require(
+                resolved_dest.is_relative_to(resolved_stage),
+                "unsafe_path",
+                f"Materialized path escapes target directory: {rel}.",
+                3,
+            )
+            require(
+                not dest.is_symlink(),
+                "unsafe_path",
+                f"Refusing to overwrite symlink: {rel}.",
+                3,
+            )
+            content = blobs[ref["sha256"]]
+            fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(content)
+            readback = _safe_read_relative(resolved_stage, rel)
+            require(readback == content, "artifact_integrity", f"Readback mismatch for {rel}.", 3)
+        os.replace(stage, root)
+    except BaseException:
+        if stage.exists():
+            shutil.rmtree(stage, ignore_errors=True)
+        raise
     return summary
 
 
@@ -835,6 +858,13 @@ def extract_transfer_from_dir(
         not extra_files,
         "extra_artifact",
         f"Unexpected extra file(s) in transfer directory: {sorted(extra_files)}.",
+        3,
+    )
+    missing_files = expected_paths - actual_paths
+    require(
+        not missing_files,
+        "missing_artifact",
+        f"Missing required artifact file(s) in transfer directory: {sorted(missing_files)}.",
         3,
     )
     blobs: dict[str, bytes] = {}

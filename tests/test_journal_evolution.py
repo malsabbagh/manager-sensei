@@ -307,13 +307,81 @@ class JournalEvolutionTests(unittest.TestCase):
                     )
                 self.assertEqual((ctx.exception.code, ctx.exception.exit_code), ("unsupported_migration", 3))
 
-            # Non-empty WAL sidecar refuses snapshot.
+            # Non-empty WAL, SHM, and rollback-journal sidecars refuse snapshot.
             v2 = t / "wal.sqlite"
             _create_v2_journal_with_unknown_and_allowance(v2)
-            Path(f"{v2}-wal").write_bytes(b"uncheckpointed")
+            for suffix in ("-wal", "-shm", "-journal"):
+                sidecar = Path(f"{v2}{suffix}")
+                sidecar.write_bytes(b"uncheckpointed")
+                with self.subTest(suffix=suffix), self.assertRaises(Refusal) as ctx:
+                    export_journal_archive(v2, t / f"arch-{suffix}", archive_id=f"arch-{suffix.lstrip('-')}")
+                self.assertEqual((ctx.exception.code, ctx.exception.exit_code), ("journal_active_wal", 3))
+                sidecar.unlink()
+
+            # Dangling WAL symlink refuses cleanly (never raw FileNotFoundError).
+            dangling = Path(f"{v2}-wal")
+            dangling.symlink_to(t / "nonexistent-wal")
             with self.assertRaises(Refusal) as ctx:
-                export_journal_archive(v2, t / "wal-arch", archive_id="wal-arch")
+                export_journal_archive(v2, t / "arch-dangling", archive_id="arch-dangling")
             self.assertEqual((ctx.exception.code, ctx.exception.exit_code), ("journal_active_wal", 3))
+            dangling.unlink()
+
+            # Malformed retained JSON in journal raises Refusal, not raw JSONDecodeError.
+            bad_json_db = t / "corrupt-json.sqlite"
+            _create_v1_journal(bad_json_db)
+            c = sqlite3.connect(str(bad_json_db))
+            c.execute("UPDATE native_workflow SET plan='{not-json' WHERE id=1")
+            c.commit()
+            c.close()
+            with self.assertRaises(Refusal) as ctx:
+                inspect_journal(bad_json_db)
+            self.assertEqual((ctx.exception.code, ctx.exception.exit_code), ("invalid_journal", 3))
+
+    def test_concurrent_source_mutation_refuses_migration_and_rollback_clears_stale_sidecars(self):
+        with TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            src = t / "initiative.sqlite"
+            before = _create_v2_journal_with_unknown_and_allowance(src)
+
+            # Mutate source right before atomic swap -> must refuse with journal_changed.
+            mutated_bytes = b"concurrent-writer-marker"
+            orig_size = src.stat().st_size
+
+            def _mutate_before_swap(stage: str) -> None:
+                if stage == "before_atomic_swap":
+                    with src.open("ab") as fh:
+                        fh.write(mutated_bytes)
+
+            with self.assertRaises(Refusal) as ctx:
+                migrate_journal_explicit(
+                    src, t / "bkp-race.sqlite",
+                    migration_id="mig-race", from_version=2, to_version=3,
+                    authority_ref="auth:mig:race", migrated_at="2026-12-21T00:00:00Z",
+                    fault_hook=_mutate_before_swap,
+                )
+            self.assertEqual((ctx.exception.code, ctx.exception.exit_code), ("journal_changed", 3))
+            self.assertEqual(src.stat().st_size, orig_size + len(mutated_bytes))
+
+            # Clean migration, drop stale -wal and -shm sidecars, verify rollback clears them.
+            clean_dir = t / "clean_dir"
+            clean_dir.mkdir()
+            clean = clean_dir / "clean.sqlite"
+            _create_v2_journal_with_unknown_and_allowance(clean)
+            clean_before = _file_sha(clean)
+            mig = migrate_journal_explicit(
+                clean, t / "bkp-clean.sqlite",
+                migration_id="mig-clean", from_version=2, to_version=3,
+                authority_ref="auth:mig:clean", migrated_at="2026-12-21T00:00:00Z",
+            )
+            wal_sidecar = Path(f"{clean}-wal")
+            shm_sidecar = Path(f"{clean}-shm")
+            wal_sidecar.write_bytes(b"stale-v3-wal")
+            shm_sidecar.write_bytes(b"stale-v3-shm")
+            rb = rollback_migration(mig, clean)
+            self.assertTrue(rb["rolled_back"])
+            self.assertEqual(_file_sha(clean), clean_before)
+            self.assertFalse(wal_sidecar.exists())
+            self.assertFalse(shm_sidecar.exists())
 
 
 if __name__ == "__main__":
