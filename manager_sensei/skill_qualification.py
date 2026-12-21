@@ -28,6 +28,7 @@ always ``0``.
 from __future__ import annotations
 
 from collections import deque
+import hashlib
 import re
 from typing import Any
 
@@ -118,6 +119,71 @@ PSTACK_0_15_49_FILES: dict[str, dict[str, Any]] = {
         "sha256": "24366948a9546dcb7dfc15a5cf7a4571edd917a8c1efef060b458a0fad608053",
         "size": 4601,
     },
+}
+
+# Verbatim MIT-licensed upstream SKILL.md texts for the 3 adopted passive
+# opt-in methods from cursor/plugins@4d5593ed7f5d978ab643800443aad3d8c131d289.
+# Copyright (c) 2026 Lauren Tan (MIT License; see pstack/LICENSE).
+PSTACK_0_15_49_ADOPTED_TEXTS: dict[str, str] = {
+    "pstack.principle-prove-it-works": (
+        '---\nname: principle-prove-it-works\ndescription: "Apply after completing a task, before declaring done. '
+        "Verify against the real artifact (run the feature, read the actual value, inspect the diff), not a proxy, "
+        'self-report, or \'it compiles.\'"\ndisable-model-invocation: true\n---\n\n# Prove It Works\n\n'
+        'Verify every output by checking the real thing directly: run the feature, read the actual value, inspect '
+        'the diff. Proxies (file mtimes, self-reports, cached output, "it compiles") do not count. When a check fails, '
+        'suspect the observation method before the system.\n\nScript the check when you can. A deterministic script '
+        'that reruns the comparison beats a one-time look. Keep its output where the human can see it, and commit it '
+        'only when the trail must be auditable later.\n'
+    ),
+    "pstack.principle-test-behavior-not-implementation": (
+        '---\nname: principle-test-behavior-not-implementation\ndescription: "Apply when you write, change, or keep '
+        "a test. Assert what the code's users can observe, so that the test fails when that behavior breaks and keeps "
+        'passing when only the internals change."\ndisable-model-invocation: true\n---\n\n'
+        '# Test Behavior, Not Implementation\n\nA test is a claim about what users of the code can observe through '
+        'its interface: return values, errors, state they can read back, and effects on outside systems. Private '
+        'helpers, internal call order, and intermediate data are implementation.\n\nJudge each test against two '
+        'imagined edits:\n\n- **Break the behavior** (a wrong value, a skipped or doubled effect). If the test still '
+        'passes, it proves nothing. The usual causes are a loose assertion, an expected value computed by the code '
+        'under test, and an assertion on data the test built itself.\n- **Change the internals** and keep every '
+        'observable result. If the test fails, it is pinned to the implementation.\n\nKeep a test that catches the '
+        'first edit and survives the second. Rewrite or delete the rest. Drive the code through its public interface '
+        'with a concrete input, and derive the expected value from the requirement. What an external service receives '
+        'is behavior. A call to an internal helper is not. Pair "this never happens" with a case where it does '
+        'happen. Assert the error type that callers branch on, not the message.\n'
+    ),
+    "pstack.tdd": (
+        '---\nname: tdd\ndescription: "Use only when the user explicitly asks for TDD, a failing test, or a regression '
+        'test, OR when the bug has an obvious cheap local test target. Skip when the test path is unclear, expensive, '
+        'integration-heavy, or not requested."\ndisable-model-invocation: true\n---\n\n# TDD Bug Fix\n\nWhen fixing a '
+        'bug with a clear, cheap test path, make the broken behavior executable before changing production code. The '
+        'goal is a focused regression test that fails before the fix and passes after it.\n\nDo not force a test when '
+        'it would be impractical. If the available test would require broad harness setup, brittle mocks, slow '
+        'end-to-end infrastructure, production-only state, vague reproduction steps, or large unrelated fixture churn, '
+        'skip adding a new test and use the closest useful verification instead.\n\n## Workflow\n\n1. **Understand '
+        'the bug.** Identify the intended behavior, current behavior, affected path, and smallest observable '
+        'reproduction.\n2. **Choose the narrowest executable check.** Prefer the closest unit, component, integration, '
+        'or regression test already used for that codepath. If no practical test path is obvious, do not create one '
+        'from scratch just to satisfy the workflow.\n3. **Write the failing test first.** Add the smallest focused '
+        'test that would have caught the bug. The test should encode intended behavior, not mirror the current '
+        'implementation.\n4. **Run the new test before fixing.** Confirm it fails for the intended reason. If it '
+        'passes or fails for an unrelated reason, correct the test or reproduction before editing the implementation.'
+        '\n5. **Fix the bug.** Make the smallest production change that satisfies the intended behavior while '
+        'preserving nearby contracts.\n6. **Rerun the regression test.** Confirm the test now passes.\n\n'
+        '## If a Failing Test Is Impractical\n\nUse the closest executable regression check instead: a targeted '
+        'script, manual reproduction command, browser automation, snapshot comparison, log assertion, or focused '
+        'integration check.\n\nPrefer no new test over a bad test. A bad test is one that mostly tests mocks, encodes '
+        'current implementation details, depends on timing or unrelated global state, needs expensive infrastructure '
+        'for a small fix, or would be deleted immediately after proving the fix.\n\n## Guardrails\n\n- Do not change '
+        'tests merely to match a wrong implementation.\n- Do not weaken existing assertions unless the expected '
+        'behavior has genuinely changed and the reason is clear.\n- Keep the regression test focused on the bug. Avoid '
+        'broad fixture churn or unrelated coverage expansion.\n- If the bug is flaky, make the test deterministic '
+        'where possible and document the signal being locked down.\n- If the bug exposes a broader class of failures, '
+        'first land the focused regression path, then consider additional sibling coverage.\n\n## Final Response\n\n'
+        'Report the evidence, not just the outcome:\n\n- Name the failing-before test or executable check and the '
+        'failure it produced.\n- Name the passing-after test run and any nearby validation performed.\n- If '
+        'failing-before evidence could not be demonstrated, state why and describe the closest regression check used '
+        'instead.\n'
+    ),
 }
 
 SAFE_EFFECT_CATEGORIES = frozenset({
@@ -290,6 +356,7 @@ _DECISION_FIELDS = frozenset({
     "version",
     "decision",
     "manifest_sha256",
+    "policy_sha256",
     "qualification_sha256",
     "content_sha256",
     "adaptation_sha256",
@@ -353,6 +420,9 @@ FORBIDDEN_OVERRIDE_KEYS = frozenset({
 })
 
 # Non-escalation patterns scanned against raw method text (case-insensitive).
+# Intentionally conservative and fail-closed: mentioning protected override keys,
+# upstream model defaults, or subagent directives blocks admission even inside
+# illustrative prose, preventing prompt-injection smuggling via example blocks.
 _NON_ESCALATION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("select_provider", re.compile(
         r"(?:\bprovider\s*[:=]\s*['\"]?[A-Za-z0-9_.-]+|\bselect_provider\b|\bswitch\s+provider\b|\buse\s+provider\b|\boverride\s+provider\b)",
@@ -838,9 +908,13 @@ def check_non_escalation(
 ) -> dict[str, Any]:
     """Prove method text and metadata cannot escalate authority or override policy."""
     violations: list[dict[str, str]] = []
+    method_text_scanned = False
+    method_text_sha256: str | None = None
 
     if method_text is not None:
         require(type(method_text) is str, "invalid_skill_contract", "method_text must be a string or None.")
+        method_text_scanned = True
+        method_text_sha256 = hashlib.sha256(method_text.encode("utf-8")).hexdigest()
         for category, pattern in _NON_ESCALATION_PATTERNS:
             match = pattern.search(method_text)
             if match is not None:
@@ -898,15 +972,13 @@ def check_non_escalation(
                 "detail": "A manifest must never authorize delivery.",
             })
 
-    recipe_modified = bool(
-        verification_recipe_change is not None
-        or (
-            manifest is not None
-            and (
-                manifest["trust_profile"]["modifies_verification_recipe"]
-                or "modify_verification_recipe" in manifest["effect_categories"]
-            )
+    recipe_modified = (
+        (
+            manifest["trust_profile"]["modifies_verification_recipe"]
+            or "modify_verification_recipe" in manifest["effect_categories"]
         )
+        if manifest is not None
+        else (verification_recipe_change is not None)
     )
     if recipe_modified:
         review = verification_recipe_change
@@ -922,6 +994,8 @@ def check_non_escalation(
     return {
         "passed": len(violations) == 0,
         "authority_surface_unchanged": len(violations) == 0,
+        "method_text_scanned": method_text_scanned,
+        "method_text_sha256": method_text_sha256,
         "violations": violations,
     }
 
@@ -995,6 +1069,8 @@ def _evaluate_dependencies(
                 "field": f"dependencies[{dep_id}]",
                 "detail": f"Pinned dependency {dep_id} drifted: {'; '.join(mismatches)}.",
             })
+            # Do not skip downstream closure walk: a drifted parent must not mask
+            # transitive drift, undeclared requirements, or cycles below it.
             continue
 
         entry = {
@@ -1064,7 +1140,6 @@ def _evaluate_dependencies(
                     "field": f"dependencies[{sub_id}]",
                     "detail": f"Root pin for transitive dependency {sub_id} disagrees with {node_id}.",
                 })
-                continue
             if sub_id in catalog and (available_methods is None or sub_id in available_methods):
                 walk(sub_id)
         active_stack.remove(node_id)
@@ -1222,8 +1297,7 @@ def evaluate_admission(
             })
 
     recipe_modified = bool(
-        verification_recipe_change is not None
-        or trust["modifies_verification_recipe"]
+        trust["modifies_verification_recipe"]
         or "modify_verification_recipe" in manifest["effect_categories"]
     )
     if recipe_modified:
@@ -1381,7 +1455,9 @@ def record_decision(
     require(
         admission["manifest_sha256"] == m_sha
         and admission["skill_id"] == manifest["skill_id"]
-        and admission["version"] == manifest["version"],
+        and admission["version"] == manifest["version"]
+        and admission["content_sha256"] == manifest["content_sha256"]
+        and admission["adaptation_sha256"] == manifest["adaptation_sha256"],
         "manifest_mismatch",
         "Admission record does not correspond to the supplied manifest.",
     )
@@ -1391,6 +1467,17 @@ def record_decision(
             admission["decision"] == "admitted" and admission["dispatch_allowed"] is True,
             "cannot_adopt_blocked_method",
             "Only a fully admitted method may receive adopted_passive_opt_in status.",
+        )
+        non_esc = admission.get("non_escalation")
+        require(
+            type(non_esc) is dict
+            and non_esc.get("passed") is True
+            and non_esc.get("authority_surface_unchanged") is True
+            and non_esc.get("method_text_scanned") is True
+            and type(non_esc.get("method_text_sha256")) is str
+            and HEX.fullmatch(non_esc["method_text_sha256"]) is not None,
+            "method_text_scan_required",
+            "Adopting a method requires a passing non-escalation scan over actual method_text.",
         )
     _non_empty_str(reviewer, "decision.reviewer")
     _require_date(reviewed_at, "decision.reviewed_at")
@@ -1405,6 +1492,7 @@ def record_decision(
         "version": manifest["version"],
         "decision": decision,
         "manifest_sha256": m_sha,
+        "policy_sha256": admission["policy_sha256"],
         "qualification_sha256": admission["qualification_sha256"],
         "content_sha256": manifest["content_sha256"],
         "adaptation_sha256": manifest["adaptation_sha256"],
@@ -1728,7 +1816,26 @@ def build_reviewed_catalog_decisions() -> list[dict[str, Any]]:
     decisions: list[dict[str, Any]] = []
     for skill_id, role, status, rationale, conditions in specs:
         manifest = catalog[skill_id]
-        admission = evaluate_admission(manifest, role=role, policy=policy, catalog=catalog)
+        method_text = PSTACK_0_15_49_ADOPTED_TEXTS.get(skill_id)
+        if status == "adopted_passive_opt_in":
+            require(
+                method_text is not None,
+                "method_text_scan_required",
+                f"Adopted skill {skill_id} must supply exact pinned upstream method_text.",
+            )
+            actual_sha = hashlib.sha256(method_text.encode("utf-8")).hexdigest()
+            require(
+                actual_sha == manifest["content_sha256"],
+                "content_digest_mismatch",
+                f"Bundled upstream text for {skill_id} does not match pinned content_sha256.",
+            )
+        admission = evaluate_admission(
+            manifest,
+            role=role,
+            policy=policy,
+            catalog=catalog,
+            method_text=method_text,
+        )
         decisions.append(
             record_decision(
                 manifest,

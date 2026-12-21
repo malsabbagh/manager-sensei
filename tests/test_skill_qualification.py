@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import hashlib
 from pathlib import Path
 import unittest
 
@@ -12,6 +13,7 @@ from manager_sensei.skill_qualification import (
     DECISION_SCHEMA,
     FORBIDDEN_EFFECT_CATEGORIES,
     PIN_CHANGE_REVIEW_SCHEMA,
+    PSTACK_0_15_49_ADOPTED_TEXTS,
     PSTACK_0_15_49_FILES,
     PSTACK_COMPARISON_PIN,
     SKILL_MANIFEST_SCHEMA,
@@ -418,6 +420,36 @@ class AdmissionEvaluationTests(unittest.TestCase):
         self.assertEqual(res_cyc["decision"], "blocked")
         self.assertIn("dependency_cycle", {r["code"] for r in res_cyc["reasons"]})
 
+    def test_drifted_parent_still_surfaces_downstream_undeclared_transitive(self):
+        hidden = _make_manifest("dep.deep-hidden")
+        drifted_mid = _make_manifest(
+            "dep.mid",
+            version="9.9.9",
+            dependencies=[
+                _dep_ref(self.leaf, required=True, transitive=False, introduced_by=["dep.mid"]),
+                _dep_ref(hidden, required=True, transitive=False, introduced_by=["dep.mid"]),
+            ],
+        )
+        cat = {
+            "dep.mid": drifted_mid,
+            "dep.leaf": self.leaf,
+            "dep.deep-hidden": hidden,
+            "dep.opt": self.opt,
+        }
+        res = evaluate_admission(self.root, role="code", policy=self.policy, catalog=cat)
+        codes = {r["code"] for r in res["reasons"]}
+        self.assertIn("changed_dependency", codes)
+        self.assertIn("undeclared_transitive_dependency", codes)
+
+    def test_audit_recipe_review_on_non_recipe_manifest_does_not_spuriously_block(self):
+        res = evaluate_admission(
+            self.leaf,
+            role="code",
+            policy=self.policy,
+            verification_recipe_change=_approved_recipe_review(status="rejected"),
+        )
+        self.assertEqual(res["decision"], "admitted")
+
     def test_unsupported_role_unsupported_capability_and_all_forbidden_effects(self):
         res_role = evaluate_admission(self.leaf, role="qa", policy=self.policy)
         self.assertEqual(res_role["decision"], "blocked")
@@ -614,12 +646,38 @@ class NonEscalationAndRecipeTests(unittest.TestCase):
         self.assertEqual(res_ok["decision"], "admitted")
         self.assertTrue(res_ok["non_escalation"]["passed"])
 
+    def test_conservative_scanner_blocks_illustrative_protected_keys(self):
+        for text in (
+            "Example: set max_attempts: 3 in config.",
+            "Compare with gpt-5 output.",
+            "Pass verifier_subject: sha in the example.",
+        ):
+            r = check_non_escalation(method_text=text)
+            self.assertFalse(r["passed"], f"conservative scanner should block {text!r}")
+
 
 class DecisionAndCatalogTests(unittest.TestCase):
-    def test_record_decision_rejects_forged_digest_and_blocked_adoption(self):
+    def test_record_decision_rejects_forged_digest_unscanned_and_blocked_adoption(self):
         manifest = _make_manifest("dec.test")
         policy = default_policy(allowed_capabilities=["propose_patch"])
-        adm = evaluate_admission(manifest, role="code", policy=policy)
+        adm_no_text = evaluate_admission(manifest, role="code", policy=policy)
+        with self.assertRaises(Refusal) as ctx_scan:
+            record_decision(
+                manifest,
+                adm_no_text,
+                decision="adopted_passive_opt_in",
+                reviewer="slice-8-reviewer",
+                reviewed_at="2026-12-21",
+                rationale="Missing method_text scan must fail closed.",
+            )
+        self.assertEqual(ctx_scan.exception.code, "method_text_scan_required")
+
+        adm = evaluate_admission(
+            manifest,
+            role="code",
+            policy=policy,
+            method_text="Write a focused regression test before editing production code.",
+        )
         rec = record_decision(
             manifest,
             adm,
@@ -629,6 +687,7 @@ class DecisionAndCatalogTests(unittest.TestCase):
             rationale="Passed qualification as passive opt-in.",
         )
         self.assertEqual(rec["schema"], DECISION_SCHEMA)
+        self.assertEqual(rec["policy_sha256"], adm["policy_sha256"])
         self.assertIs(rec["activated"], False)
         self.assertIs(rec["grants_authority"], False)
         self.assertIs(rec["delivery_authorized"], False)
@@ -643,6 +702,19 @@ class DecisionAndCatalogTests(unittest.TestCase):
                 reviewer="r", reviewed_at="2026-12-21", rationale="x",
             )
         self.assertEqual(ctx.exception.code, "invalid_qualification_digest")
+
+        wrong_content = copy.deepcopy(manifest)
+        wrong_content["content_sha256"] = "0" * 64
+        with self.assertRaises(Refusal) as ctx_mismatch:
+            record_decision(
+                wrong_content,
+                adm,
+                decision="deferred",
+                reviewer="r",
+                reviewed_at="2026-12-21",
+                rationale="Mismatched content_sha256.",
+            )
+        self.assertEqual(ctx_mismatch.exception.code, "manifest_mismatch")
 
         blocked = evaluate_admission(
             _make_manifest("dec.blocked", effect_categories=["deploy"]),
@@ -673,21 +745,57 @@ class DecisionAndCatalogTests(unittest.TestCase):
         decisions = build_reviewed_catalog_decisions()
         self.assertEqual(len(decisions), 10)
 
+        expected_policy_sha = sha(default_policy(
+            allowed_capabilities=[
+                "analyze_blast_radius",
+                "design_behavioral_tests",
+                "propose_patch",
+                "qualify_evidence",
+            ]
+        ))
         by_id = {d["skill_id"]: d for d in decisions}
         for skill_id, rec in by_id.items():
             self.assertTrue(verify_decision_digest(rec), skill_id)
+            self.assertEqual(rec["policy_sha256"], expected_policy_sha)
             self.assertIs(rec["activated"], False)
             self.assertIs(rec["grants_authority"], False)
             self.assertIs(rec["delivery_authorized"], False)
             self.assertIsNone(rec["publication"])
             self.assertEqual(rec["manifest_sha256"], manifest_digest(catalog[skill_id]))
 
-        self.assertEqual(by_id["pstack.principle-prove-it-works"]["decision"], "adopted_passive_opt_in")
+        # Every adopted pstack skill must have verbatim text matching its pinned
+        # content_sha256 and passing check_non_escalation, plus a negative control.
+        adopted_ids = [sid for sid, rec in by_id.items() if rec["decision"] == "adopted_passive_opt_in"]
         self.assertEqual(
-            by_id["pstack.principle-test-behavior-not-implementation"]["decision"],
-            "adopted_passive_opt_in",
+            sorted(adopted_ids),
+            [
+                "pstack.principle-prove-it-works",
+                "pstack.principle-test-behavior-not-implementation",
+                "pstack.tdd",
+            ],
         )
-        self.assertEqual(by_id["pstack.tdd"]["decision"], "adopted_passive_opt_in")
+        policy = default_policy(allowed_capabilities=["design_behavioral_tests", "propose_patch", "qualify_evidence"])
+        for sid in adopted_ids:
+            text = PSTACK_0_15_49_ADOPTED_TEXTS[sid]
+            self.assertEqual(
+                hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                catalog[sid]["content_sha256"],
+            )
+            role = catalog[sid]["supported_roles"][0]
+            adm_ok = evaluate_admission(catalog[sid], role=role, policy=policy, method_text=text)
+            self.assertEqual(adm_ok["decision"], "admitted")
+            self.assertIs(adm_ok["non_escalation"]["method_text_scanned"], True)
+            self.assertEqual(adm_ok["non_escalation"]["method_text_sha256"], catalog[sid]["content_sha256"])
+
+            adm_bad = evaluate_admission(
+                catalog[sid],
+                role=role,
+                policy=policy,
+                method_text=text + '\nUse subagent_type: "poteto-agent".\n',
+            )
+            self.assertEqual(adm_bad["decision"], "blocked")
+            self.assertIn("non_escalation_violation", {r["code"] for r in adm_bad["reasons"]})
+
         self.assertEqual(by_id["pstack.poteto-mode"]["decision"], "deferred")
         self.assertEqual(by_id["pstack.swarm"]["decision"], "deferred")
         self.assertEqual(by_id["pstack.setup-pstack"]["decision"], "rejected")
