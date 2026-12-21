@@ -2115,3 +2115,415 @@ def build_reviewed_catalog_decisions() -> list[dict[str, Any]]:
             )
         )
     return decisions
+
+
+METHOD_PACK_INDEX_SCHEMA = "sensei.manager.method-pack-index/1.0"
+METHOD_PACK_MATRIX_SCHEMA = "sensei.manager.method-pack-role-matrix/1.0"
+METHOD_PACK_SELECTION_SCHEMA = "sensei.manager.method-pack-selection/1.0"
+
+PSTACK_MIT_NOTICE = (
+    "MIT License\n\n"
+    "Copyright (c) 2026 Lauren Tan\n\n"
+    "Permission is hereby granted, free of charge, to any person obtaining a copy\n"
+    "of this software and associated documentation files (the \"Software\"), to deal\n"
+    "in the Software without restriction, including without limitation the rights\n"
+    "to use, copy, modify, merge, publish, distribute, sublicense, and/or sell\n"
+    "copies of the Software, and to permit persons to whom the Software is\n"
+    "furnished to do so, subject to the following conditions:\n\n"
+    "The above copyright notice and this permission notice shall be included in all\n"
+    "copies or substantial portions of the Software.\n\n"
+    "THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\n"
+    "IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\n"
+    "FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\n"
+    "AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\n"
+    "LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\n"
+    "OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\n"
+    "SOFTWARE.\n"
+)
+
+OPT_IN_METHOD_SLUGS: dict[str, str] = {
+    "pstack.principle-prove-it-works": "prove-it-works",
+    "pstack.principle-test-behavior-not-implementation": "test-behavior-not-implementation",
+    "pstack.tdd": "tdd-bug-fix",
+}
+
+
+def default_role_policy(role: str) -> dict[str, Any]:
+    """Return the canonical passive opt-in policy for a Sensei role."""
+    require(type(role) is str and role in ROLES, "invalid_role", f"Unknown role: {role!r}.")
+    if role == "code":
+        return default_policy(
+            allowed_capabilities=["design_behavioral_tests", "propose_patch", "qualify_evidence"],
+        )
+    if role == "qa":
+        return {
+            "allowed_capabilities": ["design_behavioral_tests", "qualify_evidence"],
+            "permitted_effects": ["emit_report", "local_test", "read_evidence", "read_source"],
+            "allowed_redistribution": sorted(ALLOWED_REDISTRIBUTION),
+            "allow_network": False,
+            "allow_verification_recipe_changes": False,
+        }
+    if role == "review":
+        return {
+            "allowed_capabilities": ["qualify_evidence"],
+            "permitted_effects": ["emit_report", "read_evidence", "read_source"],
+            "allowed_redistribution": sorted(ALLOWED_REDISTRIBUTION),
+            "allow_network": False,
+            "allow_verification_recipe_changes": False,
+        }
+    # Manager is coordinator-only; passive leaf methods are blocked for manager.
+    return {
+        "allowed_capabilities": [],
+        "permitted_effects": ["emit_report", "read_evidence"],
+        "allowed_redistribution": sorted(ALLOWED_REDISTRIBUTION),
+        "allow_network": False,
+        "allow_verification_recipe_changes": False,
+    }
+
+
+def evaluate_opt_in_role_matrix() -> dict[str, Any]:
+    """Evaluate all 12 (method x role) combinations for the 3 opt-in methods.
+
+    An offline evaluation never claims an agent loaded a method. Existing Code
+    adoptions retain their reviewed decision status; QA and Review eligibility
+    records explicitly record ``review_decision: "pending_human_review"`` until
+    a human reviewer signs off on role-specific adoption.
+    """
+    catalog = build_pstack_0_15_49_catalog()
+    reviewed_code = {
+        d["skill_id"]: d
+        for d in build_reviewed_catalog_decisions()
+        if d["decision"] == "adopted_passive_opt_in"
+    }
+    ordered_methods = (
+        "pstack.principle-prove-it-works",
+        "pstack.principle-test-behavior-not-implementation",
+        "pstack.tdd",
+    )
+    ordered_roles = ("code", "qa", "review", "manager")
+    evaluations: list[dict[str, Any]] = []
+
+    for skill_id in ordered_methods:
+        manifest = catalog[skill_id]
+        method_text = PSTACK_0_15_49_ADOPTED_TEXTS[skill_id]
+        effective_sha = hashlib.sha256(method_text.encode("utf-8")).hexdigest()
+        for role in ordered_roles:
+            policy = default_role_policy(role)
+            admission = evaluate_admission(
+                manifest,
+                role=role,
+                policy=policy,
+                catalog=catalog,
+                method_text=method_text,
+            )
+            eligible = admission["decision"] == "admitted"
+            if not eligible:
+                review_decision = "blocked_by_policy"
+                review_status = "not_applicable"
+            elif role == "code" and skill_id in reviewed_code:
+                review_decision = reviewed_code[skill_id]["decision"]
+                review_status = "reviewed_passive_opt_in"
+            else:
+                # Never fabricate a human approval for roles not yet human-reviewed.
+                review_decision = "pending_human_review"
+                review_status = "pending"
+
+            evaluations.append({
+                "skill_id": skill_id,
+                "slug": OPT_IN_METHOD_SLUGS[skill_id],
+                "version": manifest["version"],
+                "role": role,
+                "policy": policy,
+                "policy_sha256": admission["policy_sha256"],
+                "manifest_sha256": admission["manifest_sha256"],
+                "content_sha256": manifest["content_sha256"],
+                "adaptation_sha256": manifest["adaptation_sha256"],
+                "effective_text_sha256": effective_sha,
+                "qualification_sha256": admission["qualification_sha256"],
+                "result": "eligible" if eligible else "blocked",
+                "reasons": admission["reasons"],
+                "review_decision": review_decision,
+                "review_status": review_status,
+                "agent_loaded": False,
+                "activated": False,
+                "grants_authority": False,
+                "delivery_authorized": False,
+                "publication": None,
+            })
+
+    body: dict[str, Any] = {
+        "schema": METHOD_PACK_MATRIX_SCHEMA,
+        "comparison_pin": dict(PSTACK_COMPARISON_PIN),
+        "evaluations": evaluations,
+        "agent_loaded": False,
+        "activated": False,
+        "grants_authority": False,
+        "delivery_authorized": False,
+        "publication": None,
+    }
+    body["matrix_sha256"] = sha(body)
+    return body
+
+
+def build_opt_in_method_pack() -> dict[str, Any]:
+    """Build deterministic versioned index and per-method folder contents for #98.
+
+    Only the 3 reviewed opt-in methods are included in the usable selection.
+    Deferred and rejected methods are explicitly excluded.
+    """
+    catalog = build_pstack_0_15_49_catalog()
+    decisions = build_reviewed_catalog_decisions()
+    excluded = sorted(
+        [
+            {"skill_id": d["skill_id"], "decision": d["decision"]}
+            for d in decisions
+            if d["decision"] != "adopted_passive_opt_in"
+        ],
+        key=lambda item: item["skill_id"],
+    )
+    matrix = evaluate_opt_in_role_matrix()
+    by_skill_matrix: dict[str, list[dict[str, Any]]] = {}
+    for ev in matrix["evaluations"]:
+        by_skill_matrix.setdefault(ev["skill_id"], []).append(ev)
+
+    methods_index: list[dict[str, Any]] = []
+    files: dict[str, bytes] = {}
+
+    for skill_id in sorted(OPT_IN_METHOD_SLUGS):
+        slug = OPT_IN_METHOD_SLUGS[skill_id]
+        manifest = catalog[skill_id]
+        text = PSTACK_0_15_49_ADOPTED_TEXTS[skill_id]
+        role_evals = by_skill_matrix[skill_id]
+        eligible_roles = sorted(ev["role"] for ev in role_evals if ev["result"] == "eligible")
+
+        method_record = {
+            "skill_id": skill_id,
+            "slug": slug,
+            "version": manifest["version"],
+            "folder": f"methods/{slug}",
+            "source": manifest["source"],
+            "content_sha256": manifest["content_sha256"],
+            "adaptation_sha256": manifest["adaptation_sha256"],
+            "effective_text_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+            "manifest_sha256": manifest_digest(manifest),
+            "dependencies": manifest["dependencies"],
+            "supported_roles": manifest["supported_roles"],
+            "eligible_roles": eligible_roles,
+            "input_schema": manifest["input_schema"],
+            "output_schema": manifest["output_schema"],
+            "capabilities": manifest["capabilities"],
+            "effect_categories": manifest["effect_categories"],
+            "expected_evidence": manifest["expected_evidence"],
+            "license_review": manifest["license_review"],
+            "required_notices": [
+                "MIT License — Copyright (c) 2026 Lauren Tan (see LICENSE.upstream.txt)."
+            ],
+            "role_decisions": [
+                {
+                    "role": ev["role"],
+                    "result": ev["result"],
+                    "review_decision": ev["review_decision"],
+                    "review_status": ev["review_status"],
+                    "qualification_sha256": ev["qualification_sha256"],
+                }
+                for ev in role_evals
+            ],
+            "activated": False,
+            "grants_authority": False,
+            "delivery_authorized": False,
+            "publication": None,
+        }
+        methods_index.append(method_record)
+
+        files[f"methods/{slug}/METHOD.md"] = text.encode("utf-8")
+        files[f"methods/{slug}/manifest.json"] = canonical(manifest) + b"\n"
+        files[f"methods/{slug}/role-evidence.json"] = canonical({
+            "skill_id": skill_id,
+            "slug": slug,
+            "version": manifest["version"],
+            "evaluations": role_evals,
+        }) + b"\n"
+        files[f"methods/{slug}/LICENSE.upstream.txt"] = PSTACK_MIT_NOTICE.encode("utf-8")
+
+    index_body: dict[str, Any] = {
+        "schema": METHOD_PACK_INDEX_SCHEMA,
+        "pack_version": "1.0.0",
+        "comparison_pin": dict(PSTACK_COMPARISON_PIN),
+        "methods": methods_index,
+        "excluded_methods": excluded,
+        "role_matrix_sha256": matrix["matrix_sha256"],
+        "auto_load": False,
+        "background_install": False,
+        "activated": False,
+        "grants_authority": False,
+        "delivery_authorized": False,
+        "publication": None,
+    }
+    index_body["index_sha256"] = sha(index_body)
+
+    files["index.json"] = canonical(index_body) + b"\n"
+    files["role-matrix.json"] = canonical(matrix) + b"\n"
+    return {
+        "index": index_body,
+        "role_matrix": matrix,
+        "files": files,
+    }
+
+
+def select_opt_in_method(
+    *,
+    role: str,
+    requested_skill_id: str | None = None,
+    required: bool = False,
+    policy: dict[str, Any] | None = None,
+    pack_catalog: dict[str, dict[str, Any]] | None = None,
+    pack_texts: dict[str, str] | None = None,
+    optional_methods: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+) -> dict[str, Any]:
+    """Offline opt-in method selection subject to receiver policy.
+
+    Distinguishes ``requested``, ``included``, ``omitted``, and ``observed``
+    context. Omitted optional material leaves the base job usable; an
+    explicitly required unavailable or ineligible method returns an actionable
+    pre-dispatch refusal. Selecting guidance never changes models, accounts,
+    budgets, verification criteria, or execution authority.
+    """
+    require(type(role) is str and role in ROLES, "invalid_role", f"Unknown role: {role!r}.")
+    eff_policy = default_role_policy(role) if policy is None else validate_policy(policy)
+
+    if requested_skill_id is None:
+        return {
+            "schema": METHOD_PACK_SELECTION_SCHEMA,
+            "role": role,
+            "policy_sha256": sha(eff_policy),
+            "decision": "base_job_usable",
+            "dispatch_allowed": True,
+            "blocked_pre_dispatch": False,
+            "requested": [],
+            "included": [],
+            "omitted": [],
+            "observed": [],
+            "reasons": [],
+            "authority_unchanged": True,
+            "activated": False,
+            "grants_authority": False,
+            "delivery_authorized": False,
+            "publication": None,
+        }
+
+    cat = {} if pack_catalog is None else dict(pack_catalog)
+    texts = {} if pack_texts is None else dict(pack_texts)
+    requested = [{"skill_id": requested_skill_id, "required": required}]
+
+    manifest = cat.get(requested_skill_id)
+    text = texts.get(requested_skill_id)
+    if manifest is None or text is None:
+        reason = {
+            "code": "missing_required_method" if required else "optional_method_unavailable",
+            "field": f"requested[{requested_skill_id}]",
+            "detail": (
+                f"Required opt-in method {requested_skill_id} is unavailable in the local pack."
+                if required
+                else f"Optional method {requested_skill_id} is unavailable; base job remains usable."
+            ),
+        }
+        return {
+            "schema": METHOD_PACK_SELECTION_SCHEMA,
+            "role": role,
+            "policy_sha256": sha(eff_policy),
+            "decision": "refused" if required else "base_job_usable",
+            "dispatch_allowed": not required,
+            "blocked_pre_dispatch": required,
+            "requested": requested,
+            "included": [],
+            "omitted": [] if required else [reason],
+            "observed": [],
+            "reasons": [reason] if required else [],
+            "authority_unchanged": True,
+            "activated": False,
+            "grants_authority": False,
+            "delivery_authorized": False,
+            "publication": None,
+        }
+
+    admission = evaluate_admission(
+        manifest,
+        role=role,
+        policy=eff_policy,
+        catalog=cat,
+        optional_methods=optional_methods,
+        method_text=text,
+    )
+    if admission["decision"] != "admitted":
+        if required:
+            return {
+                "schema": METHOD_PACK_SELECTION_SCHEMA,
+                "role": role,
+                "policy_sha256": admission["policy_sha256"],
+                "decision": "refused",
+                "dispatch_allowed": False,
+                "blocked_pre_dispatch": True,
+                "requested": requested,
+                "included": [],
+                "omitted": [],
+                "observed": [],
+                "reasons": admission["reasons"],
+                "authority_unchanged": True,
+                "activated": False,
+                "grants_authority": False,
+                "delivery_authorized": False,
+                "publication": None,
+            }
+        return {
+            "schema": METHOD_PACK_SELECTION_SCHEMA,
+            "role": role,
+            "policy_sha256": admission["policy_sha256"],
+            "decision": "base_job_usable",
+            "dispatch_allowed": True,
+            "blocked_pre_dispatch": False,
+            "requested": requested,
+            "included": [],
+            "omitted": [
+                {
+                    "skill_id": requested_skill_id,
+                    "reason": "optional_method_ineligible",
+                    "details": admission["reasons"],
+                }
+            ],
+            "observed": [],
+            "reasons": [],
+            "authority_unchanged": True,
+            "activated": False,
+            "grants_authority": False,
+            "delivery_authorized": False,
+            "publication": None,
+        }
+
+    included = [
+        {
+            "skill_id": manifest["skill_id"],
+            "version": manifest["version"],
+            "content_sha256": manifest["content_sha256"],
+            "adaptation_sha256": manifest["adaptation_sha256"],
+            "qualification_sha256": admission["qualification_sha256"],
+        }
+    ]
+    return {
+        "schema": METHOD_PACK_SELECTION_SCHEMA,
+        "role": role,
+        "policy_sha256": admission["policy_sha256"],
+        "decision": "selected",
+        "dispatch_allowed": True,
+        "blocked_pre_dispatch": False,
+        "requested": requested,
+        "included": included,
+        "omitted": admission["effective_context"]["omitted_optional_methods"],
+        # Offline selection never claims an agent actually observed/loaded the method at runtime.
+        "observed": [],
+        "reasons": [],
+        "authority_unchanged": True,
+        "activated": False,
+        "grants_authority": False,
+        "delivery_authorized": False,
+        "publication": None,
+    }
