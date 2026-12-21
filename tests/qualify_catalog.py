@@ -4,6 +4,7 @@ import os
 import re
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -14,7 +15,12 @@ from unittest.mock import Mock
 from jsonschema import Draft202012Validator
 
 from code_handoff_example import assess
-from protocol_examples import code_examples, compare, native_effect, qa_example, qa_observation
+from protocol_examples import (
+    code_examples, compare, followup_operation, gate_projection,
+    native_effect, qa_example, qa_observation,
+)
+import qualify_transfer
+import test_pilot
 from test_native import CLI, QAIndexFixture, pilot, save
 from manager_sensei import qa_adapter, review_adapter
 from manager_sensei.core import Refusal, build_plan, canonical, parse, sha, validate_candidate, validate_receipt
@@ -1593,3 +1599,161 @@ class InstalledQAResult(QAIndexFixture):
         self.assertEqual(verified, exported)
         gate = parse(self.call(["qa-sensei", "gate", "--bundle", bundle], expected=1))
         self.assertEqual((gate["evidence_integrity"], gate["verdict"]), ("passed", result["assessment"]))
+
+
+class InstalledFollowupProjections(CLI):
+    """Project installed sensei.manager.followup/1.0 records for observe, cancel and reconcile."""
+
+    def setUp(self):
+        super().setUp()
+        self.make_product()
+        self.init(pilot(str(self.repo), self.base))
+        self.settings = self.freeze_qa("baseline")
+        test_pilot.InstalledPilot.instrument(self)
+        self.request = save(self.root / "settings.json", self.settings)
+        self.args = ["submit", "--task-id", "qualify", "--task-revision", "1",
+                     "--command-id", "submit", "--handoff-operation-id", "qa-once",
+                     "--expected-revision", "1", "--input", self.request]
+
+    def follow(self, action, command, revision, *, expected=0):
+        return self.cli("handoff", "--action", action, "--command-id", command,
+                        "--handoff-operation-id", "qa-once", "--submission-id", "submit",
+                        "--expected-revision", revision, expected=expected)
+
+    def test_installed_cancel_and_reconcile_projections_preserve_uncertainty(self):
+        _, validator = projection_schema()
+        self.env["PILOT_LOSE_ACK"] = "qa-sensei"
+        try:
+            self.call([*self.manager, *self.args, "--db", self.db], expected=-signal.SIGKILL)
+        finally:
+            self.env.pop("PILOT_LOSE_ACK")
+        pending = self.cli("status")["data"]
+        submitted = self.cli(*self.args)["data"]
+        exported = self.root / "exported-settings.json"
+        self.cli("export-artifact", "--sha256", submitted["request_sha256"], "--output", exported)
+        request_bytes = exported.read_bytes()
+
+        seen = self.follow("observe", "inspect", pending["revision"])["data"]
+        cancel = self.follow("cancel", "stop", seen["revision"], expected=3)["data"]
+        reconcile = self.follow("reconcile", "readback", cancel["revision"])["data"]
+        recovered = self.cli("status")["data"]
+        settled = self.task(recovered, "qualify")["receipt"]
+        already = self.follow("reconcile", "readback-2", recovered["revision"])["data"]
+
+        self.assertEqual(cancel["outcome"], "cancellation_unsupported")
+        self.assertIs(cancel["cancellation_confirmed"], False)
+        self.assertEqual(reconcile["outcome"], "reconciliation_requested")
+        self.assertEqual(already["outcome"], "already_recorded")
+        self.assertIs(already["unresolved"], False)
+
+        history = self.cli("events")["data"]["events"]
+        by_cmd = {e["operation_id"]: e["payload"]["receipt"]
+                  for e in history if e["kind"] == "native_followup.v1"}
+        for cmd, action, receipt, effects in (
+            ("inspect", "observe", None, "unknown"),
+            ("stop", "cancel", None, "unknown"),
+            ("readback", "reconcile", None, "unknown"),
+            ("readback-2", "reconcile", settled, "confirmed"),
+        ):
+            with self.subTest(command=cmd, action=action):
+                doc = by_cmd[cmd]
+                self.assertIs(doc["cancellation_confirmed"], False)
+                projected = followup_operation(doc, receipt, request_bytes, role="qa", expected_action=action)
+                validator.validate(projected)
+                self.assertEqual(projected["command"], action)
+                self.assertEqual(projected["command_id"], cmd)
+                self.assertEqual(projected["handoff_operation_id"], "qa-once")
+                self.assertIsNone(projected["component_run_ref"])
+                self.assertEqual(projected["effects"], effects)
+                self.assertEqual(projected["request_sha256"], digest(request_bytes))
+                # Tampering cancellation_confirmed must fail projection validation.
+                with self.assertRaises(Refusal):
+                    followup_operation(doc | {"cancellation_confirmed": True}, receipt,
+                                       request_bytes, role="qa", expected_action=action)
+
+        # Contrast proven not_sent (missing Code journal) with unknown dispatch above: both lack run IDs.
+        missing = self.root / "absent.db"
+        reply = parse(self.call(["code-sensei", "--state-dir", self.root / "empty", "--json",
+                                 "manager-handoff", "freeze", "--run-id", "00000000-0000-4000-8000-000000000018",
+                                 "--journal", missing, "--operation-id", "absent"], expected=3))
+        self.assertIsNone(reply["run_id"])
+        self.assertEqual(reply["errors"][0]["effect_outcome"], "not_sent")
+        not_sent = by_cmd["stop"] | {"effects": "not_sent"}
+        projected_not_sent = followup_operation(not_sent, None, request_bytes, role="qa", expected_action="cancel")
+        validator.validate(projected_not_sent)
+        self.assertEqual(projected_not_sent["effects"], "not_sent")
+        self.assertIsNone(projected_not_sent["component_run_ref"])
+
+
+class InstalledKeyedFollowupProjections(qualify_transfer.TransferFixture):
+    """Project Code cancel and reconcile follow-ups while retaining the bound run ID."""
+
+    def test_code_cancel_and_reconcile_projections_preserve_run_id(self):
+        _, validator = projection_schema()
+        self.prepare()
+        before = self.cli("status")["data"]
+        submitted = self.cli("submit", "--task-id", "implement", "--task-revision", "1",
+                             "--command-id", "implement-once", "--handoff-operation-id", "op-implement",
+                             "--expected-revision", before["revision"],
+                             "--input", save(self.root / "implementation.json", self.settings))["data"]
+        exported = self.root / "exported-impl.json"
+        self.cli("export-artifact", "--sha256", submitted["request_sha256"], "--output", exported)
+        request_bytes = exported.read_bytes()
+        receipt = self.task(self.cli("status")["data"], "implement")["receipt"]
+        for action in ("cancel", "reconcile"):
+            revision = self.cli("status")["data"]["revision"]
+            self.cli("handoff", "--action", action, "--command-id", "check-" + action,
+                     "--handoff-operation-id", "op-implement", "--submission-id", "implement-once",
+                     "--expected-revision", revision, expected=3 if action == "cancel" else 0)
+        history = self.cli("events")["data"]["events"]
+        by_cmd = {e["operation_id"]: e["payload"]["receipt"]
+                  for e in history if e["kind"] == "native_followup.v1"}
+        for action in ("cancel", "reconcile"):
+            doc = by_cmd["check-" + action]
+            projected = followup_operation(doc, receipt, request_bytes, role="code", expected_action=action)
+            validator.validate(projected)
+            self.assertEqual(projected["command"], action)
+            self.assertEqual(projected["component_run_ref"], self.run)
+            self.assertEqual(projected["effects"], "confirmed")
+            self.assertEqual(projected["subject"]["role"], "code")
+
+
+class InstalledGateProjection(qualify_transfer.TransferFixture):
+    """Project one common-subject passing sensei.gate/1.0 from the full four-wheel workflow."""
+
+    def test_passing_common_subject_gate_projection_and_drift_refusal(self):
+        _, validator = projection_schema()
+        self.prepare()
+        self.dispatch("implement", self.settings)
+        self.dispatch("review", self.review)
+        self.cli("resume")
+        self.dispatch("qa", self.qa)
+        self.dispatch("continuity", {})
+        report = self.cli("gate")["data"]
+        plan = parse((self.root / "workflow.json").read_bytes())
+        decision = self.cli("gate", "--require-current", "--decision")["data"]
+
+        projected = gate_projection(decision, report, plan)
+        validator.validate(projected)
+        self.assertEqual(projected["schema"], "sensei.gate/1.0")
+        self.assertEqual(projected["workflow_id"], plan["workflow_id"])
+        self.assertEqual(projected["candidate_sha256"], sha(self.candidate))
+        self.assertEqual(projected["evidence_sha256"], sha(report))
+        self.assertEqual(projected["policy_sha256"], decision["policy_sha256"])
+        self.assertEqual(projected["decision"], "passed")
+        self.assertEqual(projected["obligations"], [])
+        self.assertIs(projected["delivery_authorized"], False)
+
+        # Delivery authorization can never be flipped to true.
+        with self.assertRaises(Refusal):
+            gate_projection(decision | {"delivery_authorized": True}, report, plan)
+
+        # Checkout drift turns the projected gate blocked without altering prior evidence.
+        (self.repo / "unexpected").write_text("unexpected input\n")
+        drift_decision = self.cli("gate", "--decision", "--require-current", expected=3)["data"]
+        drift_gate = gate_projection(drift_decision, report, plan)
+        validator.validate(drift_gate)
+        self.assertEqual(drift_gate["decision"], "blocked")
+        self.assertEqual(drift_gate["obligations"], ["current_candidate"])
+        self.assertEqual(drift_gate["evidence_sha256"], sha(report))
+        self.assertIs(drift_gate["delivery_authorized"], False)

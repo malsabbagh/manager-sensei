@@ -78,26 +78,186 @@ def code_examples(inputs, revisions):
     return {"task": task, "context": context, "operation": operation, "artifact": ref, "result": result, "gate": gate}
 
 
+_ROLE_COMPONENTS = {"code": "code-sensei", "review": "review-sensei", "qa": "qa-sensei"}
+_FOLLOWUP_FIELDS = (
+    "schema", "action", "outcome", "component", "unresolved", "receipt_sha256", "effects",
+    "workflow_id", "task_id", "task_revision", "command_id", "handoff_operation_id",
+    "request_sha256", "native_run_id", "cancellation_confirmed",
+)
+_DECISION_FIELDS = (
+    "schema", "workflow_id", "revision", "plan_sha256", "policy_sha256",
+    "behavior_sha256", "candidate_sha256", "evidence_sha256", "tasks",
+    "proof_scope", "current_candidate", "decision", "unresolved_operations",
+    "delivery_authorized",
+)
+_REPORT_FIELDS = (
+    "workflow_id", "revision", "dispatch", "behavior_digest", "candidate",
+    "tasks", "proof_scope", "native_evidence_complete", "complete",
+    "unresolved_operations",
+)
+_DECISION_TASK_FIELDS = (
+    "task_id", "role", "task_revision", "subject_sha256", "receipt_sha256",
+    "verified_failure", "outcomes", "effects", "obligation_sha256",
+    "required_criteria", "state", "reasons",
+)
+
+
+def followup_operation(followup, receipt, request_bytes, *, role, expected_action=None):
+    """Project a sensei.manager.followup/1.0 receipt to sensei.operation/1.0 without inventing confirmation."""
+    check(role in _ROLE_COMPONENTS, "Unsupported follow-up role.")
+    fields(followup, _FOLLOWUP_FIELDS, "follow-up")
+    check(followup["schema"] == "sensei.manager.followup/1.0", "Expected sensei.manager.followup/1.0.")
+    action = followup["action"]
+    check(action in ("observe", "cancel", "reconcile"), "Unsupported follow-up action.")
+    if expected_action is not None:
+        check(action == expected_action, "Unexpected follow-up action.")
+    check(followup["component"] == _ROLE_COMPONENTS[role], "Follow-up component conflicts with role.")
+    check(type(followup["task_revision"]) is int and followup["task_revision"] >= 1,
+          "Invalid follow-up task revision.")
+    check(type(followup["unresolved"]) is bool, "Invalid follow-up unresolved flag.")
+    check(followup["cancellation_confirmed"] is False,
+          "Native route cannot manufacture cancellation confirmation.")
+    run_ref = followup["native_run_id"]
+    if role != "code":
+        check(run_ref is None, "Non-Code locator cannot be projected as a native run ID.")
+    else:
+        check(run_ref is None or type(run_ref) is str, "Invalid Code run reference.")
+    if action == "observe":
+        check(followup["outcome"] == "observed", "Unexpected observe outcome.")
+    elif action == "cancel":
+        check(followup["outcome"] == "cancellation_unsupported",
+              "Unexpected cancel outcome; confirmation cannot be manufactured.")
+    else:
+        expected_outcome = "reconciliation_requested" if followup["unresolved"] else "already_recorded"
+        check(followup["outcome"] == expected_outcome,
+              "Reconcile outcome conflicts with unresolved status.")
+    check(type(request_bytes) is bytes and followup["request_sha256"] == digest(request_bytes),
+          "Follow-up differs from the submitted request bytes.")
+    effects = native_effect(followup["effects"])
+    if receipt is None:
+        check(followup["receipt_sha256"] is None, "Missing receipt cannot carry a receipt digest.")
+        check(followup["unresolved"] is True, "Missing receipt must remain unresolved.")
+        check(effects in ("unknown", "not_sent"), "Missing receipt cannot confirm effects.")
+        check(followup["outcome"] != "already_recorded",
+              "Missing receipt cannot report already_recorded.")
+    else:
+        validate_receipt(receipt)
+        check(followup["receipt_sha256"] == sha(receipt)
+              and all(followup[k] == receipt[k] for k in ("workflow_id", "task_id", "handoff_operation_id", "effects")),
+              "Follow-up differs from the retained receipt.")
+        expected_unresolved = receipt["effects"] == "unknown" or bool(receipt["obligations"])
+        check(followup["unresolved"] is expected_unresolved,
+              "Follow-up unresolved flag conflicts with the retained receipt.")
+    subject = {k: followup[k] for k in ("workflow_id", "task_id", "task_revision")} | {"role": role}
+    return {"schema": "sensei.operation/1.0", "subject": subject, "command": action,
+            "command_id": followup["command_id"], "handoff_operation_id": followup["handoff_operation_id"],
+            "request_sha256": followup["request_sha256"], "component_run_ref": run_ref,
+            "effects": effects}
+
+
 def qa_observation(followup, receipt, request_bytes):
     """Use the follow-up event's nested command receipt and the QA receipt from status."""
+    check(receipt is not None, "Expected a settled QA receipt.")
     validate_receipt(receipt)
-    fields(followup, ("schema", "action", "outcome", "component", "unresolved", "receipt_sha256", "effects",
-                      "workflow_id", "task_id", "task_revision", "command_id", "handoff_operation_id",
-                      "request_sha256", "native_run_id"), "QA follow-up")
+    fields(followup, _FOLLOWUP_FIELDS, "QA follow-up")
     check(followup["schema"] == "sensei.manager.followup/1.0" and followup["action"] == "observe"
           and followup["outcome"] == "observed" and followup["component"] == "qa-sensei"
           and followup["unresolved"] is False and followup["native_run_id"] is None,
           "Expected a settled QA observation.")
-    check(type(request_bytes) is bytes and followup["request_sha256"] == digest(request_bytes),
-          "Observation differs from the submitted QA settings.")
-    check(followup["receipt_sha256"] == sha(receipt)
-          and all(followup[k] == receipt[k] for k in ("workflow_id", "task_id", "handoff_operation_id", "effects")),
-          "Observation differs from the retained QA receipt.")
-    subject = {k: followup[k] for k in ("workflow_id", "task_id", "task_revision")} | {"role": "qa"}
-    return {"schema": "sensei.operation/1.0", "subject": subject, "command": followup["action"],
-            "command_id": followup["command_id"], "handoff_operation_id": followup["handoff_operation_id"],
-            "request_sha256": followup["request_sha256"], "component_run_ref": followup["native_run_id"],
-            "effects": native_effect(followup["effects"])}
+    return followup_operation(followup, receipt, request_bytes, role="qa", expected_action="observe")
+
+
+def gate_projection(decision, report, plan):
+    """Project a sensei.manager.decision/1.0 snapshot to sensei.gate/1.0 with full provenance checks."""
+    validate_native_plan(plan)
+    fields(decision, _DECISION_FIELDS, "manager decision")
+    fields(report, _REPORT_FIELDS, "manager report")
+    check(decision["schema"] == "sensei.manager.decision/1.0", "Expected sensei.manager.decision/1.0.")
+    check(decision["delivery_authorized"] is False, "Gate projection cannot authorize delivery.")
+    check(report["dispatch"] == "fixed_native_cli", "Gate projection requires a native workflow report.")
+    check(decision["workflow_id"] == report["workflow_id"] == plan["workflow_id"],
+          "Gate workflow identity mismatch.")
+    check(decision["revision"] == report["revision"], "Gate revision differs from report.")
+    check(decision["proof_scope"] == report["proof_scope"], "Gate proof scope differs from report.")
+    check(decision["plan_sha256"] == sha(plan), "Gate plan digest mismatch.")
+    check(decision["evidence_sha256"] == sha(report), "Gate evidence digest mismatch.")
+    check(decision["behavior_sha256"] == report["behavior_digest"], "Gate behavior digest mismatch.")
+    current = decision["current_candidate"]
+    if current is not None:
+        fields(current, ("status", "reason"), "current candidate status")
+    policy = {"schema": "sensei.manager.decision/1.0", "require_current": current is not None,
+              "behavior_sha256": report["behavior_digest"], "approvals": plan["approvals"]}
+    check(decision["policy_sha256"] == sha(policy), "Gate policy digest mismatch.")
+    candidate = report["candidate"]
+    check(type(candidate) is dict and decision["candidate_sha256"] == sha(candidate),
+          "Gate requires one common candidate subject digest.")
+    outcome = decision["decision"]
+    check(outcome in ("passed", "failed", "blocked", "needs_decision"), "Unsupported gate decision.")
+    check(type(decision["unresolved_operations"]) is list
+          and type(report["unresolved_operations"]) is list,
+          "Invalid unresolved operations list.")
+    expected_unresolved = [{k: op[k] for k in ("task_id", "operation_id", "action")}
+                           for op in report["unresolved_operations"]]
+    check(decision["unresolved_operations"] == expected_unresolved,
+          "Gate unresolved operations differ from report.")
+    check(type(decision["tasks"]) is list and type(report["tasks"]) is list
+          and len(decision["tasks"]) == len(plan["tasks"]) == len(report["tasks"]),
+          "Gate must cover every task in the plan.")
+    obligations = []
+    candidate_roles = set()
+    for task, drow, rrow in zip(plan["tasks"], decision["tasks"], report["tasks"], strict=True):
+        fields(drow, _DECISION_TASK_FIELDS, "decision task")
+        fields(rrow, ("task_id", "role", "state", "receipt", "blockers"), "report task")
+        check((task["task_id"], task["role"]) == (drow["task_id"], drow["role"]) == (rrow["task_id"], rrow["role"]),
+              "Gate task order or role mismatch.")
+        receipt = rrow["receipt"]
+        if receipt is None:
+            check(drow["receipt_sha256"] is None and drow["subject_sha256"] is None,
+                  "Missing receipt cannot supply gate evidence digests.")
+        else:
+            validate_receipt(receipt)
+            check(drow["receipt_sha256"] == sha(receipt), "Decision task receipt digest mismatch.")
+            check(drow["subject_sha256"] == sha(receipt["candidate"]), "Decision task subject digest mismatch.")
+            check(drow["effects"] == native_effect(receipt["effects"]), "Decision task effects mismatch.")
+            check(drow["outcomes"] == receipt["criteria"], "Decision task outcomes mismatch.")
+            check(drow["obligation_sha256"] == [sha(item) for item in receipt["obligations"]],
+                  "Decision task obligations mismatch.")
+        binds_candidate = "candidate" in task["inputs"] or task["role"] == "code"
+        if binds_candidate and receipt is not None:
+            check(receipt["candidate"] == candidate
+                  and drow["subject_sha256"] == decision["candidate_sha256"],
+                  "Candidate-bound task references a different subject.")
+            candidate_roles.add(task["role"])
+        if drow["state"] != "passed":
+            obligations.append(task["task_id"])
+    if current is not None and current != {"status": "verified", "reason": None}:
+        obligations.append("current_candidate")
+    obligations = sorted(set(obligations))
+    if outcome == "passed":
+        check(report["native_evidence_complete"] is True and report["complete"] is True,
+              "Passing gate requires complete native evidence.")
+        check(not decision["unresolved_operations"], "Passing gate cannot retain unresolved operations.")
+        check(current is None or current == {"status": "verified", "reason": None},
+              "Passing gate requires a verified current candidate when checked.")
+        check(not obligations, "Passing gate cannot retain open task obligations.")
+        check({"code", "review", "qa", "manager"} <= candidate_roles,
+              "Passing gate must bind all four roles to the common candidate subject.")
+        for task, drow, rrow in zip(plan["tasks"], decision["tasks"], report["tasks"], strict=True):
+            check(drow["state"] == "passed" and drow["verified_failure"] is False
+                  and drow["effects"] == "confirmed" and not drow["obligation_sha256"]
+                  and not drow["reasons"] and rrow["receipt"] is not None
+                  and drow["outcomes"] == dict.fromkeys(task["acceptance"], "passed"),
+                  "Passing gate task is incomplete or unconfirmed.")
+    return {
+        "schema": "sensei.gate/1.0",
+        "workflow_id": decision["workflow_id"],
+        "candidate_sha256": decision["candidate_sha256"],
+        "policy_sha256": decision["policy_sha256"],
+        "evidence_sha256": decision["evidence_sha256"],
+        "decision": outcome,
+        "obligations": obligations,
+        "delivery_authorized": False,
+    }
 
 
 def qa_task_outcomes(plan, export, native, outcomes):

@@ -55,7 +55,7 @@ and zero model submissions. None of these approvals covers real product work.
 | 3. State mapping | Verified | The scoped Code example maps `propose_patch` to `implement`. [Effects](https://github.com/malsabbagh/manager-sensei/actions/runs/50442056373/job/155640438500#step:7:351) retain `not_sent`, `unknown` and `confirmed`. Assessment `pending` and publication `not_requested` stay separate. |
 | 4. Retained artifacts | Partial | [Invoice readback](https://github.com/malsabbagh/manager-sensei/actions/runs/50442056373/job/155640438500#step:7:345) restores seven files per case by producer, length and digest. Both exports verify. The 325-cent baseline fails and the 725-cent candidate passes. [Clean 40-hex identities](https://github.com/malsabbagh/manager-sensei/actions/runs/50442056373/job/155640438500#step:7:349) and [66 indexed entries](https://github.com/malsabbagh/manager-sensei/actions/runs/50442056373/job/155640438500#step:7:508) have separate checks. The 66-entry test covers native import. Maximum-size protocol reconstruction remains unverified. |
 | 5. Corpus and refusals | Partial | [Ordered inventory](https://github.com/malsabbagh/manager-sensei/actions/runs/50442056373/job/155640438500#step:7:318) covers additions, deletion, spaces, Unicode and U+2028. [Refusals](https://github.com/malsabbagh/manager-sensei/actions/runs/50442056373/job/155640438500#step:7:319) cover malformed diffs. [Catalog checks](https://github.com/malsabbagh/manager-sensei/actions/runs/50442056373/job/155640438500#step:7:350) reject conflicting roles, partial evidence, duplicate keys, nonfinite values and unknown versions or outcomes. Build and capability checks have the limits in #7 row 3. |
-| 6. Gate provenance | Partial | [Example adapters](https://github.com/malsabbagh/manager-sensei/blob/5ccada2d196f9ea5bad9811936d6d06b2adf2a81/tests/protocol_examples.py#L31-L83) derive a blocked gate from the checkpoint and fixture policy. Context inclusion is unknown. The [native catalog](native-catalog.md) uses distinct subjects. A passing protocol gate for one common subject remains unverified. |
+| 6. Gate provenance | Verified (offline) | [Example adapters](https://github.com/malsabbagh/manager-sensei/blob/5ccada2d196f9ea5bad9811936d6d06b2adf2a81/tests/protocol_examples.py#L31-L83) derive a blocked gate from the checkpoint and fixture policy. In addition, [`gate_projection`](../tests/protocol_examples.py) (exercised in [`tests/test_protocol_projections.py`](../tests/test_protocol_projections.py) and `InstalledGateProjection` in [`tests/qualify_catalog.py`](../tests/qualify_catalog.py)) derives a passing `sensei.gate/1.0` for one common candidate subject across Code, Review, QA and continuity, turns checkout drift into `blocked`, and keeps `delivery_authorized: false`. |
 
 ### Operation coverage
 
@@ -65,10 +65,18 @@ rebuilds the pinned `submit` example and serializes `record` after restart
 from the retained event and status. Only the command and its ID change.
 The test sends no work to Code.
 
-`observe`, `cancel` and `reconcile` remain **unverified** as
-`sensei.operation/1.0` projections. [Native follow-ups](native-handoff.md)
-use `sensei.manager.followup/1.0`. The [installed case](https://github.com/malsabbagh/manager-sensei/actions/runs/50442056373/job/155640438500#step:7:418) records all three actions.
-Cancellation exits 3 with no confirmation that work stopped.
+`observe`, `cancel` and `reconcile` are now verified offline as
+`sensei.operation/1.0` projections via `followup_operation` in
+[`tests/protocol_examples.py`](../tests/protocol_examples.py),
+[`tests/test_protocol_projections.py`](../tests/test_protocol_projections.py),
+`InstalledFollowupProjections` and `InstalledKeyedFollowupProjections` in
+[`tests/qualify_catalog.py`](../tests/qualify_catalog.py). [Native follow-ups](native-handoff.md)
+use `sensei.manager.followup/1.0`, preserving `cancellation_unsupported`,
+`cancellation_confirmed: false`, `not_sent` and `unknown` without manufacturing
+confirmation. Cancellation exits 3 with no confirmation that work stopped.
+Live-route replay across all four interruption windows remains open in
+[#10](https://github.com/malsabbagh/manager-sensei/issues/10) (tracked alongside
+[#18](https://github.com/malsabbagh/manager-sensei/issues/18)).
 
 ## [#21](https://github.com/malsabbagh/manager-sensei/issues/21) · Independent products and ownership
 
