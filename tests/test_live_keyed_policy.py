@@ -118,7 +118,7 @@ def _binding(candidate):
 
 
 def _review_import(candidate, *, accepted=True, verdict="approved", coverage_complete=True,
-                   effect_certainty="confirmed", recovery_state="none", exit_code=0,
+                   effect_certainty="none", recovery_state="none", exit_code=0,
                    obligations=None, publication_status="not_requested", head_sha=None):
     return {
         "schema": lkp.REVIEW_IMPORT_SCHEMA,
@@ -389,6 +389,83 @@ class TestFreezeAndSettleLiveCandidate(unittest.TestCase):
         )
         self.assertEqual(got, self.settled)
 
+    def test_publication_effect_symmetry_accepted_and_rejected(self):
+        for pub, eff in (("not_requested", "none"), ("unpublished", "confirmed")):
+            with self.subTest(accepted=(pub, eff)):
+                rev_imp = _review_import(
+                    self.candidate, publication_status=pub, effect_certainty=eff
+                )
+                settled = {**self.settled, "review_import": rev_imp}
+
+                def fake_invoke(tool, argv, cwd, _imp=rev_imp, _sat=settled, **kwargs):
+                    if "manager-handoff-policy" in argv:
+                        return 0, _envelope("manager-handoff-policy", _policy_data(self.profile))
+                    if "manager-handoff-live" in argv and "freeze" in argv:
+                        return 0, _envelope("manager-handoff-live", self.frozen)
+                    if "review-envelope-import" in argv:
+                        return 0, _envelope("review-envelope-import", _imp)
+                    if "manager-handoff-live" in argv and "settle" in argv:
+                        return 0, _envelope("manager-handoff-live", _sat)
+                    raise AssertionError(f"Unexpected argv: {argv}")
+
+                out = lkp.freeze_and_settle_live_candidate(
+                    state_dir=self.root / "state",
+                    run_id=self.frozen["run_id"],
+                    live_profile=self.profile,
+                    freeze_packet=self.freeze_packet,
+                    diff_bytes=DIFF_BYTES,
+                    review_request_envelope={},
+                    review_result_envelope={},
+                    review_result_bytes=b"{}",
+                    review_outcome_bytes=b"{}",
+                    review_wheel_sha256=review_install.WHEEL_SHA256,
+                    review_capabilities={"version": review_install.VERSION, "capabilities": ["diff_inventory_v1"]},
+                    import_key=f"imp-{pub}-{eff}",
+                    code_tool=self.tool,
+                    invoke_fn=fake_invoke,
+                )
+                self.assertTrue(out["settled"]["independently_accepted"])
+
+        for pub, eff in (
+            ("not_requested", "confirmed"),
+            ("unpublished", "none"),
+            ("unknown", "confirmed"),
+            ("not_requested", "unknown"),
+            ("published", "confirmed"),
+        ):
+            with self.subTest(rejected=(pub, eff)):
+                rev_imp = _review_import(
+                    self.candidate, publication_status=pub, effect_certainty=eff
+                )
+
+                def fake_invoke(tool, argv, cwd, _imp=rev_imp, **kwargs):
+                    if "manager-handoff-policy" in argv:
+                        return 0, _envelope("manager-handoff-policy", _policy_data(self.profile))
+                    if "manager-handoff-live" in argv and "freeze" in argv:
+                        return 0, _envelope("manager-handoff-live", self.frozen)
+                    if "review-envelope-import" in argv:
+                        return 0, _envelope("review-envelope-import", _imp)
+                    raise AssertionError(f"Must not settle bad pair {(pub, eff)}: {argv}")
+
+                with self.assertRaises(Refusal) as err:
+                    lkp.freeze_and_settle_live_candidate(
+                        state_dir=self.root / "state",
+                        run_id=self.frozen["run_id"],
+                        live_profile=self.profile,
+                        freeze_packet=self.freeze_packet,
+                        diff_bytes=DIFF_BYTES,
+                        review_request_envelope={},
+                        review_result_envelope={},
+                        review_result_bytes=b"{}",
+                        review_outcome_bytes=b"{}",
+                        review_wheel_sha256=review_install.WHEEL_SHA256,
+                        review_capabilities={"version": review_install.VERSION, "capabilities": ["diff_inventory_v1"]},
+                        import_key=f"imp-bad-{pub}-{eff}",
+                        code_tool=self.tool,
+                        invoke_fn=fake_invoke,
+                    )
+                self.assertEqual(err.exception.code, "review_import_rejected")
+
 
 class TestLiveGateReadiness(unittest.TestCase):
     def setUp(self):
@@ -489,6 +566,59 @@ class TestLiveGateReadiness(unittest.TestCase):
                 candidate_sha256=self.cand_sha,
                 code_settled={**self.code_settled, "publication": "authorized"},
                 review_import=self.review_imp,
+                qa_verdict=self.qa_pass,
+                continuity_verified=True,
+            )
+        self.assertEqual(err.exception.code, "publication_unauthorized")
+
+    def test_publication_effect_symmetry(self):
+        for pub, eff in (("not_requested", "none"), ("unpublished", "confirmed")):
+            with self.subTest(accepted=(pub, eff)):
+                gate = lkp.evaluate_live_gate_readiness(
+                    workflow_id="wf-live",
+                    policy_sha256=POLICY_SHA,
+                    candidate_sha256=self.cand_sha,
+                    code_settled=self.code_settled,
+                    review_import=_review_import(
+                        self.candidate, publication_status=pub, effect_certainty=eff
+                    ),
+                    qa_verdict=self.qa_pass,
+                    continuity_verified=True,
+                )
+                self.assertEqual(gate["decision"], "passed")
+                self.assertFalse(gate["delivery_authorized"])
+                self.assertIsNone(gate["publication"])
+
+        for pub, eff in (
+            ("not_requested", "confirmed"),
+            ("unpublished", "none"),
+            ("unknown", "confirmed"),
+            ("not_requested", "unknown"),
+        ):
+            with self.subTest(blocked=(pub, eff)):
+                gate = lkp.evaluate_live_gate_readiness(
+                    workflow_id="wf-live",
+                    policy_sha256=POLICY_SHA,
+                    candidate_sha256=self.cand_sha,
+                    code_settled=self.code_settled,
+                    review_import=_review_import(
+                        self.candidate, publication_status=pub, effect_certainty=eff
+                    ),
+                    qa_verdict=self.qa_pass,
+                    continuity_verified=True,
+                )
+                self.assertEqual(gate["decision"], "blocked")
+                self.assertIn("review.not_accepted", gate["obligations"])
+
+        with self.assertRaises(Refusal) as err:
+            lkp.evaluate_live_gate_readiness(
+                workflow_id="wf-live",
+                policy_sha256=POLICY_SHA,
+                candidate_sha256=self.cand_sha,
+                code_settled=self.code_settled,
+                review_import=_review_import(
+                    self.candidate, publication_status="published", effect_certainty="confirmed"
+                ),
                 qa_verdict=self.qa_pass,
                 continuity_verified=True,
             )

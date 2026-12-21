@@ -444,8 +444,87 @@ Added additively on branch `feat/m2-live-lock-and-adapters` without modifying
 - Standalone CI evidence across all four products (`#21`) recorded in
   [installed-evidence.md](docs/installed-evidence.md#unified-m2-live-lock-m2-live-lock-ci-job)
   and [independence.md](docs/independence.md#public-adapter-interfaces).
-- Live provider pilot across four restart windows and native App approval
-  remain open in [Manager #10](https://github.com/malsabbagh/manager-sensei/issues/10).
+- Updated `m2-live-lock` pins to `code-sensei` `0a18620f` (PRs `#105`, `#106`,
+  `#107`) and isolated `review-sensei` `33910cc7` (PRs `#772`, `#773`, `#775`),
+  and aligned `manager_sensei/live_keyed_policy.py` with the closed
+  `not_requested + none` / `unpublished + confirmed` pair symmetry.
+
+## Wave 3 live four-CLI M2 pilot (`#6`, `#10`, `qa-sensei#6`, `code-sensei#75/#83`, `review-sensei#682`)
+
+Executed on `darwin/arm64` / Python `3.14.6` against disposable canary repo
+`malsabbagh/review-sensei-stable-canary` (base
+`b83ef7ed10c4338ff256c7bc0b6cfb73dc972873` -> candidate
+`db871048b4eab418e2075dc2181726a44f22b207`, tree
+`0fd2c4cbce650c7391caca7b698ffd45f8887079`, diff SHA-256
+`384ab712b15cf92d7fbbd3a9361d9b3ea09c64e5e20460069f4a7e9ba2993094`):
+canary [PR #3](https://github.com/malsabbagh/review-sensei-stable-canary/pull/3)
+remains `OPEN` (unmerged).
+
+- **Installed lock:** `manager-sensei` (`0.1.0a1`, wheel SHA-256
+  `a0fa17a91117c1f2d307501ac6614818b2dd6d74aad2df4d83e508ced6ca6773`),
+  `code-sensei` `0a18620f9b5dcffddb264bfffdb640d381318c1b` (wheel SHA-256
+  `4db96ec11353cee7a1c58f68d1039a92fdff54f58ff4f24907b0c3ce18640eaf`),
+  `qa-sensei` `b65715fe9338a498900d151f26ec6fb379d71a48` (wheel SHA-256
+  `5a14493898be1de42ad2f3c48b7e6c300ac73263ab530fff460def9725c495b6`),
+  published `review-sensei==0.9.5` (wheel SHA-256
+  `c3c32333d2b601dc58c45f4123a0400b887cf2e407b8ddca1fa9447bad907e62`), and
+  isolated `review-sensei` `33910cc7f89343ee42fded3c74496d59e56150ad` (wheel
+  SHA-256 `5541853ee565a17476201c8e2c2ff6745ebffefeb4b5df23ab799ea3c574d382`).
+- **Step A admission & Step B baseline QA:** `inspect_live_pair(...)` returned
+  `sensei.manager.live-keyed-policy/1.0` (`live_supported: true`,
+  `dispatch_authorized: false`, `delivery_authorized: false`,
+  `publication: null`). Frozen `python-json-check/1` oracle failed baseline
+  `b83ef7ed` (`verdict: "failed"`, `gate_exit_code: 1`, `hours_to_seconds
+  missing`, export SHA-256
+  `8c14138aef8bbdf37784c47b3b31e58ab6f0843cdb9b68079db2965f0e07b2ae`).
+- **Step C generation & Step D1–D2 candidate QA:** Single live
+  `deepseek-v4.1-flash:cloud` call produced `duration.py` + `test_duration.py`
+  (`dev_test_passed: true`, `provider_calls: 1`, `publication: null`).
+  Candidate QA passed (`verdict: "passed"`, `gate_exit_code: 0`, export SHA-256
+  `e6bd0627dd8957c50b9ba2ba5392c4b0b93b514f804ed3028bfcb05d63f53edf`); offline
+  `qa-sensei verify-export` replay after moving the producer bundle aside
+  succeeded byte-identically (`exit: 0`).
+- **Step D3 independent CLI reviews:**
+  - Cloud review (`cloud-ollama` / `deepseek-v4.1-flash:cloud`): `exit: 0`,
+    `provider_calls: 1`, `structural_retries: 0`, `0` blocking findings (`1`
+    optional low maintainability note).
+  - Native `0.9.5` `--review-evidence` typed review (`local-ollama` /
+    `gemma4:latest`): `exit: 0`, `provider_calls: 1`, `0` comments,
+    `fully_reviewed: true`, `review_status: "complete"`,
+    `policy_sha256: 2020dafacc81c79e02f134fc66d5b0f2c64a5e9c53cff1e5e66d364d3d7b3e9f`.
+- **Step D4 zero-inference import & hosted correspondence:**
+  - `code-sensei review-envelope-import` accepted the typed `not_requested +
+    none` capture (`accepted: true`, `reviews_started: 0`,
+    `zero_inference: true`, `local-ollama -> ollama`, receipt SHA-256
+    `9301183ff044a48ae687b69c2e339ac142caa805fabca2314bf78c47fe2f936e`).
+  - Legacy `cloud-ollama` alias check returned `review_required_fixes` (exit
+    `3`, not `review_provider_mismatch`), confirming both Ollama aliases match.
+  - Hosted canary PR `#3` received native `reviewsensei[bot]` `APPROVED`
+    [review `6434249640`](https://github.com/malsabbagh/review-sensei-stable-canary/pull/3#pullrequestreview-6434249640),
+    `ReviewSensei` check `156499544621` (`success`), and workflow run
+    [`50716532160`](https://github.com/malsabbagh/review-sensei-stable-canary/actions/runs/50716532160).
+  - Live `review-correspondence/2` (`mode: "live"`) returned `status:
+    "corresponds"`, `mapping: "identical"`, `corresponds: true`
+    (`cli_complete: true`, `hosted_complete: true`, `unresolved_findings: {cli:
+    0, hosted: 0}`).
+- **Four restart windows, gate readiness & negative holds:** Window 1
+  pre-dispatch refusal (`disclosure_unapproved`), Windows 2/4 idempotent replay
+  (same receipt SHA-256) + conflicting payload refusal (exit `3`), and Window 3
+  offline `qa-sensei verify-export` (exit `0`) all passed. Four-role
+  `sensei.gate/1.0` returned `decision: "passed"` (evidence SHA-256
+  `3ad526ed7a255f45640cb7e6381f9722473e794d025474345ed872c70a4f6476`,
+  `delivery_authorized: false`, `publication: null`, `fabricated_passes: 0`).
+  All three negative holds held: zero-exit behavioral failure (`qa gate` exit
+  `1`, `decision: "failed"`), missing `COMPLETE` (`verify-export` exit `2`),
+  and post-freeze drift (`decision: "blocked"`, dirty checkout detected).
+- **Interop findings surfaced and resolved:** (1) `review-sensei 0.9.5` emits
+  `"provider": "ollama"` for `--provider local-ollama`/`cloud-ollama` (fixed
+  in `code-sensei` PR `#107` / `0a18620f`); (2) `0.9.5 --review-evidence`
+  supports `local-ollama` only and separates `coverage` (`result.json`) from
+  `review_verdict` (`typed.json["verification"]["result"]`), combined for
+  zero-inference import; (3) `not_requested + none` / `unpublished + confirmed`
+  symmetry aligned across `review-sensei` PR `#775` (`33910cc7`),
+  `code-sensei` PR `#106` (`a7f02f92`), and `manager_sensei/live_keyed_policy.py`.
 
 ## Recording future progress
 

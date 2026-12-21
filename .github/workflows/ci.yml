@@ -357,7 +357,7 @@ jobs:
       - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
         with:
           repository: malsabbagh/code-sensei
-          ref: 0accfa7c723167389df5c41b228ef47b8d9132b2
+          ref: 0a18620f9b5dcffddb264bfffdb640d381318c1b
           path: m2-src/code
           persist-credentials: false
       - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
@@ -369,7 +369,7 @@ jobs:
       - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
         with:
           repository: malsabbagh/review-sensei
-          ref: 2bc7239bef3fa5afedfb739827a35fda8127ab7a
+          ref: 33910cc7f89343ee42fded3c74496d59e56150ad
           path: m2-src/review
           persist-credentials: false
       - name: Build unified four-wheel lock and run M2 qualification (zero skips)
@@ -380,9 +380,9 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           src="$GITHUB_WORKSPACE/m2-src"
-          test "$(git -C "$src/code" rev-parse HEAD)" = "0accfa7c723167389df5c41b228ef47b8d9132b2"
+          test "$(git -C "$src/code" rev-parse HEAD)" = "0a18620f9b5dcffddb264bfffdb640d381318c1b"
           test "$(git -C "$src/qa" rev-parse HEAD)" = "b65715fe9338a498900d151f26ec6fb379d71a48"
-          test "$(git -C "$src/review" rev-parse HEAD)" = "2bc7239bef3fa5afedfb739827a35fda8127ab7a"
+          test "$(git -C "$src/review" rev-parse HEAD)" = "33910cc7f89343ee42fded3c74496d59e56150ad"
           wheels="$RUNNER_TEMP/m2-wheels"
           rev_src_wheels="$RUNNER_TEMP/m2-review-source-wheels"
           out="$RUNNER_TEMP/m2-live-lock-evidence"
@@ -392,7 +392,7 @@ jobs:
           python -m pip download --no-deps --only-binary=:all: --dest "$wheels" 'review-sensei==0.9.5'
           published="$wheels/review_sensei-0.9.5-py3-none-any.whl"
           printf '%s  %s\n' c3c32333d2b601dc58c45f4123a0400b887cf2e407b8ddca1fa9447bad907e62 "$published" | shasum -a 256 -c -
-          # Build review-sensei 2bc7239b (#772/#773) into its own isolated check venv.
+          # Build review-sensei 33910cc7 (#772/#773/#775) into its own isolated check venv.
           python -m pip wheel --no-deps --no-build-isolation --wheel-dir "$rev_src_wheels" "$src/review"
           python -m venv "$RUNNER_TEMP/m2-review-source-venv"
           "$RUNNER_TEMP/m2-review-source-venv/bin/python" -m pip install "$rev_src_wheels"/review_sensei-*.whl
@@ -437,9 +437,9 @@ jobs:
           rev_src = {p.name: sha_file(p) for p in sorted(pathlib.Path(sys.argv[2]).glob("*.whl"))}
           print(json.dumps({
               "manager_sha": sys.argv[3],
-              "code_sha": "0accfa7c723167389df5c41b228ef47b8d9132b2",
+              "code_sha": "0a18620f9b5dcffddb264bfffdb640d381318c1b",
               "qa_sha": "b65715fe9338a498900d151f26ec6fb379d71a48",
-              "review_source_sha": "2bc7239bef3fa5afedfb739827a35fda8127ab7a",
+              "review_source_sha": "33910cc7f89343ee42fded3c74496d59e56150ad",
               "published_review_095_sha256": "c3c32333d2b601dc58c45f4123a0400b887cf2e407b8ddca1fa9447bad907e62",
               "wheels": wheels,
               "review_source_wheels": rev_src,
