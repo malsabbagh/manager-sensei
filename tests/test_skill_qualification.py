@@ -833,5 +833,233 @@ class DecisionAndCatalogTests(unittest.TestCase):
         self.assertEqual(by_id["pstack.maintain-verification-skill"]["decision"], "deferred")
 
 
+class DependencyPolicyEnforcementTests(unittest.TestCase):
+    """Regression suite for #94: enforce role/policy checks across all included dependencies."""
+
+    def _qa_review_policy(self) -> dict:
+        return {
+            "allowed_capabilities": ["qualify_evidence"],
+            "permitted_effects": ["emit_report", "read_evidence", "read_source"],
+            "allowed_redistribution": ["internal_only", "permitted_with_notice"],
+            "allow_network": False,
+            "allow_verification_recipe_changes": False,
+        }
+
+    def _opt_pin(self, manifest: dict) -> dict:
+        return {
+            "skill_id": manifest["skill_id"],
+            "version": manifest["version"],
+            "content_sha256": manifest["content_sha256"],
+            "adaptation_sha256": manifest["adaptation_sha256"],
+        }
+
+    def test_qa_and_review_exclude_code_only_writer_via_caller_options_and_dependencies(self):
+        catalog = build_pstack_0_15_49_catalog()
+        prove = catalog["pstack.principle-prove-it-works"]
+        tdd = catalog["pstack.tdd"]
+        policy = self._qa_review_policy()
+
+        for role in ("qa", "review"):
+            # Direct TDD check fails for both QA and Review.
+            direct = evaluate_admission(tdd, role=role, policy=policy, catalog=catalog)
+            self.assertEqual(direct["decision"], "blocked")
+            direct_codes = {r["code"] for r in direct["reasons"]}
+            self.assertIn("unsupported_role", direct_codes)
+            self.assertIn("unsupported_capability", direct_codes)
+            self.assertIn("forbidden_effect", direct_codes)
+
+            # Caller option referencing exact catalog TDD pin must NOT be included.
+            opt_res = evaluate_admission(
+                prove,
+                role=role,
+                policy=policy,
+                catalog=catalog,
+                optional_methods=[self._opt_pin(tdd)],
+            )
+            self.assertEqual(opt_res["decision"], "admitted")
+            self.assertEqual(opt_res["effective_context"]["included_optional_methods"], [])
+            omitted = opt_res["effective_context"]["omitted_optional_methods"]
+            self.assertEqual([o["skill_id"] for o in omitted], ["pstack.tdd"])
+            self.assertIn("ineligible", omitted[0]["reason"])
+            self.assertNotIn("workspace_write", opt_res["effective_context"]["declared_effects"])
+            self.assertIs(opt_res["activated"], False)
+
+            # Direct required dependency on TDD blocks pre-dispatch.
+            req_root = _make_manifest(
+                f"synth.{role}-req-tdd",
+                supported_roles=[role],
+                capabilities=["qualify_evidence"],
+                effect_categories=["emit_report", "read_evidence", "read_source"],
+                dependencies=[
+                    _dep_ref(tdd, required=True, transitive=False, introduced_by=[f"synth.{role}-req-tdd"]),
+                ],
+            )
+            req_res = evaluate_admission(req_root, role=role, policy=policy, catalog=catalog)
+            self.assertEqual(req_res["decision"], "blocked")
+            self.assertIs(req_res["blocked_pre_dispatch"], True)
+            self.assertIs(req_res["dispatch_allowed"], False)
+            self.assertEqual(req_res["effective_context"]["included_required_methods"], [])
+            self.assertNotIn("workspace_write", req_res["effective_context"]["declared_effects"])
+            req_codes = {r["code"] for r in req_res["reasons"]}
+            self.assertIn("unsupported_role", req_codes)
+            self.assertIn("forbidden_effect", req_codes)
+
+            # Direct optional dependency on TDD is omitted with reason, never included.
+            opt_root = _make_manifest(
+                f"synth.{role}-opt-tdd",
+                supported_roles=[role],
+                capabilities=["qualify_evidence"],
+                effect_categories=["emit_report", "read_evidence", "read_source"],
+                dependencies=[
+                    _dep_ref(tdd, required=False, transitive=False, introduced_by=[f"synth.{role}-opt-tdd"]),
+                ],
+            )
+            opt_dep_res = evaluate_admission(opt_root, role=role, policy=policy, catalog=catalog)
+            self.assertEqual(opt_dep_res["decision"], "admitted")
+            self.assertEqual(opt_dep_res["effective_context"]["included_optional_methods"], [])
+            self.assertEqual(
+                [o["skill_id"] for o in opt_dep_res["effective_context"]["omitted_optional_methods"]],
+                ["pstack.tdd"],
+            )
+            self.assertIn("ineligible", opt_dep_res["effective_context"]["omitted_optional_methods"][0]["reason"])
+            self.assertNotIn("workspace_write", opt_dep_res["effective_context"]["declared_effects"])
+
+    def test_nested_diamond_required_wins_and_effective_inventory_recomputed(self):
+        # Code control: compatible graph aggregates capabilities/effects across included methods.
+        writer = _make_manifest(
+            "dep.writer",
+            supported_roles=["code"],
+            capabilities=["propose_patch"],
+            effect_categories=["local_test", "workspace_write"],
+        )
+        helper = _make_manifest(
+            "dep.helper",
+            supported_roles=["code", "qa"],
+            capabilities=["design_behavioral_tests"],
+            effect_categories=["emit_report", "read_source"],
+            dependencies=[_dep_ref(writer, required=True, transitive=False, introduced_by=["dep.helper"])],
+        )
+        opt_branch = _make_manifest(
+            "dep.opt-branch",
+            supported_roles=["code", "qa"],
+            capabilities=["qualify_evidence"],
+            effect_categories=["read_evidence"],
+            dependencies=[_dep_ref(writer, required=False, transitive=False, introduced_by=["dep.opt-branch"])],
+        )
+        root_diamond = _make_manifest(
+            "root.diamond",
+            supported_roles=["code", "qa"],
+            capabilities=["qualify_evidence"],
+            effect_categories=["read_source"],
+            dependencies=[
+                _dep_ref(helper, required=True, transitive=False, introduced_by=["root.diamond"]),
+                _dep_ref(opt_branch, required=False, transitive=False, introduced_by=["root.diamond"]),
+                # Diamond shared node: required on helper path, optional on opt-branch path -> required wins.
+                _dep_ref(writer, required=True, transitive=True, introduced_by=["dep.helper", "dep.opt-branch"]),
+            ],
+        )
+        cat = {
+            "dep.writer": writer,
+            "dep.helper": helper,
+            "dep.opt-branch": opt_branch,
+            "root.diamond": root_diamond,
+        }
+
+        code_policy = default_policy(
+            allowed_capabilities=["design_behavioral_tests", "propose_patch", "qualify_evidence"],
+        )
+        code_res = evaluate_admission(root_diamond, role="code", policy=code_policy, catalog=cat)
+        self.assertEqual(code_res["decision"], "admitted")
+        self.assertEqual(
+            code_res["effective_context"]["declared_capabilities"],
+            ["design_behavioral_tests", "propose_patch", "qualify_evidence"],
+        )
+        self.assertEqual(
+            code_res["effective_context"]["declared_effects"],
+            ["emit_report", "local_test", "read_evidence", "read_source", "workspace_write"],
+        )
+        self.assertIs(code_res["activated"], False)
+
+        # For QA (read-only), writer is ineligible -> required path wins and blocks pre-dispatch.
+        qa_policy = self._qa_review_policy()
+        qa_res = evaluate_admission(root_diamond, role="qa", policy=qa_policy, catalog=cat)
+        self.assertEqual(qa_res["decision"], "blocked")
+        self.assertIs(qa_res["blocked_pre_dispatch"], True)
+        self.assertNotIn("workspace_write", qa_res["effective_context"]["declared_effects"])
+        self.assertIn("unsupported_role", {r["code"] for r in qa_res["reasons"]})
+
+    def test_order_invariance_no_input_mutation_and_trust_redistribution_on_deps(self):
+        dep_a = _make_manifest(
+            "dep.alpha",
+            supported_roles=["code"],
+            capabilities=["propose_patch"],
+            effect_categories=["local_test", "read_source"],
+        )
+        dep_b = _make_manifest(
+            "dep.beta",
+            supported_roles=["code"],
+            capabilities=["qualify_evidence"],
+            effect_categories=["emit_report", "workspace_write"],
+        )
+        dep_bad_trust = _make_manifest(
+            "dep.bad-trust",
+            supported_roles=["code"],
+            capabilities=["qualify_evidence"],
+            effect_categories=["read_source"],
+            redistribution="denied",
+            trust_overrides={"auto_activate": True},
+        )
+        root_ab = _make_manifest(
+            "root.order",
+            supported_roles=["code"],
+            capabilities=["design_behavioral_tests"],
+            effect_categories=["read_evidence"],
+            dependencies=[
+                _dep_ref(dep_a, required=True, transitive=False, introduced_by=["root.order"]),
+                _dep_ref(dep_b, required=True, transitive=False, introduced_by=["root.order"]),
+            ],
+        )
+        root_ba = copy.deepcopy(root_ab)
+        root_ba["dependencies"] = list(reversed(root_ab["dependencies"]))
+        policy = default_policy(
+            allowed_capabilities=["design_behavioral_tests", "propose_patch", "qualify_evidence"],
+        )
+        cat_ab = {"dep.alpha": dep_a, "dep.beta": dep_b, "dep.bad-trust": dep_bad_trust}
+        cat_ba = {"dep.bad-trust": dep_bad_trust, "dep.beta": dep_b, "dep.alpha": dep_a}
+        before_root = copy.deepcopy(root_ab)
+        before_cat = copy.deepcopy(cat_ab)
+        before_pol = copy.deepcopy(policy)
+
+        res1 = evaluate_admission(
+            root_ab,
+            role="code",
+            policy=policy,
+            catalog=cat_ab,
+            optional_methods=[self._opt_pin(dep_bad_trust)],
+        )
+        res2 = evaluate_admission(
+            root_ba,
+            role="code",
+            policy=policy,
+            catalog=cat_ba,
+            optional_methods=[self._opt_pin(dep_bad_trust)],
+        )
+        self.assertEqual(root_ab, before_root)
+        self.assertEqual(cat_ab, before_cat)
+        self.assertEqual(policy, before_pol)
+        self.assertEqual(res1["decision"], "admitted")
+        self.assertEqual(res2["decision"], "admitted")
+        self.assertEqual(res1["effective_context"], res2["effective_context"])
+        self.assertEqual(res1["reasons"], res2["reasons"])
+        self.assertEqual(
+            [o["skill_id"] for o in res1["effective_context"]["omitted_optional_methods"]],
+            ["dep.bad-trust"],
+        )
+        self.assertEqual(
+            res1["effective_context"]["declared_effects"],
+            ["emit_report", "local_test", "read_evidence", "read_source", "workspace_write"],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
