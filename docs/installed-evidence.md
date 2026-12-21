@@ -99,3 +99,31 @@ Rerun the [installed suite](native-pilot.md#current-workflow) on the final
 merged builds and after any build change. [Manager #10](https://github.com/malsabbagh/manager-sensei/issues/10)
 separately requires a real authorized candidate, four restart windows and
 native approval for that candidate. CI on these fixtures grants no live authority.
+
+## Unified M2 live lock (`m2-live-lock` CI job)
+
+In addition to the preserved `native-pilot`, `keyed-typed-transfer`, and
+`stage2-rehearsal` jobs, `.github/workflows/ci.yml` adds the unified four-wheel
+`m2-live-lock` job running `tests/qualify_m2_live_lock.py` with zero skips:
+
+| Product | Pinned revision | Role in `m2-live-lock` | Standalone CI run (`#21`) |
+| --- | --- | --- | --- |
+| `manager-sensei` | PR HEAD (`feat/m2-live-lock-and-adapters`) | Live admission (`manager_sensei/live_keyed_policy.py`), freeze/settle orchestration, `sensei.gate/1.0` readiness | [`50702251601`](https://github.com/malsabbagh/manager-sensei/actions/runs/50702251601) (`ea48d3e`) |
+| `code-sensei` | [`0accfa7c723167389df5c41b228ef47b8d9132b2`](https://github.com/malsabbagh/code-sensei/commit/0accfa7c723167389df5c41b228ef47b8d9132b2) (PR #105) | `manager-handoff-policy --live-profile`, `manager-handoff-live`, `protocol-projection`, `review-envelope-import` (`#74`, `#75`, `#83`) | [PR #98 / `50536855159`](https://github.com/malsabbagh/code-sensei/actions/runs/50536855159) (`4f14b3d`) |
+| `qa-sensei` | [`b65715fe9338a498900d151f26ec6fb379d71a48`](https://github.com/malsabbagh/qa-sensei/commit/b65715fe9338a498900d151f26ec6fb379d71a48) (PR #36) | `capabilities --json`, read-only `gate`, format-0 refusal bounds | [`50699530588`](https://github.com/malsabbagh/qa-sensei/actions/runs/50699530588) (`b65715f`) |
+| `review-sensei` (published lock) | `0.9.5` wheel SHA-256 `c3c32333d2b601dc58c45f4123a0400b887cf2e407b8ddca1fa9447bad907e62` | Exact published archive verified by `code-sensei` and `manager-sensei` inside the main 4-wheel env | [PR #770 / `50554214925`](https://github.com/malsabbagh/review-sensei/actions/runs/50554214925) (`796a589`) |
+| `review-sensei` (source check venv) | [`2bc7239bef3fa5afedfb739827a35fda8127ab7a`](https://github.com/malsabbagh/review-sensei/commit/2bc7239bef3fa5afedfb739827a35fda8127ab7a) (PR #772/#773) | Isolated venv (`M2_REVIEW_SOURCE_BIN`) validating `#772` `review-sensei envelope` CLI & `#773` correspondence module presence without clobbering `0.9.5` | [`50701448589`](https://github.com/malsabbagh/review-sensei/actions/runs/50701448589) (`2bc7239`) |
+
+All checks preserve `delivery_authorized: false`, `publication: null`, and
+`fabricated_passes: 0`. Live provider execution and native App approval remain
+open in [Manager #10](https://github.com/malsabbagh/manager-sensei/issues/10).
+
+> **Cross-package `#772` envelope finding surfaced by `m2-live-lock`:**
+> `review-sensei` `2bc7239b` rejects `effect_certainty: "confirmed"` paired with
+> `publication_status: "not_requested"` (`review_envelopes.py`), whereas
+> `code-sensei` `0accfa7c` requires `effect_certainty: "confirmed"` on
+> mandatory imports (`review_envelope_import.py`). The unified lock uses
+> `publication_status: "unpublished"` + `effect_certainty: "confirmed"`, which
+> passes both validators unchanged; aligning the `not_requested` combination is
+> tracked as a cross-package follow-up between `code-sensei#74` and
+> `review-sensei#681`.

@@ -421,6 +421,32 @@ open. The integration control uses local synthetic component state. Manager
 supports the fixed Code Sensei lifecycle and the listed Review and QA profiles.
 Delivery, repair and provider budgets remain component or operator decisions.
 
+## M2 live lock and live keyed adapter (`#7`, `#9`, `#17`, `#18`, `#19`, `#21`, `code-sensei#74/#75/#83`)
+
+Added additively on branch `feat/m2-live-lock-and-adapters` without modifying
+`code_install.py`, `qa_install.py`, `keyed_policy.py`, `native-pilot`,
+`keyed-typed-transfer`, or `stage2-rehearsal`:
+
+- `manager_sensei/live_keyed_policy.py`: `inspect_live_pair(...)`,
+  `freeze_and_settle_live_candidate(...)`, `read_live_handoff(...)`, and
+  `evaluate_live_gate_readiness(...)` wiring `code-sensei` PR #105
+  (`0accfa7c723167389df5c41b228ef47b8d9132b2`) CLI surfaces with
+  `delivery_authorized: false`, `publication: null`, and `fabricated_passes: 0`.
+- `tests/test_live_keyed_policy.py`: stdlib-only unit coverage across Python
+  3.11 and 3.14 (no peer wheels required).
+- `tests/qualify_m2_live_lock.py` and CI job `m2-live-lock`: unified four-wheel
+  qualification (zero skips) pinning `code-sensei`
+  `0accfa7c723167389df5c41b228ef47b8d9132b2`, `qa-sensei`
+  `b65715fe9338a498900d151f26ec6fb379d71a48`, published `review-sensei==0.9.5`
+  (`c3c32333d2b601dc58c45f4123a0400b887cf2e407b8ddca1fa9447bad907e62`), and
+  isolated `review-sensei` `2bc7239bef3fa5afedfb739827a35fda8127ab7a`
+  (`#772`/`#773`).
+- Standalone CI evidence across all four products (`#21`) recorded in
+  [installed-evidence.md](docs/installed-evidence.md#unified-m2-live-lock-m2-live-lock-ci-job)
+  and [independence.md](docs/independence.md#public-adapter-interfaces).
+- Live provider pilot across four restart windows and native App approval
+  remain open in [Manager #10](https://github.com/malsabbagh/manager-sensei/issues/10).
+
 ## Recording future progress
 
 Use a milestone issue for each bounded roadmap item. Record its acceptance

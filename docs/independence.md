@@ -63,7 +63,12 @@ see Code's [packaged guides](https://github.com/malsabbagh/code-sensei/actions/r
 QA's [native invoice verification](https://github.com/malsabbagh/qa-sensei/actions/runs/50280813704/job/155086360621#step:6:64)
 and Review's [published wheel comparison](https://github.com/malsabbagh/review-sensei/blob/12054803528f7e9853c3a06096bffa485bcec90a/docs/validation/review-0.9.5.md#L67-L85).
 The [Manager workflow](../.github/workflows/ci.yml) runs all four standalone
-examples. Each linked product check covers its own inputs.
+examples. Each linked product check covers its own inputs. Standalone CI runs
+for all four products (`#21`):
+- `manager-sensei`: [run `50702251601`](https://github.com/malsabbagh/manager-sensei/actions/runs/50702251601) (`ea48d3e`)
+- `code-sensei` (PR #98): [run `50536855159`](https://github.com/malsabbagh/code-sensei/actions/runs/50536855159) (`4f14b3d`)
+- `qa-sensei`: [run `50699530588`](https://github.com/malsabbagh/qa-sensei/actions/runs/50699530588) (`b65715f`)
+- `review-sensei` (PR #770): [run `50554214925`](https://github.com/malsabbagh/review-sensei/actions/runs/50554214925) (`796a589`)
 
 ## Reproduce the standalone checks
 
