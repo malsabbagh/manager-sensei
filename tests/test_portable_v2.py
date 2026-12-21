@@ -211,6 +211,9 @@ class PortableV2Tests(unittest.TestCase):
             "owner\\repo",
             "single_token",
             "owner/repo with space",
+            "https://user:secret@github.com/owner/repo",
+            "https://token@github.com/owner/repo",
+            "ssh://git:pass@github.com/owner/repo.git",
         ):
             with self.subTest(bad_repo=bad_repo), self.assertRaises(Refusal) as ctx:
                 validate_repository_id(bad_repo)

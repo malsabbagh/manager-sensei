@@ -227,7 +227,19 @@ class TransportV2Tests(unittest.TestCase):
             _make_qa_fixture(num_checks=MAX_QA_CHECKS + 1)
         self.assertIn(ctx.exception.code, {"manifest_limit_exceeded", "stream_limit_exceeded", "check_limit_exceeded"})
 
-        # Single artifact > 1 MiB rejected.
+        # Single artifact at exact 1 MiB succeeds; 1 MiB + 1 byte rejected.
+        exact_ref = build_artifact_ref(
+            artifact_id="exact-1m",
+            kind="qa_stdout",
+            logical_path="bundle/checks/c00/stdout.log",
+            content=b"x" * MAX_ARTIFACT_BYTES,
+            media_type="text/plain",
+            producer="qa-sensei",
+            producer_revision="v2",
+            provenance_class=NATIVE_PROVENANCE,
+            indexed_ordinal=0,
+        )
+        self.assertEqual(exact_ref["bytes"], MAX_ARTIFACT_BYTES)
         with self.assertRaises(Refusal) as ctx:
             build_artifact_ref(
                 artifact_id="too-big",
@@ -241,6 +253,18 @@ class TransportV2Tests(unittest.TestCase):
                 indexed_ordinal=0,
             )
         self.assertEqual((ctx.exception.code, ctx.exception.exit_code), ("artifact_too_large", 3))
+
+        # Non-canonical logical_path for unindexed envelope artifact rejected.
+        non_canon_manifest, non_canon_blobs = _make_qa_fixture(num_checks=1)
+        for ref in non_canon_manifest["artifacts"]:
+            if ref["kind"] == "qa_export":
+                ref["logical_path"] = "other/export.json"
+        non_canon_manifest["transfer_sha256"] = sha(
+            {k: v for k, v in non_canon_manifest.items() if k != "transfer_sha256"}
+        )
+        with self.assertRaises(Refusal) as ctx:
+            verify_transfer(non_canon_manifest, non_canon_blobs)
+        self.assertEqual((ctx.exception.code, ctx.exception.exit_code), ("artifact_integrity", 3))
 
         # Combined stream total > 32 MiB rejected at header verification.
         manifest, blobs = _make_qa_fixture(num_checks=1)

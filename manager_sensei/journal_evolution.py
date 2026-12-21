@@ -17,6 +17,11 @@ import urllib.parse
 from pathlib import Path
 from typing import Any, Callable
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
+
 from .core import HEX, ID, Refusal, canonical, closed, parse, require, sha, string
 from .portable_v2 import DELIVERY_AUTHORIZED, FABRICATED_PASSES, PUBLICATION
 
@@ -114,6 +119,7 @@ def _require_regular_non_symlink(path: Path, code: str = "unsafe_path") -> os.st
 
 
 def _require_quiescent_sqlite(path: Path) -> None:
+    """Refuse if any SQLite sidecar (-wal, -shm, -journal) exists, even zero-length or symlink."""
     for suffix in ("-wal", "-shm", "-journal"):
         sidecar = Path(f"{path}{suffix}")
         try:
@@ -126,38 +132,11 @@ def _require_quiescent_sqlite(path: Path) -> None:
             f"Refusing SQLite journal with symlink {suffix} sidecar.",
             3,
         )
-        require(
-            stat.S_ISREG(st.st_mode) and st.st_size == 0,
+        raise Refusal(
             "journal_active_wal",
-            f"Refusing SQLite journal with active non-empty {suffix} sidecar.",
+            f"Refusing SQLite journal with existing {suffix} sidecar (size={st.st_size}).",
             3,
         )
-
-
-def _clear_stale_sidecars(path: Path) -> list[str]:
-    removed: list[str] = []
-    for suffix in ("-wal", "-shm", "-journal"):
-        sidecar = Path(f"{path}{suffix}")
-        try:
-            st = os.lstat(sidecar)
-        except FileNotFoundError:
-            continue
-        require(
-            not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode),
-            "unsafe_path",
-            f"Refusing rollback with non-regular or symlink {suffix} sidecar.",
-            3,
-        )
-        sidecar.unlink()
-        removed.append(sidecar.name)
-    for suffix in ("-wal", "-shm", "-journal"):
-        sidecar = Path(f"{path}{suffix}")
-        try:
-            os.lstat(sidecar)
-        except FileNotFoundError:
-            continue
-        raise Refusal("rollback_verification_failed", f"Stale {suffix} sidecar remains after rollback.", 3)
-    return removed
 
 
 def _require_hex64(value: Any, where: str) -> str:
@@ -387,7 +366,8 @@ def export_journal_archive(
     _require_ident(archive_id, "archive_id")
     policy = default_retention_policy() if retention_policy is None else validate_retention_policy(retention_policy)
     src = Path(journal_path)
-    info = inspect_journal(src)
+    _require_regular_non_symlink(src)
+    _require_quiescent_sqlite(src)
     dest = Path(archive_dir)
     require(
         not dest.is_symlink() and (not dest.exists() or (dest.is_dir() and not any(dest.iterdir()))),
@@ -397,12 +377,26 @@ def export_journal_archive(
     )
     dest.mkdir(parents=True, exist_ok=True)
 
-    raw = src.read_bytes()
-    require(hashlib.sha256(raw).hexdigest() == info["journal_sha256"], "journal_changed", "Journal changed during export.", 3)
+    # Read source exactly once and inspect the staged snapshot to eliminate double-read races.
+    fd_src = os.open(src, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        with os.fdopen(fd_src, "rb") as fh:
+            raw = fh.read()
+    except OSError as exc:
+        raise Refusal("unsafe_path", "Unable to safely read source journal.", 3) from exc
 
     tmp_journal = dest / f".{ARCHIVE_JOURNAL_FILENAME}.tmp"
     tmp_journal.write_bytes(raw)
     _fire_fault(fault_hook, "after_temp_write")
+
+    info = inspect_journal(tmp_journal)
+    single_sha = hashlib.sha256(raw).hexdigest()
+    require(
+        info["journal_sha256"] == single_sha and info["journal_bytes"] == len(raw),
+        "artifact_integrity",
+        "Staged archive snapshot does not match single-read source buffer.",
+        3,
+    )
 
     manifest: dict[str, Any] = {
         "schema": JOURNAL_ARCHIVE_SCHEMA,
@@ -607,6 +601,13 @@ def archive_journal(
     src = Path(journal_path)
     archive_dir = Path(archive_root) / archive_id
     manifest = export_journal_archive(src, archive_dir, archive_id=archive_id, retention_policy=policy)
+    archived_file = archive_dir / ARCHIVE_JOURNAL_FILENAME
+    require(
+        archived_file.is_file() and _file_sha256(archived_file) == manifest["journal_sha256"],
+        "artifact_integrity",
+        "Archived journal file bytes do not match manifest journal_sha256.",
+        3,
+    )
     require(
         src.exists() and _file_sha256(src) == manifest["journal_sha256"],
         "original_missing",
@@ -754,13 +755,39 @@ def migrate_journal_explicit(
         _fire_fault(fault_hook, "before_atomic_swap")
         _require_regular_non_symlink(src)
         _require_quiescent_sqlite(src)
-        require(
-            _file_sha256(src) == before["journal_sha256"],
-            "journal_changed",
-            "Source journal changed during migration; refusing to overwrite concurrent edits.",
-            3,
-        )
-        os.replace(staged, src)
+        lock_fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            if fcntl is not None:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as exc:
+                    raise Refusal(
+                        "journal_busy",
+                        "Source journal is locked by another process; refusing migration swap.",
+                        3,
+                    ) from exc
+            h = hashlib.sha256()
+            os.lseek(lock_fd, 0, os.SEEK_SET)
+            while True:
+                chunk = os.read(lock_fd, 65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+            require(
+                h.hexdigest() == before["journal_sha256"],
+                "journal_changed",
+                "Source journal changed during migration; refusing to overwrite concurrent edits.",
+                3,
+            )
+            _require_quiescent_sqlite(src)
+            os.replace(staged, src)
+        finally:
+            if fcntl is not None:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            os.close(lock_fd)
     except BaseException:
         if staged.exists():
             staged.unlink()
@@ -820,9 +847,41 @@ def rollback_migration(migration_receipt: dict[str, Any], target_path: str | Pat
         "Migration backup bytes changed; refusing unsafe rollback.",
         3,
     )
+    backup_info = inspect_journal(backup)
+    require(
+        backup_info["journal_version"] == migration_receipt["from_version"]
+        and backup_info["journal_sha256"] == migration_receipt["before_sha256"],
+        "backup_integrity",
+        "Migration backup is not a valid journal matching from_version and before_sha256.",
+        3,
+    )
     target = Path(target_path)
     require(not target.is_symlink(), "unsafe_path", "Rollback target must not be a symlink.", 3)
-    removed_sidecars = _clear_stale_sidecars(target)
+    # Refuse rollback if target has any active/stale SQLite sidecar rather than silently discarding data.
+    _require_quiescent_sqlite(target)
+    if target.exists():
+        _require_regular_non_symlink(target)
+        target_info = inspect_journal(target)
+        if "journal_evolution_meta" in target_info["tables"]:
+            conn_t = _open_readonly(target)
+            try:
+                meta_row = conn_t.execute(
+                    "SELECT migration_id, from_version, before_sha256 FROM journal_evolution_meta WHERE migration_id=?",
+                    (migration_receipt["migration_id"],),
+                ).fetchone()
+            except sqlite3.DatabaseError as exc:
+                raise Refusal("invalid_migration_receipt", "Target migration metadata is unreadable.", 3) from exc
+            finally:
+                conn_t.close()
+            require(
+                meta_row is not None
+                and int(meta_row["from_version"]) == migration_receipt["from_version"]
+                and meta_row["before_sha256"] == migration_receipt["before_sha256"],
+                "invalid_migration_receipt",
+                "Migration receipt does not match the target journal's recorded migration metadata.",
+                3,
+            )
+
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".rollback-journal-", dir=str(target.parent))
     os.close(fd)
@@ -835,7 +894,7 @@ def rollback_migration(migration_receipt: dict[str, Any], target_path: str | Pat
             staged.unlink()
         raise
 
-    removed_sidecars.extend(_clear_stale_sidecars(target))
+    _require_quiescent_sqlite(target)
     restored = inspect_journal(target)
     require(
         restored["journal_sha256"] == migration_receipt["before_sha256"]

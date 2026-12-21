@@ -159,6 +159,14 @@ def validate_repository_id(repository_id: Any) -> str:
             "invalid_repository_id",
             f"Unsupported repository_id URI scheme: {scheme!r}.",
         )
+        authority = rest.split("/", 1)[0]
+        if "@" in authority:
+            userinfo = authority.rsplit("@", 1)[0]
+            require(
+                scheme in {"ssh", "git+ssh", "git"} and ":" not in userinfo,
+                "invalid_repository_id",
+                "repository_id URI must not contain embedded credentials or userinfo.",
+            )
         require(
             ".." not in rest.split("/"),
             "invalid_repository_id",

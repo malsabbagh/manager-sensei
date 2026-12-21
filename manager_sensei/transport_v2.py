@@ -629,13 +629,25 @@ def verify_transfer(
             3,
         )
 
-    # Required unindexed envelope roles.
+    # Required unindexed envelope roles at canonical logical paths.
+    canonical_envelope_paths = {
+        "qa_export": "export.json",
+        "qa_bundle_manifest": "bundle/manifest.json",
+        "qa_complete_marker": "bundle/COMPLETE",
+    }
     require(
-        set(unindexed.keys()) == {"qa_export", "qa_bundle_manifest", "qa_complete_marker"},
+        set(unindexed.keys()) == set(canonical_envelope_paths.keys()),
         "artifact_integrity",
         "Transfer must carry exact unindexed qa_export, qa_bundle_manifest, and qa_complete_marker.",
         3,
     )
+    for env_kind, expected_path in canonical_envelope_paths.items():
+        require(
+            unindexed[env_kind]["logical_path"] == expected_path,
+            "artifact_integrity",
+            f"Envelope artifact {env_kind} must use canonical logical_path {expected_path!r}.",
+            3,
+        )
     require(
         unindexed["qa_export"]["sha256"] == transfer_manifest["export_sha256"]
         and unindexed["qa_bundle_manifest"]["sha256"] == transfer_manifest["manifest_sha256"]
@@ -819,7 +831,10 @@ def materialize_transfer(
                 3,
             )
             content = blobs[ref["sha256"]]
-            fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+            try:
+                fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+            except OSError as exc:
+                raise Refusal("unsafe_path", f"Cannot safely materialize artifact {rel}.", 3) from exc
             with os.fdopen(fd, "wb") as fh:
                 fh.write(content)
             readback = _safe_read_relative(resolved_stage, rel)

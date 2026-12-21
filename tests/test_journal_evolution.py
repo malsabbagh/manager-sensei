@@ -362,7 +362,7 @@ class JournalEvolutionTests(unittest.TestCase):
             self.assertEqual((ctx.exception.code, ctx.exception.exit_code), ("journal_changed", 3))
             self.assertEqual(src.stat().st_size, orig_size + len(mutated_bytes))
 
-            # Clean migration, drop stale -wal and -shm sidecars, verify rollback clears them.
+            # Clean migration, drop stale -wal and -shm sidecars, verify rollback refuses while sidecars exist.
             clean_dir = t / "clean_dir"
             clean_dir.mkdir()
             clean = clean_dir / "clean.sqlite"
@@ -373,15 +373,42 @@ class JournalEvolutionTests(unittest.TestCase):
                 migration_id="mig-clean", from_version=2, to_version=3,
                 authority_ref="auth:mig:clean", migrated_at="2026-12-21T00:00:00Z",
             )
+            # Zero-length sidecar also refuses quiescence check.
             wal_sidecar = Path(f"{clean}-wal")
             shm_sidecar = Path(f"{clean}-shm")
+            wal_sidecar.write_bytes(b"")
+            with self.assertRaises(Refusal) as ctx:
+                rollback_migration(mig, clean)
+            self.assertEqual((ctx.exception.code, ctx.exception.exit_code), ("journal_active_wal", 3))
+            wal_sidecar.unlink()
+
+            # Non-empty sidecars refuse rollback without silently deleting them.
             wal_sidecar.write_bytes(b"stale-v3-wal")
             shm_sidecar.write_bytes(b"stale-v3-shm")
+            with self.assertRaises(Refusal) as ctx:
+                rollback_migration(mig, clean)
+            self.assertEqual((ctx.exception.code, ctx.exception.exit_code), ("journal_active_wal", 3))
+            self.assertTrue(wal_sidecar.exists())
+            self.assertTrue(shm_sidecar.exists())
+
+            # Once sidecars are removed cleanly, rollback restores exact v2 bytes.
+            wal_sidecar.unlink()
+            shm_sidecar.unlink()
             rb = rollback_migration(mig, clean)
             self.assertTrue(rb["rolled_back"])
             self.assertEqual(_file_sha(clean), clean_before)
-            self.assertFalse(wal_sidecar.exists())
-            self.assertFalse(shm_sidecar.exists())
+
+            # Forged receipt with mismatched migration metadata refuses rollback.
+            mig_again = migrate_journal_explicit(
+                clean, t / "bkp-clean-2.sqlite",
+                migration_id="mig-clean-2", from_version=2, to_version=3,
+                authority_ref="auth:mig:clean-2", migrated_at="2026-12-21T00:00:00Z",
+            )
+            forged = dict(mig_again)
+            forged["migration_id"] = "mig-forged"
+            with self.assertRaises(Refusal) as ctx:
+                rollback_migration(forged, clean)
+            self.assertEqual((ctx.exception.code, ctx.exception.exit_code), ("invalid_migration_receipt", 3))
 
 
 if __name__ == "__main__":
