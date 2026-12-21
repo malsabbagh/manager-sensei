@@ -596,8 +596,8 @@ class M2LiveLockQualification(unittest.TestCase):
                 self.assertEqual(err.exception.code, expected_code)
                 self.assertEqual(lkp.read_live_handoff(state_dir=state, run_id=run_record["run_id"]), outcome["settled"])
 
-            # Conflicting payload under SAME import_key is refused.
-            conflict = _build_envelope_bundle(base_sha=base_sha, head_sha=head_sha, raw_diff=diff_bytes, inventory=inventory, model="different-review-model")
+            # Conflicting payload under SAME import_key (same route/model, different publication_status) is refused.
+            conflict = _build_envelope_bundle(base_sha=base_sha, head_sha=head_sha, raw_diff=diff_bytes, inventory=inventory, publication_status="not_requested")
             with self.assertRaises(Refusal) as err:
                 lkp.freeze_and_settle_live_candidate(
                     state_dir=state,
@@ -673,16 +673,41 @@ class M2LiveLockQualification(unittest.TestCase):
 
             # Verify #7 read-only QA invoice replay (baseline fails, candidate passes) with zero writes to producer fixtures.
             qa_src = self._require_env("QA_SENSEI_SOURCE")
-            for case, expected_exit in (("baseline", 1), ("candidate", 0)):
-                bundle = qa_src / "fixtures" / "invoice-v1" / case
-                if bundle.is_dir():
-                    snap_before = _tree_snapshot(bundle)
-                    gate_res = subprocess.run(
-                        ["qa-sensei", "gate", "--bundle", str(bundle)],
-                        capture_output=True, text=True, timeout=30,
-                    )
-                    self.assertEqual(gate_res.returncode, expected_exit, f"qa-sensei gate {case}: {gate_res.stderr}")
-                    self.assertEqual(_tree_snapshot(bundle), snap_before)
+            qa_cases = (
+                ("baseline", 1, "bd714e088be5269cd43833e945d8c5e25d7b30f75f6bdc607d50dc3ac6618c59"),
+                ("candidate", 0, "a5f572467ed185a4102ca7caa0dca651895097df5575819a12fddfe33e3fc603"),
+            )
+            for case, expected_exit, expected_export_sha in qa_cases:
+                case_dir = qa_src / "fixtures" / "manager-m1" / "v1" / case
+                bundle = case_dir / "bundle"
+                export_file = case_dir / "export.json"
+                candidate_file = case_dir / "candidate.json"
+                manifest_file = bundle / "manifest.json"
+                for path in (bundle, export_file, candidate_file, manifest_file):
+                    self.assertTrue(path.exists(), f"Missing pinned QA fixture path: {path}")
+                plan_sha = json.loads(manifest_file.read_text(encoding="utf-8"))["plan_sha256"]
+                self.assertEqual(_sha(export_file.read_bytes()), expected_export_sha)
+                snap_before = _tree_snapshot(case_dir)
+                verify_res = subprocess.run(
+                    [
+                        "qa-sensei", "verify-export",
+                        "--bundle", str(bundle),
+                        "--candidate", str(candidate_file),
+                        "--task-id", "qa",
+                        "--suite", "invoice-total",
+                        "--export", str(export_file),
+                        "--export-sha256", expected_export_sha,
+                        "--plan-sha256", plan_sha,
+                    ],
+                    capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(verify_res.returncode, 0, f"qa-sensei verify-export {case}: {verify_res.stdout} {verify_res.stderr}")
+                gate_res = subprocess.run(
+                    ["qa-sensei", "gate", "--bundle", str(bundle)],
+                    capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(gate_res.returncode, expected_exit, f"qa-sensei gate {case}: {gate_res.stdout} {gate_res.stderr}")
+                self.assertEqual(_tree_snapshot(case_dir), snap_before)
 
     def test_04_wheel_peer_import_isolation_across_all_four_wheels(self):
         wheels = self._require_env("M2_QUALIFICATION_WHEELS")

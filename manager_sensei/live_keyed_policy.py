@@ -47,12 +47,6 @@ _KEY_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
 _DISALLOWED_DESTINATIONS = frozenset({"", "unknown", "unapproved", "any", "*"})
 
 
-def _digest_no_digest_key(value):
-    if isinstance(value, dict) and "digest" in value:
-        return sha({k: v for k, v in value.items() if k != "digest"})
-    return sha(value)
-
-
 def _private_env(root, env_base=None):
     """Construct a minimal environment free of inherited provider secrets or PYTHONPATH."""
     base = os.environ if env_base is None else env_base
@@ -312,7 +306,7 @@ def _decode_error_code(raw):
     return None
 
 
-def inspect_live_pair(
+def _inspect_live_pair_with_tool(
     live_profile,
     *,
     disclosure=None,
@@ -326,12 +320,7 @@ def inspect_live_pair(
     invoke_fn=None,
     env_base=None,
 ):
-    """Read-only admission check against ``code-sensei manager-handoff-policy --live-profile``.
-
-    Refuses unavailable, excluded, fixture, or wrong-wheel routes and invalid
-    disclosure/context/budget metadata before invoking any workflow or dispatch.
-    Never authorizes dispatch, delivery, or publication.
-    """
+    """Internal helper returning both the policy receipt and verified tool descriptor."""
     wheel_pin = review_install.WHEEL_SHA256 if expected_review_wheel_sha256 is None else expected_review_wheel_sha256
     payload_pin = review_install.PAYLOAD_SHA256 if expected_review_payload_sha256 is None else expected_review_payload_sha256
     checked_profile = _validate_live_profile(live_profile, expected_review_wheel_sha256=wheel_pin)
@@ -379,7 +368,7 @@ def inspect_live_pair(
     require(msg.get("ok") is True and msg.get("errors") == [], "live_reader_mismatch",
             "The Code live policy reader returned an error envelope.", 3)
     data = msg.get("data")
-    expected_profile_sha = _digest_no_digest_key(checked_profile)
+    expected_profile_sha = sha(checked_profile)
     expected_data = {
         "schema": CODE_POLICY_SCHEMA,
         "scope": "reader_requirements",
@@ -413,7 +402,7 @@ def inspect_live_pair(
         "The Code live policy reader differs from the approved live handoff contract.",
         3,
     )
-    return {
+    policy = {
         "schema": LIVE_POLICY_SCHEMA,
         "version": __version__,
         "scope": "installed_readers_only",
@@ -429,6 +418,43 @@ def inspect_live_pair(
         "admission": admission,
         "model_submissions": 0,
     }
+    return policy, tool, checked_profile
+
+
+def inspect_live_pair(
+    live_profile,
+    *,
+    disclosure=None,
+    requested_context=None,
+    observed_context=None,
+    budget=None,
+    accounting=None,
+    code_tool=None,
+    expected_review_wheel_sha256=None,
+    expected_review_payload_sha256=None,
+    invoke_fn=None,
+    env_base=None,
+):
+    """Read-only admission check against ``code-sensei manager-handoff-policy --live-profile``.
+
+    Refuses unavailable, excluded, fixture, or wrong-wheel routes and invalid
+    disclosure/context/budget metadata before invoking any workflow or dispatch.
+    Never authorizes dispatch, delivery, or publication.
+    """
+    policy, _, _ = _inspect_live_pair_with_tool(
+        live_profile,
+        disclosure=disclosure,
+        requested_context=requested_context,
+        observed_context=observed_context,
+        budget=budget,
+        accounting=accounting,
+        code_tool=code_tool,
+        expected_review_wheel_sha256=expected_review_wheel_sha256,
+        expected_review_payload_sha256=expected_review_payload_sha256,
+        invoke_fn=invoke_fn,
+        env_base=env_base,
+    )
+    return policy
 
 
 def _check_projection_doc(doc, *, expected_status, expected_accepted):
@@ -581,7 +607,7 @@ def freeze_and_settle_live_candidate(
 
     wheel_pin = review_install.WHEEL_SHA256 if expected_review_wheel_sha256 is None else expected_review_wheel_sha256
     payload_pin = review_install.PAYLOAD_SHA256 if expected_review_payload_sha256 is None else expected_review_payload_sha256
-    policy = inspect_live_pair(
+    policy, tool, checked_profile = _inspect_live_pair_with_tool(
         live_profile,
         disclosure=disclosure,
         requested_context=requested_context,
@@ -594,8 +620,6 @@ def freeze_and_settle_live_candidate(
         invoke_fn=invoke_fn,
         env_base=env_base,
     )
-    tool = _resolve_code_tool(code_tool)
-    checked_profile = _validate_live_profile(live_profile, expected_review_wheel_sha256=wheel_pin)
 
     with TemporaryDirectory(prefix="manager-live-handoff-") as root:
         root_path = Path(root).resolve()
@@ -703,7 +727,7 @@ def freeze_and_settle_live_candidate(
             3,
         )
 
-        frozen_sha = _digest_no_digest_key(frozen)
+        frozen_sha = sha(frozen)
         settle_packet = {
             "request_envelope": review_request_envelope,
             "result_envelope": review_result_envelope,
@@ -807,11 +831,11 @@ def evaluate_live_gate_readiness(
         if code_settled.get("publication") is not None:
             raise Refusal("publication_unauthorized", "Code settlement cannot carry publication authority.", 3)
         if isinstance(code_settled.get("candidate"), dict):
-            code_cand_sha = _digest_no_digest_key(code_settled["candidate"])
+            code_cand_sha = sha(code_settled["candidate"])
         if code_cand_sha is not None and code_cand_sha != candidate_sha256:
             obligations.append("code.subject_mismatch")
         elif code_settled.get("state") == "accepted" and code_settled.get("independently_accepted") is True:
-            evidence["roles"]["code"] = _digest_no_digest_key(code_settled)
+            evidence["roles"]["code"] = sha(code_settled)
         else:
             obligations.append("code.not_accepted")
     else:
@@ -841,7 +865,7 @@ def evaluate_live_gate_readiness(
             and review_import.get("verdict") == "approved"
             and not review_import.get("obligations")
         ):
-            evidence["roles"]["review"] = _digest_no_digest_key(review_import)
+            evidence["roles"]["review"] = sha(review_import)
         else:
             obligations.append("review.not_accepted")
     else:
@@ -859,7 +883,7 @@ def evaluate_live_gate_readiness(
             qa_failed = True
             obligations.append("qa.verified_failure")
             if subject_matches:
-                evidence["roles"]["qa"] = _digest_no_digest_key(qa_verdict)
+                evidence["roles"]["qa"] = sha(qa_verdict)
         elif subject_matches:
             if (
                 qa_verdict.get("verdict") == "passed"
@@ -867,7 +891,7 @@ def evaluate_live_gate_readiness(
                 and qa_verdict.get("effects") == "confirmed"
                 and not qa_verdict.get("obligations")
             ):
-                evidence["roles"]["qa"] = _digest_no_digest_key(qa_verdict)
+                evidence["roles"]["qa"] = sha(qa_verdict)
             else:
                 obligations.append("qa.incomplete")
     else:
