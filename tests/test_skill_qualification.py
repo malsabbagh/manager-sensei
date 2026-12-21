@@ -276,13 +276,16 @@ class AdmissionEvaluationTests(unittest.TestCase):
         self.assertTrue(verify_admission_digest(admission))
 
     def test_admission_success_with_full_transitive_closure(self):
+        root_text = "Write a focused failing regression test, then implement the minimal change."
+        root = copy.deepcopy(self.root)
+        root["content_sha256"] = hashlib.sha256(root_text.encode("utf-8")).hexdigest()
         res = evaluate_admission(
-            self.root,
+            root,
             role="code",
             policy=self.policy,
             catalog=self.catalog,
             available_methods={"dep.mid", "dep.leaf", "dep.opt"},
-            method_text="Write a focused failing regression test, then implement the minimal change.",
+            method_text=root_text,
         )
         self._assert_passive_invariants(res)
         self.assertEqual(res["decision"], "admitted")
@@ -675,7 +678,9 @@ class NonEscalationAndRecipeTests(unittest.TestCase):
 
 class DecisionAndCatalogTests(unittest.TestCase):
     def test_record_decision_rejects_forged_digest_unscanned_and_blocked_adoption(self):
+        text = "Write a focused regression test before editing production code."
         manifest = _make_manifest("dec.test")
+        manifest["content_sha256"] = hashlib.sha256(text.encode("utf-8")).hexdigest()
         policy = default_policy(allowed_capabilities=["propose_patch"])
         adm_no_text = evaluate_admission(manifest, role="code", policy=policy)
         with self.assertRaises(Refusal) as ctx_scan:
@@ -693,7 +698,7 @@ class DecisionAndCatalogTests(unittest.TestCase):
             manifest,
             role="code",
             policy=policy,
-            method_text="Write a focused regression test before editing production code.",
+            method_text=text,
         )
         rec = record_decision(
             manifest,
@@ -1059,6 +1064,199 @@ class DependencyPolicyEnforcementTests(unittest.TestCase):
             res1["effective_context"]["declared_effects"],
             ["emit_report", "local_test", "read_evidence", "read_source", "workspace_write"],
         )
+
+
+class ContentIntegrityBindingTests(unittest.TestCase):
+    """Regression suite for #95: bind passive adoption to exact source or reviewed adaptation bytes."""
+
+    def test_benign_extra_line_newline_change_and_swapped_method_refused_for_adoption(self):
+        catalog = build_pstack_0_15_49_catalog()
+        policy = default_policy(
+            allowed_capabilities=["design_behavioral_tests", "propose_patch", "qualify_evidence"],
+        )
+        prove = catalog["pstack.principle-prove-it-works"]
+        exact_text = PSTACK_0_15_49_ADOPTED_TEXTS["pstack.principle-prove-it-works"]
+        tdd_text = PSTACK_0_15_49_ADOPTED_TEXTS["pstack.tdd"]
+
+        # Exact input succeeds.
+        adm_ok = evaluate_admission(prove, role="code", policy=policy, catalog=catalog, method_text=exact_text)
+        self.assertEqual(adm_ok["decision"], "admitted")
+        rec_ok = record_decision(
+            prove,
+            adm_ok,
+            decision="adopted_passive_opt_in",
+            reviewer="integrity-test",
+            reviewed_at="2026-12-21",
+            rationale="Exact reviewed source bytes.",
+            policy=policy,
+        )
+        self.assertTrue(verify_decision_digest(rec_ok))
+        self.assertIs(rec_ok["activated"], False)
+        self.assertIs(rec_ok["grants_authority"], False)
+        self.assertIs(rec_ok["delivery_authorized"], False)
+
+        # Benign extra line, newline-only change, and swapped method text must all fail adoption.
+        for label, bad_text in (
+            ("benign_extra_line", exact_text + "\nExtra harmless note.\n"),
+            ("newline_only", exact_text.replace("\n", "\r\n")),
+            ("swapped_method", tdd_text),
+        ):
+            adm_bad = evaluate_admission(prove, role="code", policy=policy, catalog=catalog, method_text=bad_text)
+            self.assertEqual(adm_bad["decision"], "blocked", label)
+            self.assertIn("content_digest_mismatch", {r["code"] for r in adm_bad["reasons"]}, label)
+            with self.assertRaises(Refusal) as ctx:
+                record_decision(
+                    prove,
+                    adm_bad,
+                    decision="adopted_passive_opt_in",
+                    reviewer="integrity-test",
+                    reviewed_at="2026-12-21",
+                    rationale=f"Must reject {label}.",
+                    policy=policy,
+                )
+            self.assertIn(ctx.exception.code, {"cannot_adopt_blocked_method", "content_digest_mismatch"})
+
+    def test_missing_scan_role_mismatch_and_all_three_source_pins_and_deferral_preserved(self):
+        catalog = build_pstack_0_15_49_catalog()
+        policy = default_policy(
+            allowed_capabilities=["design_behavioral_tests", "propose_patch", "qualify_evidence"],
+        )
+        # All three current adopted source pins match exact reviewed bytes and read back deterministically.
+        for sid in (
+            "pstack.principle-prove-it-works",
+            "pstack.principle-test-behavior-not-implementation",
+            "pstack.tdd",
+        ):
+            m = catalog[sid]
+            txt = PSTACK_0_15_49_ADOPTED_TEXTS[sid]
+            a1 = evaluate_admission(m, role="code", policy=policy, catalog=catalog, method_text=txt)
+            a2 = evaluate_admission(m, role="code", policy=policy, catalog=catalog, method_text=txt)
+            self.assertEqual(a1["decision"], "admitted")
+            self.assertEqual(canonical(a1), canonical(a2))
+            self.assertEqual(a1["non_escalation"]["method_text_sha256"], m["content_sha256"])
+
+        # Missing scan cannot be adopted, but explicit deferral/rejection works without falsely reporting a scan.
+        prove = catalog["pstack.principle-prove-it-works"]
+        adm_missing = evaluate_admission(prove, role="code", policy=policy, catalog=catalog)
+        self.assertIs(adm_missing["non_escalation"]["method_text_scanned"], False)
+        self.assertIsNone(adm_missing["non_escalation"]["method_text_sha256"])
+        with self.assertRaises(Refusal) as ctx_miss:
+            record_decision(
+                prove,
+                adm_missing,
+                decision="adopted_passive_opt_in",
+                reviewer="integrity-test",
+                reviewed_at="2026-12-21",
+                rationale="Missing scan.",
+                policy=policy,
+            )
+        self.assertEqual(ctx_miss.exception.code, "method_text_scan_required")
+
+        deferred = record_decision(
+            prove,
+            adm_missing,
+            decision="deferred",
+            reviewer="integrity-test",
+            reviewed_at="2026-12-21",
+            rationale="Explicit deferral without scan.",
+            policy=policy,
+        )
+        self.assertTrue(verify_decision_digest(deferred))
+        self.assertIs(deferred["activated"], False)
+
+        # Role mismatch in record_decision is refused when role is supplied.
+        adm_code = evaluate_admission(
+            prove,
+            role="code",
+            policy=policy,
+            catalog=catalog,
+            method_text=PSTACK_0_15_49_ADOPTED_TEXTS["pstack.principle-prove-it-works"],
+        )
+        with self.assertRaises(Refusal) as ctx_role:
+            record_decision(
+                prove,
+                adm_code,
+                decision="adopted_passive_opt_in",
+                reviewer="integrity-test",
+                reviewed_at="2026-12-21",
+                rationale="Role mismatch.",
+                policy=policy,
+                role="qa",
+            )
+        self.assertEqual(ctx_role.exception.code, "role_mismatch")
+
+    def test_wrong_harness_and_changed_adaptation_refused_with_valid_adapted_control(self):
+        base_text = "Verify every output against the real artifact.\n"
+        adapted_text = base_text + "Passive opt-in only for code-sensei.\n"
+        rendered_sha = hashlib.sha256(adapted_text.encode("utf-8")).hexdigest()
+        adapt = {
+            "adaptation_id": "bind-code-passive",
+            "harness": "code-sensei",
+            "kind": "bind_passive_prompt",
+            "summary": "Append passive opt-in boundary note for code-sensei.",
+            "upstream_section": "body",
+            "patch_sha256": sha({"adaptation_id": "bind-code-passive", "rendered_sha256": rendered_sha}),
+            "preserves_upstream_content": True,
+        }
+        m = _make_manifest(
+            "adapted.control",
+            supported_roles=["code"],
+            capabilities=["qualify_evidence"],
+            effect_categories=["read_source"],
+            adaptations=[adapt],
+        )
+        m["content_sha256"] = hashlib.sha256(base_text.encode("utf-8")).hexdigest()
+        policy = default_policy(allowed_capabilities=["qualify_evidence"])
+
+        # Valid adapted control with matching source, harness, ordered adaptations, and effective text passes.
+        adm_ok = evaluate_admission(
+            m,
+            role="code",
+            policy=policy,
+            method_text=adapted_text,
+            source_text=base_text,
+            harness="code-sensei",
+            expected_effective_sha256=rendered_sha,
+        )
+        self.assertEqual(adm_ok["decision"], "admitted")
+        rec_ok = record_decision(
+            m,
+            adm_ok,
+            decision="adopted_passive_opt_in",
+            reviewer="integrity-test",
+            reviewed_at="2026-12-21",
+            rationale="Valid adapted control.",
+            policy=policy,
+            role="code",
+            expected_effective_sha256=rendered_sha,
+        )
+        self.assertTrue(verify_decision_digest(rec_ok))
+
+        # Wrong harness is refused.
+        adm_wrong_harness = evaluate_admission(
+            m,
+            role="code",
+            policy=policy,
+            method_text=adapted_text,
+            source_text=base_text,
+            harness="qa-sensei",
+            expected_effective_sha256=rendered_sha,
+        )
+        self.assertEqual(adm_wrong_harness["decision"], "blocked")
+        self.assertIn("harness_mismatch", {r["code"] for r in adm_wrong_harness["reasons"]})
+
+        # Changed adaptation / rendered bytes without matching expected_effective_sha256 is refused.
+        adm_changed = evaluate_admission(
+            m,
+            role="code",
+            policy=policy,
+            method_text=adapted_text + "Sneaky edit.\n",
+            source_text=base_text,
+            harness="code-sensei",
+            expected_effective_sha256=rendered_sha,
+        )
+        self.assertEqual(adm_changed["decision"], "blocked")
+        self.assertIn("content_digest_mismatch", {r["code"] for r in adm_changed["reasons"]})
 
 
 if __name__ == "__main__":

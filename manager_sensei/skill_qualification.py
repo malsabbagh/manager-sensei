@@ -1355,6 +1355,72 @@ def verify_admission_digest(admission: dict[str, Any]) -> bool:
     return type(expected) is str and HEX.fullmatch(expected) is not None and _qualification_digest(body) == expected
 
 
+def _verify_method_text_binding(
+    manifest: dict[str, Any],
+    *,
+    method_text: str | None,
+    source_text: str | None,
+    harness: str | None,
+    expected_effective_sha256: str | None,
+) -> list[dict[str, str]]:
+    """Bind scanned method_text to exact manifest content_sha256 or reviewed adaptation bytes."""
+    if method_text is None:
+        return []
+    require(type(method_text) is str, "invalid_skill_contract", "method_text must be a string or None.")
+    actual_sha = hashlib.sha256(method_text.encode("utf-8")).hexdigest()
+    issues: list[dict[str, str]] = []
+
+    if harness is not None:
+        require(harness in HARNESS_TARGETS, "invalid_skill_contract", f"Invalid harness target: {harness!r}.")
+        adapt_harnesses = {a["harness"] for a in manifest["adaptations"]}
+        if adapt_harnesses and harness not in adapt_harnesses and "generic-cli" not in adapt_harnesses:
+            issues.append({
+                "code": "harness_mismatch",
+                "field": "adaptations",
+                "detail": f"Harness {harness!r} does not match manifest adaptations {sorted(adapt_harnesses)}.",
+            })
+
+    if expected_effective_sha256 is not None:
+        _require_hex64(expected_effective_sha256, "expected_effective_sha256")
+        if source_text is None:
+            issues.append({
+                "code": "content_digest_mismatch",
+                "field": "content_sha256",
+                "detail": "Adapted text binding requires source_text matching manifest content_sha256.",
+            })
+        else:
+            require(type(source_text) is str, "invalid_skill_contract", "source_text must be a string or None.")
+            src_sha = hashlib.sha256(source_text.encode("utf-8")).hexdigest()
+            if src_sha != manifest["content_sha256"]:
+                issues.append({
+                    "code": "content_digest_mismatch",
+                    "field": "content_sha256",
+                    "detail": "Supplied source_text does not match manifest content_sha256.",
+                })
+        if not manifest["adaptations"]:
+            issues.append({
+                "code": "content_digest_mismatch",
+                "field": "adaptations",
+                "detail": "Adapted text binding requires reviewed adaptations in the manifest.",
+            })
+        if actual_sha != expected_effective_sha256:
+            issues.append({
+                "code": "content_digest_mismatch",
+                "field": "method_text",
+                "detail": "Scanned method_text digest does not match expected_effective_sha256.",
+            })
+        return issues
+
+    # Unchanged source path: scanned UTF-8 bytes must match manifest content_sha256 exactly.
+    if actual_sha != manifest["content_sha256"]:
+        issues.append({
+            "code": "content_digest_mismatch",
+            "field": "content_sha256",
+            "detail": "Scanned method_text SHA-256 does not match manifest content_sha256.",
+        })
+    return issues
+
+
 def evaluate_admission(
     manifest: dict[str, Any],
     *,
@@ -1366,6 +1432,9 @@ def evaluate_admission(
     method_text: str | None = None,
     claimed_overrides: dict[str, Any] | None = None,
     verification_recipe_change: dict[str, Any] | None = None,
+    source_text: str | None = None,
+    harness: str | None = None,
+    expected_effective_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Deterministically evaluate a skill manifest before dispatch.
 
@@ -1478,6 +1547,16 @@ def evaluate_admission(
         ev for m in included_manifests for ev in m["expected_evidence"]
     })
 
+    reasons.extend(
+        _verify_method_text_binding(
+            manifest,
+            method_text=method_text,
+            source_text=source_text,
+            harness=harness,
+            expected_effective_sha256=expected_effective_sha256,
+        )
+    )
+
     non_esc = check_non_escalation(
         method_text=method_text,
         manifest=manifest,
@@ -1561,6 +1640,8 @@ def record_decision(
     rationale: str,
     review_conditions: list[str] | tuple[str, ...] = (),
     policy: dict[str, Any] | None = None,
+    role: str | None = None,
+    expected_effective_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Create a closed, digested adoption/deferral/rejection decision record.
 
@@ -1586,6 +1667,13 @@ def record_decision(
             admission.get("policy_sha256") == sha(policy),
             "policy_mismatch",
             "Admission policy_sha256 does not match the supplied reviewing policy.",
+        )
+    if role is not None:
+        require(type(role) is str and role in ROLES, "invalid_role", f"Unknown role: {role!r}.")
+        require(
+            admission.get("role") == role,
+            "role_mismatch",
+            "Admission role does not match the supplied reviewing role.",
         )
     m_sha = manifest_digest(manifest)
     require(
@@ -1617,6 +1705,15 @@ def record_decision(
             and HEX.fullmatch(non_esc["method_text_sha256"]) is not None,
             "method_text_scan_required",
             "Adopting a method requires a passing non-escalation scan over actual method_text.",
+        )
+        expected_sha = manifest["content_sha256"]
+        if expected_effective_sha256 is not None:
+            _require_hex64(expected_effective_sha256, "expected_effective_sha256")
+            expected_sha = expected_effective_sha256
+        require(
+            non_esc["method_text_sha256"] == expected_sha,
+            "content_digest_mismatch",
+            "Scanned method_text digest does not match expected manifest or adapted content digest.",
         )
     _non_empty_str(reviewer, "decision.reviewer")
     _require_date(reviewed_at, "decision.reviewed_at")
