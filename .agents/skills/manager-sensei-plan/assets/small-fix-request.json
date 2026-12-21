@@ -1,0 +1,35 @@
+{
+  "initiative_id": "notes-small-fix",
+  "input_kind": "feature_request",
+  "slice_mode": "single_story",
+  "title": "Trim trailing whitespace on note title save",
+  "goal": "Saved note titles have leading and trailing whitespace trimmed before display.",
+  "requirement_ref": "docs/requirements/notes-small-fix.md",
+  "requirements": [
+    "Saving '  Weekly sync  ' stores and renders 'Weekly sync'."
+  ],
+  "examples": [
+    "Input '  Weekly sync  ' renders as 'Weekly sync' after save."
+  ],
+  "non_goals": [
+    "No changes to note body formatting.",
+    "No live deployment or release publication."
+  ],
+  "constraints": [
+    "Preserve immutable revision and evidence history."
+  ],
+  "decision_owner": "product-owner",
+  "repository": "synthetic/notes",
+  "base_commit": "1111111111111111111111111111111111111111",
+  "write_paths": ["src/notes/title.py"],
+  "allow_shared_single_story_check": true,
+  "baseline_required": true,
+  "release_check_required": false,
+  "code_profile": "cli:code-sensei",
+  "review_profile": "cli:review-sensei:fixture",
+  "qa_profile": "cli:qa-sensei",
+  "manager_profile": "cli:manager-sensei",
+  "oracle_ref": "tests/oracles/notes-small-fix.json",
+  "max_handoffs": 8,
+  "per_task_attempts": 1
+}

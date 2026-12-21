@@ -13,7 +13,9 @@ fixture backend. Live provider qualification remains open.
 Use `plan --native` and `init --native` for the bounded bug workflow. The
 [installed CLI guide](docs/native-pilot.md) covers inputs, proof, journal
 compatibility and recovery. The original `claim` and `record` workflow is
-available with the default `init`. Python 3.11+ is required.
+available with the default `init`. Python 3.11+ is required. For standalone
+agent skill folders (`manager-sensei-plan` and `manager-sensei-operate`), see
+[standalone agent skills](docs/skills.md).
 
 For the separate [offline typed Review experiment](docs/typed-review.md),
 select `cli:review-sensei:typed-v1:fixture` when creating a new native plan.

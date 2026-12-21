@@ -1,0 +1,402 @@
+{
+  "cli:code-sensei": {
+    "allowed_effects": [
+      "read_source",
+      "workspace_write",
+      "local_test"
+    ],
+    "budget_enforcement": {
+      "max_handoffs": "enforced",
+      "provider_cost": "unenforced",
+      "provider_time": "unenforced",
+      "tokens": "unenforced"
+    },
+    "capabilities": [
+      "propose_patch"
+    ],
+    "disclosure_scope": "local_only",
+    "evidence_policy": {
+      "required_evidence": [
+        "native_receipt",
+        "candidate_manifest",
+        "patch",
+        "developer_tests",
+        "code_sensei_status",
+        "code_sensei_registration",
+        "code_sensei_events"
+      ],
+      "retention": "journal_content_addressed"
+    },
+    "executable_or_build": "code-sensei-cli",
+    "implementation": "code-sensei",
+    "model": null,
+    "profile_id": "cli:code-sensei",
+    "profile_sha256": "9f42f02646d5e6e6f79d20786ba81370fa2707cad07d2094696b32679a729927",
+    "qa_stage": "none",
+    "qualified": true,
+    "role": "code",
+    "write_scope": [
+      "src",
+      "tests",
+      "docs",
+      "app",
+      "lib",
+      "packages",
+      "manager_sensei",
+      "schemas"
+    ]
+  },
+  "cli:code-sensei:keyed-typed:fixture": {
+    "allowed_effects": [
+      "read_source",
+      "workspace_write",
+      "local_test"
+    ],
+    "budget_enforcement": {
+      "max_handoffs": "enforced",
+      "provider_cost": "unenforced",
+      "provider_time": "unenforced",
+      "tokens": "unenforced"
+    },
+    "capabilities": [
+      "propose_patch"
+    ],
+    "disclosure_scope": "local_fixture",
+    "evidence_policy": {
+      "required_evidence": [
+        "native_receipt",
+        "code_freeze",
+        "patch",
+        "candidate_manifest",
+        "developer_tests"
+      ],
+      "retention": "journal_content_addressed"
+    },
+    "executable_or_build": "code-sensei-keyed-typed-fixture",
+    "implementation": "code-sensei",
+    "model": "fixture",
+    "profile_id": "cli:code-sensei:keyed-typed:fixture",
+    "profile_sha256": "ade68cc3291d3c379c4edc4e5c95d45c8c6aaa6fc449b56ef496677bf3f3cd64",
+    "qa_stage": "none",
+    "qualified": true,
+    "role": "code",
+    "write_scope": [
+      "src",
+      "tests",
+      "docs",
+      "app",
+      "lib",
+      "packages",
+      "manager_sensei",
+      "schemas"
+    ]
+  },
+  "cli:code-sensei:requirement-v1": {
+    "allowed_effects": [
+      "read_source",
+      "workspace_write",
+      "local_test"
+    ],
+    "budget_enforcement": {
+      "max_handoffs": "enforced",
+      "provider_cost": "unenforced",
+      "provider_time": "unenforced",
+      "tokens": "unenforced"
+    },
+    "capabilities": [
+      "propose_patch"
+    ],
+    "disclosure_scope": "local_only",
+    "evidence_policy": {
+      "required_evidence": [
+        "native_receipt",
+        "candidate_manifest",
+        "patch",
+        "developer_tests"
+      ],
+      "retention": "journal_content_addressed"
+    },
+    "executable_or_build": "code-sensei-requirement-v1",
+    "implementation": "code-sensei",
+    "model": null,
+    "profile_id": "cli:code-sensei:requirement-v1",
+    "profile_sha256": "a809b988c646f2f9b2e32a9c256cb9fbecdbd05e2fa84a72fe5468ceec3378e2",
+    "qa_stage": "none",
+    "qualified": true,
+    "role": "code",
+    "write_scope": [
+      "src",
+      "tests",
+      "docs",
+      "app",
+      "lib",
+      "packages",
+      "manager_sensei",
+      "schemas"
+    ]
+  },
+  "cli:manager-sensei": {
+    "allowed_effects": [
+      "read_source"
+    ],
+    "budget_enforcement": {
+      "max_handoffs": "enforced",
+      "provider_cost": "unenforced",
+      "provider_time": "unenforced",
+      "tokens": "unenforced"
+    },
+    "capabilities": [
+      "prove_continuity",
+      "build_provenance"
+    ],
+    "disclosure_scope": "local_only",
+    "evidence_policy": {
+      "required_evidence": [
+        "resume_receipt"
+      ],
+      "retention": "journal_content_addressed"
+    },
+    "executable_or_build": "manager-sensei-cli",
+    "implementation": "manager-sensei",
+    "model": null,
+    "profile_id": "cli:manager-sensei",
+    "profile_sha256": "84f33c444694235a99862b78cd7ca44a9b515f58c1468fe85dc62a01521183d4",
+    "qa_stage": "none",
+    "qualified": true,
+    "role": "manager",
+    "write_scope": []
+  },
+  "cli:qa-sensei": {
+    "allowed_effects": [
+      "read_source",
+      "local_test"
+    ],
+    "budget_enforcement": {
+      "max_handoffs": "enforced",
+      "provider_cost": "unenforced",
+      "provider_time": "unenforced",
+      "tokens": "unenforced"
+    },
+    "capabilities": [
+      "qualify_route",
+      "verify_candidate",
+      "verify_release"
+    ],
+    "disclosure_scope": "local_only",
+    "evidence_policy": {
+      "required_evidence": [
+        "native_receipt",
+        "qa_export",
+        "qa_gate",
+        "qa_bundle_manifest"
+      ],
+      "retention": "journal_content_addressed"
+    },
+    "executable_or_build": "qa-sensei-cli",
+    "implementation": "qa-sensei",
+    "model": null,
+    "profile_id": "cli:qa-sensei",
+    "profile_sha256": "8e0e6d49d66d17e8d80639452d4fde28375e317d859ad7c16bf4448148b21615",
+    "qa_stage": "local",
+    "qualified": true,
+    "role": "qa",
+    "write_scope": []
+  },
+  "cli:qa-sensei:browser-v1": {
+    "allowed_effects": [
+      "read_source",
+      "local_test"
+    ],
+    "budget_enforcement": {
+      "max_handoffs": "enforced",
+      "provider_cost": "unenforced",
+      "provider_time": "unenforced",
+      "tokens": "unenforced"
+    },
+    "capabilities": [
+      "qualify_route",
+      "verify_candidate",
+      "verify_release"
+    ],
+    "disclosure_scope": "local_only",
+    "evidence_policy": {
+      "required_evidence": [
+        "native_receipt",
+        "qa_export",
+        "qa_gate",
+        "qa_bundle_manifest"
+      ],
+      "retention": "journal_content_addressed"
+    },
+    "executable_or_build": "qa-sensei-browser-v1",
+    "implementation": "qa-sensei",
+    "model": null,
+    "profile_id": "cli:qa-sensei:browser-v1",
+    "profile_sha256": "2db37a2478526ac9dc8c4c43a233890d790838d1bd1b723fe37eb654f880347a",
+    "qa_stage": "browser",
+    "qualified": true,
+    "role": "qa",
+    "write_scope": []
+  },
+  "cli:qa-sensei:container-v1": {
+    "allowed_effects": [
+      "read_source",
+      "local_test"
+    ],
+    "budget_enforcement": {
+      "max_handoffs": "enforced",
+      "provider_cost": "unenforced",
+      "provider_time": "unenforced",
+      "tokens": "unenforced"
+    },
+    "capabilities": [
+      "qualify_route",
+      "verify_candidate",
+      "verify_release"
+    ],
+    "disclosure_scope": "local_only",
+    "evidence_policy": {
+      "required_evidence": [
+        "native_receipt",
+        "qa_export",
+        "qa_gate",
+        "qa_bundle_manifest"
+      ],
+      "retention": "journal_content_addressed"
+    },
+    "executable_or_build": "qa-sensei-container-v1",
+    "implementation": "qa-sensei",
+    "model": null,
+    "profile_id": "cli:qa-sensei:container-v1",
+    "profile_sha256": "5c8fa6e81205dbae549541473d1c38e5dfc20dd8d9692b98993f13e8d16dc621",
+    "qa_stage": "container",
+    "qualified": true,
+    "role": "qa",
+    "write_scope": []
+  },
+  "cli:review-sensei:deep-verification": {
+    "allowed_effects": [
+      "read_source"
+    ],
+    "budget_enforcement": {
+      "max_handoffs": "enforced",
+      "provider_cost": "unenforced",
+      "provider_time": "unenforced",
+      "tokens": "unenforced"
+    },
+    "capabilities": [
+      "review_candidate"
+    ],
+    "disclosure_scope": "configured_provider",
+    "evidence_policy": {
+      "required_evidence": [
+        "native_receipt",
+        "assessment"
+      ],
+      "retention": "journal_content_addressed"
+    },
+    "executable_or_build": "review-sensei-deep-verification",
+    "implementation": "review-sensei",
+    "model": "deep-verification",
+    "profile_id": "cli:review-sensei:deep-verification",
+    "profile_sha256": "a1907ec22552ef827ec769f41daffd8d385988120c02a2ae7d8c1d12e9ce84b4",
+    "qa_stage": "none",
+    "qualified": true,
+    "role": "review",
+    "write_scope": []
+  },
+  "cli:review-sensei:fixture": {
+    "allowed_effects": [
+      "read_source"
+    ],
+    "budget_enforcement": {
+      "max_handoffs": "enforced",
+      "provider_cost": "unenforced",
+      "provider_time": "unenforced",
+      "tokens": "unenforced"
+    },
+    "capabilities": [
+      "review_candidate"
+    ],
+    "disclosure_scope": "local_fixture",
+    "evidence_policy": {
+      "required_evidence": [
+        "native_receipt",
+        "assessment"
+      ],
+      "retention": "journal_content_addressed"
+    },
+    "executable_or_build": "review-sensei-fixture",
+    "implementation": "review-sensei",
+    "model": "fixture",
+    "profile_id": "cli:review-sensei:fixture",
+    "profile_sha256": "ff566d7eada2b9ff6b05ba1268913540e7e7a3e8611ea5366bfdc81cd8e1141f",
+    "qa_stage": "none",
+    "qualified": true,
+    "role": "review",
+    "write_scope": []
+  },
+  "cli:review-sensei:local-ollama": {
+    "allowed_effects": [
+      "read_source"
+    ],
+    "budget_enforcement": {
+      "max_handoffs": "enforced",
+      "provider_cost": "unenforced",
+      "provider_time": "unenforced",
+      "tokens": "unenforced"
+    },
+    "capabilities": [
+      "review_candidate"
+    ],
+    "disclosure_scope": "local_ollama",
+    "evidence_policy": {
+      "required_evidence": [
+        "native_receipt",
+        "assessment"
+      ],
+      "retention": "journal_content_addressed"
+    },
+    "executable_or_build": "review-sensei-local-ollama",
+    "implementation": "review-sensei",
+    "model": "local-ollama",
+    "profile_id": "cli:review-sensei:local-ollama",
+    "profile_sha256": "c0369ec50fd20b50566b40d29a2b92d33df5ab590f25055c05cf6e72abc5f8fc",
+    "qa_stage": "none",
+    "qualified": true,
+    "role": "review",
+    "write_scope": []
+  },
+  "cli:review-sensei:typed-v1:fixture": {
+    "allowed_effects": [
+      "read_source"
+    ],
+    "budget_enforcement": {
+      "max_handoffs": "enforced",
+      "provider_cost": "unenforced",
+      "provider_time": "unenforced",
+      "tokens": "unenforced"
+    },
+    "capabilities": [
+      "review_candidate"
+    ],
+    "disclosure_scope": "local_fixture",
+    "evidence_policy": {
+      "required_evidence": [
+        "native_receipt",
+        "assessment",
+        "typed_evidence"
+      ],
+      "retention": "journal_content_addressed"
+    },
+    "executable_or_build": "review-sensei-typed-v1-fixture",
+    "implementation": "review-sensei",
+    "model": "fixture",
+    "profile_id": "cli:review-sensei:typed-v1:fixture",
+    "profile_sha256": "e483166dbc46ac1c07d00ce76e7bf993e2ee65ae852f13f99e835aa87f74fa0d",
+    "qa_stage": "none",
+    "qualified": true,
+    "role": "review",
+    "write_scope": []
+  }
+}
