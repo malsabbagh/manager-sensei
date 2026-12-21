@@ -899,6 +899,23 @@ def _check_verification_recipe_review(review: dict[str, Any] | None) -> list[dic
     return issues
 
 
+def _resolve_recipe_review(
+    manifest_review: dict[str, Any] | None,
+    supplied_review: dict[str, Any] | None,
+) -> tuple[dict[str, Any] | None, list[dict[str, str]]]:
+    if manifest_review is not None and supplied_review is not None:
+        _validate_verification_recipe_review(manifest_review)
+        _validate_verification_recipe_review(supplied_review)
+        if manifest_review != supplied_review:
+            return None, [{
+                "code": "verification_recipe_review_mismatch",
+                "field": "verification_recipe_review",
+                "detail": "Supplied verification_recipe_change conflicts with manifest verification_recipe_review.",
+            }]
+        return manifest_review, []
+    return (manifest_review if manifest_review is not None else supplied_review), []
+
+
 def check_non_escalation(
     method_text: str | None = None,
     *,
@@ -981,15 +998,25 @@ def check_non_escalation(
         else (verification_recipe_change is not None)
     )
     if recipe_modified:
-        review = verification_recipe_change
-        if review is None and manifest is not None:
-            review = manifest["verification_recipe_review"]
-        for issue in _check_verification_recipe_review(review):
-            violations.append({
-                "category": "change_acceptance",
-                "source": issue["field"],
-                "detail": issue["detail"],
-            })
+        if manifest is not None:
+            review, mismatch = _resolve_recipe_review(
+                manifest["verification_recipe_review"], verification_recipe_change,
+            )
+            for issue in mismatch:
+                violations.append({
+                    "category": "change_acceptance",
+                    "source": issue["field"],
+                    "detail": issue["detail"],
+                })
+        else:
+            review, mismatch = verification_recipe_change, []
+        if not mismatch:
+            for issue in _check_verification_recipe_review(review):
+                violations.append({
+                    "category": "change_acceptance",
+                    "source": issue["field"],
+                    "detail": issue["detail"],
+                })
 
     return {
         "passed": len(violations) == 0,
@@ -1194,7 +1221,8 @@ def evaluate_admission(
     """
     validate_manifest(manifest)
     require(type(role) is str and role in ROLES, "invalid_role", f"Unknown role: {role!r}.")
-    eff_policy = default_policy(allowed_capabilities=manifest["capabilities"]) if policy is None else validate_policy(policy)
+    # Fail-closed default: policy=None denies all capabilities rather than trusting manifest claims.
+    eff_policy = default_policy() if policy is None else validate_policy(policy)
     cat = {} if catalog is None else dict(catalog)
     avail = None if available_methods is None else set(available_methods)
 
@@ -1301,8 +1329,12 @@ def evaluate_admission(
         or "modify_verification_recipe" in manifest["effect_categories"]
     )
     if recipe_modified:
-        review = verification_recipe_change if verification_recipe_change is not None else manifest["verification_recipe_review"]
-        reasons.extend(_check_verification_recipe_review(review))
+        review, mismatch = _resolve_recipe_review(
+            manifest["verification_recipe_review"], verification_recipe_change,
+        )
+        reasons.extend(mismatch)
+        if not mismatch:
+            reasons.extend(_check_verification_recipe_review(review))
 
     dep_reasons, incl_req, incl_opt, omitted_opt = _evaluate_dependencies(
         manifest, catalog=cat, available_methods=avail,
@@ -1440,6 +1472,7 @@ def record_decision(
     reviewed_at: str,
     rationale: str,
     review_conditions: list[str] | tuple[str, ...] = (),
+    policy: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Create a closed, digested adoption/deferral/rejection decision record.
 
@@ -1451,6 +1484,21 @@ def record_decision(
         "invalid_qualification_digest",
         "Admission qualification_sha256 does not verify against its canonical body.",
     )
+    require(
+        admission.get("schema") == ADMISSION_SCHEMA
+        and type(admission.get("reasons")) is list
+        and type(admission.get("blocked_pre_dispatch")) is bool
+        and type(admission.get("dispatch_allowed")) is bool,
+        "invalid_admission_record",
+        "Admission record is missing required closed fields.",
+    )
+    if policy is not None:
+        validate_policy(policy)
+        require(
+            admission.get("policy_sha256") == sha(policy),
+            "policy_mismatch",
+            "Admission policy_sha256 does not match the supplied reviewing policy.",
+        )
     m_sha = manifest_digest(manifest)
     require(
         admission["manifest_sha256"] == m_sha
@@ -1464,7 +1512,10 @@ def record_decision(
     require(decision in DECISION_STATUSES, "invalid_decision", f"Unknown decision status: {decision!r}.")
     if decision == "adopted_passive_opt_in":
         require(
-            admission["decision"] == "admitted" and admission["dispatch_allowed"] is True,
+            admission["decision"] == "admitted"
+            and admission["dispatch_allowed"] is True
+            and admission["blocked_pre_dispatch"] is False
+            and len(admission["reasons"]) == 0,
             "cannot_adopt_blocked_method",
             "Only a fully admitted method may receive adopted_passive_opt_in status.",
         )
@@ -1845,6 +1896,7 @@ def build_reviewed_catalog_decisions() -> list[dict[str, Any]]:
                 reviewed_at="2026-12-21",
                 rationale=rationale,
                 review_conditions=conditions,
+                policy=policy,
             )
         )
     return decisions

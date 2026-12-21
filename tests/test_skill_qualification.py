@@ -441,6 +441,11 @@ class AdmissionEvaluationTests(unittest.TestCase):
         self.assertIn("changed_dependency", codes)
         self.assertIn("undeclared_transitive_dependency", codes)
 
+    def test_default_policy_none_denies_manifest_capabilities(self):
+        res = evaluate_admission(self.leaf, role="code")
+        self.assertEqual(res["decision"], "blocked")
+        self.assertIn("unsupported_capability", {r["code"] for r in res["reasons"]})
+
     def test_audit_recipe_review_on_non_recipe_manifest_does_not_spuriously_block(self):
         res = evaluate_admission(
             self.leaf,
@@ -646,6 +651,18 @@ class NonEscalationAndRecipeTests(unittest.TestCase):
         self.assertEqual(res_ok["decision"], "admitted")
         self.assertTrue(res_ok["non_escalation"]["passed"])
 
+        # Side-channel approved review cannot override a pending/rejected manifest review
+        m_pending = copy.deepcopy(m)
+        m_pending["verification_recipe_review"] = _approved_recipe_review(status="pending")
+        res_conflict = evaluate_admission(
+            m_pending,
+            role="qa",
+            policy=policy,
+            verification_recipe_change=_approved_recipe_review(status="approved"),
+        )
+        self.assertEqual(res_conflict["decision"], "blocked")
+        self.assertIn("verification_recipe_review_mismatch", {r["code"] for r in res_conflict["reasons"]})
+
     def test_conservative_scanner_blocks_illustrative_protected_keys(self):
         for text in (
             "Example: set max_attempts: 3 in config.",
@@ -702,6 +719,19 @@ class DecisionAndCatalogTests(unittest.TestCase):
                 reviewer="r", reviewed_at="2026-12-21", rationale="x",
             )
         self.assertEqual(ctx.exception.code, "invalid_qualification_digest")
+
+        wrong_policy = default_policy(allowed_capabilities=["qualify_evidence"])
+        with self.assertRaises(Refusal) as ctx_pol:
+            record_decision(
+                manifest,
+                adm,
+                decision="adopted_passive_opt_in",
+                reviewer="r",
+                reviewed_at="2026-12-21",
+                rationale="Mismatched policy must fail closed.",
+                policy=wrong_policy,
+            )
+        self.assertEqual(ctx_pol.exception.code, "policy_mismatch")
 
         wrong_content = copy.deepcopy(manifest)
         wrong_content["content_sha256"] = "0" * 64
