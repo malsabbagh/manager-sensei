@@ -457,6 +457,14 @@ def inspect_live_pair(
     return policy
 
 
+def _review_effect_settled(review_import):
+    pub = review_import.get("publication_status")
+    eff = review_import.get("effect_certainty")
+    return (pub == "not_requested" and eff == "none") or (
+        pub == "unpublished" and eff == "confirmed"
+    )
+
+
 def _check_projection_doc(doc, *, expected_status, expected_accepted):
     require(
         type(doc) is dict
@@ -717,8 +725,7 @@ def freeze_and_settle_live_candidate(
             and review_import.get("reviews_started") == 0
             and review_import.get("coverage_complete") is True
             and review_import.get("recovery_state") == "none"
-            and review_import.get("effect_certainty") == "confirmed"
-            and review_import.get("publication_status") != "unknown"
+            and _review_effect_settled(review_import)
             and review_import.get("exit_code") == 0
             and review_import.get("verdict") == "approved"
             and review_import.get("obligations") == [],
@@ -859,7 +866,7 @@ def evaluate_live_gate_readiness(
         elif (
             review_import.get("accepted") is True
             and review_import.get("coverage_complete") is True
-            and review_import.get("effect_certainty") == "confirmed"
+            and _review_effect_settled(review_import)
             and review_import.get("recovery_state") == "none"
             and review_import.get("exit_code") == 0
             and review_import.get("verdict") == "approved"

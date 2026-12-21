@@ -2,17 +2,17 @@
 
 Runs with ZERO skips against the installed wheels pinned in CI job ``m2-live-lock``:
 - manager-sensei (HEAD)
-- code-sensei (0accfa7c723167389df5c41b228ef47b8d9132b2)
+- code-sensei (0a18620f9b5dcffddb264bfffdb640d381318c1b)
 - qa-sensei (b65715fe9338a498900d151f26ec6fb379d71a48)
 - review-sensei==0.9.5 (published wheel c3c32333... in main 4-wheel env)
-- review-sensei (2bc7239bef3fa5afedfb739827a35fda8127ab7a source wheel in isolated
-  venv pointed to by ``M2_REVIEW_SOURCE_BIN`` for #772/#773 CLI & module checks)
+- review-sensei (33910cc7f89343ee42fded3c74496d59e56150ad source wheel in isolated
+  venv pointed to by ``M2_REVIEW_SOURCE_BIN`` for #772/#773/#775 CLI & module checks)
 
 Required environment variables (fail closed, zero skips):
 - ``M2_QUALIFICATION_WHEELS``: directory holding the four pinned main-env wheels
-- ``M2_REVIEW_SOURCE_BIN``: ``bin/`` of the isolated ``review-sensei`` ``2bc7239b`` venv
+- ``M2_REVIEW_SOURCE_BIN``: ``bin/`` of the isolated ``review-sensei`` ``33910cc7`` venv
 - ``QA_SENSEI_SOURCE``: pinned ``qa-sensei`` ``b65715fe`` checkout
-- ``REVIEW_SENSEI_SOURCE``: pinned ``review-sensei`` ``2bc7239b`` checkout
+- ``REVIEW_SENSEI_SOURCE``: pinned ``review-sensei`` ``33910cc7`` checkout
 """
 from __future__ import annotations
 
@@ -508,7 +508,7 @@ class M2LiveLockQualification(unittest.TestCase):
             lp = _live_profile()
             good = _build_envelope_bundle(base_sha=base_sha, head_sha=head_sha, raw_diff=diff_bytes, inventory=inventory)
 
-            # Cross-validate the exact #772 envelopes using review-sensei 2bc7239b CLI!
+            # Cross-validate the exact #772 envelopes using review-sensei 33910cc7 CLI!
             req_env_file = root / "rs-req.json"
             res_env_file = root / "rs-res.json"
             req_env_file.write_bytes(canonical(good["request_envelope"]))
@@ -596,8 +596,15 @@ class M2LiveLockQualification(unittest.TestCase):
                 self.assertEqual(err.exception.code, expected_code)
                 self.assertEqual(lkp.read_live_handoff(state_dir=state, run_id=run_record["run_id"]), outcome["settled"])
 
-            # Conflicting payload under SAME import_key (same route/model, different publication_status) is refused.
-            conflict = _build_envelope_bundle(base_sha=base_sha, head_sha=head_sha, raw_diff=diff_bytes, inventory=inventory, publication_status="not_requested")
+            # Conflicting payload under SAME import_key (same route/model, valid not_requested+none pair) is refused.
+            conflict = _build_envelope_bundle(
+                base_sha=base_sha,
+                head_sha=head_sha,
+                raw_diff=diff_bytes,
+                inventory=inventory,
+                publication_status="not_requested",
+                effect_certainty="none",
+            )
             with self.assertRaises(Refusal) as err:
                 lkp.freeze_and_settle_live_candidate(
                     state_dir=state,
@@ -614,6 +621,61 @@ class M2LiveLockQualification(unittest.TestCase):
                     import_key="m2-imp-1",
                 )
             self.assertEqual(err.exception.code, "review_import_conflict")
+
+            # Verify valid not_requested+none pair also passes both review-sensei 33910cc7 CLI & code-sensei import
+            # without overwriting the already-settled run_id.
+            nr_req_file = root / "rs-nr-req.json"
+            nr_res_file = root / "rs-nr-res.json"
+            nr_result_bytes_file = root / "rs-nr-result-bytes.json"
+            nr_outcome_bytes_file = root / "rs-nr-outcome-bytes.json"
+            nr_diff_file = root / "rs-nr.diff"
+            nr_caps_file = root / "rs-nr-caps.json"
+            nr_cand_file = root / "rs-nr-cand.json"
+            nr_route_file = root / "rs-nr-route.json"
+            nr_req_file.write_bytes(canonical(conflict["request_envelope"]))
+            nr_res_file.write_bytes(canonical(conflict["result_envelope"]))
+            nr_result_bytes_file.write_bytes(conflict["result_bytes"])
+            nr_outcome_bytes_file.write_bytes(conflict["outcome_bytes"])
+            nr_diff_file.write_bytes(diff_bytes)
+            nr_caps_file.write_bytes(canonical(caps))
+            nr_cand_file.write_bytes(canonical(candidate))
+            nr_route_file.write_bytes(canonical({
+                "provider": lp["review_provider"],
+                "model": lp["review_model"],
+                "mode": "live",
+            }))
+            nr_chk = subprocess.run(
+                [str(src_review), "envelope", "result", "--input", str(nr_res_file), "--request", str(nr_req_file)],
+                capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(nr_chk.returncode, 0, f"not_requested+none result: {nr_chk.stdout} {nr_chk.stderr}")
+            self.assertTrue(json.loads(nr_chk.stdout)["ok"])
+            nr_imp_proc = subprocess.run(
+                [
+                    "code-sensei", "--state-dir", str(state), "review-envelope-import",
+                    "--request", str(nr_req_file),
+                    "--result", str(nr_res_file),
+                    "--diff", str(nr_diff_file),
+                    "--result-bytes", str(nr_result_bytes_file),
+                    "--outcome-bytes", str(nr_outcome_bytes_file),
+                    "--wheel-sha256", review_install.WHEEL_SHA256,
+                    "--capabilities", str(nr_caps_file),
+                    "--expected-candidate", str(nr_cand_file),
+                    "--expected-policy-sha256", lp["review_policy_sha256"],
+                    "--expected-route", str(nr_route_file),
+                    "--import-key", "m2-imp-not-requested",
+                    "--json",
+                ],
+                capture_output=True, text=True, env=env, cwd=root, timeout=20,
+            )
+            self.assertEqual(nr_imp_proc.returncode, 0, f"not_requested+none import: {nr_imp_proc.stdout} {nr_imp_proc.stderr}")
+            nr_imp = json.loads(nr_imp_proc.stdout)["data"]
+            self.assertTrue(nr_imp["accepted"])
+            self.assertEqual(nr_imp["publication_status"], "not_requested")
+            self.assertEqual(nr_imp["effect_certainty"], "none")
+            self.assertTrue(nr_imp["zero_inference"])
+            self.assertEqual(nr_imp["reviews_started"], 0)
+            self.assertEqual(lkp.read_live_handoff(state_dir=state, run_id=run_record["run_id"]), outcome["settled"])
 
             # Verify zero additional Code submissions.
             self.assertEqual(len(calls.read_text().splitlines()), 1)
