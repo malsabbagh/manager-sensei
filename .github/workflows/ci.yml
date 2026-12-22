@@ -28,6 +28,7 @@ jobs:
           python -m pip install --no-deps dist/*.whl
           cd "$RUNNER_TEMP"
           manager-sensei capabilities --json
+          MANAGER_SKILL_TEST_INSTALLED=1 python -I -m unittest discover -s "$GITHUB_WORKSPACE/tests" -p "test_skills_isolation.py" -v
   native-pilot:
     name: ${{ matrix.control }}
     strategy:

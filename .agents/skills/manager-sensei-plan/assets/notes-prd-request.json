@@ -1,0 +1,39 @@
+{
+  "initiative_id": "notes-persistence-81",
+  "input_kind": "prd",
+  "slice_mode": "multi_phase",
+  "title": "Persistent notes across reload and restart",
+  "goal": "I can save a note, see confirmation and reopen the same note after both a page reload and an application restart.",
+  "requirement_ref": "docs/requirements/notes-persistence-81.md",
+  "requirements": [
+    "Persist notes via a durable storage adapter (C-store).",
+    "Save a note through the browser, show Saved confirmation and survive reload (C-save).",
+    "Reopen the saved note in a fresh browser context after replacing the app process (C-restart).",
+    "Repeat the full journey against a separately built landed artifact (C-landed)."
+  ],
+  "examples": [
+    "Save note 'alpha' -> see 'Saved' -> reload -> reopen 'alpha' -> replace app -> reopen 'alpha' in clean context."
+  ],
+  "non_goals": [
+    "No cloud sync or multi-user sharing.",
+    "No unapproved production deployment."
+  ],
+  "constraints": [
+    "Keep one Code writer at a time.",
+    "Use separate native v1 journals per story revision.",
+    "Gate decisions always report delivery_authorized=false."
+  ],
+  "decision_owner": "product-owner",
+  "repository": "synthetic/notes",
+  "base_commit": "2222222222222222222222222222222222222222",
+  "baseline_required": true,
+  "release_check_required": true,
+  "hosted_review_required": false,
+  "code_profile": "cli:code-sensei",
+  "review_profile": "cli:review-sensei:fixture",
+  "qa_profile": "cli:qa-sensei",
+  "manager_profile": "cli:manager-sensei",
+  "oracle_ref": "tests/oracles/notes-persistence-81.json",
+  "max_handoffs": 24,
+  "per_task_attempts": 1
+}

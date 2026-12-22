@@ -96,7 +96,7 @@ All initiative commands are exposed under `manager-sensei initiative`:
 | `manager-sensei initiative interview` | Emit targeted unresolved questions for ambiguous outcomes, missing non-goals, unbound checks, or unauthorized deferrals. |
 | `manager-sensei initiative admit` | Persist an immutable validated revision into the opt-in `initiative.sqlite` coordinator journal. |
 | `manager-sensei initiative approve` | Record an owner authority reference bound to the exact `effective_plan_digest` / `revision_digest`. |
-| `manager-sensei initiative supersede` | Preview the impact of a change request against the active revision (`committed: false`). Committing superseding revisions is introduced in #80; passing `--commit` here refuses with `supersede_commit_unavailable` (exit 3). |
+| `manager-sensei initiative supersede` | Preview the impact of a change request against the active revision (`committed: false`, read-only). To atomically commit a superseding revision, pass `--commit` with `--command-id`, `--expected-seq`, `--decision-digest` (lowercase 64-hex SHA-256), and `--reason`. Omitting those flags with `--commit` exits `2` (`invalid_cli`), and a malformed `--decision-digest` exits `2` (`invalid_digest`). Committing refuses with `supersede_held` (exit `3`) while a writer lock, running/unknown handoff, or unknown handoff usage is open, and refuses with `initiative_disabled` (exit `3`) when `MANAGER_INITIATIVE_DISABLED=1`. |
 
 Optional output flag:
 
