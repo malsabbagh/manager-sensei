@@ -2890,7 +2890,7 @@ def select_opt_in_method(
     )
 
     declared_dep_map = {d["skill_id"]: d for d in manifest["dependencies"]}
-    blocking_reasons: list[dict[str, str]] = list(admission["reasons"])
+    dep_blocking_reasons: list[dict[str, str]] = []
     missing_optional_ids: set[str] = set()
     included_req_ids = {e["skill_id"] for e in admission["effective_context"]["included_required_methods"]}
     all_dep_entries = sorted(
@@ -2907,7 +2907,7 @@ def select_opt_in_method(
         dep_text = texts.get(dep_id)
         if dep_manifest is None or dep_text is None:
             if is_req:
-                blocking_reasons.append({
+                dep_blocking_reasons.append({
                     "code": "missing_required_method",
                     "field": f"{field_prefix}[{dep_id}]",
                     "detail": f"Required dependency {dep_id}@{entry['version']} is missing text in the local pack.",
@@ -2925,7 +2925,7 @@ def select_opt_in_method(
             expected_effective_sha256=None,
         )
         for issue in dep_binding:
-            blocking_reasons.append({
+            dep_blocking_reasons.append({
                 "code": issue["code"],
                 "field": f"{field_prefix}[{dep_id}].{issue['field']}",
                 "detail": f"{dep_id}: {issue['detail']}",
@@ -2933,7 +2933,7 @@ def select_opt_in_method(
         dep_non_esc = check_non_escalation(method_text=dep_text, manifest=dep_manifest)
         if not dep_non_esc["passed"]:
             for viol in dep_non_esc["violations"]:
-                blocking_reasons.append({
+                dep_blocking_reasons.append({
                     "code": "non_escalation_violation",
                     "field": f"{field_prefix}[{dep_id}].{viol['source']}",
                     "detail": f"{dep_id}: {viol['category']}: {viol['detail']}",
@@ -2954,7 +2954,8 @@ def select_opt_in_method(
             method_text=text,
         )
 
-    # Deduplicate reasons deterministically.
+    # Deduplicate reasons deterministically against the final admission context.
+    blocking_reasons: list[dict[str, str]] = list(admission["reasons"]) + dep_blocking_reasons
     all_reasons = list({(r["code"], r["field"], r["detail"]): r for r in blocking_reasons}.values())
     all_reasons.sort(key=lambda r: (r["code"], r["field"], r["detail"]))
     has_integrity_block = any(r["code"] in _INTEGRITY_BLOCK_CODES for r in all_reasons)
