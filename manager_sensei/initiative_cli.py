@@ -8,6 +8,7 @@ from .core import Refusal, load, require
 from .initiative_plan import (
     AlternateDraftProposalSource,
     DeterministicProposalSource,
+    RequirementMappingRequired,
     build_initiative_plan,
     interview_initiative,
     render_summary_markdown,
@@ -39,7 +40,9 @@ def register_initiative_parser(sub) -> None:
     p = init_sub.add_parser("plan", help="Generate a deterministic initiative plan draft.")
     _add_common_flags(p)
     p.add_argument("--input", required=True)
-    p.add_argument(
+    proposals = p.add_mutually_exclusive_group()
+    proposals.add_argument("--mapping", help="Completed offline requirements worksheet bound to this input.")
+    proposals.add_argument(
         "--proposal-source",
         choices=("deterministic", "alternate"),
         default="deterministic",
@@ -239,14 +242,25 @@ def _cmd_plan(args) -> tuple[dict, int]:
         if args.proposal_source == "deterministic"
         else AlternateDraftProposalSource()
     )
-    plan = build_initiative_plan(request, source=source, trusted_profiles=trusted_profiles)
+    if args.mapping is not None:
+        from .initiative_mapping import MappedProposalSource
+        source = MappedProposalSource(load(args.mapping))
+    try:
+        plan = build_initiative_plan(request, source=source, trusted_profiles=trusted_profiles)
+    except RequirementMappingRequired as hold:
+        return {
+            "valid": False, "plan": None, "effective_plan_digest": None, "revision_digest": None,
+            "summary_markdown": "", "interview": hold.interview,
+            "diagnostics": [{"code": hold.code, "category": "policy_refusal", "rule": "requirement_mapping",
+                             "field_or_id": "requirements", "reason": hold.message, "affected_work": []}],
+        }, hold.exit_code
     diag = _diagnostics_result(plan, trusted_profiles=trusted_profiles, for_admission=False)
     exit_code = _diagnostics_exit_code(diag)
     eff_digest = diag.get("effective_plan_digest")
     rev_digest = diag.get("revision_digest")
     summary = render_summary_markdown(plan) if diag.get("valid") else ""
     if diag.get("valid"):
-        _maybe_render(args.render_out, summary, _protected_paths(args.input, args.trusted_profiles))
+        _maybe_render(args.render_out, summary, _protected_paths(args.input, args.trusted_profiles, args.mapping))
     result = {
         "valid": bool(diag.get("valid")),
         "plan": plan,

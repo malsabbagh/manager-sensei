@@ -1,0 +1,38 @@
+{
+  "initiative_id": "artifact-handoff",
+  "input_kind": "prd",
+  "slice_mode": "multi_phase",
+  "title": "Recover a two-worker handoff",
+  "goal": "Transfer a verified result to a second worker without repeating work after interruption.",
+  "decision_owner": "workflow-owner",
+  "repository": "synthetic/workers",
+  "base_commit": "4444444444444444444444444444444444444444",
+  "requirement_ref": "requirements/handoff.json",
+  "requirements": [
+    "The receiving worker accepts only the artifact digest recorded at the first checkpoint.",
+    "After a lost reply, reconcile the original operation without a second submission."
+  ],
+  "non_goals": [
+    "No production workers or external services."
+  ],
+  "constraints": [
+    "Keep the original operation ID and accounting record."
+  ],
+  "examples": [
+    "A changed artifact is refused before submission."
+  ],
+  "write_paths": [
+    "src/workers"
+  ],
+  "baseline_required": true,
+  "release_check_required": true,
+  "hosted_review_required": false,
+  "code_profile": "cli:code-sensei",
+  "review_profile": "cli:review-sensei:fixture",
+  "qa_profile": "cli:qa-sensei",
+  "manager_profile": "cli:manager-sensei",
+  "max_handoffs": 16,
+  "per_task_attempts": 1,
+  "oracle_ref": "assets/handoff-checks.json",
+  "oracle_sha256": "9ce0d8288616aafc2b812487ce96c822fefae80f5786c1d1c4b7b2eb03690633"
+}

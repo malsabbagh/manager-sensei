@@ -1,0 +1,10 @@
+{
+  "purpose": "Synthetic planning oracle for the offline worksheet",
+  "baseline": "The disposable harness records submissions and charges.",
+  "acceptance": [
+    "The consumer checks the retained digest and rejects changed bytes before dispatch.",
+    "After a simulated reply loss, look up the same operation and observe one submission and one charge."
+  ],
+  "integration": "Interrupt handoff, substitute a different artifact and verify no replacement is submitted.",
+  "release": "Repeat the independent scenarios with the separately built landing."
+}
