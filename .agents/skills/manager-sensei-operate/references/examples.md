@@ -136,3 +136,10 @@ Expected results:
 
 - When `S1`, `S2`, and all story/integration obligations (`OB-S1-*`, `OB-S2-*`, `OB-F-save-save-int`, `OB-F-save-restart-int`) are recorded as `passed`, `manager-sensei initiative gate --db initiative.sqlite --scope pre-merge` exits `0` (`decision: "passed"`, `delivery_authorized: false`), while `--scope release` and `--scope initiative` exit `3` (`decision: "blocked"`, missing `OB-release-landed`).
 - When an obligation fails (`OB-S1-qa` recorded `failed`) while another handoff (`H-rev` for `OB-S1-review`) is `unknown`, `manager-sensei initiative gate --db initiative.sqlite --scope story:S1` exits `3` with `decision: "failed"`, `blockers` listing both `failed_obligation:OB-S1-qa` and `unresolved_operation:H-rev`, and `unresolved_operations` retaining `H-rev` (`effects: "unknown"`).
+
+### 2d. Additional contract checks
+
+- **Journal version detection**: `report` and `events` read both v0/v1 and v2 (`history_mode: "retained_readback"`); `status`/`gate` refuse v2 with `unsupported_journal` (exit `3`), and `initiative status`/`initiative gate` refuse v0/v1 with `unsupported_journal` (exit `3`).
+- **Historical vs `--require-current`**: passing `--require-current` checks the local checkout and policy snapshot; when an absolute local `source.repository` path is unavailable, the gate exits `3` with `current_candidate.status: "not_verified"`, `current_candidate.reason: "missing_checkout"`, and `current_candidate_not_verified:missing_checkout` in `blockers` (decision follows `failed > needs_decision > blocked > passed`).
+- **Writer lock & unsupported cancellation**: advancing a second Code handoff on `S1` (or another ready story) while `H-S1` holds writer exclusivity exits `3` (`writer_busy`). Calling `initiative handoff --action cancel` exits `3` with `outcome: "cancellation_unsupported"` and leaves the handoff unresolved.
+- **Missing peer CLI before reservation**: calling `dispatch` or `submit` on a v1 native journal without the target peer CLI on `PATH` refuses with `native_evidence` (exit `3`) before reserving a handoff.

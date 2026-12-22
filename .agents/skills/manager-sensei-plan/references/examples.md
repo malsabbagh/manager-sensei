@@ -76,6 +76,7 @@ manager-sensei initiative interview --plan ambig.plan.json > ambig.interview.jso
 Expected results:
 - `initiative plan` and `initiative interview` exit `0`; `initiative validate --for-admission` exits `3` (`data.valid: false`, `data.state: "draft"`, diagnostics include `unresolved_questions` and `missing_oracle`).
 - `ambig.interview.json` lists `Q-ambig-1` with its `decision_owner` and `blocked_scope`.
+- Passing `--answers answers.json` (JSON object mapping `question_id` to `{"answer": "...", "answer_ref": "..."}`) to `initiative interview --plan ambig.plan.json --answers answers.json` preserves the known answer in `data.answered_preserved` and removes it from `data.unresolved_questions`.
 
 ### 4b. Cycles, unbound checks, unavailable profiles, unauthorized deferral, and stale approval
 
@@ -113,4 +114,4 @@ manager-sensei initiative admit --plan notes-prd.plan.json --db initiative.sqlit
   --command-id admit-1 --expected-seq 0 --expected-digest "$EFFECTIVE_DIGEST"
 ```
 
-Later scope or criterion changes on an admitted journal are previewed read-only with `manager-sensei initiative supersede --db initiative.sqlite --change change.json` (`committed: false`) and committed separately with `--commit --command-id ... --expected-seq ... --decision-digest <64-hex> --reason "..."`.
+Later scope or criterion changes on an admitted journal are previewed read-only with `manager-sensei initiative supersede --db initiative.sqlite --change change.json` (`committed: false`) and committed separately with `--commit --command-id ... --expected-seq ... --decision-digest <64-hex> --reason "..."`. A malformed `--decision-digest` exits `2` (`invalid_digest`) without mutating the journal.
