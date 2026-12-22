@@ -29,10 +29,11 @@ from __future__ import annotations
 
 from collections import deque
 import hashlib
+from pathlib import Path
 import re
 from typing import Any
 
-from .core import COMMIT, HEX, ID, ROLES, Refusal, canonical, parse, require, sha
+from .core import COMMIT, HEX, ID, ROLES, Refusal, canonical, load_bytes, parse, require, sha
 
 SKILL_MANIFEST_SCHEMA = "sensei.manager.skill-manifest/1.0"
 ADMISSION_SCHEMA = "sensei.manager.skill-admission/1.0"
@@ -1331,6 +1332,35 @@ def _evaluate_dependencies(
         if dep_id in catalog and (available_methods is None or dep_id in available_methods):
             walk(dep_id)
 
+    # An optional dependency cannot be included if any of its own required
+    # dependencies was excluded (e.g. downgraded to optional and omitted).
+    included_ids = {e["skill_id"] for e in included_required} | {e["skill_id"] for e in included_optional}
+    changed = True
+    while changed:
+        changed = False
+        kept_optional: list[dict[str, Any]] = []
+        for entry in included_optional:
+            opt_manifest = catalog.get(entry["skill_id"])
+            missing_req = None
+            if opt_manifest is not None:
+                for sub in opt_manifest["dependencies"]:
+                    if sub["required"] and sub["skill_id"] not in included_ids:
+                        missing_req = sub["skill_id"]
+                        break
+            if missing_req is not None:
+                omitted_optional.append({
+                    "skill_id": entry["skill_id"],
+                    "expected_version": entry["version"],
+                    "expected_content_sha256": entry["content_sha256"],
+                    "expected_adaptation_sha256": entry["adaptation_sha256"],
+                    "reason": f"optional_method_ineligible:unsatisfied_required_dependency:{missing_req}",
+                })
+                included_ids.discard(entry["skill_id"])
+                changed = True
+            else:
+                kept_optional.append(entry)
+        included_optional = kept_optional
+
     # Deduplicate omitted_optional deterministically.
     dedup_omitted = list({
         (o["skill_id"], o["expected_version"], o["expected_content_sha256"], o["reason"]): o
@@ -1528,8 +1558,27 @@ def evaluate_admission(
                     eff_policy=eff_policy,
                     field_prefix=f"optional_methods[{opt_id}]",
                 )
-                if opt_reasons:
-                    codes = sorted({r["code"] for r in opt_reasons})
+                opt_dep_reasons, opt_incl_req, opt_incl_opt, opt_omitted = _evaluate_dependencies(
+                    cand,
+                    role=role,
+                    eff_policy=eff_policy,
+                    catalog=cat,
+                    available_methods=avail,
+                )
+                integrity_dep_codes = {
+                    "changed_dependency",
+                    "dependency_cycle",
+                    "undeclared_transitive_dependency",
+                }
+                for dep_r in opt_dep_reasons:
+                    if dep_r["code"] in integrity_dep_codes:
+                        reasons.append(dep_r)
+                policy_opt_dep_reasons = [
+                    dep_r for dep_r in opt_dep_reasons if dep_r["code"] not in integrity_dep_codes
+                ]
+                combined_opt_reasons = opt_reasons + policy_opt_dep_reasons
+                if combined_opt_reasons:
+                    codes = sorted({r["code"] for r in combined_opt_reasons})
                     omitted_opt.append({
                         "skill_id": opt_id,
                         "expected_version": opt["version"],
@@ -1548,6 +1597,21 @@ def evaluate_admission(
                         "adaptation_sha256": cand["adaptation_sha256"],
                         "transitive": False,
                     })
+                    for sub_entry in opt_incl_req + opt_incl_opt:
+                        sub_id = sub_entry["skill_id"]
+                        if (
+                            sub_id != manifest["skill_id"]
+                            and all(existing["skill_id"] != sub_id for existing in incl_opt)
+                            and all(existing["skill_id"] != sub_id for existing in incl_req)
+                        ):
+                            incl_opt.append({
+                                "skill_id": sub_id,
+                                "version": sub_entry["version"],
+                                "content_sha256": sub_entry["content_sha256"],
+                                "adaptation_sha256": sub_entry["adaptation_sha256"],
+                                "transitive": True,
+                            })
+                    omitted_opt.extend(opt_omitted)
 
     omitted_opt = list({
         (o["skill_id"], o["expected_version"], o["expected_content_sha256"], o["reason"]): o
@@ -2181,14 +2245,86 @@ def default_role_policy(role: str) -> dict[str, Any]:
     }
 
 
-def evaluate_opt_in_role_matrix() -> dict[str, Any]:
+_ROLE_REVIEW_RECORD_FIELDS = frozenset({
+    "reviewer",
+    "decision_ref",
+    "decided_at",
+    "skill_id",
+    "role",
+    "content_sha256",
+    "policy_sha256",
+    "qualification_sha256",
+    "decision",
+})
+
+_INTEGRITY_BLOCK_CODES = frozenset({
+    "changed_dependency",
+    "content_digest_mismatch",
+    "dependency_cycle",
+    "harness_mismatch",
+    "missing_required_method",
+    "non_escalation_violation",
+    "undeclared_transitive_dependency",
+})
+
+
+def _validate_role_decisions(
+    role_decisions: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None,
+) -> dict[tuple[str, str], dict[str, Any]]:
+    """Validate optional role-specific human review records before digest binding."""
+    if role_decisions is None:
+        return {}
+    require(
+        isinstance(role_decisions, (list, tuple)),
+        "invalid_skill_contract",
+        "role_decisions must be a list or tuple of review records.",
+    )
+    by_cell: dict[tuple[str, str], dict[str, Any]] = {}
+    for rec in role_decisions:
+        _exact_keys(rec, _ROLE_REVIEW_RECORD_FIELDS, "role_decision")
+        _non_empty_str(rec["reviewer"], "role_decision.reviewer")
+        _non_empty_str(rec["decision_ref"], "role_decision.decision_ref")
+        _require_date(rec["decided_at"], "role_decision.decided_at")
+        skill_id = _require_id(rec["skill_id"], "role_decision.skill_id")
+        require(
+            skill_id in OPT_IN_METHOD_SLUGS,
+            "unknown_role_decision_target",
+            f"Unknown opt-in method skill_id: {skill_id!r}.",
+        )
+        role = rec["role"]
+        require(type(role) is str and role in ROLES, "invalid_role", f"Unknown role: {role!r}.")
+        _require_hex64(rec["content_sha256"], "role_decision.content_sha256")
+        _require_hex64(rec["policy_sha256"], "role_decision.policy_sha256")
+        _require_hex64(rec["qualification_sha256"], "role_decision.qualification_sha256")
+        require(
+            rec["decision"] in DECISION_STATUSES,
+            "invalid_decision",
+            f"Unknown role_decision.decision: {rec['decision']!r}.",
+        )
+        key = (skill_id, role)
+        require(
+            key not in by_cell,
+            "duplicate_role_decision",
+            f"Duplicate human review record for ({skill_id}, {role}).",
+        )
+        by_cell[key] = dict(rec)
+    return by_cell
+
+
+def evaluate_opt_in_role_matrix(
+    *,
+    role_decisions: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
+) -> dict[str, Any]:
     """Evaluate all 12 (method x role) combinations for the 3 opt-in methods.
 
     An offline evaluation never claims an agent loaded a method. Existing Code
     adoptions retain their reviewed decision status; QA and Review eligibility
     records explicitly record ``review_decision: "pending_human_review"`` until
-    a human reviewer signs off on role-specific adoption.
+    a human reviewer signs off on role-specific adoption. When ``role_decisions``
+    are supplied, every record is strictly validated against the live cell's
+    content, policy, and qualification digests.
     """
+    supplied_reviews = _validate_role_decisions(role_decisions)
     catalog = build_pstack_0_15_49_catalog()
     reviewed_code = {
         d["skill_id"]: d
@@ -2217,7 +2353,41 @@ def evaluate_opt_in_role_matrix() -> dict[str, Any]:
                 method_text=method_text,
             )
             eligible = admission["decision"] == "admitted"
-            if not eligible:
+            human_rec = supplied_reviews.get((skill_id, role))
+            human_review_meta: dict[str, str] | None = None
+            if human_rec is not None:
+                require(
+                    human_rec["content_sha256"] == manifest["content_sha256"],
+                    "content_digest_mismatch",
+                    f"Human review content_sha256 for ({skill_id}, {role}) does not match live method bytes.",
+                )
+                require(
+                    human_rec["policy_sha256"] == admission["policy_sha256"],
+                    "policy_mismatch",
+                    f"Human review policy_sha256 for ({skill_id}, {role}) does not match live role policy.",
+                )
+                require(
+                    human_rec["qualification_sha256"] == admission["qualification_sha256"],
+                    "invalid_qualification_digest",
+                    f"Human review qualification_sha256 for ({skill_id}, {role}) does not match live evaluation.",
+                )
+                if not eligible and human_rec["decision"] == "adopted_passive_opt_in":
+                    raise Refusal(
+                        "cannot_adopt_blocked_method",
+                        f"Human approval cannot adopt blocked cell ({skill_id}, {role}).",
+                    )
+                review_decision = human_rec["decision"]
+                review_status = (
+                    "reviewed_passive_opt_in"
+                    if review_decision == "adopted_passive_opt_in"
+                    else f"reviewed_{review_decision}"
+                )
+                human_review_meta = {
+                    "reviewer": human_rec["reviewer"],
+                    "decision_ref": human_rec["decision_ref"],
+                    "decided_at": human_rec["decided_at"],
+                }
+            elif not eligible:
                 review_decision = "blocked_by_policy"
                 review_status = "not_applicable"
             elif role == "code" and skill_id in reviewed_code:
@@ -2228,7 +2398,7 @@ def evaluate_opt_in_role_matrix() -> dict[str, Any]:
                 review_decision = "pending_human_review"
                 review_status = "pending"
 
-            evaluations.append({
+            ev_entry: dict[str, Any] = {
                 "skill_id": skill_id,
                 "slug": OPT_IN_METHOD_SLUGS[skill_id],
                 "version": manifest["version"],
@@ -2249,7 +2419,10 @@ def evaluate_opt_in_role_matrix() -> dict[str, Any]:
                 "grants_authority": False,
                 "delivery_authorized": False,
                 "publication": None,
-            })
+            }
+            if human_review_meta is not None:
+                ev_entry["human_review"] = human_review_meta
+            evaluations.append(ev_entry)
 
     body: dict[str, Any] = {
         "schema": METHOD_PACK_MATRIX_SCHEMA,
@@ -2265,7 +2438,10 @@ def evaluate_opt_in_role_matrix() -> dict[str, Any]:
     return body
 
 
-def build_opt_in_method_pack() -> dict[str, Any]:
+def build_opt_in_method_pack(
+    *,
+    role_decisions: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
+) -> dict[str, Any]:
     """Build deterministic versioned index and per-method folder contents for #98.
 
     Only the 3 reviewed opt-in methods are included in the usable selection.
@@ -2281,7 +2457,7 @@ def build_opt_in_method_pack() -> dict[str, Any]:
         ],
         key=lambda item: item["skill_id"],
     )
-    matrix = evaluate_opt_in_role_matrix()
+    matrix = evaluate_opt_in_role_matrix(role_decisions=role_decisions)
     by_skill_matrix: dict[str, list[dict[str, Any]]] = {}
     for ev in matrix["evaluations"]:
         by_skill_matrix.setdefault(ev["skill_id"], []).append(ev)
@@ -2370,6 +2546,193 @@ def build_opt_in_method_pack() -> dict[str, Any]:
     }
 
 
+def _safe_pack_file(root: Path, rel_path: str) -> Path:
+    _require_safe_rel_path(rel_path, "pack_file_path")
+    candidate = root / rel_path
+    require(not candidate.is_symlink(), "invalid_path", f"Symlink refused in method pack: {rel_path}.")
+    resolved_root = root.resolve()
+    resolved = candidate.resolve()
+    require(
+        resolved == resolved_root or resolved_root in resolved.parents,
+        "invalid_path",
+        f"Method pack path escapes pack root: {rel_path}.",
+    )
+    require(resolved.is_file(), "method_pack_file_missing", f"Required method pack file is missing: {rel_path}.")
+    return resolved
+
+
+def load_opt_in_method_pack(pack_dir: Path | str) -> dict[str, Any]:
+    """Load and verify an exported opt-in method pack strictly from disk.
+
+    Never reads bundled source catalogs or texts; verifies ``index.json``,
+    ``role-matrix.json``, and every ``methods/<slug>/{manifest.json,METHOD.md,
+    role-evidence.json,LICENSE.upstream.txt}`` file and cross-digest on disk.
+    """
+    pack_path = Path(pack_dir)
+    require(pack_path.is_dir(), "method_pack_missing", f"Method pack directory does not exist: {pack_path}.")
+    require(not pack_path.is_symlink(), "invalid_path", "Method pack root directory must not be a symlink.")
+
+    index = parse(load_bytes(_safe_pack_file(pack_path, "index.json")))
+    require(type(index) is dict and index.get("schema") == METHOD_PACK_INDEX_SCHEMA, "invalid_pack_index", "Invalid method pack index schema.")
+    index_sha = index.get("index_sha256")
+    require(type(index_sha) is str and HEX.fullmatch(index_sha) is not None, "invalid_pack_index", "Missing or invalid index_sha256.")
+    index_body = {k: v for k, v in index.items() if k != "index_sha256"}
+    require(sha(index_body) == index_sha, "pack_index_digest_mismatch", "index.json digest verification failed.")
+    require(
+        index.get("auto_load") is False
+        and index.get("background_install") is False
+        and index.get("activated") is False
+        and index.get("grants_authority") is False
+        and index.get("delivery_authorized") is False
+        and index.get("publication") is None,
+        "invalid_pack_index",
+        "Method pack index must remain passive with zero authority flags.",
+    )
+    require(
+        index.get("comparison_pin") == PSTACK_COMPARISON_PIN,
+        "comparison_pin_mismatch",
+        "Method pack index comparison_pin does not match pinned pstack 0.15.49.",
+    )
+
+    matrix = parse(load_bytes(_safe_pack_file(pack_path, "role-matrix.json")))
+    require(type(matrix) is dict and matrix.get("schema") == METHOD_PACK_MATRIX_SCHEMA, "invalid_role_matrix", "Invalid role-matrix.json schema.")
+    matrix_sha = matrix.get("matrix_sha256")
+    require(type(matrix_sha) is str and HEX.fullmatch(matrix_sha) is not None, "invalid_role_matrix", "Missing or invalid matrix_sha256.")
+    matrix_body = {k: v for k, v in matrix.items() if k != "matrix_sha256"}
+    require(sha(matrix_body) == matrix_sha, "role_matrix_digest_mismatch", "role-matrix.json digest verification failed.")
+    require(
+        index.get("role_matrix_sha256") == matrix_sha,
+        "role_matrix_digest_mismatch",
+        "index.json role_matrix_sha256 does not match role-matrix.json.",
+    )
+    require(
+        matrix.get("comparison_pin") == PSTACK_COMPARISON_PIN,
+        "comparison_pin_mismatch",
+        "role-matrix.json comparison_pin does not match pinned pstack 0.15.49.",
+    )
+    require(
+        matrix.get("agent_loaded") is False
+        and matrix.get("activated") is False
+        and matrix.get("grants_authority") is False
+        and matrix.get("delivery_authorized") is False
+        and matrix.get("publication") is None,
+        "invalid_role_matrix",
+        "role-matrix.json must remain passive with agent_loaded=false.",
+    )
+
+    matrix_evals = matrix.get("evaluations")
+    require(type(matrix_evals) is list, "invalid_role_matrix", "role-matrix.json evaluations must be a list.")
+    matrix_by_skill: dict[str, list[dict[str, Any]]] = {}
+    for ev in matrix_evals:
+        require(type(ev) is dict and type(ev.get("skill_id")) is str and type(ev.get("role")) is str, "invalid_role_matrix", "Malformed evaluation row.")
+        matrix_by_skill.setdefault(ev["skill_id"], []).append(ev)
+
+    methods = index.get("methods")
+    require(type(methods) is list and len(methods) > 0, "invalid_pack_index", "index.json methods must be a non-empty list.")
+
+    catalog: dict[str, dict[str, Any]] = {}
+    texts: dict[str, str] = {}
+    role_evidence_by_skill: dict[str, dict[str, Any]] = {}
+    seen_slugs: set[str] = set()
+
+    for entry in methods:
+        require(type(entry) is dict, "invalid_pack_index", "Each method entry must be an object.")
+        skill_id = _require_id(entry.get("skill_id"), "index.methods.skill_id")
+        slug = _require_id(entry.get("slug"), "index.methods.slug")
+        require(skill_id not in catalog, "duplicate_method", f"Duplicate skill_id in pack index: {skill_id}.")
+        require(slug not in seen_slugs, "duplicate_method", f"Duplicate slug in pack index: {slug}.")
+        seen_slugs.add(slug)
+
+        folder = _require_safe_rel_path(entry.get("folder"), "index.methods.folder")
+        require(folder == f"methods/{slug}", "invalid_pack_index", f"Method folder {folder!r} must equal 'methods/{slug}'.")
+
+        folder_path = pack_path / folder
+        require(not folder_path.is_symlink() and folder_path.is_dir(), "method_pack_file_missing", f"Method folder missing: {folder}.")
+
+        manifest = parse_manifest(load_bytes(_safe_pack_file(pack_path, f"{folder}/manifest.json")))
+        method_bytes = load_bytes(_safe_pack_file(pack_path, f"{folder}/METHOD.md"))
+        try:
+            method_text = method_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise Refusal("invalid_method_text", f"{folder}/METHOD.md must be valid UTF-8.") from exc
+        role_ev = parse(load_bytes(_safe_pack_file(pack_path, f"{folder}/role-evidence.json")))
+        license_bytes = load_bytes(_safe_pack_file(pack_path, f"{folder}/LICENSE.upstream.txt"))
+
+        require(manifest["skill_id"] == skill_id, "manifest_mismatch", f"{folder}/manifest.json skill_id does not match index.")
+        require(manifest["version"] == entry.get("version"), "manifest_mismatch", f"{folder}/manifest.json version does not match index.")
+        require(manifest_digest(manifest) == entry.get("manifest_sha256"), "manifest_digest_mismatch", f"{folder}/manifest.json digest does not match index.")
+        require(manifest["content_sha256"] == entry.get("content_sha256"), "content_digest_mismatch", f"{folder}/manifest.json content_sha256 does not match index.")
+        require(manifest["adaptation_sha256"] == entry.get("adaptation_sha256"), "adaptation_digest_mismatch", f"{folder}/manifest.json adaptation_sha256 does not match index.")
+
+        actual_method_sha = hashlib.sha256(method_bytes).hexdigest()
+        require(
+            actual_method_sha == entry.get("effective_text_sha256"),
+            "content_digest_mismatch",
+            f"{folder}/METHOD.md SHA-256 does not match index effective_text_sha256.",
+        )
+        require(
+            actual_method_sha == manifest["content_sha256"],
+            "content_digest_mismatch",
+            f"{folder}/METHOD.md SHA-256 does not match manifest content_sha256.",
+        )
+
+        expected_lic_sha = manifest["license_review"]["license_sha256"]
+        require(bool(license_bytes.strip()), "license_notice_missing", f"{folder}/LICENSE.upstream.txt is empty.")
+        if expected_lic_sha is not None:
+            actual_lic_sha = hashlib.sha256(license_bytes).hexdigest()
+            require(
+                actual_lic_sha == expected_lic_sha,
+                "license_digest_mismatch",
+                f"{folder}/LICENSE.upstream.txt SHA-256 does not match manifest license_review.license_sha256.",
+            )
+
+        expected_evals = matrix_by_skill.get(skill_id, [])
+        require(
+            type(role_ev) is dict
+            and role_ev.get("skill_id") == skill_id
+            and role_ev.get("slug") == slug
+            and role_ev.get("version") == manifest["version"]
+            and role_ev.get("evaluations") == expected_evals,
+            "role_evidence_mismatch",
+            f"{folder}/role-evidence.json does not match role-matrix.json for {skill_id}.",
+        )
+        for ev in expected_evals:
+            if "human_review" in ev:
+                hr = ev["human_review"]
+                _exact_keys(hr, frozenset({"reviewer", "decision_ref", "decided_at"}), "human_review")
+                _non_empty_str(hr["reviewer"], "human_review.reviewer")
+                _non_empty_str(hr["decision_ref"], "human_review.decision_ref")
+                _require_date(hr["decided_at"], "human_review.decided_at")
+        expected_summary = [
+            {
+                "role": ev["role"],
+                "result": ev["result"],
+                "review_decision": ev["review_decision"],
+                "review_status": ev["review_status"],
+                "qualification_sha256": ev["qualification_sha256"],
+            }
+            for ev in expected_evals
+        ]
+        require(
+            entry.get("role_decisions") == expected_summary,
+            "role_evidence_mismatch",
+            f"index.json role_decisions for {skill_id} does not match role-evidence.json.",
+        )
+
+        catalog[skill_id] = manifest
+        texts[skill_id] = method_text
+        role_evidence_by_skill[skill_id] = role_ev
+
+    return {
+        "pack_dir": str(pack_path),
+        "index": index,
+        "role_matrix": matrix,
+        "catalog": catalog,
+        "texts": texts,
+        "role_evidence": role_evidence_by_skill,
+    }
+
+
 def select_opt_in_method(
     *,
     role: str,
@@ -2383,10 +2746,12 @@ def select_opt_in_method(
     """Offline opt-in method selection subject to receiver policy.
 
     Distinguishes ``requested``, ``included``, ``omitted``, and ``observed``
-    context. Omitted optional material leaves the base job usable; an
-    explicitly required unavailable or ineligible method returns an actionable
-    pre-dispatch refusal. Selecting guidance never changes models, accounts,
-    budgets, verification criteria, or execution authority.
+    context. Validates actual ``pack_texts`` bytes for the root AND every
+    included required or optional dependency in the admitted closure. Omitted
+    optional material leaves the base job usable; missing required methods,
+    changed pins, tampered text bytes, and non-escalation violations refuse
+    pre-dispatch. Selecting guidance never changes models, accounts, budgets,
+    verification criteria, or execution authority.
     """
     require(type(role) is str and role in ROLES, "invalid_role", f"Unknown role: {role!r}.")
     eff_policy = default_role_policy(role) if policy is None else validate_policy(policy)
@@ -2454,8 +2819,79 @@ def select_opt_in_method(
         optional_methods=optional_methods,
         method_text=text,
     )
-    if admission["decision"] != "admitted":
-        if required:
+
+    declared_dep_map = {d["skill_id"]: d for d in manifest["dependencies"]}
+    blocking_reasons: list[dict[str, str]] = list(admission["reasons"])
+    missing_optional_ids: set[str] = set()
+    included_req_ids = {e["skill_id"] for e in admission["effective_context"]["included_required_methods"]}
+    all_dep_entries = sorted(
+        admission["effective_context"]["included_required_methods"]
+        + admission["effective_context"]["included_optional_methods"],
+        key=lambda e: e["skill_id"],
+    )
+
+    for entry in all_dep_entries:
+        dep_id = entry["skill_id"]
+        is_req = dep_id in included_req_ids
+        field_prefix = "dependencies" if dep_id in declared_dep_map else "optional_methods"
+        dep_manifest = cat.get(dep_id)
+        dep_text = texts.get(dep_id)
+        if dep_manifest is None or dep_text is None:
+            if is_req:
+                blocking_reasons.append({
+                    "code": "missing_required_method",
+                    "field": f"{field_prefix}[{dep_id}]",
+                    "detail": f"Required dependency {dep_id}@{entry['version']} is missing text in the local pack.",
+                })
+            else:
+                missing_optional_ids.add(dep_id)
+            continue
+
+        require(type(dep_text) is str, "invalid_skill_contract", f"pack_texts[{dep_id}] must be a string.")
+        dep_binding = _verify_method_text_binding(
+            dep_manifest,
+            method_text=dep_text,
+            source_text=None,
+            harness=None,
+            expected_effective_sha256=None,
+        )
+        for issue in dep_binding:
+            blocking_reasons.append({
+                "code": issue["code"],
+                "field": f"{field_prefix}[{dep_id}].{issue['field']}",
+                "detail": f"{dep_id}: {issue['detail']}",
+            })
+        dep_non_esc = check_non_escalation(method_text=dep_text, manifest=dep_manifest)
+        if not dep_non_esc["passed"]:
+            for viol in dep_non_esc["violations"]:
+                blocking_reasons.append({
+                    "code": "non_escalation_violation",
+                    "field": f"{field_prefix}[{dep_id}].{viol['source']}",
+                    "detail": f"{dep_id}: {viol['category']}: {viol['detail']}",
+                })
+
+    # Recompute admission excluding any missing-text optional dependencies so
+    # their capabilities, effects, and evidence are excluded from effective context.
+    eff_avail: set[str] | None = None
+    if missing_optional_ids:
+        eff_avail = {sid for sid in cat if sid not in missing_optional_ids}
+        admission = evaluate_admission(
+            manifest,
+            role=role,
+            policy=eff_policy,
+            catalog=cat,
+            available_methods=eff_avail,
+            optional_methods=optional_methods,
+            method_text=text,
+        )
+
+    # Deduplicate reasons deterministically.
+    all_reasons = list({(r["code"], r["field"], r["detail"]): r for r in blocking_reasons}.values())
+    all_reasons.sort(key=lambda r: (r["code"], r["field"], r["detail"]))
+    has_integrity_block = any(r["code"] in _INTEGRITY_BLOCK_CODES for r in all_reasons)
+
+    if all_reasons:
+        if required or has_integrity_block:
             return {
                 "schema": METHOD_PACK_SELECTION_SCHEMA,
                 "role": role,
@@ -2467,7 +2903,7 @@ def select_opt_in_method(
                 "included": [],
                 "omitted": [],
                 "observed": [],
-                "reasons": admission["reasons"],
+                "reasons": all_reasons,
                 "authority_unchanged": True,
                 "activated": False,
                 "grants_authority": False,
@@ -2487,7 +2923,7 @@ def select_opt_in_method(
                 {
                     "skill_id": requested_skill_id,
                     "reason": "optional_method_ineligible",
-                    "details": admission["reasons"],
+                    "details": all_reasons,
                 }
             ],
             "observed": [],
@@ -2499,6 +2935,7 @@ def select_opt_in_method(
             "publication": None,
         }
 
+    # Build complete deterministic included list: root + every accepted dep in closure.
     included = [
         {
             "skill_id": manifest["skill_id"],
@@ -2508,6 +2945,40 @@ def select_opt_in_method(
             "qualification_sha256": admission["qualification_sha256"],
         }
     ]
+    accepted_deps = sorted(
+        admission["effective_context"]["included_required_methods"]
+        + admission["effective_context"]["included_optional_methods"],
+        key=lambda e: e["skill_id"],
+    )
+    for dep_entry in accepted_deps:
+        dep_id = dep_entry["skill_id"]
+        dep_manifest = cat[dep_id]
+        dep_text = texts[dep_id]
+        dep_adm = evaluate_admission(
+            dep_manifest,
+            role=role,
+            policy=eff_policy,
+            catalog=cat,
+            available_methods=eff_avail,
+            method_text=dep_text,
+        )
+        included.append({
+            "skill_id": dep_manifest["skill_id"],
+            "version": dep_manifest["version"],
+            "content_sha256": dep_manifest["content_sha256"],
+            "adaptation_sha256": dep_manifest["adaptation_sha256"],
+            "qualification_sha256": dep_adm["qualification_sha256"],
+        })
+
+    # Normalize missing-text optional dependency omission reason to optional_method_unavailable.
+    omitted: list[dict[str, Any]] = []
+    for item in admission["effective_context"]["omitted_optional_methods"]:
+        if item["skill_id"] in missing_optional_ids:
+            omitted.append(dict(item, reason="optional_method_unavailable"))
+        else:
+            omitted.append(dict(item))
+    omitted.sort(key=lambda o: (o["skill_id"], o["reason"]))
+
     return {
         "schema": METHOD_PACK_SELECTION_SCHEMA,
         "role": role,
@@ -2517,7 +2988,7 @@ def select_opt_in_method(
         "blocked_pre_dispatch": False,
         "requested": requested,
         "included": included,
-        "omitted": admission["effective_context"]["omitted_optional_methods"],
+        "omitted": omitted,
         # Offline selection never claims an agent actually observed/loaded the method at runtime.
         "observed": [],
         "reasons": [],

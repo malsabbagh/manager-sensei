@@ -38,10 +38,40 @@ human reviewer records role-specific adoption.
 
 ```bash
 python3 examples/skill-methods/generate_pack.py --output examples/skill-methods/pack
+python3 examples/skill-methods/generate_pack.py --pack-dir examples/skill-methods/pack --select pstack.principle-prove-it-works --role qa
 python3 examples/skill-methods/generate_pack.py --select pstack.principle-prove-it-works --role qa
 python3 examples/skill-methods/generate_pack.py --select pstack.tdd --role qa --required
 python3 examples/skill-methods/generate_pack.py --without-pack --role review
 ```
+
+Selection verifies actual UTF-8 `METHOD.md` bytes and non-escalation checks for
+the root and **every** included required and optional dependency in the admitted
+closure:
+
+- Missing required dependency text refuses pre-dispatch (`missing_required_method`).
+- Missing optional dependency text is explicitly listed in `omitted` with reason
+  `optional_method_unavailable`, and its capabilities and effects are excluded
+  from the admitted effective context.
+- Tampered text bytes, non-escalation violations, or drifted dependency pins
+  refuse pre-dispatch (`content_digest_mismatch`, `non_escalation_violation`,
+  `changed_dependency`).
+- `included` records the root plus every accepted required and optional node in
+  deterministic order, each carrying `skill_id`, `version`, `content_sha256`,
+  `adaptation_sha256`, and `qualification_sha256`. `observed` is always `[]`.
+- `--pack-dir <dir>` loads and cross-verifies `index.json`, `role-matrix.json`,
+  and every `methods/<slug>/{manifest.json,METHOD.md,role-evidence.json,LICENSE.upstream.txt}`
+  file directly from disk without consulting bundled source catalogs.
+
+## Recording Genuine Per-Role Human Decisions
+
+The default checked-in pack leaves all 3 eligible QA/Review cells honestly set
+to `pending_human_review`. Once genuine human review records exist, callers may
+pass them via `evaluate_opt_in_role_matrix(role_decisions=...)` or
+`build_opt_in_method_pack(role_decisions=...)`. Each record binds `reviewer`,
+`decision_ref`, `decided_at`, `skill_id`, `role`, `content_sha256`,
+`policy_sha256`, `qualification_sha256`, and `decision`
+(`adopted_passive_opt_in`, `deferred`, or `rejected`); stale, wrong-role,
+blocked-adoption, or mismatched-digest records are refused loudly.
 
 ## Install, Update, and Remove (Manual Copy Only)
 

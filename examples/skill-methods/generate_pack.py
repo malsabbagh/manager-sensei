@@ -3,6 +3,7 @@
 Stdlib-only; zero network calls; zero peer package imports.
 Usage:
     python3 examples/skill-methods/generate_pack.py --output <dir>
+    python3 examples/skill-methods/generate_pack.py --pack-dir <dir> --select pstack.principle-prove-it-works --role qa
     python3 examples/skill-methods/generate_pack.py --select pstack.principle-prove-it-works --role qa
 """
 from __future__ import annotations
@@ -16,10 +17,12 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from manager_sensei.core import Refusal
 from manager_sensei.skill_qualification import (
     PSTACK_0_15_49_ADOPTED_TEXTS,
     build_opt_in_method_pack,
     build_pstack_0_15_49_catalog,
+    load_opt_in_method_pack,
     select_opt_in_method,
 )
 
@@ -38,6 +41,7 @@ def write_pack(output_dir: Path) -> dict[str, str]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Generate or offline-select optional Sensei methods (#98).")
     parser.add_argument("--output", type=Path, help="Write deterministic versioned method pack to this directory.")
+    parser.add_argument("--pack-dir", type=Path, help="Load and verify an exported method pack directly from disk.")
     parser.add_argument("--select", type=str, help="Offline-select one method skill_id subject to receiver policy.")
     parser.add_argument("--role", type=str, default="code", choices=("code", "qa", "review", "manager"))
     parser.add_argument("--required", action="store_true", help="Treat the requested method as required.")
@@ -49,9 +53,38 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"written": sorted(written)}, sort_keys=True))
         return 0
 
-    if args.select is not None or args.without_pack:
+    if args.select is not None or args.without_pack or args.pack_dir is not None:
+        if args.without_pack and args.pack_dir is not None:
+            print(json.dumps({
+                "decision": "refused",
+                "dispatch_allowed": False,
+                "blocked_pre_dispatch": True,
+                "reasons": [{
+                    "code": "conflicting_arguments",
+                    "field": "pack_dir",
+                    "detail": "--pack-dir and --without-pack cannot be used together.",
+                }],
+            }, indent=2, sort_keys=True))
+            return 2
         if args.without_pack:
             cat, texts = {}, {}
+        elif args.pack_dir is not None:
+            try:
+                loaded = load_opt_in_method_pack(args.pack_dir)
+            except Refusal as exc:
+                print(json.dumps({
+                    "decision": "refused",
+                    "dispatch_allowed": False,
+                    "blocked_pre_dispatch": True,
+                    "reasons": [{
+                        "code": exc.code,
+                        "field": "pack_dir",
+                        "detail": exc.message,
+                    }],
+                }, indent=2, sort_keys=True))
+                return 2
+            cat = loaded["catalog"]
+            texts = loaded["texts"]
         else:
             full_cat = build_pstack_0_15_49_catalog()
             cat = {sid: full_cat[sid] for sid in PSTACK_0_15_49_ADOPTED_TEXTS}
