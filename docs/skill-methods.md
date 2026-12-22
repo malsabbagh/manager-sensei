@@ -24,14 +24,16 @@ or package registry is introduced.
 ## 12-Combination Role Matrix
 
 Offline evaluation establishes policy eligibility only; `agent_loaded` is always
-`false`. Existing Code passive adoptions carry `reviewed_passive_opt_in`. QA and
-Review eligibility records are explicitly marked `pending_human_review` until a
-human reviewer records role-specific adoption.
+`false`. All 6 eligible cells carry `reviewed_passive_opt_in`
+(`adopted_passive_opt_in`): the 3 existing Code passive adoptions plus the 3
+owner-reviewed QA/Review decisions recorded on `2026-12-22T04:51:01Z` by
+`malsabbagh` (`owner-review:manager-sensei#98:2026-12-22`). All 6 ineligible
+cells remain `blocked_by_policy`.
 
 | Method | Code | QA | Review | Manager |
 | --- | --- | --- | --- | --- |
-| `pstack.principle-prove-it-works` (`prove-it-works`) | Eligible (`adopted_passive_opt_in`) | Eligible (`pending_human_review`) | Eligible (`pending_human_review`) | Block (`blocked_by_policy`) |
-| `pstack.principle-test-behavior-not-implementation` (`test-behavior-not-implementation`) | Eligible (`adopted_passive_opt_in`) | Eligible (`pending_human_review`) | Block (`blocked_by_policy`) | Block (`blocked_by_policy`) |
+| `pstack.principle-prove-it-works` (`prove-it-works`) | Eligible (`adopted_passive_opt_in`) | Eligible (`adopted_passive_opt_in`, `owner-review:manager-sensei#98:2026-12-22`) | Eligible (`adopted_passive_opt_in`, `owner-review:manager-sensei#98:2026-12-22`) | Block (`blocked_by_policy`) |
+| `pstack.principle-test-behavior-not-implementation` (`test-behavior-not-implementation`) | Eligible (`adopted_passive_opt_in`) | Eligible (`adopted_passive_opt_in`, `owner-review:manager-sensei#98:2026-12-22`) | Block (`blocked_by_policy`) | Block (`blocked_by_policy`) |
 | `pstack.tdd` (`tdd-bug-fix`) | Eligible (`adopted_passive_opt_in`) | Block (`blocked_by_policy`) | Block (`blocked_by_policy`) | Block (`blocked_by_policy`) |
 
 ## Regenerate and Offline Selection
@@ -64,9 +66,15 @@ closure:
 
 ## Recording Genuine Per-Role Human Decisions
 
-The default checked-in pack leaves all 3 eligible QA/Review cells honestly set
-to `pending_human_review`. Once genuine human review records exist, callers may
-pass them via `evaluate_opt_in_role_matrix(role_decisions=...)` or
+The checked-in default pack applies the 3 owner-reviewed QA/Review decisions
+from `PSTACK_0_15_49_ROLE_DECISIONS` (reviewer `malsabbagh`, ref
+`owner-review:manager-sensei#98:2026-12-22`, decided `2026-12-22T04:51:01Z`)
+through the strict digest-binding ingestion path. Pass `role_decisions=()` to
+`evaluate_opt_in_role_matrix(role_decisions=())` or
+`build_opt_in_method_pack(role_decisions=())` to inspect the pre-decision
+baseline where those 3 cells are `pending_human_review`. Callers supplying custom
+human review records pass them via
+`evaluate_opt_in_role_matrix(role_decisions=...)` or
 `build_opt_in_method_pack(role_decisions=...)`. Each record binds `reviewer`,
 `decision_ref`, `decided_at`, `skill_id`, `role`, `content_sha256`,
 `policy_sha256`, `qualification_sha256`, and `decision`
