@@ -1355,6 +1355,23 @@ def verify_admission_digest(admission: dict[str, Any]) -> bool:
     return type(expected) is str and HEX.fullmatch(expected) is not None and _qualification_digest(body) == expected
 
 
+def _adaptation_binds_effective_sha(
+    manifest: dict[str, Any],
+    expected_effective_sha256: str,
+    *,
+    harness: str | None = None,
+) -> bool:
+    """Return True iff a reviewed adaptation binds expected_effective_sha256."""
+    return any(
+        (harness is None or a["harness"] in (harness, "generic-cli"))
+        and a["patch_sha256"] == sha({
+            "adaptation_id": a["adaptation_id"],
+            "rendered_sha256": expected_effective_sha256,
+        })
+        for a in manifest["adaptations"]
+    )
+
+
 def _verify_method_text_binding(
     manifest: dict[str, Any],
     *,
@@ -1402,6 +1419,14 @@ def _verify_method_text_binding(
                 "code": "content_digest_mismatch",
                 "field": "adaptations",
                 "detail": "Adapted text binding requires reviewed adaptations in the manifest.",
+            })
+        elif not _adaptation_binds_effective_sha(
+            manifest, expected_effective_sha256, harness=harness
+        ):
+            issues.append({
+                "code": "content_digest_mismatch",
+                "field": "adaptations",
+                "detail": "expected_effective_sha256 is not bound by the manifest's reviewed adaptations.",
             })
         if actual_sha != expected_effective_sha256:
             issues.append({
@@ -1709,6 +1734,11 @@ def record_decision(
         expected_sha = manifest["content_sha256"]
         if expected_effective_sha256 is not None:
             _require_hex64(expected_effective_sha256, "expected_effective_sha256")
+            require(
+                _adaptation_binds_effective_sha(manifest, expected_effective_sha256),
+                "content_digest_mismatch",
+                "expected_effective_sha256 is not bound by the manifest's reviewed adaptations.",
+            )
             expected_sha = expected_effective_sha256
         require(
             non_esc["method_text_sha256"] == expected_sha,

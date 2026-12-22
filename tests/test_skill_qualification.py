@@ -1258,6 +1258,130 @@ class ContentIntegrityBindingTests(unittest.TestCase):
         self.assertEqual(adm_changed["decision"], "blocked")
         self.assertIn("content_digest_mismatch", {r["code"] for r in adm_changed["reasons"]})
 
+    def test_unbound_expected_effective_sha_bypass_refused_in_admission_and_decision(self):
+        base_text = "Verify every output against the real artifact.\n"
+        adapted_text = base_text + "Passive opt-in only for code-sensei.\n"
+        rendered_sha = hashlib.sha256(adapted_text.encode("utf-8")).hexdigest()
+        forged_text = base_text + "Unreviewed arbitrary edit.\n"
+        forged_sha = hashlib.sha256(forged_text.encode("utf-8")).hexdigest()
+        adapt = {
+            "adaptation_id": "bind-code-passive",
+            "harness": "code-sensei",
+            "kind": "bind_passive_prompt",
+            "summary": "Append passive opt-in boundary note for code-sensei.",
+            "upstream_section": "body",
+            "patch_sha256": sha({"adaptation_id": "bind-code-passive", "rendered_sha256": rendered_sha}),
+            "preserves_upstream_content": True,
+        }
+        m = _make_manifest(
+            "adapted.bypass",
+            supported_roles=["code"],
+            capabilities=["qualify_evidence"],
+            effect_categories=["read_source"],
+            adaptations=[adapt],
+        )
+        m["content_sha256"] = hashlib.sha256(base_text.encode("utf-8")).hexdigest()
+        policy = default_policy(allowed_capabilities=["qualify_evidence"])
+
+        # Bypass attempt: unchanged source_text + arbitrary method_text + self-chosen expected_effective_sha256.
+        adm_bypass = evaluate_admission(
+            m,
+            role="code",
+            policy=policy,
+            method_text=forged_text,
+            source_text=base_text,
+            harness="code-sensei",
+            expected_effective_sha256=forged_sha,
+        )
+        self.assertEqual(adm_bypass["decision"], "blocked")
+        self.assertIn("content_digest_mismatch", {r["code"] for r in adm_bypass["reasons"]})
+
+        # Valid harness adaptation bound to code-sensei must NOT authorize a different harness via generic check.
+        adm_wrong_h = evaluate_admission(
+            m,
+            role="code",
+            policy=policy,
+            method_text=adapted_text,
+            source_text=base_text,
+            harness="qa-sensei",
+            expected_effective_sha256=rendered_sha,
+        )
+        self.assertEqual(adm_wrong_h["decision"], "blocked")
+        self.assertIn("content_digest_mismatch", {r["code"] for r in adm_wrong_h["reasons"]})
+
+        # Valid admitted adapted record: record_decision must refuse when expected_effective_sha256 is omitted or unbound.
+        adm_ok = evaluate_admission(
+            m,
+            role="code",
+            policy=policy,
+            method_text=adapted_text,
+            source_text=base_text,
+            harness="code-sensei",
+            expected_effective_sha256=rendered_sha,
+        )
+        self.assertEqual(adm_ok["decision"], "admitted")
+
+        with self.assertRaises(Refusal) as ctx_omitted:
+            record_decision(
+                m,
+                adm_ok,
+                decision="adopted_passive_opt_in",
+                reviewer="integrity-test",
+                reviewed_at="2026-12-21",
+                rationale="Omitted expected_effective_sha256.",
+                policy=policy,
+                role="code",
+            )
+        self.assertEqual(ctx_omitted.exception.code, "content_digest_mismatch")
+
+        with self.assertRaises(Refusal) as ctx_unbound:
+            record_decision(
+                m,
+                adm_ok,
+                decision="adopted_passive_opt_in",
+                reviewer="integrity-test",
+                reviewed_at="2026-12-21",
+                rationale="Unbound expected_effective_sha256.",
+                policy=policy,
+                role="code",
+                expected_effective_sha256=forged_sha,
+            )
+        self.assertEqual(ctx_unbound.exception.code, "content_digest_mismatch")
+
+        # Valid record_decision with exact bound expected_effective_sha256 still succeeds.
+        rec_ok = record_decision(
+            m,
+            adm_ok,
+            decision="adopted_passive_opt_in",
+            reviewer="integrity-test",
+            reviewed_at="2026-12-21",
+            rationale="Bound adapted bytes.",
+            policy=policy,
+            role="code",
+            expected_effective_sha256=rendered_sha,
+        )
+        self.assertTrue(verify_decision_digest(rec_ok))
+
+        # Forged admitted record carrying unbound forged_sha must also be refused by record_decision.
+        forged_body = {k: v for k, v in adm_ok.items() if k != "qualification_sha256"}
+        forged_body["non_escalation"] = dict(
+            forged_body["non_escalation"], method_text_sha256=forged_sha
+        )
+        forged_body["qualification_sha256"] = sha(forged_body)
+        with self.assertRaises(Refusal) as ctx_forged_rec:
+            record_decision(
+                m,
+                forged_body,
+                decision="adopted_passive_opt_in",
+                reviewer="integrity-test",
+                reviewed_at="2026-12-21",
+                rationale="Forged admission digest with unbound sha.",
+                policy=policy,
+                role="code",
+                expected_effective_sha256=forged_sha,
+            )
+        self.assertEqual(ctx_forged_rec.exception.code, "content_digest_mismatch")
+
 
 if __name__ == "__main__":
     unittest.main()
