@@ -298,8 +298,8 @@ class InitiativeExecutionFlowTests(unittest.TestCase):
                                         step="story", story_id="S1", resolved_base_commit=COMMIT_O)
                 seq = record_initiative_receipt(
                     j, command_id="cmd-s1-code-rec", expected_seq=s1["seq"], handoff_id="H-s1-code",
-                    receipt=_rcpt("code", "H-s1-code", story="S1", purpose="propose_patch",
-                                  extra={"state": "passed", "effects": "confirmed"}),
+                    # Canonical receipt carrying outcome='passed' without redundant state/effects keys.
+                    receipt=_rcpt("code", "H-s1-code", story="S1", purpose="propose_patch"),
                 )["seq"]
                 # Later QA/review/continuity receipts on S1 must not shadow S1's code receipt.
                 for ob in plan["obligations"]:

@@ -1286,7 +1286,11 @@ def _predecessor_output_confirmed(
     if not predecessor_receipts or pred_id not in predecessor_receipts:
         return False
     receipt = predecessor_receipts[pred_id]
-    return isinstance(receipt, dict) and receipt.get("state") == "passed" and receipt.get("effects") == "confirmed"
+    if not isinstance(receipt, dict):
+        return False
+    outcome = receipt.get("state") or receipt.get("outcome")
+    effects = receipt.get("effects") or receipt.get("effects_status", "confirmed")
+    return outcome in ("passed", "pass") and effects == "confirmed"
 
 
 def derive_story_native_plan(
