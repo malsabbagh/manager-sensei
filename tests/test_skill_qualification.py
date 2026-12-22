@@ -1790,6 +1790,38 @@ class OptionalMethodPackTests(unittest.TestCase):
             ["pstack.tdd", "synth.opt-parent"],
         )
 
+        # When a required dependency (req_mid) loses its own excluded required dep (pstack.tdd),
+        # req_mid is pruned from included_required and any optional parent requiring req_mid is omitted.
+        req_mid = copy.deepcopy(prove)
+        req_mid["skill_id"] = "synth.req-mid"
+        req_mid["dependencies"] = [_dep_ref(tdd, required=True, transitive=False, introduced_by=["synth.req-mid"])]
+        opt_needs_mid = copy.deepcopy(prove)
+        opt_needs_mid["skill_id"] = "synth.opt-needs-mid"
+        opt_needs_mid["dependencies"] = [_dep_ref(req_mid, required=True, transitive=False, introduced_by=["synth.opt-needs-mid"])]
+        root_mixed = copy.deepcopy(prove)
+        root_mixed["skill_id"] = "synth.root-mixed"
+        root_mixed["dependencies"] = [
+            _dep_ref(req_mid, required=True, transitive=False, introduced_by=["synth.root-mixed"]),
+            _dep_ref(opt_needs_mid, required=False, transitive=False, introduced_by=["synth.root-mixed"]),
+            _dep_ref(tdd, required=True, transitive=True, introduced_by=["synth.req-mid"]),
+        ]
+        cat_mixed = dict(catalog, **{
+            "synth.req-mid": req_mid,
+            "synth.opt-needs-mid": opt_needs_mid,
+        })
+        res_mixed = evaluate_admission(root_mixed, role="qa", policy=qa_policy, catalog=cat_mixed)
+        self.assertEqual(res_mixed["decision"], "blocked")
+        self.assertEqual(res_mixed["effective_context"]["included_required_methods"], [])
+        self.assertEqual(res_mixed["effective_context"]["included_optional_methods"], [])
+        self.assertEqual(
+            [o["skill_id"] for o in res_mixed["effective_context"]["omitted_optional_methods"]],
+            ["synth.opt-needs-mid"],
+        )
+        self.assertIn(
+            "unsatisfied_required_dependency:synth.req-mid",
+            res_mixed["effective_context"]["omitted_optional_methods"][0]["reason"],
+        )
+
     def test_on_disk_pack_loader_integrity_and_independent_verification(self):
         import json
         import shutil
@@ -2057,6 +2089,12 @@ class OptionalMethodPackTests(unittest.TestCase):
         with self.assertRaises(Refusal) as ctx:
             evaluate_opt_in_role_matrix(role_decisions=[valid_rec, dict(valid_rec)])
         self.assertEqual(ctx.exception.code, "duplicate_role_decision")
+
+        # Synthetic non-human decision statuses refused.
+        for bad_decision in ("pending_human_review", "blocked_by_policy", "approved"):
+            with self.assertRaises(Refusal) as ctx_dec:
+                evaluate_opt_in_role_matrix(role_decisions=[dict(valid_rec, decision=bad_decision)])
+            self.assertEqual(ctx_dec.exception.code, "invalid_decision", bad_decision)
 
 
 if __name__ == "__main__":

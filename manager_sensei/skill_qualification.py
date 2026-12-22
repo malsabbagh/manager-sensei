@@ -1332,14 +1332,31 @@ def _evaluate_dependencies(
         if dep_id in catalog and (available_methods is None or dep_id in available_methods):
             walk(dep_id)
 
-    # An optional dependency cannot be included if any of its own required
-    # dependencies was excluded (e.g. downgraded to optional and omitted).
-    included_ids = {e["skill_id"] for e in included_required} | {e["skill_id"] for e in included_optional}
+    # An optional (or required) dependency cannot stay included if any of its
+    # own required dependencies was excluded. Recompute included_ids on each
+    # iteration until a fixed point is reached.
+    kept_optional = list(included_optional)
     changed = True
     while changed:
         changed = False
-        kept_optional: list[dict[str, Any]] = []
-        for entry in included_optional:
+        included_ids = {e["skill_id"] for e in included_required} | {e["skill_id"] for e in kept_optional}
+        next_required: list[dict[str, Any]] = []
+        for entry in included_required:
+            req_manifest = catalog.get(entry["skill_id"])
+            missing_req = None
+            if req_manifest is not None:
+                for sub in req_manifest["dependencies"]:
+                    if sub["required"] and sub["skill_id"] not in included_ids:
+                        missing_req = sub["skill_id"]
+                        break
+            if missing_req is not None:
+                changed = True
+            else:
+                next_required.append(entry)
+        included_required = next_required
+        included_ids = {e["skill_id"] for e in included_required} | {e["skill_id"] for e in kept_optional}
+        next_optional: list[dict[str, Any]] = []
+        for entry in kept_optional:
             opt_manifest = catalog.get(entry["skill_id"])
             missing_req = None
             if opt_manifest is not None:
@@ -1355,11 +1372,11 @@ def _evaluate_dependencies(
                     "expected_adaptation_sha256": entry["adaptation_sha256"],
                     "reason": f"optional_method_ineligible:unsatisfied_required_dependency:{missing_req}",
                 })
-                included_ids.discard(entry["skill_id"])
                 changed = True
             else:
-                kept_optional.append(entry)
-        included_optional = kept_optional
+                next_optional.append(entry)
+        kept_optional = next_optional
+    included_optional = kept_optional
 
     # Deduplicate omitted_optional deterministically.
     dedup_omitted = list({
@@ -2257,6 +2274,12 @@ _ROLE_REVIEW_RECORD_FIELDS = frozenset({
     "decision",
 })
 
+_ALLOWED_HUMAN_ROLE_DECISIONS = frozenset({
+    "adopted_passive_opt_in",
+    "deferred",
+    "rejected",
+})
+
 _INTEGRITY_BLOCK_CODES = frozenset({
     "changed_dependency",
     "content_digest_mismatch",
@@ -2297,9 +2320,9 @@ def _validate_role_decisions(
         _require_hex64(rec["policy_sha256"], "role_decision.policy_sha256")
         _require_hex64(rec["qualification_sha256"], "role_decision.qualification_sha256")
         require(
-            rec["decision"] in DECISION_STATUSES,
+            type(rec["decision"]) is str and rec["decision"] in _ALLOWED_HUMAN_ROLE_DECISIONS,
             "invalid_decision",
-            f"Unknown role_decision.decision: {rec['decision']!r}.",
+            f"Invalid role_decision.decision: {rec['decision']!r}.",
         )
         key = (skill_id, role)
         require(
