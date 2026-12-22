@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 from pathlib import Path
 from typing import Any, Callable
 
 from .core import HEX, ID, Refusal, now, require, sha
+from .initiative_current import verify_current
 from .initiative_profiles import verify_build_provenance
-from .initiative_schema import DECISION_SCHEMA
+from .initiative_schema import DECISION_SCHEMA, effective_plan_digest, revision_digest
 
 _FIXED_SCOPES = frozenset({"initiative", "pre-merge", "release"})
 _PREFIX_SCOPES = ("story:", "feature:", "phase:")
@@ -139,8 +141,12 @@ def _run_current_probe(
     journal: Any, plan: dict[str, Any], meta: dict[str, Any],
     evidence_rows: list[dict[str, Any]], stat_before: tuple[int, int] | None,
     probe_fn: Callable[..., Any] | None,
+    *, scope: str, selected: set[str], latest: dict, handoffs: dict, checks: dict,
 ) -> dict[str, Any]:
     reason = _check_policy(plan)
+    if not reason and (effective_plan_digest(plan) != meta["active_effective_digest"]
+                       or revision_digest(plan) != meta["active_revision_digest"]):
+        reason = "journal_revision_changed"
     if probe_fn is not None and reason is None:
         try:
             out = probe_fn(plan, meta, evidence_rows)
@@ -160,25 +166,24 @@ def _run_current_probe(
                 reason = "current_probe_failed"
             elif type(out) is str:
                 reason = out
-    elif probe_fn is None and reason is None:
-        repo = (plan.get("source") or {}).get("repository")
-        if type(repo) is not str or not repo.strip() or not Path(repo).is_dir():
-            reason = "missing_checkout"
+    if reason is None:
+        reason = verify_current(plan, scope, selected, latest, handoffs, checks)
     if stat_before is None or _stat_id(journal.path) != stat_before:
         reason = reason or "journal_identity_changed"
     else:
         try:
             with journal._read_transaction():
                 latest_plan, latest_meta = journal._active_plan_locked()
-        except (OSError, Refusal, ValueError, TypeError):
+        except (OSError, Refusal, ValueError, TypeError, sqlite3.Error):
             reason = reason or "journal_unavailable"
         else:
-            if (latest_meta["active_revision"], latest_meta["active_effective_digest"], latest_meta["seq"]) != (
-                meta["active_revision"], meta["active_effective_digest"], meta["seq"]
-            ):
-                reason = reason or "journal_revision_changed"
-            elif _check_policy(latest_plan):
+            if _check_policy(latest_plan):
                 reason = reason or "policy_drift"
+            elif latest_plan != plan or any(latest_meta[k] != meta[k] for k in (
+                    "active_revision", "active_effective_digest", "active_revision_digest", "seq")):
+                reason = reason or "journal_revision_changed"
+            if _stat_id(journal.path) != stat_before:
+                reason = reason or "journal_identity_changed"
     return {"status": "verified" if reason is None else "not_verified", "reason": reason}
 
 
@@ -231,9 +236,6 @@ def evaluate_initiative_gate(
     ]
     ob_eval = {o["obligation_id"]: _evaluate_evidence(o, latest_ev.get(o["obligation_id"]), artifacts, handoffs_by_id, eff_digest) for o in obligations}
 
-    current_candidate = _run_current_probe(journal, plan, meta, evidence_rows, stat_before, probe_fn) if require_current else None
-    current_blk = f"current_candidate_not_verified:{current_candidate['reason']}" if (current_candidate and current_candidate["status"] != "verified") else None
-
     def eval_group(scope_id: str, kind: str, obs: list[dict[str, Any]], *,
                    dec: list[str] = (), blk: list[str] = (), global_ops: bool = False, sids: set[str] = frozenset()) -> dict[str, Any]:
         miss, fail, d_list, b_list = [], [], [f"missing_authority:{k}" for k in missing_parent] + list(dec), list(blk)
@@ -248,8 +250,6 @@ def evaluate_initiative_gate(
         for o in obs:
             m, f, d, b = ob_eval[o["obligation_id"]]
             miss.extend(m); fail.extend(f); d_list.extend(d); b_list.extend(b)
-        if current_blk:
-            b_list.append(current_blk)
         return _scope_decision(scope_id, kind, [o["obligation_id"] for o in obs], miss, fail, d_list, b_list)
 
     scopes_out: list[dict[str, Any]] = []
@@ -320,6 +320,18 @@ def evaluate_initiative_gate(
     scopes_out.append(eval_group("initiative", "initiative", obligations, dec=all_dec, blk=init_blk, global_ops=True))
 
     selected = next(s for s in scopes_out if s["scope_id"] == scope)
+    # A current check is scoped. A landed checkout cannot also be required to
+    # be every prior story head, and unrequested scopes retain historical results.
+    current_candidate = None
+    if require_current:
+        current_candidate = _run_current_probe(
+            journal, plan, meta, evidence_rows, stat_before, probe_fn, scope=scope,
+            selected=set(selected["obligations"]), latest=latest_ev, handoffs=handoffs_by_id, checks=ob_eval,
+        )
+        if current_candidate["status"] != "verified":
+            selected["blockers"].append(f"current_candidate_not_verified:{current_candidate['reason']}")
+            if selected["status"] == "passed":
+                selected["status"] = "blocked"
     decision, exit_code = selected["status"], 0 if selected["status"] == "passed" else 3
     limits = plan.get("limits") if type(plan.get("limits")) is dict else {}
     max_h = limits.get("max_handoffs") if type(limits.get("max_handoffs")) is int else None

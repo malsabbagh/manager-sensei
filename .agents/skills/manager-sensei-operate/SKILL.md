@@ -73,6 +73,8 @@ Never replace a live journal with a copy, never edit SQLite tables directly, and
 4. **Gate evaluation**:
    - Fixed v0/v1: `manager-sensei gate --db DB [--decision] [--require-current]`.
    - Initiative v2: `manager-sensei initiative gate --db DB --scope SCOPE [--require-current]` where `SCOPE` is `story:<ID>`, `feature:<ID>`, `phase:<ID>`, `pre-merge`, `release`, or `initiative`.
+   - For current v2 readiness, check Git availability and run from the directory that resolves the admitted repository path. Verify `current_candidate.status` for the requested scope. Story checks use the assessed head, integration checks use the combined candidate, and release checks use the corresponding landed build. Report other scopes as historical.
+   - A `not_verified` result holds readiness. Report the reason and the missing evidence or clean checkout needed. Do not fetch, check out a commit, stash changes, alter the journal or retry a handoff to make a gate pass.
    - Always report: historical vs `--require-current`, `delivery_authorized: false`, build lineage, independent Review/QA, unresolved cleanup, deferred criteria, and every hold even when a failure is already present (`failed` > `needs_decision` > `blocked` > `passed`).
 
 ## 5. Stop conditions
