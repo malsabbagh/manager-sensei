@@ -143,7 +143,18 @@ def _collect_predecessor_receipts_locked(journal: InitiativeJournal, story: dict
         return dict(supplied)
     collected: dict[str, Any] = {}
     for pred_id in story.get("predecessor_story_ids", ()):
-        row = journal.db.execute("SELECT receipt_json FROM evidence WHERE story_id=? AND outcome='passed' ORDER BY recorded_seq DESC LIMIT 1", (pred_id,)).fetchone()
+        row = journal.db.execute(
+            "SELECT e.receipt_json FROM evidence e "
+            "JOIN handoff h ON h.handoff_id = e.handoff_id "
+            "WHERE e.story_id=? AND e.outcome='passed' AND h.role='code' AND h.purpose='propose_patch' "
+            "ORDER BY e.recorded_seq DESC LIMIT 1",
+            (pred_id,),
+        ).fetchone()
+        if row is None:
+            row = journal.db.execute(
+                "SELECT receipt_json FROM evidence WHERE story_id=? AND outcome='passed' ORDER BY recorded_seq DESC LIMIT 1",
+                (pred_id,),
+            ).fetchone()
         if row is not None:
             collected[pred_id] = json.loads(row["receipt_json"])
     return collected
@@ -461,11 +472,14 @@ def _validate_receipt_binding(
         rec_criteria = receipt.get("criteria")
         require(isinstance(rec_criteria, list) and set(req_criteria) <= set(rec_criteria), "receipt_mismatch", "Receipt omits required criteria.", 3)
     gate_stage = req_sub.get("gate_stage")
+    rec_stage = receipt.get("gate_stage") or rec_sub.get("gate_stage")
     if hrow["purpose"] in _RELEASE_PURPOSES or gate_stage == "release":
-        require((receipt.get("gate_stage") or rec_sub.get("gate_stage")) != "pre-merge", "receipt_mismatch", "Copied pre-merge receipt cannot satisfy release.", 3)
+        require(rec_stage != "pre-merge", "receipt_mismatch", "Copied pre-merge receipt cannot satisfy release.", 3)
         dup = journal.db.execute("SELECT obligation_id FROM evidence WHERE receipt_sha256=? AND obligation_id!=? LIMIT 1",
                                  (receipt_sha, hrow["obligation_id"] or "")).fetchone()
         require(dup is None, "receipt_mismatch", f"Receipt duplicates prior evidence from {dup['obligation_id'] if dup else ''}.", 3)
+    if gate_stage and rec_stage:
+        require(rec_stage == gate_stage, "receipt_mismatch", f"Receipt gate_stage {rec_stage!r} != expected {gate_stage!r}.", 3)
 
     from .initiative_profiles import validate_evidence_bounds, verify_build_provenance
     validate_evidence_bounds(receipt)

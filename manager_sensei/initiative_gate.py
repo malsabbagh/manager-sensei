@@ -162,7 +162,7 @@ def _run_current_probe(
                 reason = out
     elif probe_fn is None and reason is None:
         repo = (plan.get("source") or {}).get("repository")
-        if type(repo) is str and repo.startswith("/") and not Path(repo).is_dir():
+        if type(repo) is not str or not repo.strip() or not Path(repo).is_dir():
             reason = "missing_checkout"
     if stat_before is None or _stat_id(journal.path) != stat_before:
         reason = reason or "journal_identity_changed"

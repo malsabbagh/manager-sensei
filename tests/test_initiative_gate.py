@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -10,7 +12,7 @@ from manager_sensei.core import Refusal, sha
 from manager_sensei.initiative_exec import advance_initiative, record_initiative_receipt
 from manager_sensei.initiative_gate import evaluate_initiative_gate
 from manager_sensei.initiative_plan import build_initiative_plan
-from manager_sensei.initiative_schema import KNOWN_INITIATIVE_PROFILES
+from manager_sensei.initiative_schema import KNOWN_INITIATIVE_PROFILES, with_computed_digests
 from manager_sensei.initiative_store import InitiativeJournal
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples" / "initiative"
@@ -150,6 +152,33 @@ class InitiativeGateTests(unittest.TestCase):
                     self.assertNotEqual(dec["decision"], "passed")
             finally:
                 j.close()
+
+    def test_require_current_without_probe_refuses_nonexistent_relative_slug(self):
+        plan = json.loads((EXAMPLES / "notes-initiative-plan.json").read_text(encoding="utf-8"))
+        plan["source"]["repository"] = "synthetic/notes-cli"
+        plan = with_computed_digests(plan)
+        with TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "initiative.sqlite"
+            j, seq = _ready_journal(db_path, plan)
+            try:
+                _pass_all_pre_merge(j, seq, plan)
+                dec, rc = evaluate_initiative_gate(j, scope="pre-merge", require_current=True)
+                self.assertEqual(rc, 3)
+                self.assertEqual(dec["current_candidate"], {"status": "not_verified", "reason": "missing_checkout"})
+                pre_scope = next(s for s in dec["scopes"] if s["scope_id"] == "pre-merge")
+                self.assertIn("current_candidate_not_verified:missing_checkout", pre_scope["blockers"])
+            finally:
+                j.close()
+
+            proc = subprocess.run(
+                [sys.executable, "-m", "manager_sensei", "initiative", "gate",
+                 "--db", str(db_path), "--scope", "pre-merge", "--require-current"],
+                cwd=str(Path(__file__).resolve().parents[1]),
+                capture_output=True, text=True, timeout=30,
+            )
+            payload = json.loads(proc.stdout)
+            self.assertEqual(proc.returncode, 3, payload)
+            self.assertEqual(payload["data"]["current_candidate"], {"status": "not_verified", "reason": "missing_checkout"})
 
     def test_malformed_scope_exits_2(self):
         plan = json.loads((EXAMPLES / "notes-initiative-plan.json").read_text(encoding="utf-8"))
