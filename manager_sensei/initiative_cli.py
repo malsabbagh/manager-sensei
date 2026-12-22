@@ -120,6 +120,7 @@ def register_initiative_parser(sub) -> None:
     p.add_argument("--obligation-id")
     p.add_argument("--resolved-base-commit")
     p.add_argument("--code-admission-sha256")
+    p.add_argument("--predecessor-receipts")
     p.add_argument("--render-out")
 
     p = init_sub.add_parser("record", help="Record a verified receipt against an initiative handoff.")
@@ -385,6 +386,14 @@ def _cmd_status(args) -> tuple[dict, int]:
 
 def _cmd_advance(args) -> tuple[dict, int]:
     from .initiative_exec import advance_initiative
+    predecessor_receipts = None
+    if args.predecessor_receipts:
+        predecessor_receipts = load(args.predecessor_receipts)
+        require(
+            type(predecessor_receipts) is dict,
+            "invalid_contract",
+            "--predecessor-receipts must be a JSON object mapping story_id to receipt.",
+        )
     journal = InitiativeJournal(args.db, create=False)
     try:
         result = advance_initiative(
@@ -396,10 +405,15 @@ def _cmd_advance(args) -> tuple[dict, int]:
             story_id=args.story_id,
             obligation_id=args.obligation_id,
             resolved_base_commit=args.resolved_base_commit,
+            predecessor_receipts=predecessor_receipts,
             code_admission_sha256=args.code_admission_sha256,
         )
         if args.render_out:
-            _maybe_render(args.render_out, journal.status_summary()["summary_markdown"], _protected_paths(args.db))
+            _maybe_render(
+                args.render_out,
+                journal.status_summary()["summary_markdown"],
+                _protected_paths(args.db, args.predecessor_receipts),
+            )
     finally:
         journal.close()
     return result, 0

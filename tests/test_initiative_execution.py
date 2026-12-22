@@ -286,3 +286,167 @@ class InitiativeExecutionFlowTests(unittest.TestCase):
                 rc, payload = _run_cli(sub, "--db", str(db_path))
                 self.assertEqual(rc, 0, payload)
                 self.assertEqual(payload["data"]["history_mode"], "retained_readback")
+
+    def test_predecessor_receipt_cli_and_code_selection(self):
+        with TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            db_path = t / "initiative.sqlite"
+            j, plan, eff = _admit_notes(db_path)
+            try:
+                seq = _complete_baseline_and_approve(j, eff)
+                s1 = advance_initiative(j, command_id="cmd-s1-code", expected_seq=seq, handoff_id="H-s1-code",
+                                        step="story", story_id="S1", resolved_base_commit=COMMIT_O)
+                seq = record_initiative_receipt(
+                    j, command_id="cmd-s1-code-rec", expected_seq=s1["seq"], handoff_id="H-s1-code",
+                    receipt=_rcpt("code", "H-s1-code", story="S1", purpose="propose_patch",
+                                  extra={"state": "passed", "effects": "confirmed"}),
+                )["seq"]
+                # Later QA/review/continuity receipts on S1 must not shadow S1's code receipt.
+                for ob in plan["obligations"]:
+                    if ob["owning_scope"] == "S1":
+                        a = advance_initiative(j, command_id=f"adv-p-{ob['obligation_id']}", expected_seq=seq,
+                                               handoff_id=f"H-p-{ob['obligation_id']}", step="obligation",
+                                               obligation_id=ob["obligation_id"], resolved_base_commit=COMMIT_O)
+                        seq = record_initiative_receipt(
+                            j, command_id=f"rec-p-{ob['obligation_id']}", expected_seq=a["seq"],
+                            handoff_id=f"H-p-{ob['obligation_id']}",
+                            receipt=_rcpt(ob["role"], f"H-p-{ob['obligation_id']}", ob=ob["obligation_id"],
+                                          story="S1", purpose=ob["purpose"], gate_stage=ob["gate_stage"]),
+                        )["seq"]
+                s2 = advance_initiative(j, command_id="cmd-s2-auto", expected_seq=seq, handoff_id="H-s2-auto",
+                                        step="story", story_id="S2", resolved_base_commit=COMMIT_O)
+                self.assertEqual(s2["story_id"], "S2")
+            finally:
+                j.close()
+
+            # CLI --predecessor-receipts accepts a dict file and rejects non-dict JSON.
+            cli_dir = t / "cli"
+            cli_dir.mkdir()
+            db_cli = cli_dir / "initiative-cli.sqlite"
+            j2, _plan2, eff2 = _admit_notes(db_cli)
+            try:
+                seq2 = _complete_baseline_and_approve(j2, eff2)
+                s1c = advance_initiative(j2, command_id="cmd-s1c", expected_seq=seq2, handoff_id="H-s1c",
+                                         step="story", story_id="S1", resolved_base_commit=COMMIT_O)
+                seq2 = record_initiative_receipt(
+                    j2, command_id="cmd-s1c-rec", expected_seq=s1c["seq"], handoff_id="H-s1c",
+                    receipt=_rcpt("code", "H-s1c", story="S1", purpose="propose_patch"),
+                )["seq"]
+            finally:
+                j2.close()
+
+            bad_preds = t / "bad-preds.json"
+            bad_preds.write_text(json.dumps(["S1"]), encoding="utf-8")
+            rc_bad, payload_bad = _run_cli(
+                "initiative", "advance", "--db", str(db_cli), "--command-id", "cmd-s2-bad",
+                "--expected-seq", str(seq2), "--handoff-id", "H-s2-bad", "--step", "story",
+                "--story-id", "S2", "--resolved-base-commit", COMMIT_O,
+                "--predecessor-receipts", str(bad_preds),
+            )
+            self.assertEqual(rc_bad, 2, payload_bad)
+            self.assertEqual(payload_bad["error"]["code"], "invalid_contract")
+
+            preds = t / "preds.json"
+            preds.write_text(json.dumps({"S1": {"state": "passed", "effects": "confirmed"}}), encoding="utf-8")
+            rc_ok, payload_ok = _run_cli(
+                "initiative", "advance", "--db", str(db_cli), "--command-id", "cmd-s2-cli",
+                "--expected-seq", str(seq2), "--handoff-id", "H-s2-cli", "--step", "story",
+                "--story-id", "S2", "--resolved-base-commit", COMMIT_O,
+                "--predecessor-receipts", str(preds),
+            )
+            self.assertEqual(rc_ok, 0, payload_ok)
+            self.assertEqual(payload_ok["data"]["story_id"], "S2")
+
+    def test_gate_stage_mismatch_refused_in_record(self):
+        with TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            db_path = t / "initiative.sqlite"
+            j, plan, eff = _admit_notes(db_path)
+            try:
+                seq = _complete_baseline_and_approve(j, eff)
+                s1 = advance_initiative(j, command_id="cmd-s1-gs", expected_seq=seq, handoff_id="H-s1-gs",
+                                        step="story", story_id="S1", resolved_base_commit=COMMIT_O)
+                seq = record_initiative_receipt(
+                    j, command_id="cmd-s1-gs-rec", expected_seq=s1["seq"], handoff_id="H-s1-gs",
+                    receipt=_rcpt("code", "H-s1-gs", story="S1", purpose="propose_patch"),
+                )["seq"]
+                a_rev = advance_initiative(j, command_id="cmd-rev-gs", expected_seq=seq, handoff_id="H-rev-gs",
+                                           step="obligation", obligation_id="OB-S1-review", resolved_base_commit=COMMIT_O)
+                seq = a_rev["seq"]
+            finally:
+                j.close()
+
+            bad_rcpt = t / "bad-stage.json"
+            bad_rcpt.write_text(json.dumps(
+                _rcpt("review", "H-rev-gs", ob="OB-S1-review", story="S1",
+                      purpose="review_candidate", gate_stage="release")
+            ), encoding="utf-8")
+            rc_bad, payload_bad = _run_cli(
+                "initiative", "record", "--db", str(db_path), "--command-id", "cmd-rev-gs-bad",
+                "--expected-seq", str(seq), "--handoff-id", "H-rev-gs", "--receipt", str(bad_rcpt),
+            )
+            self.assertEqual(rc_bad, 3, payload_bad)
+            self.assertEqual(payload_bad["error"]["code"], "receipt_mismatch")
+
+            # Omitting gate_stage remains allowed.
+            ok_rcpt = t / "ok-stage.json"
+            ok_rcpt.write_text(json.dumps(
+                _rcpt("review", "H-rev-gs", ob="OB-S1-review", story="S1",
+                      purpose="review_candidate", gate_stage=None)
+            ), encoding="utf-8")
+            rc_ok, payload_ok = _run_cli(
+                "initiative", "record", "--db", str(db_path), "--command-id", "cmd-rev-gs-ok",
+                "--expected-seq", str(seq), "--handoff-id", "H-rev-gs", "--receipt", str(ok_rcpt),
+            )
+            self.assertEqual(rc_ok, 0, payload_ok)
+
+            # Release obligation still refuses copied pre-merge receipt with explicit message.
+            j3 = InitiativeJournal(db_path, create=False)
+            try:
+                seq3 = payload_ok["data"]["seq"]
+                for ob in plan["obligations"]:
+                    if ob["owning_scope"] == "S1" and ob["obligation_id"] != "OB-S1-review":
+                        a = advance_initiative(j3, command_id=f"adv-gs-{ob['obligation_id']}", expected_seq=seq3,
+                                               handoff_id=f"H-gs-{ob['obligation_id']}", step="obligation",
+                                               obligation_id=ob["obligation_id"], resolved_base_commit=COMMIT_O)
+                        seq3 = record_initiative_receipt(
+                            j3, command_id=f"rec-gs-{ob['obligation_id']}", expected_seq=a["seq"],
+                            handoff_id=f"H-gs-{ob['obligation_id']}",
+                            receipt=_rcpt(ob["role"], f"H-gs-{ob['obligation_id']}", ob=ob["obligation_id"],
+                                          story="S1", purpose=ob["purpose"], gate_stage=ob["gate_stage"]),
+                        )["seq"]
+                s2 = advance_initiative(j3, command_id="cmd-s2-gs", expected_seq=seq3, handoff_id="H-s2-gs",
+                                        step="story", story_id="S2", resolved_base_commit=COMMIT_O,
+                                        predecessor_receipts={"S1": {"state": "passed", "effects": "confirmed"}})
+                seq3 = record_initiative_receipt(
+                    j3, command_id="cmd-s2-gs-rec", expected_seq=s2["seq"], handoff_id="H-s2-gs",
+                    receipt=_rcpt("code", "H-s2-gs", story="S2", purpose="propose_patch"),
+                )["seq"]
+                for ob in plan["obligations"]:
+                    if ob["gate_stage"] in ("story", "integration") and ob["owning_scope"] != "S1":
+                        a = advance_initiative(j3, command_id=f"adv-gs-{ob['obligation_id']}", expected_seq=seq3,
+                                               handoff_id=f"H-gs-{ob['obligation_id']}", step="obligation",
+                                               obligation_id=ob["obligation_id"], resolved_base_commit=COMMIT_O)
+                        seq3 = record_initiative_receipt(
+                            j3, command_id=f"rec-gs-{ob['obligation_id']}", expected_seq=a["seq"],
+                            handoff_id=f"H-gs-{ob['obligation_id']}",
+                            receipt=_rcpt(
+                                ob["role"], f"H-gs-{ob['obligation_id']}", ob=ob["obligation_id"],
+                                story=ob["owning_scope"] if ob["owning_scope"].startswith("S") else None,
+                                purpose=ob["purpose"], gate_stage=ob["gate_stage"],
+                            ),
+                        )["seq"]
+                rel_ob = next(o for o in plan["obligations"] if o["gate_stage"] == "release")
+                a_rel = advance_initiative(j3, command_id="cmd-rel-gs", expected_seq=seq3, handoff_id="H-rel-gs",
+                                           step="obligation", obligation_id=rel_ob["obligation_id"],
+                                           resolved_base_commit=COMMIT_O)
+                with self.assertRaises(Refusal) as ctx:
+                    record_initiative_receipt(
+                        j3, command_id="cmd-rel-gs-bad", expected_seq=a_rel["seq"], handoff_id="H-rel-gs",
+                        receipt=_rcpt(rel_ob["role"], "H-rel-gs", ob=rel_ob["obligation_id"],
+                                      purpose=rel_ob["purpose"], gate_stage="pre-merge"),
+                    )
+                self.assertEqual((ctx.exception.code, ctx.exception.exit_code), ("receipt_mismatch", 3))
+                self.assertIn("Copied pre-merge receipt cannot satisfy release.", ctx.exception.message)
+            finally:
+                j3.close()
