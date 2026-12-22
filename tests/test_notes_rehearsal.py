@@ -525,6 +525,18 @@ assert by_id_v2["qa-container-runtime"]["available"]
 assert by_id_v2["qa-browser-runtime"]["available"]
 assert not by_id_v2["code-requirement-route"]["available"]
 assert not by_id_v2["review-app-approval-separation"]["available"]
+# A host executable cannot qualify a missing or explicitly unavailable
+# installed profile. Keep the peer commands absent to stop before execution.
+for changes in (
+    {"qualified": False}, {"available": False}, {"installed": False},
+    {"qualified": "false"}, {"missing_prerequisites": ["unsupported_platform"]},
+):
+    rejected = dict(v2_payload, profiles=[dict(p, **changes) for p in v2_payload["profiles"]])
+    with mock.patch("shutil.which", side_effect=lambda name: f"/bin/{name}" if name in ("qa-sensei", "docker", "chromium") else None):
+        with mock.patch.object(mod.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=json.dumps(rejected), stderr="")):
+            report, code = mod.run_stage_2(live_llm=False)
+    assert code == 3
+    assert {"qa-container-runtime", "qa-browser-runtime"} <= set(report["missing_external_routes"]), changes
 print("STAGE2_PROBE_OK")
 """
         proc = subprocess.run(
