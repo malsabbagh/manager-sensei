@@ -2693,7 +2693,12 @@ def load_opt_in_method_pack(pack_dir: Path | str) -> dict[str, Any]:
     require(type(matrix_evals) is list, "invalid_role_matrix", "role-matrix.json evaluations must be a list.")
     matrix_by_skill: dict[str, list[dict[str, Any]]] = {}
     for ev in matrix_evals:
-        require(type(ev) is dict and type(ev.get("skill_id")) is str and type(ev.get("role")) is str, "invalid_role_matrix", "Malformed evaluation row.")
+        require(
+            type(ev) is dict and all(type(ev.get(key)) is str for key in (
+                "skill_id", "role", "result", "review_decision", "review_status", "qualification_sha256",
+            )) and _passive_evidence(ev),
+            "invalid_role_matrix", "Malformed or non-passive evaluation row.",
+        )
         matrix_by_skill.setdefault(ev["skill_id"], []).append(ev)
 
     methods = index.get("methods")
@@ -2802,6 +2807,75 @@ def load_opt_in_method_pack(pack_dir: Path | str) -> dict[str, Any]:
     }
 
 
+def _passive_evidence(row: dict[str, Any]) -> bool:
+    return row.get("publication") is None and all(
+        row.get(flag, False) is False
+        for flag in ("agent_loaded", "activated", "grants_authority", "delivery_authorized")
+    )
+
+
+def _selection_reviews(
+    matrix: dict[str, Any] | None, role: str, policy: dict[str, Any],
+    catalog: dict[str, dict[str, Any]], texts: dict[str, str],
+    method_ids: set[str],
+) -> dict[str, str]:
+    """Bind each selected method to its own reviewed cell, before composition."""
+    if matrix is None:
+        return {sid: "pending_human_review" for sid in method_ids}
+    require(
+        type(matrix) is dict and matrix.get("schema") == METHOD_PACK_MATRIX_SCHEMA and _passive_evidence(matrix)
+        and type(matrix.get("evaluations")) is list
+        and matrix.get("matrix_sha256") == sha({k: v for k, v in matrix.items() if k != "matrix_sha256"}),
+        "role_matrix_digest_mismatch", "Selection requires an intact role matrix.",
+    )
+    decisions: dict[str, str] = {}
+    for row in matrix["evaluations"]:
+        require(type(row) is dict and type(row.get("skill_id")) is str, "invalid_role_matrix", "Invalid cell.")
+        sid = row["skill_id"]
+        if row.get("role") != role or sid not in method_ids:
+            continue
+        require(sid not in decisions, "duplicate_role_decision", f"Duplicate review for {sid} as {role}.")
+        manifest = catalog[sid]
+        # Re-evaluate the individual method with the actual receiver policy.
+        # Extra optional inputs have their own decisions and their own digests.
+        check = evaluate_admission(manifest, role=role, policy=policy, catalog=catalog, method_text=texts[sid])
+        decision = row.get("review_decision")
+        statuses = {
+            "adopted_passive_opt_in": "reviewed_passive_opt_in",
+            "deferred": "reviewed_deferred",
+            "rejected": "reviewed_rejected",
+            "pending_human_review": "pending",
+            "blocked_by_policy": "not_applicable",
+        }
+        require(
+            _passive_evidence(row) and row.get("policy") == policy
+            and all(row.get(k) == check[k] for k in ("manifest_sha256", "policy_sha256", "qualification_sha256"))
+            and all(row.get(k) == manifest[k] for k in ("version", "content_sha256", "adaptation_sha256"))
+            and row.get("effective_text_sha256") == hashlib.sha256(texts[sid].encode("utf-8")).hexdigest()
+            and row.get("result") == ("eligible" if check["decision"] == "admitted" else "blocked")
+            and row.get("reasons") == check["reasons"]
+            and type(decision) is str and decision in statuses and row.get("review_status") == statuses[decision],
+            "role_evidence_mismatch", f"Review evidence does not match {sid} as {role}.",
+        )
+        if decision in ("adopted_passive_opt_in", "pending_human_review", "blocked_by_policy"):
+            require(
+                (row["result"] == "blocked") == (decision == "blocked_by_policy"),
+                "role_evidence_mismatch", f"Inconsistent policy result for {sid} as {role}.",
+            )
+        # The original three Code decisions predate per-role reviewer metadata.
+        legacy = role == "code" and sid in OPT_IN_METHOD_SLUGS and decision == "adopted_passive_opt_in"
+        if decision in ("pending_human_review", "blocked_by_policy"):
+            require("human_review" not in row, "role_evidence_mismatch", "Unexpected reviewer record.")
+        elif not legacy or "human_review" in row:
+            review = row.get("human_review")
+            _exact_keys(review, frozenset({"reviewer", "decision_ref", "decided_at"}), "human_review")
+            _non_empty_str(review["reviewer"], "human_review.reviewer")
+            _non_empty_str(review["decision_ref"], "human_review.decision_ref")
+            _require_date(review["decided_at"], "human_review.decided_at")
+        decisions[sid] = decision
+    return {sid: decisions.get(sid, "pending_human_review") for sid in method_ids}
+
+
 def select_opt_in_method(
     *,
     role: str,
@@ -2810,10 +2884,14 @@ def select_opt_in_method(
     policy: dict[str, Any] | None = None,
     pack_catalog: dict[str, dict[str, Any]] | None = None,
     pack_texts: dict[str, str] | None = None,
+    pack_role_matrix: dict[str, Any] | None = None,
     optional_methods: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
 ) -> dict[str, Any]:
     """Offline opt-in method selection subject to receiver policy.
 
+    Packaged selections pass ``pack_role_matrix`` from the same verified
+    export. Missing decisions withhold selection. Use ``evaluate_admission``
+    for hypothetical policy checks.
     Distinguishes ``requested``, ``included``, ``omitted``, and ``observed``
     context. Validates actual ``pack_texts`` bytes for the root AND every
     included required or optional dependency in the admitted closure. Omitted
@@ -2939,11 +3017,36 @@ def select_opt_in_method(
                     "detail": f"{dep_id}: {viol['category']}: {viol['detail']}",
                 })
 
-    # Recompute admission excluding any missing-text optional dependencies so
-    # their capabilities, effects, and evidence are excluded from effective context.
+    # Drop missing optional bytes before deciding whether the request can
+    # qualify. No later recomputation may turn an unchecked request into a pass.
     eff_avail: set[str] | None = None
     if missing_optional_ids:
-        eff_avail = {sid for sid in cat if sid not in missing_optional_ids}
+        eff_avail = set(cat) - missing_optional_ids
+        admission = evaluate_admission(
+            manifest, role=role, policy=eff_policy, catalog=cat, available_methods=eff_avail,
+            optional_methods=optional_methods, method_text=text,
+        )
+    excluded: dict[str, str] = {}
+    if not dep_blocking_reasons and not any(r["code"] in _INTEGRITY_BLOCK_CODES for r in admission["reasons"]):
+        context = admission["effective_context"]
+        present_ids = {requested_skill_id} | {e["skill_id"] for e in
+                                             context["included_required_methods"] + context["included_optional_methods"]}
+        reviews = _selection_reviews(pack_role_matrix, role, eff_policy, cat, texts, present_ids)
+        for sid, decision in sorted(reviews.items()):
+            if decision == "adopted_passive_opt_in":
+                continue
+            if sid == requested_skill_id or sid in included_req_ids:
+                dep_blocking_reasons.append({
+                    "code": "method_not_adopted",
+                    "field": f"role_matrix[{sid},{role}]",
+                    "detail": f"{sid} is {decision} for {role}. Obtain a reviewed passive adoption before use.",
+                })
+            else:
+                excluded[sid] = decision
+
+    # Recompute the effective closure so omitted methods contribute no effects.
+    if excluded:
+        eff_avail = set(cat) - missing_optional_ids - set(excluded)
         admission = evaluate_admission(
             manifest,
             role=role,
@@ -3043,7 +3146,9 @@ def select_opt_in_method(
     # Normalize missing-text optional dependency omission reason to optional_method_unavailable.
     omitted: list[dict[str, Any]] = []
     for item in admission["effective_context"]["omitted_optional_methods"]:
-        if item["skill_id"] in missing_optional_ids:
+        if item["skill_id"] in excluded:
+            omitted.append(dict(item, reason=excluded[item["skill_id"]]))
+        elif item["skill_id"] in missing_optional_ids:
             omitted.append(dict(item, reason="optional_method_unavailable"))
         else:
             omitted.append(dict(item))

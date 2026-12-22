@@ -46,9 +46,21 @@ python3 examples/skill-methods/generate_pack.py --select pstack.tdd --role qa --
 python3 examples/skill-methods/generate_pack.py --without-pack --role review
 ```
 
-Selection verifies actual UTF-8 `METHOD.md` bytes and non-escalation checks for
-the root and **every** included required and optional dependency in the admitted
-closure:
+Use `evaluate_admission` to ask whether a method could meet a receiver's policy.
+To select guidance, pass `catalog`, `texts` and `role_matrix` from the same
+`load_opt_in_method_pack` result as `pack_catalog`, `pack_texts` and
+`pack_role_matrix` to `select_opt_in_method`. The CLI does this for each pack.
+Selection verifies the UTF-8 bytes, pins, non-escalation checks, actual receiver
+policy and reviewed adoption of the root and each included dependency.
+
+- A missing, pending, deferred or rejected review cannot select a method.
+  If this affects the root or a required dependency, an optional request
+  returns `base_job_usable` with an omission (exit 0). A required request
+  returns `refused` before dispatch (exit 2). An unadopted optional dependency
+  drops out of the effective context. The selection records why.
+- Duplicate or inconsistent decisions and mismatched evidence fail verification.
+  The three original Code adoptions retain their historical review format.
+  Use a trusted export. A digest by itself does not attest who reviewed it.
 
 - Missing required dependency text refuses pre-dispatch (`missing_required_method`).
 - Missing optional dependency text is explicitly listed in `omitted` with reason

@@ -22,6 +22,7 @@ from manager_sensei.skill_qualification import (
     PSTACK_0_15_49_ADOPTED_TEXTS,
     build_opt_in_method_pack,
     build_pstack_0_15_49_catalog,
+    evaluate_opt_in_role_matrix,
     load_opt_in_method_pack,
     select_opt_in_method,
 )
@@ -67,7 +68,7 @@ def main(argv: list[str] | None = None) -> int:
             }, indent=2, sort_keys=True))
             return 2
         if args.without_pack:
-            cat, texts = {}, {}
+            cat, texts, matrix = {}, {}, None
         elif args.pack_dir is not None:
             try:
                 loaded = load_opt_in_method_pack(args.pack_dir)
@@ -85,17 +86,27 @@ def main(argv: list[str] | None = None) -> int:
                 return 2
             cat = loaded["catalog"]
             texts = loaded["texts"]
+            matrix = loaded["role_matrix"]
         else:
             full_cat = build_pstack_0_15_49_catalog()
             cat = {sid: full_cat[sid] for sid in PSTACK_0_15_49_ADOPTED_TEXTS}
             texts = dict(PSTACK_0_15_49_ADOPTED_TEXTS)
-        result = select_opt_in_method(
-            role=args.role,
-            requested_skill_id=args.select,
-            required=args.required,
-            pack_catalog=cat,
-            pack_texts=texts,
-        )
+            matrix = evaluate_opt_in_role_matrix()
+        try:
+            result = select_opt_in_method(
+                role=args.role,
+                requested_skill_id=args.select,
+                required=args.required,
+                pack_catalog=cat,
+                pack_texts=texts,
+                pack_role_matrix=matrix,
+            )
+        except Refusal as exc:
+            print(json.dumps({
+                "decision": "refused", "dispatch_allowed": False, "blocked_pre_dispatch": True,
+                "reasons": [{"code": exc.code, "field": "role_matrix", "detail": exc.message}],
+            }, indent=2, sort_keys=True))
+            return 2
         print(json.dumps(result, indent=2, sort_keys=True))
         return 0 if result["dispatch_allowed"] else 2
 
