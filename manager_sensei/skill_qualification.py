@@ -2311,6 +2311,47 @@ def _validate_role_decisions(
     return by_cell
 
 
+# Owner-reviewed passive opt-in role decisions for pinned pstack 0.15.49 (#98).
+# Each record is validated through the exact same closed digest-binding path in
+# evaluate_opt_in_role_matrix(). Pass role_decisions=() to inspect the
+# unreviewed baseline where these 3 cells remain pending_human_review.
+PSTACK_0_15_49_ROLE_DECISIONS: tuple[dict[str, str], ...] = (
+    {
+        "skill_id": "pstack.principle-prove-it-works",
+        "role": "qa",
+        "decision": "adopted_passive_opt_in",
+        "reviewer": "malsabbagh",
+        "decision_ref": "owner-review:manager-sensei#98:2026-12-22",
+        "decided_at": "2026-12-22T04:51:01Z",
+        "content_sha256": "3d6c482e341974cfcb8d19ebf66fb1d4274d8673af35e36d3c231a6aa9e03f25",
+        "policy_sha256": "f4ef042111c2dcd43d7160085551d53bf611b4235079f8296c4ab74fb63c6cd7",
+        "qualification_sha256": "f229239b48d0ce08972adf5d995a49f4619b71139c040c577a5da999e7046d2a",
+    },
+    {
+        "skill_id": "pstack.principle-prove-it-works",
+        "role": "review",
+        "decision": "adopted_passive_opt_in",
+        "reviewer": "malsabbagh",
+        "decision_ref": "owner-review:manager-sensei#98:2026-12-22",
+        "decided_at": "2026-12-22T04:51:01Z",
+        "content_sha256": "3d6c482e341974cfcb8d19ebf66fb1d4274d8673af35e36d3c231a6aa9e03f25",
+        "policy_sha256": "32597ee8929cf9e5c2c1393d4a602fd8a6559f86ef1c7b0c7407b12f4b95f550",
+        "qualification_sha256": "4f9b2122bf48f893068638a70e4fb339fc28a2129c8992dad97ee4b606bf68ca",
+    },
+    {
+        "skill_id": "pstack.principle-test-behavior-not-implementation",
+        "role": "qa",
+        "decision": "adopted_passive_opt_in",
+        "reviewer": "malsabbagh",
+        "decision_ref": "owner-review:manager-sensei#98:2026-12-22",
+        "decided_at": "2026-12-22T04:51:01Z",
+        "content_sha256": "42afc1a2c7176363b6410cfde06a9fd3e96f5022ba86bdb8de4838ad65c2442d",
+        "policy_sha256": "f4ef042111c2dcd43d7160085551d53bf611b4235079f8296c4ab74fb63c6cd7",
+        "qualification_sha256": "8087bd852a20f885567b95ab9e4b371aade74526a8c7e08d67752de3b8aeb86c",
+    },
+)
+
+
 def evaluate_opt_in_role_matrix(
     *,
     role_decisions: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
@@ -2318,13 +2359,18 @@ def evaluate_opt_in_role_matrix(
     """Evaluate all 12 (method x role) combinations for the 3 opt-in methods.
 
     An offline evaluation never claims an agent loaded a method. Existing Code
-    adoptions retain their reviewed decision status; QA and Review eligibility
-    records explicitly record ``review_decision: "pending_human_review"`` until
-    a human reviewer signs off on role-specific adoption. When ``role_decisions``
-    are supplied, every record is strictly validated against the live cell's
-    content, policy, and qualification digests.
+    adoptions retain their reviewed decision status. When ``role_decisions`` is
+    ``None`` (default), the owner-reviewed ``PSTACK_0_15_49_ROLE_DECISIONS``
+    records are applied through the exact same strict digest-binding path.
+    Passing ``role_decisions=()`` explicitly yields the pre-decision baseline
+    with the 3 eligible QA/Review cells marked ``pending_human_review``. Any
+    custom ``role_decisions`` sequence is strictly validated against the live
+    cell's content, policy, and qualification digests.
     """
-    supplied_reviews = _validate_role_decisions(role_decisions)
+    effective_role_decisions = (
+        PSTACK_0_15_49_ROLE_DECISIONS if role_decisions is None else role_decisions
+    )
+    supplied_reviews = _validate_role_decisions(effective_role_decisions)
     catalog = build_pstack_0_15_49_catalog()
     reviewed_code = {
         d["skill_id"]: d

@@ -18,6 +18,7 @@ from manager_sensei.skill_qualification import (
     PIN_CHANGE_REVIEW_SCHEMA,
     PSTACK_0_15_49_ADOPTED_TEXTS,
     PSTACK_0_15_49_FILES,
+    PSTACK_0_15_49_ROLE_DECISIONS,
     PSTACK_COMPARISON_PIN,
     SKILL_MANIFEST_SCHEMA,
     VERIFICATION_RECIPE_REVIEW_SCHEMA,
@@ -1394,16 +1395,63 @@ class ContentIntegrityBindingTests(unittest.TestCase):
 class OptionalMethodPackTests(unittest.TestCase):
     """Verification suite for #98: deterministic opt-in method pack and 12-cell role matrix."""
 
-    def test_twelve_role_method_matrix_and_pending_human_review_honesty(self):
+    def test_twelve_role_method_matrix_and_owner_reviewed_decisions(self):
+        # Default matrix applies owner-reviewed QA/Review decisions via strict validation.
         matrix = evaluate_opt_in_role_matrix()
         self.assertEqual(matrix["schema"], METHOD_PACK_MATRIX_SCHEMA)
         self.assertIs(matrix["agent_loaded"], False)
         self.assertIs(matrix["activated"], False)
         self.assertIs(matrix["grants_authority"], False)
         self.assertIs(matrix["delivery_authorized"], False)
+        self.assertIsNone(matrix["publication"])
         self.assertEqual(len(matrix["evaluations"]), 12)
+        self.assertEqual(len(PSTACK_0_15_49_ROLE_DECISIONS), 3)
 
         expected = {
+            ("pstack.principle-prove-it-works", "code"): ("eligible", "adopted_passive_opt_in"),
+            ("pstack.principle-prove-it-works", "qa"): ("eligible", "adopted_passive_opt_in"),
+            ("pstack.principle-prove-it-works", "review"): ("eligible", "adopted_passive_opt_in"),
+            ("pstack.principle-prove-it-works", "manager"): ("blocked", "blocked_by_policy"),
+            ("pstack.principle-test-behavior-not-implementation", "code"): ("eligible", "adopted_passive_opt_in"),
+            ("pstack.principle-test-behavior-not-implementation", "qa"): ("eligible", "adopted_passive_opt_in"),
+            ("pstack.principle-test-behavior-not-implementation", "review"): ("blocked", "blocked_by_policy"),
+            ("pstack.principle-test-behavior-not-implementation", "manager"): ("blocked", "blocked_by_policy"),
+            ("pstack.tdd", "code"): ("eligible", "adopted_passive_opt_in"),
+            ("pstack.tdd", "qa"): ("blocked", "blocked_by_policy"),
+            ("pstack.tdd", "review"): ("blocked", "blocked_by_policy"),
+            ("pstack.tdd", "manager"): ("blocked", "blocked_by_policy"),
+        }
+        observed = {
+            (ev["skill_id"], ev["role"]): (ev["result"], ev["review_decision"])
+            for ev in matrix["evaluations"]
+        }
+        self.assertEqual(observed, expected)
+        owner_reviewed_cells = {
+            ("pstack.principle-prove-it-works", "qa"),
+            ("pstack.principle-prove-it-works", "review"),
+            ("pstack.principle-test-behavior-not-implementation", "qa"),
+        }
+        for ev in matrix["evaluations"]:
+            self.assertIs(ev["agent_loaded"], False)
+            self.assertIs(ev["activated"], False)
+            self.assertIs(ev["grants_authority"], False)
+            self.assertIs(ev["delivery_authorized"], False)
+            self.assertIsNone(ev["publication"])
+            self.assertEqual(ev["effective_text_sha256"], ev["content_sha256"])
+            if (ev["skill_id"], ev["role"]) in owner_reviewed_cells:
+                self.assertEqual(ev["review_status"], "reviewed_passive_opt_in")
+                self.assertEqual(
+                    ev["human_review"],
+                    {
+                        "reviewer": "malsabbagh",
+                        "decision_ref": "owner-review:manager-sensei#98:2026-12-22",
+                        "decided_at": "2026-12-22T04:51:01Z",
+                    },
+                )
+
+        # Explicit empty sequence yields the pre-decision pending_human_review baseline.
+        baseline = evaluate_opt_in_role_matrix(role_decisions=())
+        baseline_expected = {
             ("pstack.principle-prove-it-works", "code"): ("eligible", "adopted_passive_opt_in"),
             ("pstack.principle-prove-it-works", "qa"): ("eligible", "pending_human_review"),
             ("pstack.principle-prove-it-works", "review"): ("eligible", "pending_human_review"),
@@ -1417,15 +1465,13 @@ class OptionalMethodPackTests(unittest.TestCase):
             ("pstack.tdd", "review"): ("blocked", "blocked_by_policy"),
             ("pstack.tdd", "manager"): ("blocked", "blocked_by_policy"),
         }
-        observed = {
+        baseline_observed = {
             (ev["skill_id"], ev["role"]): (ev["result"], ev["review_decision"])
-            for ev in matrix["evaluations"]
+            for ev in baseline["evaluations"]
         }
-        self.assertEqual(observed, expected)
-        for ev in matrix["evaluations"]:
-            self.assertIs(ev["agent_loaded"], False)
-            self.assertIs(ev["activated"], False)
-            self.assertEqual(ev["effective_text_sha256"], ev["content_sha256"])
+        self.assertEqual(baseline_observed, baseline_expected)
+        for ev in baseline["evaluations"]:
+            self.assertNotIn("human_review", ev)
 
     def test_deterministic_pack_generation_matches_checked_in_files_byte_for_byte(self):
         pack1 = build_opt_in_method_pack()
@@ -1857,7 +1903,7 @@ class OptionalMethodPackTests(unittest.TestCase):
             p_ev = _copy()
             ev_path = p_ev / "methods" / "prove-it-works" / "role-evidence.json"
             ev_doc = json.loads(ev_path.read_text(encoding="utf-8"))
-            ev_doc["evaluations"][1]["review_decision"] = "adopted_passive_opt_in"
+            ev_doc["evaluations"][1]["review_decision"] = "deferred"
             ev_path.write_text(json.dumps(ev_doc), encoding="utf-8")
             with self.assertRaises(Refusal) as ctx:
                 load_opt_in_method_pack(p_ev)
@@ -1901,7 +1947,7 @@ class OptionalMethodPackTests(unittest.TestCase):
     def test_role_decision_ingestion_valid_synthetic_and_refusals(self):
         import tempfile
 
-        base_matrix = evaluate_opt_in_role_matrix()
+        base_matrix = evaluate_opt_in_role_matrix(role_decisions=())
         qa_prove = next(
             ev for ev in base_matrix["evaluations"]
             if ev["skill_id"] == "pstack.principle-prove-it-works" and ev["role"] == "qa"
@@ -1948,11 +1994,11 @@ class OptionalMethodPackTests(unittest.TestCase):
             loaded = load_opt_in_method_pack(dst)
             self.assertEqual(loaded["role_matrix"]["matrix_sha256"], updated_pack["role_matrix"]["matrix_sha256"])
 
-        # Checked-in default pack remains honestly pending_human_review for all 3 QA/Review cells.
-        default_matrix = evaluate_opt_in_role_matrix()
+        # Explicit empty role_decisions=() still yields pending_human_review for all 3 QA/Review cells.
+        baseline_matrix = evaluate_opt_in_role_matrix(role_decisions=())
         pending_cells = {
             (ev["skill_id"], ev["role"])
-            for ev in default_matrix["evaluations"]
+            for ev in baseline_matrix["evaluations"]
             if ev["review_decision"] == "pending_human_review"
         }
         self.assertEqual(
@@ -1962,6 +2008,21 @@ class OptionalMethodPackTests(unittest.TestCase):
                 ("pstack.principle-prove-it-works", "review"),
                 ("pstack.principle-test-behavior-not-implementation", "qa"),
             },
+        )
+
+        # Default matrix applies the 3 owner-reviewed decisions (zero pending cells).
+        default_matrix = evaluate_opt_in_role_matrix()
+        self.assertEqual(
+            [ev for ev in default_matrix["evaluations"] if ev["review_decision"] == "pending_human_review"],
+            [],
+        )
+        self.assertEqual(
+            sum(1 for ev in default_matrix["evaluations"] if ev["review_decision"] == "adopted_passive_opt_in"),
+            6,
+        )
+        self.assertEqual(
+            sum(1 for ev in default_matrix["evaluations"] if ev["review_decision"] == "blocked_by_policy"),
+            6,
         )
 
         # Stale content digest refused.
