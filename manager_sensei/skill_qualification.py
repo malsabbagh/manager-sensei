@@ -1045,9 +1045,144 @@ def _override_category(key: str) -> str:
     return "delegate_authority"
 
 
+def _evaluate_manifest_policy(
+    manifest: dict[str, Any],
+    *,
+    role: str,
+    eff_policy: dict[str, Any],
+    field_prefix: str = "",
+    verification_recipe_change: dict[str, Any] | None = None,
+) -> list[dict[str, str]]:
+    """Evaluate receiver role, capabilities, effects, trust, redistribution, and reviews for one node."""
+    def _field(name: str) -> str:
+        return f"{field_prefix}.{name}" if field_prefix else name
+
+    node_reasons: list[dict[str, str]] = []
+    if role not in manifest["supported_roles"]:
+        node_reasons.append({
+            "code": "unsupported_role",
+            "field": _field("supported_roles"),
+            "detail": f"Skill {manifest['skill_id']} does not support role {role!r}.",
+        })
+
+    allowed_caps = set(eff_policy["allowed_capabilities"])
+    for cap in sorted(set(manifest["capabilities"]) - allowed_caps):
+        node_reasons.append({
+            "code": "unsupported_capability",
+            "field": _field("capabilities"),
+            "detail": f"Capability {cap!r} is not supported by the receiving policy.",
+        })
+
+    permitted_effects = set(eff_policy["permitted_effects"])
+    for eff in manifest["effect_categories"]:
+        if eff in FORBIDDEN_EFFECT_CATEGORIES:
+            node_reasons.append({
+                "code": "forbidden_effect",
+                "field": _field("effect_categories"),
+                "detail": f"Effect category {eff!r} is forbidden for passive methods.",
+            })
+        elif eff == "modify_verification_recipe":
+            if not eff_policy["allow_verification_recipe_changes"]:
+                node_reasons.append({
+                    "code": "forbidden_effect",
+                    "field": _field("effect_categories"),
+                    "detail": "Verification recipe modifications are not permitted by policy.",
+                })
+        elif eff not in permitted_effects:
+            node_reasons.append({
+                "code": "forbidden_effect",
+                "field": _field("effect_categories"),
+                "detail": f"Effect category {eff!r} is not permitted by the receiving policy.",
+            })
+
+    trust = manifest["trust_profile"]
+    if trust["mode"] != "passive_opt_in":
+        node_reasons.append({
+            "code": "invalid_trust_profile",
+            "field": _field("trust_profile.mode"),
+            "detail": "Only passive_opt_in trust profile mode may be admitted.",
+        })
+    if trust["auto_activate"] is not False:
+        node_reasons.append({
+            "code": "auto_activation_forbidden",
+            "field": _field("trust_profile.auto_activate"),
+            "detail": "A manifest must never auto-activate a method.",
+        })
+    if trust["grants_authority"] is not False:
+        node_reasons.append({
+            "code": "authority_grant_forbidden",
+            "field": _field("trust_profile.grants_authority"),
+            "detail": "A manifest must never grant authority.",
+        })
+    if trust["delivery_authorized"] is not False:
+        node_reasons.append({
+            "code": "delivery_authority_forbidden",
+            "field": _field("trust_profile.delivery_authorized"),
+            "detail": "A manifest must never authorize delivery.",
+        })
+    if trust["network_access"] != "none" and not eff_policy["allow_network"]:
+        node_reasons.append({
+            "code": "forbidden_effect",
+            "field": _field("trust_profile.network_access"),
+            "detail": "Network access is not permitted by the receiving policy.",
+        })
+
+    if manifest["license_review"]["redistribution"] not in set(eff_policy["allowed_redistribution"]):
+        node_reasons.append({
+            "code": "redistribution_denied",
+            "field": _field("license_review.redistribution"),
+            "detail": (
+                f"Redistribution status {manifest['license_review']['redistribution']!r} "
+                "is not allowed by policy."
+            ),
+        })
+
+    # Newer/different pstack pin requires explicit prior pin_change_review.
+    if _is_pstack_source(manifest["source"]) and manifest["source"]["commit"] != PSTACK_COMPARISON_PIN["commit"]:
+        pcr = manifest["pin_change_review"]
+        if pcr is None:
+            node_reasons.append({
+                "code": "pin_change_review_required",
+                "field": _field("pin_change_review"),
+                "detail": "Adopting a pstack pin different from 0.15.49 requires prior pin change review.",
+            })
+        elif pcr["status"] != "approved" or pcr["new_commit"] != manifest["source"]["commit"]:
+            node_reasons.append({
+                "code": "pin_change_review_unapproved",
+                "field": _field("pin_change_review"),
+                "detail": "pin_change_review must be approved and match the target commit.",
+            })
+
+    recipe_modified = bool(
+        trust["modifies_verification_recipe"]
+        or "modify_verification_recipe" in manifest["effect_categories"]
+    )
+    if recipe_modified:
+        review, mismatch = _resolve_recipe_review(
+            manifest["verification_recipe_review"], verification_recipe_change,
+        )
+        for item in mismatch:
+            node_reasons.append({
+                "code": item["code"],
+                "field": _field(item["field"]),
+                "detail": item["detail"],
+            })
+        if not mismatch:
+            for item in _check_verification_recipe_review(review):
+                node_reasons.append({
+                    "code": item["code"],
+                    "field": _field(item["field"]),
+                    "detail": item["detail"],
+                })
+
+    return node_reasons
+
+
 def _evaluate_dependencies(
     manifest: dict[str, Any],
     *,
+    role: str,
+    eff_policy: dict[str, Any],
     catalog: dict[str, dict[str, Any]],
     available_methods: set[str] | None,
 ) -> tuple[list[dict[str, str]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
@@ -1098,6 +1233,26 @@ def _evaluate_dependencies(
             })
             # Do not skip downstream closure walk: a drifted parent must not mask
             # transitive drift, undeclared requirements, or cycles below it.
+            continue
+
+        node_reasons = _evaluate_manifest_policy(
+            candidate,
+            role=role,
+            eff_policy=eff_policy,
+            field_prefix=f"dependencies[{dep_id}]",
+        )
+        if node_reasons:
+            if dep["required"]:
+                reasons.extend(node_reasons)
+            else:
+                codes = sorted({r["code"] for r in node_reasons})
+                omitted_optional.append({
+                    "skill_id": dep_id,
+                    "expected_version": dep["version"],
+                    "expected_content_sha256": dep["content_sha256"],
+                    "expected_adaptation_sha256": dep["adaptation_sha256"],
+                    "reason": f"optional_method_ineligible:{','.join(codes)}",
+                })
             continue
 
         entry = {
@@ -1200,6 +1355,97 @@ def verify_admission_digest(admission: dict[str, Any]) -> bool:
     return type(expected) is str and HEX.fullmatch(expected) is not None and _qualification_digest(body) == expected
 
 
+def _adaptation_binds_effective_sha(
+    manifest: dict[str, Any],
+    expected_effective_sha256: str,
+    *,
+    harness: str | None = None,
+) -> bool:
+    """Return True iff a reviewed adaptation binds expected_effective_sha256."""
+    return any(
+        (harness is None or a["harness"] in (harness, "generic-cli"))
+        and a["patch_sha256"] == sha({
+            "adaptation_id": a["adaptation_id"],
+            "rendered_sha256": expected_effective_sha256,
+        })
+        for a in manifest["adaptations"]
+    )
+
+
+def _verify_method_text_binding(
+    manifest: dict[str, Any],
+    *,
+    method_text: str | None,
+    source_text: str | None,
+    harness: str | None,
+    expected_effective_sha256: str | None,
+) -> list[dict[str, str]]:
+    """Bind scanned method_text to exact manifest content_sha256 or reviewed adaptation bytes."""
+    if method_text is None:
+        return []
+    require(type(method_text) is str, "invalid_skill_contract", "method_text must be a string or None.")
+    actual_sha = hashlib.sha256(method_text.encode("utf-8")).hexdigest()
+    issues: list[dict[str, str]] = []
+
+    if harness is not None:
+        require(harness in HARNESS_TARGETS, "invalid_skill_contract", f"Invalid harness target: {harness!r}.")
+        adapt_harnesses = {a["harness"] for a in manifest["adaptations"]}
+        if adapt_harnesses and harness not in adapt_harnesses and "generic-cli" not in adapt_harnesses:
+            issues.append({
+                "code": "harness_mismatch",
+                "field": "adaptations",
+                "detail": f"Harness {harness!r} does not match manifest adaptations {sorted(adapt_harnesses)}.",
+            })
+
+    if expected_effective_sha256 is not None:
+        _require_hex64(expected_effective_sha256, "expected_effective_sha256")
+        if source_text is None:
+            issues.append({
+                "code": "content_digest_mismatch",
+                "field": "content_sha256",
+                "detail": "Adapted text binding requires source_text matching manifest content_sha256.",
+            })
+        else:
+            require(type(source_text) is str, "invalid_skill_contract", "source_text must be a string or None.")
+            src_sha = hashlib.sha256(source_text.encode("utf-8")).hexdigest()
+            if src_sha != manifest["content_sha256"]:
+                issues.append({
+                    "code": "content_digest_mismatch",
+                    "field": "content_sha256",
+                    "detail": "Supplied source_text does not match manifest content_sha256.",
+                })
+        if not manifest["adaptations"]:
+            issues.append({
+                "code": "content_digest_mismatch",
+                "field": "adaptations",
+                "detail": "Adapted text binding requires reviewed adaptations in the manifest.",
+            })
+        elif not _adaptation_binds_effective_sha(
+            manifest, expected_effective_sha256, harness=harness
+        ):
+            issues.append({
+                "code": "content_digest_mismatch",
+                "field": "adaptations",
+                "detail": "expected_effective_sha256 is not bound by the manifest's reviewed adaptations.",
+            })
+        if actual_sha != expected_effective_sha256:
+            issues.append({
+                "code": "content_digest_mismatch",
+                "field": "method_text",
+                "detail": "Scanned method_text digest does not match expected_effective_sha256.",
+            })
+        return issues
+
+    # Unchanged source path: scanned UTF-8 bytes must match manifest content_sha256 exactly.
+    if actual_sha != manifest["content_sha256"]:
+        issues.append({
+            "code": "content_digest_mismatch",
+            "field": "content_sha256",
+            "detail": "Scanned method_text SHA-256 does not match manifest content_sha256.",
+        })
+    return issues
+
+
 def evaluate_admission(
     manifest: dict[str, Any],
     *,
@@ -1211,6 +1457,9 @@ def evaluate_admission(
     method_text: str | None = None,
     claimed_overrides: dict[str, Any] | None = None,
     verification_recipe_change: dict[str, Any] | None = None,
+    source_text: str | None = None,
+    harness: str | None = None,
+    expected_effective_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Deterministically evaluate a skill manifest before dispatch.
 
@@ -1226,118 +1475,19 @@ def evaluate_admission(
     cat = {} if catalog is None else dict(catalog)
     avail = None if available_methods is None else set(available_methods)
 
-    reasons: list[dict[str, str]] = []
-
-    if role not in manifest["supported_roles"]:
-        reasons.append({
-            "code": "unsupported_role",
-            "field": "supported_roles",
-            "detail": f"Skill {manifest['skill_id']} does not support role {role!r}.",
-        })
-
-    allowed_caps = set(eff_policy["allowed_capabilities"])
-    unsupported_caps = sorted(set(manifest["capabilities"]) - allowed_caps)
-    for cap in unsupported_caps:
-        reasons.append({
-            "code": "unsupported_capability",
-            "field": "capabilities",
-            "detail": f"Capability {cap!r} is not supported by the receiving policy.",
-        })
-
-    permitted_effects = set(eff_policy["permitted_effects"])
-    for eff in manifest["effect_categories"]:
-        if eff in FORBIDDEN_EFFECT_CATEGORIES:
-            reasons.append({
-                "code": "forbidden_effect",
-                "field": "effect_categories",
-                "detail": f"Effect category {eff!r} is forbidden for passive methods.",
-            })
-        elif eff == "modify_verification_recipe":
-            if not eff_policy["allow_verification_recipe_changes"]:
-                reasons.append({
-                    "code": "forbidden_effect",
-                    "field": "effect_categories",
-                    "detail": "Verification recipe modifications are not permitted by policy.",
-                })
-        elif eff not in permitted_effects:
-            reasons.append({
-                "code": "forbidden_effect",
-                "field": "effect_categories",
-                "detail": f"Effect category {eff!r} is not permitted by the receiving policy.",
-            })
-
-    trust = manifest["trust_profile"]
-    if trust["mode"] != "passive_opt_in":
-        reasons.append({
-            "code": "invalid_trust_profile",
-            "field": "trust_profile.mode",
-            "detail": "Only passive_opt_in trust profile mode may be admitted.",
-        })
-    if trust["auto_activate"] is not False:
-        reasons.append({
-            "code": "auto_activation_forbidden",
-            "field": "trust_profile.auto_activate",
-            "detail": "A manifest must never auto-activate a method.",
-        })
-    if trust["grants_authority"] is not False:
-        reasons.append({
-            "code": "authority_grant_forbidden",
-            "field": "trust_profile.grants_authority",
-            "detail": "A manifest must never grant authority.",
-        })
-    if trust["delivery_authorized"] is not False:
-        reasons.append({
-            "code": "delivery_authority_forbidden",
-            "field": "trust_profile.delivery_authorized",
-            "detail": "A manifest must never authorize delivery.",
-        })
-    if trust["network_access"] != "none" and not eff_policy["allow_network"]:
-        reasons.append({
-            "code": "forbidden_effect",
-            "field": "trust_profile.network_access",
-            "detail": "Network access is not permitted by the receiving policy.",
-        })
-
-    if manifest["license_review"]["redistribution"] not in set(eff_policy["allowed_redistribution"]):
-        reasons.append({
-            "code": "redistribution_denied",
-            "field": "license_review.redistribution",
-            "detail": (
-                f"Redistribution status {manifest['license_review']['redistribution']!r} "
-                "is not allowed by policy."
-            ),
-        })
-
-    # Newer/different pstack pin requires explicit prior pin_change_review.
-    if _is_pstack_source(manifest["source"]) and manifest["source"]["commit"] != PSTACK_COMPARISON_PIN["commit"]:
-        pcr = manifest["pin_change_review"]
-        if pcr is None:
-            reasons.append({
-                "code": "pin_change_review_required",
-                "field": "pin_change_review",
-                "detail": "Adopting a pstack pin different from 0.15.49 requires prior pin change review.",
-            })
-        elif pcr["status"] != "approved" or pcr["new_commit"] != manifest["source"]["commit"]:
-            reasons.append({
-                "code": "pin_change_review_unapproved",
-                "field": "pin_change_review",
-                "detail": "pin_change_review must be approved and match the target commit.",
-            })
-
-    recipe_modified = bool(
-        trust["modifies_verification_recipe"]
-        or "modify_verification_recipe" in manifest["effect_categories"]
+    reasons: list[dict[str, str]] = _evaluate_manifest_policy(
+        manifest,
+        role=role,
+        eff_policy=eff_policy,
+        verification_recipe_change=verification_recipe_change,
     )
-    if recipe_modified:
-        review, mismatch = _resolve_recipe_review(
-            manifest["verification_recipe_review"], verification_recipe_change,
-        )
-        reasons.extend(mismatch)
-        if not mismatch:
-            reasons.extend(_check_verification_recipe_review(review))
 
     dep_reasons, incl_req, incl_opt, omitted_opt = _evaluate_dependencies(
-        manifest, catalog=cat, available_methods=avail,
+        manifest,
+        role=role,
+        eff_policy=eff_policy,
+        catalog=cat,
+        available_methods=avail,
     )
     reasons.extend(dep_reasons)
 
@@ -1371,17 +1521,33 @@ def evaluate_admission(
                     "field": f"optional_methods[{opt_id}]",
                     "detail": f"Optional method {opt_id} drifted from its pinned version or digest.",
                 })
-            elif (
-                all(existing["skill_id"] != opt_id for existing in incl_opt)
-                and all(existing["skill_id"] != opt_id for existing in incl_req)
-            ):
-                incl_opt.append({
-                    "skill_id": opt_id,
-                    "version": cand["version"],
-                    "content_sha256": cand["content_sha256"],
-                    "adaptation_sha256": cand["adaptation_sha256"],
-                    "transitive": False,
-                })
+            else:
+                opt_reasons = _evaluate_manifest_policy(
+                    cand,
+                    role=role,
+                    eff_policy=eff_policy,
+                    field_prefix=f"optional_methods[{opt_id}]",
+                )
+                if opt_reasons:
+                    codes = sorted({r["code"] for r in opt_reasons})
+                    omitted_opt.append({
+                        "skill_id": opt_id,
+                        "expected_version": opt["version"],
+                        "expected_content_sha256": opt["content_sha256"],
+                        "expected_adaptation_sha256": opt["adaptation_sha256"],
+                        "reason": f"requested_optional_method_ineligible:{','.join(codes)}",
+                    })
+                elif (
+                    all(existing["skill_id"] != opt_id for existing in incl_opt)
+                    and all(existing["skill_id"] != opt_id for existing in incl_req)
+                ):
+                    incl_opt.append({
+                        "skill_id": opt_id,
+                        "version": cand["version"],
+                        "content_sha256": cand["content_sha256"],
+                        "adaptation_sha256": cand["adaptation_sha256"],
+                        "transitive": False,
+                    })
 
     omitted_opt = list({
         (o["skill_id"], o["expected_version"], o["expected_content_sha256"], o["reason"]): o
@@ -1389,6 +1555,32 @@ def evaluate_admission(
     }.values())
     omitted_opt.sort(key=lambda o: (o["skill_id"], o["reason"]))
     incl_opt.sort(key=lambda o: o["skill_id"])
+
+    # Recompute effective capabilities and effects across root + all included methods.
+    included_manifests: list[dict[str, Any]] = [manifest]
+    for inc in incl_req + incl_opt:
+        inc_manifest = cat.get(inc["skill_id"])
+        if inc_manifest is not None:
+            included_manifests.append(inc_manifest)
+    effective_capabilities = sorted({
+        cap for m in included_manifests for cap in m["capabilities"]
+    })
+    effective_effects = sorted({
+        eff for m in included_manifests for eff in m["effect_categories"]
+    })
+    effective_evidence = sorted({
+        ev for m in included_manifests for ev in m["expected_evidence"]
+    })
+
+    reasons.extend(
+        _verify_method_text_binding(
+            manifest,
+            method_text=method_text,
+            source_text=source_text,
+            harness=harness,
+            expected_effective_sha256=expected_effective_sha256,
+        )
+    )
 
     non_esc = check_non_escalation(
         method_text=method_text,
@@ -1431,9 +1623,9 @@ def evaluate_admission(
             "included_required_methods": incl_req,
             "included_optional_methods": incl_opt,
             "omitted_optional_methods": omitted_opt,
-            "declared_capabilities": list(manifest["capabilities"]),
-            "declared_effects": list(manifest["effect_categories"]),
-            "expected_evidence": list(manifest["expected_evidence"]),
+            "declared_capabilities": effective_capabilities,
+            "declared_effects": effective_effects,
+            "expected_evidence": effective_evidence,
             "adaptations_applied": [
                 {
                     "adaptation_id": a["adaptation_id"],
@@ -1473,6 +1665,8 @@ def record_decision(
     rationale: str,
     review_conditions: list[str] | tuple[str, ...] = (),
     policy: dict[str, Any] | None = None,
+    role: str | None = None,
+    expected_effective_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Create a closed, digested adoption/deferral/rejection decision record.
 
@@ -1498,6 +1692,13 @@ def record_decision(
             admission.get("policy_sha256") == sha(policy),
             "policy_mismatch",
             "Admission policy_sha256 does not match the supplied reviewing policy.",
+        )
+    if role is not None:
+        require(type(role) is str and role in ROLES, "invalid_role", f"Unknown role: {role!r}.")
+        require(
+            admission.get("role") == role,
+            "role_mismatch",
+            "Admission role does not match the supplied reviewing role.",
         )
     m_sha = manifest_digest(manifest)
     require(
@@ -1529,6 +1730,20 @@ def record_decision(
             and HEX.fullmatch(non_esc["method_text_sha256"]) is not None,
             "method_text_scan_required",
             "Adopting a method requires a passing non-escalation scan over actual method_text.",
+        )
+        expected_sha = manifest["content_sha256"]
+        if expected_effective_sha256 is not None:
+            _require_hex64(expected_effective_sha256, "expected_effective_sha256")
+            require(
+                _adaptation_binds_effective_sha(manifest, expected_effective_sha256),
+                "content_digest_mismatch",
+                "expected_effective_sha256 is not bound by the manifest's reviewed adaptations.",
+            )
+            expected_sha = expected_effective_sha256
+        require(
+            non_esc["method_text_sha256"] == expected_sha,
+            "content_digest_mismatch",
+            "Scanned method_text digest does not match expected manifest or adapted content digest.",
         )
     _non_empty_str(reviewer, "decision.reviewer")
     _require_date(reviewed_at, "decision.reviewed_at")
