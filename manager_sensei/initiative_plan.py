@@ -1281,7 +1281,12 @@ def _local_story_source_verified(repository: str, commit: str, ancestor: str | N
     git = shutil.which("git", path=search)
     if git is None:
         return False
-    platform_vars = ("HOME", "SYSTEMROOT", "WINDIR", "USERPROFILE", "TMPDIR", "TMP", "TEMP")
+    # Keep standard host paths available to the installed Git launcher.
+    platform_vars = (
+        "HOME", "TMPDIR", "TMP", "TEMP", "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE",
+        "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "PROGRAMDATA", "PROGRAMFILES",
+        "PROGRAMFILES(X86)", "PROGRAMW6432", "COMSPEC", "PATHEXT",
+    )
     env = {key: os.environ[key] for key in platform_vars if key in os.environ}
     env.update(
         PATH=search,

@@ -437,10 +437,16 @@ class InitiativePlanningTests(unittest.TestCase):
             helper.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             helper.chmod(0o755)
             launcher = bin_dir / "git"
-            launcher.write_text(f'#!/bin/sh\nfixture-git-helper || exit 1\nexec {shlex.quote(git)} "$@"\n', encoding="utf-8")
+            program_data = str(root / "program-data")
+            launcher.write_text(
+                f'#!/bin/sh\ntest "$PROGRAMDATA" = {shlex.quote(program_data)} || exit 1\n'
+                f'fixture-git-helper || exit 1\nexec {shlex.quote(git)} "$@"\n',
+                encoding="utf-8",
+            )
             launcher.chmod(0o755)
             search_path = os.pathsep.join([str(bin_dir), os.environ["PATH"]])
-            with mock.patch.dict(os.environ, {"PATH": search_path, "GIT_DIR": str(root / "other-git-dir")}):
+            with mock.patch.dict(os.environ, {"PATH": search_path, "PROGRAMDATA": program_data,
+                                              "GIT_DIR": str(root / "other-git-dir")}):
                 result = derive_story_native_plan(approved, "S1", BASE_COMMIT)
             self.assertEqual(result["authority_source"], "deterministic_parent_derivation")
 

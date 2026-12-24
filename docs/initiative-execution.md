@@ -35,7 +35,10 @@ All execution commands live under `manager-sensei initiative`:
 | `initiative supersede --db <v2> --commit ...` | Commit a superseding revision (e.g., `S2.rev2.sqlite`) while preserving prior revisions and deduplicating on `(parent_revision_digest, decision_digest)`. |
 
 Story advancement verifies the selected commit in the initiative's local Git
-checkout. A `base_commit` rule derives authority at the approved parent base.
+checkout. The Git launcher receives an absolute search path and standard host
+paths. Manager selects the checkout and reads local objects with Git overrides
+from the calling environment excluded. A `base_commit` rule derives authority
+at the approved parent base.
 A `deterministic_predecessor_output` rule derives authority at the confirmed Code
 candidate of the designated predecessor's current story revision. The candidate
 must descend from the predecessor's bound base. When recording the authentic
