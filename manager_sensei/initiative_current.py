@@ -107,10 +107,10 @@ def _expected_target(plan: Row, selected: set[str], scope: str, latest: dict[str
                    "candidate_subject_mismatch")
             if "tree" in candidate:
                 trees.add(_oid(candidate["tree"]))
+    _check(len(trees) <= 1, "ambiguous_candidate")
+    candidate_tree = next(iter(trees), None)
     if landed:
-        _check(len(trees) <= 1, "ambiguous_candidate")
-        candidate_tree = next(iter(trees), None)
-        landings, trees = set(), set()
+        landings, release_trees = set(), set()
         for ob in release:
             commit, receipt = subject(ob)
             landing, build = receipt.get("landing_receipt"), receipt.get("build_receipt")
@@ -127,13 +127,12 @@ def _expected_target(plan: Row, selected: set[str], scope: str, latest: dict[str
             landings.add(commit)
             build_tree = _oid(build.get("tree"))
             _check(candidate_tree is None or build_tree == candidate_tree, "landing_tree_mismatch")
-            trees.add(build_tree)
+            release_trees.add(build_tree)
             if "tree" in receipt["subject"]:
-                trees.add(_oid(receipt["subject"]["tree"]))
-        _check(len(landings) == 1, "ambiguous_candidate")
-        head = landings.pop()
-    _check(len(trees) <= 1, "ambiguous_candidate")
-    return head, next(iter(trees), None)
+                release_trees.add(_oid(receipt["subject"]["tree"]))
+        _check(len(landings) == len(release_trees) == 1, "ambiguous_candidate")
+        return landings.pop(), release_trees.pop()
+    return head, candidate_tree
 
 
 def _verify_checkout(repo: Path, base: str, commit: str, expected_tree: str | None) -> None:

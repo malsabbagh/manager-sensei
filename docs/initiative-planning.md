@@ -34,7 +34,9 @@ Save the interview separately. Each supplied line has an ordered identifier.
 Missing, conflicting or duplicate requirements need an owner decision first.
 Use one of `requirements`, `requirement_text` or `supplied_requirements`.
 A single-story request can use a single string. If a request supplies more
-than one of these fields, select a single source before planning.
+than one of these fields, select a single source before planning. The
+single-story planner can use a title as the goal. Supply an explicit goal
+for the worksheet.
 
 For one feature with two to eight mandatory outcomes, complete the
 [offline worksheet](../.agents/skills/manager-sensei-plan/references/intake.md).
@@ -64,6 +66,8 @@ meaning and adequacy of the proposed checks. Revalidate the saved
 creates no journal and grants no authority. Use a separately authored
 plan for deferrals, baseline exemptions or more complex dependencies.
 The CLI refuses combining `--mapping` with `--proposal-source`.
+An incomplete, invalid or stale worksheet returns a JSON `error` with a
+code and message. Regenerate the worksheet when the saved request changes.
 
 ## Planning roles and early QA check binding
 

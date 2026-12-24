@@ -1773,8 +1773,13 @@ class OptionalMethodPackTests(unittest.TestCase):
                     self.assertEqual(out["decision"], "refused" if required else "base_job_usable")
                     self.assertFalse(out["included"] or out["observed"])
         self.assertEqual(select(rows[:1])["decision"], "base_job_usable")
-        self.assertEqual(select_opt_in_method(**selection)["decision"], "base_job_usable")
-        self.assertEqual(select_opt_in_method(**selection, required=True)["decision"], "refused")
+        for required, decision in ((False, "base_job_usable"), (True, "refused")):
+            with self.subTest(required=required):
+                without_matrix = select_opt_in_method(**selection, required=required)
+                self.assertEqual(without_matrix["decision"], decision)
+                details = without_matrix["reasons"] if required else without_matrix["omitted"][0]["details"]
+                self.assertEqual([reason["code"] for reason in details], ["role_matrix_required"])
+                self.assertEqual(without_matrix["included"], [])
 
     def test_nested_optional_dependency_with_ineligible_required_child_is_omitted(self):
         catalog = build_pstack_0_15_49_catalog()
@@ -1966,6 +1971,24 @@ class OptionalMethodPackTests(unittest.TestCase):
             with self.assertRaises(Refusal) as ctx:
                 load_opt_in_method_pack(p_matrix)
             self.assertEqual(ctx.exception.code, "role_matrix_digest_mismatch")
+
+            incomplete = _copy()
+            matrix_path = incomplete / "role-matrix.json"
+            matrix_doc = json.loads(matrix_path.read_text(encoding="utf-8"))
+            del matrix_doc["evaluations"][0]["review_decision"]
+            del matrix_doc["matrix_sha256"]
+            matrix_doc["matrix_sha256"] = sha(matrix_doc)
+            matrix_path.write_text(json.dumps(matrix_doc), encoding="utf-8")
+            index_path = incomplete / "index.json"
+            index_doc = json.loads(index_path.read_text(encoding="utf-8"))
+            del index_doc["index_sha256"]
+            index_doc["role_matrix_sha256"] = matrix_doc["matrix_sha256"]
+            index_doc["index_sha256"] = sha(index_doc)
+            index_path.write_text(json.dumps(index_doc), encoding="utf-8")
+            with self.assertRaises(Refusal) as ctx:
+                load_opt_in_method_pack(incomplete)
+            self.assertEqual(ctx.exception.code, "invalid_role_matrix")
+            self.assertIn("Regenerate the pack", ctx.exception.message)
 
             p_no_req = _copy()
             (p_no_req / "methods" / "prove-it-works" / "METHOD.md").unlink()

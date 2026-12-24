@@ -288,12 +288,12 @@ class CurrentCheckoutTests(unittest.TestCase):
         finally:
             journal.close()
 
-    def gate(self, scope="pre-merge", reason=None, *, current=True):
+    def gate(self, scope="pre-merge", reason=None, *, current=True, cwd=None):
         before = self.db.read_bytes()
         proc = subprocess.run(
             [sys.executable, "-B", "-m", "manager_sensei", "initiative", "gate", "--db", str(self.db),
              "--scope", scope, "--json"] + (["--require-current"] if current else []),
-            cwd=self.root, env=self.env, text=True, capture_output=True, timeout=25,
+            cwd=cwd or self.root, env=self.env, text=True, capture_output=True, timeout=25,
         )
         self.assertEqual(self.db.read_bytes(), before)
         result = json.loads(proc.stdout)["data"]
@@ -315,6 +315,9 @@ class CurrentCheckoutTests(unittest.TestCase):
         for scope in ("story:S2", "feature:F-save", "phase:P2", "pre-merge"):
             with self.subTest(scope=scope):
                 self.assertEqual(self.gate(scope), before)
+        other_directory = self.root / "without-checkout"
+        other_directory.mkdir()
+        self.gate(reason="missing_checkout", cwd=other_directory)
         self.assertEqual((index.read_bytes(), index.stat().st_mtime_ns), index_before)
         self.gate("story:S1", "checkout_commit_mismatch")
         self.gate("release", "checkout_commit_mismatch")

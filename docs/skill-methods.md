@@ -58,6 +58,10 @@ policy and reviewed adoption of the root and each included dependency.
   returns `base_job_usable` with an omission (exit 0). A required request
   returns `refused` before dispatch (exit 2). An unadopted optional dependency
   drops out of the effective context. The selection records why.
+- A caller supplying a method and its text needs the matching role matrix.
+  If it is absent, `role_matrix_required` explains why selection was withheld.
+  `--without-pack` runs the base job for an optional request and refuses a
+  required method with `missing_required_method`.
 - Duplicate or inconsistent decisions and mismatched evidence fail verification.
   The three original Code adoptions retain their historical review format.
   Use a trusted export. A digest by itself does not attest who reviewed it.
@@ -77,7 +81,8 @@ policy and reviewed adoption of the root and each included dependency.
   file directly from disk without consulting bundled source catalogs.
 
 If an older or hand-authored export lacks `result`, `review_decision`,
-`review_status`, or `qualification_sha256` on an evaluation row, regenerate it
+`review_status`, or `qualification_sha256` on an evaluation row, the loader
+reports `invalid_role_matrix` and asks you to regenerate it
 with `generate_pack.py --output` into a fresh directory. For a custom pack,
 use `build_opt_in_method_pack` with the original reviewed decisions and export
 the result. Obtain the receiver's review if the retained decision cannot be

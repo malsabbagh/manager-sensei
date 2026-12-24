@@ -2692,13 +2692,15 @@ def load_opt_in_method_pack(pack_dir: Path | str) -> dict[str, Any]:
     matrix_evals = matrix.get("evaluations")
     require(type(matrix_evals) is list, "invalid_role_matrix", "role-matrix.json evaluations must be a list.")
     matrix_by_skill: dict[str, list[dict[str, Any]]] = {}
+    review_fields = ("result", "review_decision", "review_status", "qualification_sha256")
     for ev in matrix_evals:
         require(
-            type(ev) is dict and all(type(ev.get(key)) is str for key in (
-                "skill_id", "role", "result", "review_decision", "review_status", "qualification_sha256",
-            )) and _passive_evidence(ev),
+            type(ev) is dict and _passive_evidence(ev)
+            and all(type(ev.get(key)) is str for key in ("skill_id", "role")),
             "invalid_role_matrix", "Malformed or non-passive evaluation row.",
         )
+        require(all(type(ev.get(key)) is str for key in review_fields), "invalid_role_matrix",
+                "Evaluation row has incomplete review evidence. Regenerate the pack with its reviewed decisions.")
         matrix_by_skill.setdefault(ev["skill_id"], []).append(ev)
 
     methods = index.get("methods")
@@ -2815,13 +2817,11 @@ def _passive_evidence(row: dict[str, Any]) -> bool:
 
 
 def _selection_reviews(
-    matrix: dict[str, Any] | None, role: str, policy: dict[str, Any],
+    matrix: dict[str, Any], role: str, policy: dict[str, Any],
     catalog: dict[str, dict[str, Any]], texts: dict[str, str],
     method_ids: set[str],
 ) -> dict[str, str]:
     """Bind each selected method to its own reviewed cell, before composition."""
-    if matrix is None:
-        return {sid: "pending_human_review" for sid in method_ids}
     require(
         type(matrix) is dict and matrix.get("schema") == METHOD_PACK_MATRIX_SCHEMA and _passive_evidence(matrix)
         and type(matrix.get("evaluations")) is list
@@ -3027,7 +3027,13 @@ def select_opt_in_method(
             optional_methods=optional_methods, method_text=text,
         )
     excluded: dict[str, str] = {}
-    if not dep_blocking_reasons and not any(r["code"] in _INTEGRITY_BLOCK_CODES for r in admission["reasons"]):
+    if pack_role_matrix is None:
+        dep_blocking_reasons.append({
+            "code": "role_matrix_required",
+            "field": "pack_role_matrix",
+            "detail": "Load the role matrix from the same method pack to select reviewed guidance.",
+        })
+    elif not dep_blocking_reasons and not any(r["code"] in _INTEGRITY_BLOCK_CODES for r in admission["reasons"]):
         context = admission["effective_context"]
         present_ids = {requested_skill_id} | {e["skill_id"] for e in
                                              context["included_required_methods"] + context["included_optional_methods"]}

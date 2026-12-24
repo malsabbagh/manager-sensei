@@ -31,8 +31,8 @@ can include a report with unresolved findings. Inspect the report itself.
 
 For Stage 2, check `qa-sensei capabilities --profiles --json` on the
 execution host. Both `container-service/1` and `browser-journey/1` must
-report qualified and available with no missing prerequisites. An installed
-binary alone cannot satisfy that requirement. A held preflight exits 3
+report `installed`, `qualified` and `available` as `true`, with an empty
+`missing_prerequisites` list. A held preflight exits 3
 before the driver or any provider starts.
 
 

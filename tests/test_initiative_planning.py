@@ -738,6 +738,7 @@ class InitiativePlanningTests(unittest.TestCase):
 
     def test_single_story_accepts_the_legacy_text_field_and_holds_conflicting_inputs(self):
         request = _load_json("small-fix-request.json")
+        del request["goal"]
         text, = request.pop("requirements")
         request["requirement_text"] = text
         plan = build_initiative_plan(request, trusted_profiles=KNOWN_INITIATIVE_PROFILES)
@@ -746,6 +747,23 @@ class InitiativePlanningTests(unittest.TestCase):
             build_initiative_plan(dict(request, requirements=["Another outcome."]),
                                   trusted_profiles=KNOWN_INITIATIVE_PROFILES)
         self.assertEqual(ctx.exception.code, "requirement_mapping_required")
+
+    def test_authored_plan_can_reuse_notes_criterion_ids_with_its_own_requirements(self):
+        plan = build_initiative_plan(_load_json("notes-prd-request.json"), trusted_profiles=KNOWN_INITIATIVE_PROFILES)
+        plan["selected_proposal"].update(source_kind="operator_design", source_id="archive-operator-design")
+        plan["goals"] = ["Qualify an archival workflow."]
+        requirements = ["Catalog scanned records.", "Queue archiving.", "Verify the archive.", "Verify restored records."]
+        plan["supplied_requirements"] = requirements
+        plan["source"]["requirement_sha256"] = sha(requirements)
+        plan["source"]["input_digests"]["requirement"] = sha(requirements)
+        for criterion, requirement in zip(plan["original_criteria"], requirements, strict=True):
+            criterion["description"] = requirement
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "operator-plan.json"
+            path.write_text(json.dumps(with_computed_digests(plan)))
+            rc, report = _run_cli("initiative", "validate", "--plan", str(path), "--for-admission",
+                                  "--trusted-profiles", str(EXAMPLES / "trusted-profiles.json"))
+            self.assertEqual(rc, 0, report["data"]["diagnostics"])
 
     def test_editable_mapping_builds_non_fixture_drafts_without_dispatch(self):
         profiles = str(EXAMPLES / "trusted-profiles.json")

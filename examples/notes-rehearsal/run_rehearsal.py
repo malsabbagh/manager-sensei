@@ -780,8 +780,8 @@ def run_stage_2(
         profile = qa_v2["profiles"].get(profile_id, {})
         ready = (
             profile.get("qualified") is True and profile.get("available") is True
-            and profile.get("installed", True) is True
-            and profile.get("missing_prerequisites", []) == []
+            and profile.get("installed") is True
+            and profile.get("missing_prerequisites") == []
         )
         detail = "qualified and available" if ready else "held, inspect qa-sensei capabilities --profiles --json"
         return ready, f"qa-sensei v2 {profile_id} {detail}"
