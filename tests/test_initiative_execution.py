@@ -165,6 +165,26 @@ class InitiativeProfileAndProvenanceTests(unittest.TestCase):
 
 
 class InitiativeExecutionFlowTests(unittest.TestCase):
+    def test_explicit_child_approval_requires_the_override_commit(self):
+        with TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "initiative.sqlite"
+            j, plan, eff = _admit_notes(db_path)
+            with closing(j):
+                missing_base = "f" * 40
+                seq = _complete_baseline_and_approve(j, eff)
+                digest = derive_story_native_plan(plan, "S1", missing_base)["child_behavior_digest"]
+                for kind in ("child_behavior", "child_implementation"):
+                    seq = j.approve(
+                        f"approve-{kind}", seq, kind, f"auth:{kind}", "product-owner", digest,
+                        story_id="S1", resolved_base_commit=missing_base,
+                    )["seq"]
+                with self.assertRaises(Refusal) as ctx:
+                    advance_initiative(j, command_id="advance-override", expected_seq=seq, handoff_id="H-override",
+                                       step="story", story_id="S1", resolved_base_commit=missing_base)
+                self.assertEqual(ctx.exception.code, "unverified_source_commit")
+                self.assertEqual(j.status_summary()["journal_sequence"], seq)
+                self.assertFalse((db_path.parent / "children").exists())
+
     def test_first_story_at_an_override_requires_both_child_decisions(self):
         with TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "initiative.sqlite"
@@ -264,6 +284,13 @@ class InitiativeExecutionFlowTests(unittest.TestCase):
                 seq = _complete_baseline_and_approve(j, eff)
                 s1 = advance_initiative(j, command_id="cmd-s1-tamper", expected_seq=seq, handoff_id="H-s1-t",
                                         step="story", story_id="S1", resolved_base_commit=COMMIT_O)
+                with self.assertRaises(Refusal) as ctx:
+                    record_initiative_receipt(
+                        j, command_id="cmd-s1-wrong-base", expected_seq=s1["seq"], handoff_id="H-s1-t",
+                        receipt=_rcpt("code", "H-s1-t", story="S1", purpose="propose_patch", base=INDEPENDENT_COMMIT,
+                                      extra={"candidate_commit": CANDIDATE_COMMIT}),
+                    )
+                self.assertEqual(ctx.exception.code, "receipt_mismatch")
                 seq = record_initiative_receipt(
                     j, command_id="cmd-s1-t-rec", expected_seq=s1["seq"], handoff_id="H-s1-t",
                     receipt=_rcpt("code", "H-s1-t", story="S1", purpose="propose_patch"),
@@ -420,6 +447,9 @@ class InitiativeExecutionFlowTests(unittest.TestCase):
         cases = (
             ({}, CANDIDATE_COMMIT, "missing_predecessor_output"),
             ({"candidate_commit": CANDIDATE_COMMIT, "partial": True}, CANDIDATE_COMMIT, "missing_predecessor_output"),
+            ({"candidate_commit": CANDIDATE_COMMIT, "effects": "unknown"}, CANDIDATE_COMMIT, "missing_predecessor_output"),
+            ({"outputs": {"storage-schema-v1": {"commit": CANDIDATE_COMMIT, "outcome": "failed"}}},
+             CANDIDATE_COMMIT, "missing_predecessor_output"),
             ({"candidate_commit": INDEPENDENT_COMMIT}, INDEPENDENT_COMMIT, "unverified_source_commit"),
         )
         for output, base, reason in cases:

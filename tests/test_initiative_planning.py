@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import concurrent.futures
 import copy
+import inspect
 import json
 import os
+import shlex
+import shutil
 import subprocess
 import sys
 import unittest
@@ -343,8 +346,6 @@ class InitiativePlanningTests(unittest.TestCase):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         plan = plan_with_git_source(_load_json("notes-initiative-plan.json"), Path(temp.name) / "checkout")
-        pred_receipts = {"S1": {"state": "passed", "effects": "confirmed", "subject": {"base_commit": BASE_COMMIT},
-                                "outputs": {"storage-schema-v1": {"commit": CANDIDATE_COMMIT}}}}
 
         # Without allow_deterministic_derivation -> requires explicit child approval.
         approved_no_derive = _approve_parent(plan, allow_derivation=False)
@@ -381,12 +382,9 @@ class InitiativePlanningTests(unittest.TestCase):
             derive_story_native_plan(with_child, "S2", INDEPENDENT_COMMIT)
         self.assertEqual(ctx.exception.code, "stale_approval")
 
-        # A receipt mapping needs to be verified inside the initiative journal.
+        # Predecessor evidence belongs to initiative advancement, not planning.
         approved_derive = _approve_parent(plan, allow_derivation=True)
-        with self.assertRaises(Refusal) as ctx:
-            derive_story_native_plan(approved_derive, "S2", CANDIDATE_COMMIT, pred_receipts)
-        self.assertEqual(ctx.exception.code, "invalid_contract")
-        self.assertIn("initiative advance", ctx.exception.message)
+        self.assertNotIn("predecessor_receipts", inspect.signature(derive_story_native_plan).parameters)
         d3 = derive_story_native_plan(approved_derive, "S2", CANDIDATE_COMMIT)
         self.assertFalse(d3["eligible"])
         self.assertEqual(d3["reason"], "missing_predecessor_output")
@@ -425,6 +423,26 @@ class InitiativePlanningTests(unittest.TestCase):
                     approved = _approve_parent(plan, allow_derivation=True)
                     result = derive_story_native_plan(approved, "S1", BASE_COMMIT)
                     self.assertEqual(result["authority_source"], "deterministic_parent_derivation")
+
+    def test_story_derivation_preserves_git_launcher_path(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = plan_with_git_source(_load_json("notes-initiative-plan.json"), root / "checkout")
+            approved = _approve_parent(plan, allow_derivation=True)
+            git = shutil.which("git")
+            self.assertIsNotNone(git)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            helper = bin_dir / "fixture-git-helper"
+            helper.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            helper.chmod(0o755)
+            launcher = bin_dir / "git"
+            launcher.write_text(f'#!/bin/sh\nfixture-git-helper || exit 1\nexec {shlex.quote(git)} "$@"\n', encoding="utf-8")
+            launcher.chmod(0o755)
+            search_path = os.pathsep.join([str(bin_dir), os.environ["PATH"]])
+            with mock.patch.dict(os.environ, {"PATH": search_path, "GIT_DIR": str(root / "other-git-dir")}):
+                result = derive_story_native_plan(approved, "S1", BASE_COMMIT)
+            self.assertEqual(result["authority_source"], "deterministic_parent_derivation")
 
     def test_supersede_preview_preserves_unknown_usage(self):
         plan = _load_json("notes-initiative-plan.json")

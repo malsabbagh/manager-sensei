@@ -1281,15 +1281,18 @@ def _local_story_source_verified(repository: str, commit: str, ancestor: str | N
     git = shutil.which("git", path=search)
     if git is None:
         return False
-    env = {
-        "GIT_ALLOW_PROTOCOL": "",
-        "GIT_CONFIG_GLOBAL": os.devnull,
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_GRAFT_FILE": os.devnull,
-        "GIT_NO_LAZY_FETCH": "1",
-        "GIT_NO_REPLACE_OBJECTS": "1",
-        "GIT_TERMINAL_PROMPT": "0",
-    }
+    platform_vars = ("HOME", "SYSTEMROOT", "WINDIR", "USERPROFILE", "TMPDIR", "TMP", "TEMP")
+    env = {key: os.environ[key] for key in platform_vars if key in os.environ}
+    env.update(
+        PATH=search,
+        GIT_ALLOW_PROTOCOL="",
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_GRAFT_FILE=os.devnull,
+        GIT_NO_LAZY_FETCH="1",
+        GIT_NO_REPLACE_OBJECTS="1",
+        GIT_TERMINAL_PROMPT="0",
+    )
     try:
         checkout = Path(repository).resolve(strict=True)
         command = [git, "--no-optional-locks", "-C", checkout]
@@ -1318,13 +1321,10 @@ def derive_story_native_plan(
     plan: dict[str, Any],
     story_id: str,
     resolved_base_commit: str,
-    predecessor_receipts: dict[str, Any] | None = None,
     *,
     code_admission_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Build a child plan for review. Initiative advancement verifies predecessor receipts."""
-    require(predecessor_receipts is None, "invalid_contract",
-            "Use initiative advance to derive authority from receipts retained in the journal.")
     return _derive_story_native_plan(plan, story_id, resolved_base_commit, code_admission_sha256=code_admission_sha256)
 
 

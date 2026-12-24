@@ -141,21 +141,32 @@ def _story_passed_locked(journal: InitiativeJournal, story_id: str, story_revisi
     return journal.db.execute(f"SELECT 1 FROM handoff WHERE story_id=?{clause} AND dispatch_state='unknown' LIMIT 1", params).fetchone() is None
 
 
-def _receipt_source(receipt: dict[str, Any], output_name: str | None) -> tuple[str, str] | None:
-    if any(receipt.get(key, "passed") not in ("passed", "pass") for key in ("state", "outcome")):
+def _source_evidence_qualified(evidence: dict[str, Any]) -> bool:
+    return (
+        all(evidence.get(key, "passed") in ("passed", "pass") for key in ("state", "outcome"))
+        and all(evidence.get(key, "confirmed") == "confirmed" for key in ("effects", "effects_status"))
+        and not any(evidence.get(flag) is True for flag in ("tampered", "stale", "partial", "skipped", "flaky"))
+        and evidence.get("lineage_status") not in ("unverified", "mismatch")
+        and evidence.get("artifact_verified") is not False
+    )
+
+
+def _receipt_source(receipt: dict[str, Any], story_id: str, output_name: str | None) -> tuple[str, str] | None:
+    if "state" not in receipt and "outcome" not in receipt:
         return None
-    if any(receipt.get(key, "confirmed") != "confirmed" for key in ("effects", "effects_status")):
-        return None
-    if (any(receipt.get(flag) is True for flag in ("tampered", "stale", "partial", "skipped", "flaky"))
-            or receipt.get("lineage_status") in ("unverified", "mismatch") or receipt.get("artifact_verified") is False):
+    if not _source_evidence_qualified(receipt):
         return None
     subject = receipt.get("subject")
-    base = subject.get("base_commit") if isinstance(subject, dict) else None
+    if not isinstance(subject, dict) or any(binding.get("story_id", story_id) != story_id for binding in (receipt, subject)):
+        return None
+    base = subject.get("base_commit")
     candidate = receipt.get("candidate_commit")
     if output_name is not None and "outputs" in receipt:
         outputs = receipt["outputs"]
         named = outputs.get(output_name) if isinstance(outputs, dict) else None
-        named_commit = named.get("commit") if isinstance(named, dict) else None
+        if not isinstance(named, dict) or not _source_evidence_qualified(named):
+            return None
+        named_commit = named.get("commit")
         if "candidate_commit" in receipt and candidate != named_commit:
             return None
         candidate = named_commit
@@ -202,7 +213,7 @@ def _journal_predecessor_source_locked(
             return None
         if not isinstance(receipt, dict) or receipt.get("handoff_id") != row["handoff_id"] or sha(receipt) != row["receipt_sha256"]:
             return None
-        lineage = _receipt_source(receipt, rule["output_name"])
+        lineage = _receipt_source(receipt, pred_id, rule["output_name"])
         if lineage is None:
             return None
         candidate, base = lineage

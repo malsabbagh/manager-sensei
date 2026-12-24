@@ -43,8 +43,10 @@ Code result, the operator supplies `candidate_commit` or
 `outputs[output_name].commit`. Pass the exact candidate as `--resolved-base-commit`.
 The `--predecessor-receipts` option remains part of command replay. Source
 authority comes from the journal's retained Code evidence. A legacy receipt
-without an exact candidate stays readable. A successor that uses such a receipt
-needs explicit child approval.
+without an exact candidate stays available for readback. Advancing its successor
+requires explicit child approval. The Python `derive_story_native_plan` helper
+takes the plan, story ID, and source commit. Use `initiative advance` to derive
+authority from retained receipts.
 
 For an intentional override, record both `child_behavior` and
 `child_implementation` decisions against the derived child plan digest and the
