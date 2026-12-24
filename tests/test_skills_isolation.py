@@ -808,7 +808,8 @@ class ManagerSenseiOperateIsolationTests(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 return str(d["data"]["journal_sequence"])
 
-            commit = "2222222222222222222222222222222222222222"
+            plan = json.loads((work / "notes-fixture.plan.json").read_text(encoding="utf-8"))
+            commit = plan["source"]["base_commit"]
 
             # Unsupported cancellation (cancellation_unsupported, exit 3) leaves H-S1 unresolved.
             rc_can, can = cli(
@@ -831,8 +832,6 @@ class ManagerSenseiOperateIsolationTests(unittest.TestCase):
 
             # 3. Record S1, S2, and pre-merge obligations -> all pre-merge scopes pass (exit 0, delivery_authorized=false)
             #    while release & initiative stay held (exit 3).
-            plan = json.loads((skill_dst / "assets" / "notes-initiative-plan.json").read_text(encoding="utf-8"))
-
             def rec_file(name: str, obj: dict) -> str:
                 p = work / name
                 p.write_text(json.dumps(obj), encoding="utf-8")
@@ -851,7 +850,8 @@ class ManagerSenseiOperateIsolationTests(unittest.TestCase):
             # Settle H-S1
             rc, _ = cli("initiative", "record", "--db", "initiative.sqlite",
                         "--command-id", "rec-s1-ok", "--expected-seq", cur_seq(), "--handoff-id", "H-S1",
-                        "--receipt", rec_file("s1-ok.json", make_rcpt("H-S1", "code", purpose="propose_patch", story_id="S1", subject={"base_commit": commit, "story_id": "S1"})))
+                        "--receipt", rec_file("s1-ok.json", make_rcpt("H-S1", "code", purpose="propose_patch", story_id="S1",
+                                                                     candidate_commit=commit, subject={"base_commit": commit, "story_id": "S1"})))
             self.assertEqual(rc, 0)
 
             for oid in ("OB-S1-review", "OB-S1-qa", "OB-S1-continuity"):
@@ -989,21 +989,23 @@ class ManagerSenseiOperateIsolationTests(unittest.TestCase):
             work_fail.mkdir()
             res_f = _run_sh(blocks[1], cwd=work_fail, env=env)
             self.assertEqual(res_f.returncode, 0, res_f.stderr)
+            failed_base = json.loads((work_fail / "notes-fixture.plan.json").read_text(encoding="utf-8"))["source"]["base_commit"]
             def cli_f(*args: str) -> tuple[int, dict]:
                 p = subprocess.run(["manager-sensei", *args], cwd=str(work_fail), env=env, capture_output=True, text=True, timeout=30)
                 return p.returncode, json.loads(p.stdout)
             def seq_f() -> str:
                 return str(cli_f("initiative", "status", "--db", "initiative.sqlite")[1]["data"]["journal_sequence"])
 
-            cli_f("initiative", "advance", "--db", "initiative.sqlite", "--command-id", "a-s1", "--expected-seq", seq_f(), "--handoff-id", "H-s1", "--step", "story", "--story-id", "S1", "--resolved-base-commit", commit)
+            rc_s1, adv_s1 = cli_f("initiative", "advance", "--db", "initiative.sqlite", "--command-id", "a-s1", "--expected-seq", seq_f(), "--handoff-id", "H-s1", "--step", "story", "--story-id", "S1", "--resolved-base-commit", failed_base)
+            self.assertEqual(rc_s1, 0, adv_s1)
             p_s1 = work_fail / "s1.json"
-            p_s1.write_text(json.dumps(make_rcpt("H-s1", "code", purpose="propose_patch", story_id="S1", subject={"base_commit": commit, "story_id": "S1"})), encoding="utf-8")
+            p_s1.write_text(json.dumps(make_rcpt("H-s1", "code", purpose="propose_patch", story_id="S1", subject={"base_commit": failed_base, "story_id": "S1"})), encoding="utf-8")
             cli_f("initiative", "record", "--db", "initiative.sqlite", "--command-id", "r-s1", "--expected-seq", seq_f(), "--handoff-id", "H-s1", "--receipt", str(p_s1))
-            cli_f("initiative", "advance", "--db", "initiative.sqlite", "--command-id", "a-qa", "--expected-seq", seq_f(), "--handoff-id", "H-qa", "--step", "obligation", "--obligation-id", "OB-S1-qa", "--resolved-base-commit", commit)
+            cli_f("initiative", "advance", "--db", "initiative.sqlite", "--command-id", "a-qa", "--expected-seq", seq_f(), "--handoff-id", "H-qa", "--step", "obligation", "--obligation-id", "OB-S1-qa", "--resolved-base-commit", failed_base)
             p_qa = work_fail / "qa-fail.json"
             p_qa.write_text(json.dumps(make_rcpt("H-qa", "qa", "failed", purpose="verify_candidate", obligation_id="OB-S1-qa", gate_stage="story")), encoding="utf-8")
             cli_f("initiative", "record", "--db", "initiative.sqlite", "--command-id", "r-qa", "--expected-seq", seq_f(), "--handoff-id", "H-qa", "--receipt", str(p_qa))
-            cli_f("initiative", "advance", "--db", "initiative.sqlite", "--command-id", "a-rev", "--expected-seq", seq_f(), "--handoff-id", "H-rev", "--step", "obligation", "--obligation-id", "OB-S1-review", "--resolved-base-commit", commit)
+            cli_f("initiative", "advance", "--db", "initiative.sqlite", "--command-id", "a-rev", "--expected-seq", seq_f(), "--handoff-id", "H-rev", "--step", "obligation", "--obligation-id", "OB-S1-review", "--resolved-base-commit", failed_base)
             cli_f("initiative", "resume", "--db", "initiative.sqlite")
             rc_fg, fg = cli_f("initiative", "gate", "--db", "initiative.sqlite", "--scope", "story:S1")
             self.assertEqual(rc_fg, 3)

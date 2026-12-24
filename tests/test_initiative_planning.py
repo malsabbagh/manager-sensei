@@ -12,6 +12,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
 
+from initiative_fixtures import BASE_COMMIT, CANDIDATE_COMMIT, INDEPENDENT_COMMIT, plan_with_git_source
 from manager_sensei.core import Journal, Refusal, behavior_digest, canonical, sha, validate_native_plan
 from manager_sensei.initiative_plan import (
     AlternateDraftProposalSource,
@@ -339,12 +340,15 @@ class InitiativePlanningTests(unittest.TestCase):
                 j.close()
 
     def test_story_derivation_and_base_swap_stale_approval(self):
-        plan = _load_json("notes-initiative-plan.json")
-        pred_receipts = {"S1": {"state": "passed", "effects": "confirmed", "outputs": {"storage-schema-v1": {"commit": "a" * 40}}}}
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        plan = plan_with_git_source(_load_json("notes-initiative-plan.json"), Path(temp.name) / "checkout")
+        pred_receipts = {"S1": {"state": "passed", "effects": "confirmed", "subject": {"base_commit": BASE_COMMIT},
+                                "outputs": {"storage-schema-v1": {"commit": CANDIDATE_COMMIT}}}}
 
         # Without allow_deterministic_derivation -> requires explicit child approval.
         approved_no_derive = _approve_parent(plan, allow_derivation=False)
-        d1 = derive_story_native_plan(approved_no_derive, "S2", "a" * 40, pred_receipts)
+        d1 = derive_story_native_plan(approved_no_derive, "S2", CANDIDATE_COMMIT, pred_receipts)
         self.assertFalse(d1["eligible"])
         self.assertEqual(d1["reason"], "missing_child_approval")
         self.assertTrue(d1["requires_fresh_child_approval"])
@@ -365,24 +369,41 @@ class InitiativePlanningTests(unittest.TestCase):
                 "owner": plan["decision_owner"], "baseline_digest": None,
                 "allow_deterministic_derivation": False, "status": "active",
             },
-            "resolved_base_commit": "a" * 40,
+            "resolved_base_commit": CANDIDATE_COMMIT,
             "child_behavior_digest": child_digest,
         }
-        d2 = derive_story_native_plan(with_child, "S2", "a" * 40, pred_receipts)
+        d2 = derive_story_native_plan(with_child, "S2", CANDIDATE_COMMIT, pred_receipts)
         self.assertTrue(d2["eligible"])
         self.assertEqual(d2["child_plan"]["approvals"]["behavior"]["digest"], child_digest)
 
         # Swapping base commit invalidates explicit child approval as stale_approval.
         with self.assertRaises(Refusal) as ctx:
-            derive_story_native_plan(with_child, "S2", "b" * 40, pred_receipts)
+            derive_story_native_plan(with_child, "S2", INDEPENDENT_COMMIT, pred_receipts)
         self.assertEqual(ctx.exception.code, "stale_approval")
 
-        # Authorized deterministic derivation binds child_digest (never copies parent digest).
+        # A receipt mapping at the planning boundary only supplies preview input.
         approved_derive = _approve_parent(plan, allow_derivation=True)
-        d3 = derive_story_native_plan(approved_derive, "S2", "a" * 40, pred_receipts)
-        self.assertTrue(d3["eligible"])
-        self.assertEqual(d3["child_plan"]["approvals"]["behavior"]["digest"], child_digest)
+        d3 = derive_story_native_plan(approved_derive, "S2", CANDIDATE_COMMIT, pred_receipts)
+        self.assertFalse(d3["eligible"])
+        self.assertEqual(d3["reason"], "missing_predecessor_output")
+        self.assertIsNone(d3["child_plan"]["approvals"]["behavior"])
+        self.assertEqual(d3["child_behavior_digest"], child_digest)
         self.assertNotEqual(child_digest, effective_plan_digest(approved_derive))
+
+    def test_story_derivation_requires_a_commit_in_the_target_checkout(self):
+        with TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "checkout"
+            plan = plan_with_git_source(_load_json("notes-initiative-plan.json"), repo)
+            nested = repo / "subdirectory"
+            nested.mkdir()
+            tree = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD^{tree}"], text=True).strip()
+            for checkout, base in ((repo, "f" * 40), (repo, tree), (nested, BASE_COMMIT)):
+                with self.subTest(checkout=checkout, base=base):
+                    plan["source"].update(repository=str(checkout), base_commit=base)
+                    approved = _approve_parent(plan, allow_derivation=True)
+                    with self.assertRaises(Refusal) as ctx:
+                        derive_story_native_plan(approved, "S1", base)
+                    self.assertEqual(ctx.exception.code, "unverified_source_commit")
 
     def test_supersede_preview_preserves_unknown_usage(self):
         plan = _load_json("notes-initiative-plan.json")

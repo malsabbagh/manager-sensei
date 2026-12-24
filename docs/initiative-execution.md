@@ -34,6 +34,23 @@ All execution commands live under `manager-sensei initiative`:
 | `initiative gate --db <v2> --scope <scope> [--require-current]` | Evaluate scoped readiness (`story:ID`, `feature:ID`, `phase:ID`, `pre-merge`, `release`, `initiative`). |
 | `initiative supersede --db <v2> --commit ...` | Commit a superseding revision (e.g., `S2.rev2.sqlite`) while preserving prior revisions and deduplicating on `(parent_revision_digest, decision_digest)`. |
 
+Story advancement verifies the selected commit in the initiative's local Git
+checkout. A `base_commit` rule derives authority at the approved parent base.
+A `deterministic_predecessor_output` rule derives authority at the confirmed Code
+candidate of the designated predecessor's current story revision. The candidate
+must descend from the predecessor's bound base. When recording the authentic
+Code result, the operator supplies `candidate_commit` or
+`outputs[output_name].commit`. Pass the exact candidate as `--resolved-base-commit`.
+The `--predecessor-receipts` option remains part of command replay. Source
+authority comes from the journal's retained Code evidence. A legacy receipt
+without an exact candidate stays readable. A successor that uses such a receipt
+needs explicit child approval.
+
+For an intentional override, record both `child_behavior` and
+`child_implementation` decisions against the derived child plan digest and the
+exact selected base. Supersede a story before changing the base of an existing
+child binding.
+
 Exit codes follow the Manager CLI contract: `0` passed/ok, `2` malformed input
 or scope violation, `3` refused/held/disabled/unsupported, `4` local I/O or
 SQLite failure.

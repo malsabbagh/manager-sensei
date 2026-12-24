@@ -4,6 +4,8 @@ from __future__ import annotations
 import copy
 import os
 import re
+import shutil
+import subprocess
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -1273,24 +1275,39 @@ def _story_route_entry(prof: dict[str, Any], role: str) -> dict[str, Any]:
     }
 
 
-def _predecessor_output_confirmed(
-    story: dict[str, Any],
-    predecessor_receipts: dict[str, Any] | None,
-) -> bool:
-    dr = story["derivation_rule"]
-    if dr["mode"] != "deterministic_predecessor_output":
+def _local_story_source_verified(repository: str, commit: str, ancestor: str | None) -> bool:
+    """Verify an exact commit and, when required, its predecessor's input in local Git."""
+    search = os.pathsep.join(entry for entry in os.get_exec_path() if os.path.isabs(entry))
+    git = shutil.which("git", path=search)
+    if git is None:
+        return False
+    env = {
+        "GIT_ALLOW_PROTOCOL": "",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_GRAFT_FILE": os.devnull,
+        "GIT_NO_LAZY_FETCH": "1",
+        "GIT_NO_REPLACE_OBJECTS": "1",
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+    try:
+        checkout = Path(repository).resolve(strict=True)
+        command = [git, "--no-optional-locks", "-C", checkout]
+        options = dict(env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                       stderr=subprocess.DEVNULL, timeout=5, check=False)
+        result = subprocess.run(
+            [*command, "rev-parse", "--show-toplevel", "--verify", f"{commit}^{{commit}}"], **options,
+        )
+        if result.returncode != 0 or result.stdout != os.fsencode(checkout) + b"\n" + commit.encode("ascii") + b"\n":
+            return False
+        if ancestor is not None and ancestor != commit:
+            result = subprocess.run([*command, "rev-parse", "--verify", f"{ancestor}^{{commit}}"], **options)
+            if result.returncode != 0 or result.stdout != ancestor.encode("ascii") + b"\n":
+                return False
+            return subprocess.run([*command, "merge-base", "--is-ancestor", ancestor, commit], **options).returncode == 0
         return True
-    pred_id = dr.get("predecessor_story_id")
-    if not pred_id:
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
         return False
-    if not predecessor_receipts or pred_id not in predecessor_receipts:
-        return False
-    receipt = predecessor_receipts[pred_id]
-    if not isinstance(receipt, dict):
-        return False
-    outcome = receipt.get("state") or receipt.get("outcome")
-    effects = receipt.get("effects") or receipt.get("effects_status", "confirmed")
-    return outcome in ("passed", "pass") and effects == "confirmed"
 
 
 def derive_story_native_plan(
@@ -1301,7 +1318,21 @@ def derive_story_native_plan(
     *,
     code_admission_sha256: str | None = None,
 ) -> dict[str, Any]:
-    """Derive a concrete ``sensei.manager.plan/1.0`` child plan and verify derivation authority."""
+    """Build a child plan for review. Predecessor authority is established by initiative advancement."""
+    require(predecessor_receipts is None or isinstance(predecessor_receipts, dict),
+            "invalid_contract", "Predecessor receipts must be a mapping by story ID.")
+    return _derive_story_native_plan(plan, story_id, resolved_base_commit, code_admission_sha256=code_admission_sha256)
+
+
+def _derive_story_native_plan(
+    plan: dict[str, Any],
+    story_id: str,
+    resolved_base_commit: str,
+    *,
+    predecessor_source: tuple[str, str] | None = None,
+    code_admission_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Derive a child plan from the parent base or journal-verified predecessor source."""
     story_map = {s["story_id"]: s for s in plan["stories"]}
     require(story_id in story_map, "unknown_story", f"Unknown story_id: {story_id!r}.", 2)
     story = story_map[story_id]
@@ -1467,6 +1498,18 @@ def derive_story_native_plan(
 
     validate_native_plan(child_plan)
     child_digest = behavior_digest(child_plan)
+    result = {
+        "eligible": False,
+        "story_id": story_id,
+        "story_revision": story["story_revision"],
+        "resolved_base_commit": resolved_base_commit,
+        "child_behavior_digest": child_digest,
+        "parent_effective_digest": parent_eff,
+        "authority_source": None,
+        "child_plan": child_plan,
+        "reason": "missing_child_approval",
+        "requires_fresh_child_approval": True,
+    }
 
     approvals = plan["approvals"]
     child_approvals = approvals.get("child_approvals", {})
@@ -1486,37 +1529,18 @@ def derive_story_native_plan(
         )
         cb, ci = ca.get("behavior"), ca.get("implementation")
         if cb is None or ci is None:
-            return {
-                "eligible": False,
-                "story_id": story_id,
-                "story_revision": story["story_revision"],
-                "resolved_base_commit": resolved_base_commit,
-                "child_behavior_digest": child_digest,
-                "parent_effective_digest": parent_eff,
-                "authority_source": None,
-                "child_plan": child_plan,
-                "reason": "missing_child_approval",
-                "requires_fresh_child_approval": True,
-            }
+            return result
         require(cb["status"] == "active" and ci["status"] == "active", "revoked_approval", f"Child approval for {story_id} is revoked.", 3)
         require(cb["digest"] == child_digest and ci["digest"] == child_digest, "stale_approval", f"Child approval digest mismatch for {story_id}.", 3)
+        require(_local_story_source_verified(plan["source"]["repository"], resolved_base_commit, None),
+                "unverified_source_commit", "The exact story base must exist in the initiative's Git checkout.", 3)
         child_plan["approvals"] = {
             "behavior": {"digest": child_digest, "authority_ref": cb["authority_ref"]},
             "implementation": {"digest": child_digest, "authority_ref": ci["authority_ref"]},
         }
         validate_native_plan(child_plan)
-        return {
-            "eligible": True,
-            "story_id": story_id,
-            "story_revision": story["story_revision"],
-            "resolved_base_commit": resolved_base_commit,
-            "child_behavior_digest": child_digest,
-            "parent_effective_digest": parent_eff,
-            "authority_source": "explicit_child_approval",
-            "child_plan": child_plan,
-            "reason": "explicit_child_approval_verified",
-            "requires_fresh_child_approval": False,
-        }
+        return dict(result, eligible=True, authority_source="explicit_child_approval",
+                    reason="explicit_child_approval_verified", requires_fresh_child_approval=False)
 
     pb, pi = approvals.get("behavior"), approvals.get("implementation")
     if (
@@ -1530,49 +1554,24 @@ def derive_story_native_plan(
         and pi.get("allow_deterministic_derivation") is True
         and not story["derivation_rule"].get("require_explicit_child_approval", False)
     ):
-        if not _predecessor_output_confirmed(story, predecessor_receipts):
-            return {
-                "eligible": False,
-                "story_id": story_id,
-                "story_revision": story["story_revision"],
-                "resolved_base_commit": resolved_base_commit,
-                "child_behavior_digest": child_digest,
-                "parent_effective_digest": parent_eff,
-                "authority_source": None,
-                "child_plan": child_plan,
-                "reason": "missing_predecessor_output",
-                "requires_fresh_child_approval": False,
+        approved_base = plan["source"]["base_commit"]
+        predecessor_base = None
+        if story["derivation_rule"]["mode"] == "deterministic_predecessor_output":
+            if predecessor_source is None:
+                return dict(result, reason="missing_predecessor_output", requires_fresh_child_approval=False)
+            approved_base, predecessor_base = predecessor_source
+        if resolved_base_commit == approved_base:
+            require(_local_story_source_verified(plan["source"]["repository"], resolved_base_commit, predecessor_base),
+                    "unverified_source_commit", "Git could not verify the exact story base and its approved lineage.", 3)
+            child_plan["approvals"] = {
+                "behavior": {"digest": child_digest, "authority_ref": f"{pb['authority_ref']}:derived:{story_id}"},
+                "implementation": {"digest": child_digest, "authority_ref": f"{pi['authority_ref']}:derived:{story_id}"},
             }
-        child_plan["approvals"] = {
-            "behavior": {"digest": child_digest, "authority_ref": f"{pb['authority_ref']}:derived:{story_id}"},
-            "implementation": {"digest": child_digest, "authority_ref": f"{pi['authority_ref']}:derived:{story_id}"},
-        }
-        validate_native_plan(child_plan)
-        return {
-            "eligible": True,
-            "story_id": story_id,
-            "story_revision": story["story_revision"],
-            "resolved_base_commit": resolved_base_commit,
-            "child_behavior_digest": child_digest,
-            "parent_effective_digest": parent_eff,
-            "authority_source": "deterministic_parent_derivation",
-            "child_plan": child_plan,
-            "reason": "derived_from_active_parent_approval",
-            "requires_fresh_child_approval": False,
-        }
+            validate_native_plan(child_plan)
+            return dict(result, eligible=True, authority_source="deterministic_parent_derivation",
+                        reason="derived_from_active_parent_approval", requires_fresh_child_approval=False)
 
-    return {
-        "eligible": False,
-        "story_id": story_id,
-        "story_revision": story["story_revision"],
-        "resolved_base_commit": resolved_base_commit,
-        "child_behavior_digest": child_digest,
-        "parent_effective_digest": parent_eff,
-        "authority_source": None,
-        "child_plan": child_plan,
-        "reason": "missing_child_approval",
-        "requires_fresh_child_approval": True,
-    }
+    return result
 
 
 def preview_supersede(

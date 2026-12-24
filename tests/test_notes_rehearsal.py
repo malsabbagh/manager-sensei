@@ -13,6 +13,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from initiative_fixtures import BASE_COMMIT as COMMIT_O, plan_with_git_source
 from manager_sensei.core import Refusal, sha
 from manager_sensei.initiative_exec import (
     InjectedCrash, advance_initiative, commit_supersede, record_initiative_receipt, resume_initiative,
@@ -31,7 +32,6 @@ REHEARSAL_DIR = REPO_ROOT / "examples" / "notes-rehearsal"
 QA_ORACLE = REHEARSAL_DIR / "qa_oracle.py"
 RUN_REHEARSAL = REHEARSAL_DIR / "run_rehearsal.py"
 NOTES_APP = REHEARSAL_DIR / "notes_app.py"
-COMMIT_O = "2222222222222222222222222222222222222222"
 
 
 def _load_module(name: str, path: Path):
@@ -47,6 +47,7 @@ def _load_notes_plan() -> dict:
 
 
 def _ready_journal(db_path: Path, plan: dict) -> tuple[InitiativeJournal, int, str]:
+    plan = plan_with_git_source(plan, db_path.parent / "checkout")
     j = InitiativeJournal(db_path, create=True)
     eff = j.admit(plan, "cmd-admit", expected_seq=0, trusted_profiles=KNOWN_INITIATIVE_PROFILES)["effective_plan_digest"]
     adv_b = advance_initiative(j, command_id="cmd-b-adv", expected_seq=1, handoff_id="H-base", step="baseline")
@@ -76,6 +77,7 @@ def _run_story(j: InitiativeJournal, seq: int, story_id: str, *, base: str = COM
             "schema": "sensei.manager.initiative.receipt/1.0", "handoff_id": hid, "role": "code",
             "purpose": "propose_patch", "story_id": story_id,
             "subject": {"base_commit": base, "story_id": story_id}, "outcome": "passed",
+            "candidate_commit": base,
             "artifacts": [{"kind": "native_receipt", "sha256": sha({"s": story_id}), "bytes": 16}],
         },
     )["seq"]

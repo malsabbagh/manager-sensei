@@ -13,7 +13,10 @@ from typing import Any, Callable
 from .core import (
     COMMIT, HEX, Journal, Refusal, behavior_digest, canonical, ident, now, require, sha, string,
 )
-from .initiative_plan import derive_story_native_plan, preview_supersede, render_summary_markdown
+from .initiative_plan import (
+    _derive_story_native_plan, _local_story_source_verified,
+    preview_supersede, render_summary_markdown,
+)
 from .initiative_schema import (
     INITIATIVE_DISABLED_ENV, effective_plan_digest, initiative_starts_enabled,
     revision_digest, with_computed_digests,
@@ -138,26 +141,100 @@ def _story_passed_locked(journal: InitiativeJournal, story_id: str, story_revisi
     return journal.db.execute(f"SELECT 1 FROM handoff WHERE story_id=?{clause} AND dispatch_state='unknown' LIMIT 1", params).fetchone() is None
 
 
-def _collect_predecessor_receipts_locked(journal: InitiativeJournal, story: dict[str, Any], supplied: dict[str, Any] | None) -> dict[str, Any]:
-    if supplied is not None:
-        return dict(supplied)
-    collected: dict[str, Any] = {}
-    for pred_id in story.get("predecessor_story_ids", ()):
+def _receipt_source(receipt: dict[str, Any], output_name: str | None) -> tuple[str, str] | None:
+    if any(receipt.get(key, "passed") not in ("passed", "pass") for key in ("state", "outcome")):
+        return None
+    if any(receipt.get(key, "confirmed") != "confirmed" for key in ("effects", "effects_status")):
+        return None
+    if (any(receipt.get(flag) is True for flag in ("tampered", "stale", "partial", "skipped", "flaky"))
+            or receipt.get("lineage_status") in ("unverified", "mismatch") or receipt.get("artifact_verified") is False):
+        return None
+    subject = receipt.get("subject")
+    base = subject.get("base_commit") if isinstance(subject, dict) else None
+    candidate = receipt.get("candidate_commit")
+    if output_name is not None and "outputs" in receipt:
+        outputs = receipt["outputs"]
+        named = outputs.get(output_name) if isinstance(outputs, dict) else None
+        named_commit = named.get("commit") if isinstance(named, dict) else None
+        if "candidate_commit" in receipt and candidate != named_commit:
+            return None
+        candidate = named_commit
+    if all(isinstance(commit, str) and COMMIT.fullmatch(commit) for commit in (candidate, base)):
+        return candidate, base
+    return None
+
+
+def _journal_predecessor_source_locked(
+    journal: InitiativeJournal, plan: dict[str, Any], story: dict[str, Any], stories: dict[str, Any],
+) -> tuple[str, str] | None:
+    """Follow confirmed Code outputs back to the parent base or an explicit child decision."""
+    repo = plan["source"]["repository"]
+    child_approvals = plan["approvals"]["child_approvals"]
+    if story["story_id"] in child_approvals or story["derivation_rule"]["require_explicit_child_approval"]:
+        return None
+    selected_source = None
+    visited = set()
+    required_candidate = None
+    while story["derivation_rule"]["mode"] == "deterministic_predecessor_output":
+        rule = story["derivation_rule"]
+        pred_id = rule["predecessor_story_id"]
+        if pred_id not in story["predecessor_story_ids"] or pred_id in visited:
+            return None
+        predecessor = stories[pred_id]
+        if rule["output_name"] is not None and rule["output_name"] not in predecessor["expected_outputs"]:
+            return None
         row = journal.db.execute(
-            "SELECT e.receipt_json FROM evidence e "
-            "JOIN handoff h ON h.handoff_id = e.handoff_id "
-            "WHERE e.story_id=? AND e.outcome='passed' AND h.role='code' AND h.purpose='propose_patch' "
+            "SELECT h.handoff_id, h.request_json, e.receipt_json, e.receipt_sha256, "
+            "b.resolved_base_commit, b.expected_child_digest "
+            "FROM evidence e JOIN handoff h ON h.handoff_id=e.handoff_id AND h.receipt_sha256=e.receipt_sha256 "
+            "JOIN child_binding b ON b.story_id=h.story_id AND b.story_revision=h.story_revision "
+            "WHERE h.story_id=? AND h.story_revision=? AND e.outcome='passed' AND h.state='passed' "
+            "AND h.dispatch_state='confirmed' AND h.role='code' AND h.purpose='propose_patch' "
+            "AND json_extract(h.request_json, '$.step')='story' "
             "ORDER BY e.recorded_seq DESC LIMIT 1",
-            (pred_id,),
+            (pred_id, predecessor["story_revision"]),
         ).fetchone()
         if row is None:
-            row = journal.db.execute(
-                "SELECT receipt_json FROM evidence WHERE story_id=? AND outcome='passed' ORDER BY recorded_seq DESC LIMIT 1",
-                (pred_id,),
-            ).fetchone()
-        if row is not None:
-            collected[pred_id] = json.loads(row["receipt_json"])
-    return collected
+            return None
+        try:
+            receipt = json.loads(row["receipt_json"])
+        except (ValueError, TypeError):
+            return None
+        if not isinstance(receipt, dict) or receipt.get("handoff_id") != row["handoff_id"] or sha(receipt) != row["receipt_sha256"]:
+            return None
+        lineage = _receipt_source(receipt, rule["output_name"])
+        if lineage is None:
+            return None
+        candidate, base = lineage
+        subject = json.loads(row["request_json"])["subject"]
+        if subject["repository"] != repo or receipt["subject"].get("repository", repo) != repo:
+            return None
+        if base != subject["base_commit"] or base != row["resolved_base_commit"]:
+            return None
+        if required_candidate is not None and (
+            candidate != required_candidate or not _local_story_source_verified(repo, candidate, base)
+        ):
+            return None
+        if selected_source is None:
+            selected_source = lineage
+        visited.add(pred_id)
+
+        # Older journals can contain a confirmed output from a child started at
+        # a different base. Confirm the predecessor's input authority as well.
+        child = child_approvals.get(pred_id, {})
+        child_digest = row["expected_child_digest"]
+        if child.get("resolved_base_commit") == base and child.get("child_behavior_digest") == child_digest and all(
+            decision and decision.get("status") == "active" and decision.get("digest") == child_digest
+            for decision in (child.get("behavior"), child.get("implementation"))
+        ):
+            return selected_source
+        if predecessor["derivation_rule"]["require_explicit_child_approval"]:
+            return None
+        if predecessor["derivation_rule"]["mode"] == "base_commit":
+            return selected_source if base == plan["source"]["base_commit"] else None
+        required_candidate = base
+        story = predecessor
+    return None
 
 
 def _check_writer_lock_free_locked(journal: InitiativeJournal) -> None:
@@ -237,6 +314,8 @@ def advance_initiative(
     ident(handoff_id, "handoff_id")
     _require_seq(expected_seq)
     require(step in _VALID_STEPS, "invalid_step", f"Unsupported step {step!r}; expected one of {sorted(_VALID_STEPS)}.", 2)
+    # Retain the supplied receipts in the operation identity for exact replay.
+    # Only the journal's confirmed Code evidence can grant predecessor authority.
     payload_digest = sha({
         "kind": "initiative.advance.v1", "expected_seq": expected_seq, "handoff_id": handoff_id,
         "step": step, "story_id": story_id, "obligation_id": obligation_id,
@@ -292,15 +371,27 @@ def advance_initiative(
             for pred_id in story.get("predecessor_story_ids", ()):
                 pred_rev = int(stories[pred_id]["story_revision"]) if pred_id in stories else None
                 require(_story_passed_locked(journal, pred_id, pred_rev), "predecessor_incomplete", f"Predecessor story {pred_id} has not passed with confirmed effects.", 3)
-            effective_base_commit = _require_commit(resolved_base_commit or default_base, "resolved_base_commit")
-            derived = derive_story_native_plan(plan, story_id, effective_base_commit,
-                                               _collect_predecessor_receipts_locked(journal, story, predecessor_receipts),
-                                               code_admission_sha256=code_admission_sha256)
+            effective_base_commit = _require_commit(
+                default_base if resolved_base_commit is None else resolved_base_commit, "resolved_base_commit",
+            )
+            derived = _derive_story_native_plan(
+                plan, story_id, effective_base_commit,
+                predecessor_source=_journal_predecessor_source_locked(journal, plan, story, stories),
+                code_admission_sha256=code_admission_sha256,
+            )
             if not derived.get("eligible"):
                 reason = derived.get("reason") or "missing_child_approval"
                 raise Refusal(reason, f"Story {story_id} cannot be derived: {reason}.", 3)
             child_plan = derived["child_plan"]
             _check_writer_lock_free_locked(journal)
+            existing_child = journal.db.execute(
+                "SELECT resolved_base_commit, expected_child_digest FROM child_binding WHERE story_id=? AND story_revision=?",
+                (story_id, story_rev),
+            ).fetchone()
+            if existing_child is not None:
+                require(existing_child["resolved_base_commit"] == effective_base_commit
+                        and existing_child["expected_child_digest"] == derived["child_behavior_digest"],
+                        "child_source_mismatch", "The existing child binds another plan. Supersede this story before advancing.", 3)
             role, purpose, resolved_ob_id = "code", "propose_patch", obligation_id
             hcp = story.get("handoff_charge_plan") or ()
             charge = int(hcp[0].get("charged_handoffs", 1)) if hcp and isinstance(hcp[0], dict) else 1

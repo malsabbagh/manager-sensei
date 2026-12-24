@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from initiative_fixtures import BASE_COMMIT as COMMIT_O, plan_with_git_source
 from manager_sensei.core import Journal, Refusal, sha
 from manager_sensei.initiative_exec import advance_initiative, record_initiative_receipt, resume_initiative
 from manager_sensei.initiative_schema import KNOWN_INITIATIVE_PROFILES
@@ -26,7 +27,6 @@ from manager_sensei.journal_evolution import (
 )
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples" / "initiative"
-COMMIT_O = "2222222222222222222222222222222222222222"
 
 
 def _file_sha(path: Path) -> str:
@@ -35,6 +35,7 @@ def _file_sha(path: Path) -> str:
 
 def _create_v2_journal_with_unknown_and_allowance(db_path: Path) -> dict:
     plan = json.loads((EXAMPLES / "notes-initiative-plan.json").read_text(encoding="utf-8"))
+    plan = plan_with_git_source(plan, db_path.parent / "checkout")
     j = InitiativeJournal(db_path, create=True)
     try:
         adm = j.admit(plan, "cmd-admit", expected_seq=0, trusted_profiles=KNOWN_INITIATIVE_PROFILES)

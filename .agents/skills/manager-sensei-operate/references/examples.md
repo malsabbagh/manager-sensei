@@ -1,6 +1,6 @@
 # Examples for `manager-sensei-operate`
 
-Run these commands from a disposable work directory with `SKILL_DIR` set to the installed `.agents/skills/manager-sensei-operate` folder and only `manager-sensei` + `python3` available.
+Run these commands from a disposable work directory with `SKILL_DIR` set to the installed `.agents/skills/manager-sensei-operate` folder. The examples use `manager-sensei`, `python3`, and Git.
 
 ## 1. Blocked G34 draft control (read-only repeat and two exit-3 outcomes)
 
@@ -36,11 +36,29 @@ Expected results:
 ### 2a. Admit, complete baseline, and record approvals on a disposable v2 journal
 
 ```sh
+git init -q notes-fixture
+git -C notes-fixture -c user.name='Notes Fixture' -c user.email=fixture@example.invalid \
+  -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -q --allow-empty -m 'Fixture base'
+COMMIT=$(git -C notes-fixture rev-parse HEAD)
+python3 - "$SKILL_DIR/assets/notes-initiative-plan.json" "$(pwd -P)/notes-fixture" "$COMMIT" <<'PY'
+import hashlib
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as source:
+    plan = json.load(source)
+plan["source"].update(repository=sys.argv[2], base_commit=sys.argv[3])
+excluded = {"approvals", "history", "plan_revision", "parent_revision_digest"}
+effective = {key: value for key, value in plan.items() if key not in excluded}
+raw = json.dumps(effective, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+plan["history"].update(effective_plan_digest=hashlib.sha256(raw).hexdigest(), revision_digest=None)
+with open("notes-fixture.plan.json", "w", encoding="utf-8") as target:
+    json.dump(plan, target)
+PY
 manager-sensei initiative admit \
-  --plan "$SKILL_DIR/assets/notes-initiative-plan.json" \
+  --plan notes-fixture.plan.json \
   --db initiative.sqlite --command-id admit-1 --expected-seq 0 > admit.json
 EFF=$(python3 -c 'import json; print(json.load(open("admit.json"))["data"]["effective_plan_digest"])')
-COMMIT="2222222222222222222222222222222222222222"
 
 manager-sensei initiative advance --db initiative.sqlite \
   --command-id adv-base --expected-seq 1 --handoff-id H-base \
@@ -84,7 +102,7 @@ manager-sensei initiative approve --db initiative.sqlite \
 Advance `S1`, replay the exact command, reject a mutated replay, reconcile twice with `initiative resume`, and refuse a stale-base receipt:
 
 ```sh
-COMMIT=2222222222222222222222222222222222222222
+COMMIT=$(git -C notes-fixture rev-parse HEAD)
 SEQ=$(manager-sensei initiative status --db initiative.sqlite | python3 -c 'import json, sys; print(json.load(sys.stdin)["data"]["journal_sequence"])')
 manager-sensei initiative advance --db initiative.sqlite \
   --command-id adv-S1 --expected-seq "$SEQ" --handoff-id H-S1 \
@@ -134,6 +152,7 @@ Expected results:
 
 ### 2c. Scoped gates: passed `pre-merge` vs held `release`, and `failed` alongside `unknown`
 
+- Record the exact `candidate_commit` in the confirmed S1 Code receipt and pass that commit as `--resolved-base-commit` when advancing S2. For the empty fixture checkout, both can use the fixture base.
 - When `S1`, `S2`, and all story/integration obligations (`OB-S1-*`, `OB-S2-*`, `OB-F-save-save-int`, `OB-F-save-restart-int`) are recorded as `passed`, `manager-sensei initiative gate --db initiative.sqlite --scope pre-merge` exits `0` (`decision: "passed"`, `delivery_authorized: false`), while `--scope release` and `--scope initiative` exit `3` (`decision: "blocked"`, missing `OB-release-landed`).
 - When an obligation fails (`OB-S1-qa` recorded `failed`) while another handoff (`H-rev` for `OB-S1-review`) is `unknown`, `manager-sensei initiative gate --db initiative.sqlite --scope story:S1` exits `3` with `decision: "failed"`, `blockers` listing both `failed_obligation:OB-S1-qa` and `unresolved_operation:H-rev`, and `unresolved_operations` retaining `H-rev` (`effects: "unknown"`).
 
