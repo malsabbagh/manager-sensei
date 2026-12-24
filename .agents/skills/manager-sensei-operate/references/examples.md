@@ -102,7 +102,7 @@ manager-sensei initiative approve --db initiative.sqlite \
 Advance `S1`, replay the exact command, reject a mutated replay, reconcile twice with `initiative resume`, and refuse a stale-base receipt:
 
 ```sh
-COMMIT=$(git -C notes-fixture rev-parse HEAD)
+COMMIT=$(python3 -c 'import json; print(json.load(open("notes-fixture.plan.json"))["source"]["base_commit"])')
 SEQ=$(manager-sensei initiative status --db initiative.sqlite | python3 -c 'import json, sys; print(json.load(sys.stdin)["data"]["journal_sequence"])')
 manager-sensei initiative advance --db initiative.sqlite \
   --command-id adv-S1 --expected-seq "$SEQ" --handoff-id H-S1 \

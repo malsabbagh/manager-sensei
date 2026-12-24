@@ -1298,7 +1298,11 @@ def _local_story_source_verified(repository: str, commit: str, ancestor: str | N
         result = subprocess.run(
             [*command, "rev-parse", "--show-toplevel", "--verify", f"{commit}^{{commit}}"], **options,
         )
-        if result.returncode != 0 or result.stdout != os.fsencode(checkout) + b"\n" + commit.encode("ascii") + b"\n":
+        root, separator, resolved_commit = result.stdout.removesuffix(b"\n").rpartition(b"\n")
+        if result.returncode != 0 or not separator or resolved_commit != commit.encode("ascii"):
+            return False
+        git_root = Path(os.fsdecode(root))
+        if not git_root.is_absolute() or not git_root.samefile(checkout):
             return False
         if ancestor is not None and ancestor != commit:
             result = subprocess.run([*command, "rev-parse", "--verify", f"{ancestor}^{{commit}}"], **options)
@@ -1318,9 +1322,9 @@ def derive_story_native_plan(
     *,
     code_admission_sha256: str | None = None,
 ) -> dict[str, Any]:
-    """Build a child plan for review. Predecessor authority is established by initiative advancement."""
-    require(predecessor_receipts is None or isinstance(predecessor_receipts, dict),
-            "invalid_contract", "Predecessor receipts must be a mapping by story ID.")
+    """Build a child plan for review. Initiative advancement verifies predecessor receipts."""
+    require(predecessor_receipts is None, "invalid_contract",
+            "Use initiative advance to derive authority from receipts retained in the journal.")
     return _derive_story_native_plan(plan, story_id, resolved_base_commit, code_admission_sha256=code_admission_sha256)
 
 

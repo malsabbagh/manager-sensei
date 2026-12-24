@@ -348,7 +348,7 @@ class InitiativePlanningTests(unittest.TestCase):
 
         # Without allow_deterministic_derivation -> requires explicit child approval.
         approved_no_derive = _approve_parent(plan, allow_derivation=False)
-        d1 = derive_story_native_plan(approved_no_derive, "S2", CANDIDATE_COMMIT, pred_receipts)
+        d1 = derive_story_native_plan(approved_no_derive, "S2", CANDIDATE_COMMIT)
         self.assertFalse(d1["eligible"])
         self.assertEqual(d1["reason"], "missing_child_approval")
         self.assertTrue(d1["requires_fresh_child_approval"])
@@ -372,18 +372,22 @@ class InitiativePlanningTests(unittest.TestCase):
             "resolved_base_commit": CANDIDATE_COMMIT,
             "child_behavior_digest": child_digest,
         }
-        d2 = derive_story_native_plan(with_child, "S2", CANDIDATE_COMMIT, pred_receipts)
+        d2 = derive_story_native_plan(with_child, "S2", CANDIDATE_COMMIT)
         self.assertTrue(d2["eligible"])
         self.assertEqual(d2["child_plan"]["approvals"]["behavior"]["digest"], child_digest)
 
         # Swapping base commit invalidates explicit child approval as stale_approval.
         with self.assertRaises(Refusal) as ctx:
-            derive_story_native_plan(with_child, "S2", INDEPENDENT_COMMIT, pred_receipts)
+            derive_story_native_plan(with_child, "S2", INDEPENDENT_COMMIT)
         self.assertEqual(ctx.exception.code, "stale_approval")
 
-        # A receipt mapping at the planning boundary only supplies preview input.
+        # A receipt mapping needs to be verified inside the initiative journal.
         approved_derive = _approve_parent(plan, allow_derivation=True)
-        d3 = derive_story_native_plan(approved_derive, "S2", CANDIDATE_COMMIT, pred_receipts)
+        with self.assertRaises(Refusal) as ctx:
+            derive_story_native_plan(approved_derive, "S2", CANDIDATE_COMMIT, pred_receipts)
+        self.assertEqual(ctx.exception.code, "invalid_contract")
+        self.assertIn("initiative advance", ctx.exception.message)
+        d3 = derive_story_native_plan(approved_derive, "S2", CANDIDATE_COMMIT)
         self.assertFalse(d3["eligible"])
         self.assertEqual(d3["reason"], "missing_predecessor_output")
         self.assertIsNone(d3["child_plan"]["approvals"]["behavior"])
@@ -404,6 +408,23 @@ class InitiativePlanningTests(unittest.TestCase):
                     with self.assertRaises(Refusal) as ctx:
                         derive_story_native_plan(approved, "S1", base)
                     self.assertEqual(ctx.exception.code, "unverified_source_commit")
+
+    def test_story_derivation_accepts_paths_to_the_same_checkout(self):
+        with TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "checkout"
+            plan = plan_with_git_source(_load_json("notes-initiative-plan.json"), repo)
+            symlink = repo.with_name("checkout-link")
+            symlink.symlink_to(repo, target_is_directory=True)
+            case_alias = repo.with_name("CHECKOUT")
+            aliases = [symlink]
+            if case_alias.is_dir():
+                aliases.append(case_alias)
+            for alias in aliases:
+                with self.subTest(alias=alias):
+                    plan["source"]["repository"] = str(alias)
+                    approved = _approve_parent(plan, allow_derivation=True)
+                    result = derive_story_native_plan(approved, "S1", BASE_COMMIT)
+                    self.assertEqual(result["authority_source"], "deterministic_parent_derivation")
 
     def test_supersede_preview_preserves_unknown_usage(self):
         plan = _load_json("notes-initiative-plan.json")

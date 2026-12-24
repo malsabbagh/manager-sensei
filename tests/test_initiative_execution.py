@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import unittest
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
@@ -369,6 +370,10 @@ class InitiativeExecutionFlowTests(unittest.TestCase):
                                         step="story", story_id="S2", resolved_base_commit=CANDIDATE_COMMIT)
                 self.assertEqual(s2["story_id"], "S2")
                 self.assertEqual(s2["child_binding"]["resolved_base_commit"], CANDIDATE_COMMIT)
+                with closing(Journal(Path(s2["child_binding"]["path"]))) as child:
+                    native, _ = child._workflow()
+                    for kind in ("behavior", "implementation"):
+                        self.assertEqual(native["approvals"][kind]["authority_ref"], f"auth:{kind}:1:derived:S2")
             finally:
                 j.close()
 

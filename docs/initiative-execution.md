@@ -48,8 +48,8 @@ needs explicit child approval.
 
 For an intentional override, record both `child_behavior` and
 `child_implementation` decisions against the derived child plan digest and the
-exact selected base. Supersede a story before changing the base of an existing
-child binding.
+exact selected base. An existing child binding pins the source commit and the
+child behavior digest. Supersede the story before changing either value.
 
 Exit codes follow the Manager CLI contract: `0` passed/ok, `2` malformed input
 or scope violation, `3` refused/held/disabled/unsupported, `4` local I/O or
