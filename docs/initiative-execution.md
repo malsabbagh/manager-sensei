@@ -123,7 +123,9 @@ and `initiative`. Malformed scopes exit `2`. Precedence is strictly:
 Without `--require-current` a gate reports retained evidence. With it, the
 requested scope also needs a matching clean Git worktree. Use the admitted
 `source.repository` root. Relative paths resolve from the invocation directory.
-An unavailable repository slug or subdirectory cannot establish currentness.
+Use an absolute path to invoke the gate from different directories. If a
+relative path has no checkout in that invocation directory, the probe reports
+`missing_checkout`. A subdirectory of the checkout cannot establish currentness.
 The other scopes in the response still describe their historical evidence.
 
 - Story checks bind the candidate assessed by the story obligations. A Code
@@ -136,7 +138,10 @@ The other scopes in the response still describe their historical evidence.
   unverifiable bindings hold the current gate.
 - Release and initiatives with a required landing also need correspondence
   from that integrated candidate to the landed commit and a separately
-  verified build and QA observation. The landed tree must match the build.
+  verified build and QA observation. The landed tree must match the build, and
+  any tree pinned by the assessed candidate evidence must match the landed
+  build tree. If no release check applies, initiative scope uses the assessed
+  pre-merge or integration candidate.
 
 Manager checks the request, receipt and journal revision. The admitted
 `source.base_commit` must exist in the verified commit's local history.
@@ -146,7 +151,8 @@ It disables interactive Git, transports, lazy fetching, hooks, optional index
 writes and filesystem monitoring. Shallow, partial or alternate object
 stores, clean filters, submodules and hidden index entries cannot be qualified
 by this probe. A missing prerequisite, failed probe or observed change results
-in exit 3 with `current_candidate.status=not_verified`. Inspect its `reason`
+in exit 3 with `current_candidate.status=not_verified`. A currentness hold
+preserves a higher-priority `failed` or `needs_decision` outcome. Inspect its `reason`
 and the selected scope's blockers before taking further action. Use a complete
 checkout or obtain the missing evidence through the normal workflow. Never
 repair a historical receipt by editing SQLite. No checkout is fetched, changed,

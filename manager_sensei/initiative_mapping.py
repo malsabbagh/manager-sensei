@@ -80,11 +80,13 @@ def _validate_rows(request: Row, mapping: Row) -> list[Row]:
         ident(row["output_name"], "output name")
         deps = row["depends_on"]
         strings(deps, "depends_on", empty=True)
-        require(len(deps) <= 1 and set(deps) <= seen, "invalid_dependency",
-                "Reference at most one earlier requirement output, or supply an explicit plan.")
+        require(len(deps) <= 1, "invalid_dependency", f"R{i} can depend on at most one earlier requirement output.", 3)
+        if deps:
+            require(deps[0] in seen, "invalid_dependency", f"R{i} depends on {deps[0]!r}, which is not an earlier requirement.", 3)
         strings(row["write_paths"], "write_paths")
         for path in row["write_paths"]:
-            require(any(path_scope(path).is_relative_to(root) for root in allowed),
+            scope = path_scope(path)
+            require(any(scope.is_relative_to(root) for root in allowed),
                     "invalid_scope", f"R{i} expands the request's write scope.", 3)
         seen.add(row["requirement_id"])
     for field in _DESIGN:
@@ -107,6 +109,7 @@ class MappedProposalSource:
         _validate_inputs(request, mapping, trusted_profiles)
         rows = _validate_rows(request, mapping)
         norm = _normalize_request(request, mapped=True)
+        policy = _policy_snapshot(norm)
         profiles = _profile_set(trusted_profiles, tuple(request[role + "_profile"] for role in _ROLES))
         by_role = {role: profiles[request[role + "_profile"]] for role in _ROLES}
         code = by_role["code"]
@@ -184,7 +187,7 @@ class MappedProposalSource:
         criterion("C-integration", norm["goal"], integration, "derived", "integration")
         obligation("integrated", "C-integration", "F1", "qa", "verify_candidate", "integration", integration,
                    "integrated_candidate")
-        if norm["release_check_required"]:
+        if policy["release_check_required"]:
             release = mapping["release_check"]
             criterion("C-release", "Verify the separate landed build.", release, "policy", "release")
             obligation("landed", "C-release", "F1", "qa", "verify_release", "release", release, "release_artifact")
@@ -201,7 +204,7 @@ class MappedProposalSource:
             "selected_proposal": {"proposal_id": "mapped-offline", "source_kind": "operator_mapping",
                                   "source_id": "offline-mapping-v1", "summary": norm["title"],
                                   "first_slice_rationale": mapping["design_rationale"], "alternatives": []},
-            "role_decisions": roles, "decision_references": [], "policy_snapshot": _policy_snapshot(norm),
+            "role_decisions": roles, "decision_references": [], "policy_snapshot": policy,
             "capability_snapshot": {"schema_versions": {"initiative": PLAN_SCHEMA, "native_plan": "sensei.manager.plan/1.0"},
                                     "limits": dict(DEFAULT_INITIATIVE_LIMITS), "qualified_profiles": sorted(profiles),
                                     "starts_enabled": initiative_starts_enabled()},

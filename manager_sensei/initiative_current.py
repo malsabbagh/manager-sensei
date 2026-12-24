@@ -38,7 +38,7 @@ def _bound_receipt(ev: Row | None, handoffs: dict[str, Row], repo: str) -> tuple
            and handoff["receipt_sha256"] == ev["receipt_sha256"] in (sha(receipt), sha(original))
            and receipt.get("handoff_id", ev["handoff_id"]) == ev["handoff_id"]
            and receipt.get("role") == request.get("role") == handoff["role"]
-           and receipt.get("outcome", receipt.get("state")) in ("pass", "passed"),
+           and (receipt.get("outcome") or receipt.get("state")) in ("pass", "passed"),
            "invalid_candidate_evidence")
     expected, observed = request.get("subject"), receipt.get("subject")
     _check(type(expected) is dict and type(observed) is dict and expected.get("repository") == repo
@@ -54,6 +54,8 @@ def _expected_target(plan: Row, selected: set[str], scope: str, latest: dict[str
     obligations = plan["obligations"]
     release = [o for o in obligations if o["gate_stage"] == "release" or o["purpose"] == "verify_release"]
     landed = scope == "release" or (scope == "initiative" and (release or plan["policy_snapshot"].get("release_check_required")))
+    if landed:
+        _check(bool(release), "missing_landing_binding")
     candidates = [o for o in obligations if o not in release and (landed or o["obligation_id"] in selected)]
     for stage in ("pre-merge", "integration", "story"):
         targets = [o for o in candidates if o["gate_stage"] == stage and o["subject_selection"] in
@@ -106,7 +108,8 @@ def _expected_target(plan: Row, selected: set[str], scope: str, latest: dict[str
             if "tree" in candidate:
                 trees.add(_oid(candidate["tree"]))
     if landed:
-        _check(bool(release), "missing_landing_binding")
+        _check(len(trees) <= 1, "ambiguous_candidate")
+        candidate_tree = next(iter(trees), None)
         landings, trees = set(), set()
         for ob in release:
             commit, receipt = subject(ob)
@@ -122,7 +125,9 @@ def _expected_target(plan: Row, selected: set[str], scope: str, latest: dict[str
                                             expected_commit=commit, expected_stage="release")
             _check(proof["source_qualified"] and proof["behavioral_outcome"] == "passed", "unverified_landing")
             landings.add(commit)
-            trees.add(_oid(build.get("tree")))
+            build_tree = _oid(build.get("tree"))
+            _check(candidate_tree is None or build_tree == candidate_tree, "landing_tree_mismatch")
+            trees.add(build_tree)
             if "tree" in receipt["subject"]:
                 trees.add(_oid(receipt["subject"]["tree"]))
         _check(len(landings) == 1, "ambiguous_candidate")
@@ -141,7 +146,7 @@ def _verify_checkout(repo: Path, base: str, commit: str, expected_tree: str | No
     }
 
     def run(*args):
-        return invoke(git, ["--no-optional-locks", "-c", "core.fsmonitor=false",
+        return invoke(git, ["--no-pager", "--no-optional-locks", "-c", "core.fsmonitor=false",
                             "-c", f"core.hooksPath={os.devnull}", "-c", "core.untrackedCache=false",
                             "-c", "core.ignoreStat=false", "-C", repo, *args], repo, env=env, timeout=5)
 
@@ -185,9 +190,12 @@ def verify_current(plan: Row, scope: str, selected: set[str], latest: dict[str, 
     """Return a bounded hold reason; never infer a subject from a convenient checkout."""
     try:
         path = plan["source"].get("repository")
-        if type(path) is not str or not path.strip() or not Path(path).is_dir():
+        if type(path) is not str or not path.strip():
             return "missing_checkout"
+        # Anchor a relative source to the invocation directory, as for advance.
         repo = Path(path).absolute()
+        if not repo.is_dir():
+            return "missing_checkout"
         head, tree = _expected_target(plan, selected, scope, latest, handoffs, checks)
         _verify_checkout(repo, _oid(plan["source"]["base_commit"]), head, tree)
     except Refusal as exc:

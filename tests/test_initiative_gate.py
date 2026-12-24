@@ -245,7 +245,8 @@ class CurrentCheckoutTests(unittest.TestCase):
                               text=True, check=True, timeout=15).stdout.strip()
 
     def journal(self, *, repository=None, mismatch=False, source=None, tree=None, unbound=False,
-                pre_merge_commit=None, no_output=False, landing_extra=None):
+                pre_merge_commit=None, no_output=False, landing_extra=None, integration_tree=None,
+                integration_outcome=None):
         self.plan["source"].update(repository=repository or str(self.repo), base_commit=self.base)
         plan = with_computed_digests(self.plan)
         journal, seq = _ready_journal(self.db, plan)
@@ -258,10 +259,17 @@ class CurrentCheckoutTests(unittest.TestCase):
                     if ob["owning_scope"] == sid:
                         seq = _run_ob(journal, seq, ob, commit=candidate)
             for ob in plan["obligations"]:
-                if ob["gate_stage"] == "integration":
+                if ob["gate_stage"] in ("integration", "pre-merge"):
                     commit = self.story if mismatch and "restart" in ob["obligation_id"] else pre_merge_commit or self.candidate
-                    seq = _run_ob(journal, seq, ob, commit=commit, extra={"subject": {}} if unbound else {})
-            release = next(o for o in plan["obligations"] if o["gate_stage"] == "release")
+                    extra = dict(integration_outcome or {})
+                    if integration_tree is not None:
+                        extra["subject"] = {"base_commit": commit, "tree": integration_tree}
+                    if unbound:
+                        extra["subject"] = {}
+                    seq = _run_ob(journal, seq, ob, commit=commit, extra=extra)
+            release = next((o for o in plan["obligations"] if o["gate_stage"] == "release"), None)
+            if release is None:
+                return
             artifact = sha({"bundle": 1})
             _run_ob(journal, seq, release, commit=self.landed, extra={
                 "landing_receipt": {"source_commit": source or self.candidate, "b_landed": self.landed,
@@ -300,7 +308,7 @@ class CurrentCheckoutTests(unittest.TestCase):
         return result["usage"]
 
     def test_selected_candidate_differs_from_story_base_and_landed_commit(self):
-        self.journal(repository=self.repo.name)
+        self.journal(repository=self.repo.name, integration_tree=self.tree)
         before = self.gate(current=False)
         index = Path(self.git("rev-parse", "--absolute-git-dir")) / "index"
         index_before = index.read_bytes(), index.stat().st_mtime_ns
@@ -399,6 +407,26 @@ class CurrentCheckoutTests(unittest.TestCase):
         self.git("checkout", "-q", self.landed)
         self.gate("initiative", "checkout_tree_mismatch")
 
+    def test_landed_build_must_match_the_assessed_tree(self):
+        landed_tree = self.git("rev-parse", self.story + "^{tree}")
+        self.landed = self.git("commit-tree", landed_tree, "-p", self.candidate, "-m", "Landing with changed content")
+        self.journal(tree=landed_tree, integration_tree=self.tree)
+        self.gate()
+        self.git("checkout", "-q", self.landed)
+        for scope in ("release", "initiative"):
+            with self.subTest(scope=scope):
+                self.gate(scope, current=False)
+                self.gate(scope, "landing_tree_mismatch")
+
+    def test_initiative_without_release_checks_the_assessed_candidate_using_receipt_aliases(self):
+        request = json.loads((EXAMPLES / "notes-prd-request.json").read_text())
+        self.plan = build_initiative_plan(dict(request, release_check_required=False),
+                                          trusted_profiles=KNOWN_INITIATIVE_PROFILES)
+        self.journal(integration_outcome={"outcome": None, "state": "pass"})
+        self.gate("initiative", current=False)
+        self.gate("initiative")
+        self.gate("release", "missing_landing_binding")
+
     def test_incomplete_checkout_and_hidden_changes_cannot_pass(self):
         self.journal()
         self.git("update-index", "--assume-unchanged", "notes")
@@ -419,6 +447,7 @@ class CurrentCheckoutTests(unittest.TestCase):
             result = invoke(tool, args, *rest, **kwargs)
             self.assertEqual(kwargs["env"]["GIT_ALLOW_PROTOCOL"], "")
             self.assertEqual(kwargs["env"]["GIT_NO_LAZY_FETCH"], "1")
+            self.assertIn("--no-pager", args)
             self.assertNotIn("fetch", args)
             if "status" in args:
                 self.git("checkout", "-q", self.landed)

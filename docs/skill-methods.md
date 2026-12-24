@@ -76,6 +76,14 @@ policy and reviewed adoption of the root and each included dependency.
   and every `methods/<slug>/{manifest.json,METHOD.md,role-evidence.json,LICENSE.upstream.txt}`
   file directly from disk without consulting bundled source catalogs.
 
+If an older or hand-authored export lacks `result`, `review_decision`,
+`review_status`, or `qualification_sha256` on an evaluation row, regenerate it
+with `generate_pack.py --output` into a fresh directory. For a custom pack,
+use `build_opt_in_method_pack` with the original reviewed decisions and export
+the result. Obtain the receiver's review if the retained decision cannot be
+bound to the current method and policy. Complete exports written by the
+original builder already carry these fields.
+
 ## Recording Genuine Per-Role Human Decisions
 
 The checked-in default pack applies the 3 owner-reviewed QA/Review decisions

@@ -32,6 +32,9 @@ outcome and the reviewed Notes examples. For other multi-story intakes,
 `data.valid=false`, `data.plan=null` and an editable `data.interview`.
 Save the interview separately. Each supplied line has an ordered identifier.
 Missing, conflicting or duplicate requirements need an owner decision first.
+Use one of `requirements`, `requirement_text` or `supplied_requirements`.
+A single-story request can use a single string. If a request supplies more
+than one of these fields, select a single source before planning.
 
 For one feature with two to eight mandatory outcomes, complete the
 [offline worksheet](../.agents/skills/manager-sensei-plan/references/intake.md).
@@ -39,7 +42,9 @@ Specify the scope, trusted profiles, independent oracle, baseline and
 handoff limits in the intake. For each line, preserve its original text,
 give an observable outcome and identify the responsible module, allowed
 writes, named output, independent check and at most one earlier output it
-requires. Supply a combined check and a separate landed check when required.
+requires. Supply a combined check. If `release_check_required` is `true`, the
+worksheet needs a separate `release_check` and the plan records a release
+obligation. When it is `false`, leave the worksheet's `release_check` as `null`.
 
 The following example uses synthetic profiles and a synthetic oracle.
 Run it from the repository root.

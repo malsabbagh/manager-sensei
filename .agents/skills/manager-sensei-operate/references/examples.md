@@ -165,6 +165,6 @@ Expected results:
   - A story needs a recorded Code output (`candidate_commit` or `candidate.commit`) and independent checks on that output. For `checkout_source_mismatch`, check that local history contains the admitted base as an ancestor of the assessed commit.
   - `checkout_commit_mismatch`, `checkout_tree_mismatch` or `dirty_worktree` requires a clean checkout of the assessed commit, including a clean index and no non-ignored untracked files. Preserve the operator's changes.
   - An inaccessible or incomplete store, unsupported filter or unverifiable index needs a complete local checkout with visible files. Do not fetch or alter Git settings.
-  - For a release, reconcile landing source, landed commit, separate build tree and QA evidence. A pre-merge result cannot satisfy the release check.
+  - For a release, reconcile landing source, landed commit, separate build tree and QA evidence. `landing_tree_mismatch` means the landed build tree differs from the assessed candidate's recorded tree. A pre-merge result cannot satisfy the release check.
 - **Writer lock & unsupported cancellation**: advancing a second Code handoff on `S1` (or another ready story) while `H-S1` holds writer exclusivity exits `3` (`writer_busy`). Calling `initiative handoff --action cancel` exits `3` with `outcome: "cancellation_unsupported"` and leaves the handoff unresolved.
 - **Missing peer CLI before reservation**: calling `dispatch` or `submit` on a v1 native journal without the target peer CLI on `PATH` refuses with `native_evidence` (exit `3`) before reserving a handoff.

@@ -107,6 +107,9 @@ def main(argv: list[str] | None = None) -> int:
                 "reasons": [{"code": exc.code, "field": "role_matrix", "detail": exc.message}],
             }, indent=2, sort_keys=True))
             return 2
+        if args.without_pack:
+            for reason in result["reasons"]:
+                reason["detail"] += " The --without-pack option leaves the method pack absent."
         print(json.dumps(result, indent=2, sort_keys=True))
         return 0 if result["dispatch_allowed"] else 2
 

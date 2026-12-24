@@ -736,6 +736,17 @@ class InitiativePlanningTests(unittest.TestCase):
                 finally:
                     j.close()
 
+    def test_single_story_accepts_the_legacy_text_field_and_holds_conflicting_inputs(self):
+        request = _load_json("small-fix-request.json")
+        text, = request.pop("requirements")
+        request["requirement_text"] = text
+        plan = build_initiative_plan(request, trusted_profiles=KNOWN_INITIATIVE_PROFILES)
+        self.assertEqual(plan["supplied_requirements"], [text])
+        with self.assertRaises(Refusal) as ctx:
+            build_initiative_plan(dict(request, requirements=["Another outcome."]),
+                                  trusted_profiles=KNOWN_INITIATIVE_PROFILES)
+        self.assertEqual(ctx.exception.code, "requirement_mapping_required")
+
     def test_editable_mapping_builds_non_fixture_drafts_without_dispatch(self):
         profiles = str(EXAMPLES / "trusted-profiles.json")
         handoff = REPO_ROOT / ".agents" / "skills" / "manager-sensei-plan" / "assets" / "handoff-request.json"
@@ -824,6 +835,58 @@ class InitiativePlanningTests(unittest.TestCase):
                 for change in ({"base_commit": "7"*40}, {"repository": "other/repo"}, {"requirements": outcomes[:-1]}):
                     request.write_text(json.dumps(dict(doc, **change)))
                     self.assertNotEqual(_run_cli(*args)[0], 0, change)
+
+    def test_mapping_validates_release_policy_design_fields_and_relative_write_scopes(self):
+        assets = REPO_ROOT / ".agents/skills/manager-sensei-plan/assets"
+        base = json.loads((assets / "handoff-request.json").read_bytes())
+        worksheet = json.loads((assets / "handoff-mapping.json").read_bytes())
+        with TemporaryDirectory() as tmp:
+            request, mapping = (Path(tmp) / name for name in ("request.json", "mapping.json"))
+            args = ("initiative", "plan", "--input", str(request), "--mapping", str(mapping),
+                    "--trusted-profiles", str(assets / "trusted-profiles.json"))
+            request.write_text(json.dumps(base))
+            for field in ("design_rationale", "trade_off", "integration_check", "release_check"):
+                for invalid in (None, "", 7):
+                    with self.subTest(field=field, value=invalid):
+                        mapping.write_text(json.dumps(dict(worksheet, **{field: invalid})))
+                        rc, data = _run_cli(*args)
+                        self.assertEqual((rc, data["error"]["code"]), (3, "incomplete_mapping"))
+
+                incomplete = dict(worksheet)
+                del incomplete[field]
+                mapping.write_text(json.dumps(incomplete))
+                rc, data = _run_cli(*args)
+                self.assertEqual((rc, data["error"]["code"]), (2, "invalid_contract"))
+
+            doc = dict(base, input_kind="business_requirement", release_check_required=False, write_paths=["src"])
+            request.write_text(json.dumps(doc))
+            worksheet.update(request_sha256=sha(doc), input_kind=doc["input_kind"], release_check=None)
+            worksheet["requirements"][0]["write_paths"] = ["src/café"]
+            worksheet["requirements"][1]["write_paths"] = ["src/worker"]
+            mapping.write_text(json.dumps(worksheet))
+            rc, data = _run_cli(*args)
+            self.assertEqual(rc, 0, data)
+            plan = data["data"]["plan"]
+            self.assertIs(plan["policy_snapshot"]["release_check_required"], False)
+            self.assertFalse(any(ob["gate_stage"] == "release" for ob in plan["obligations"]))
+            self.assertEqual([c["description"] for c in plan["original_criteria"] if c["origin"] == "supplied"],
+                             doc["requirements"])
+            self.assertEqual(plan["stories"][0]["write_paths"], ["src/café"])
+
+            for bad in ("/src/worker", "src/../worker"):
+                with self.subTest(path=bad):
+                    altered = copy.deepcopy(worksheet)
+                    altered["requirements"][1]["write_paths"] = [bad]
+                    mapping.write_text(json.dumps(altered))
+                    rc, data = _run_cli(*args)
+                    self.assertEqual(rc, 2)
+                    self.assertEqual(data["error"]["code"], "invalid_scope")
+
+            worksheet["requirements"][1]["depends_on"] = ["R9"]
+            mapping.write_text(json.dumps(worksheet))
+            rc, data = _run_cli(*args)
+            self.assertEqual((rc, data["error"]["code"]), (3, "invalid_dependency"))
+            self.assertIn("R9", data["error"]["message"])
 
     def test_mapping_holds_incomplete_budget_untrusted_profile_or_stale_oracle(self):
         assets = REPO_ROOT / ".agents/skills/manager-sensei-plan/assets"

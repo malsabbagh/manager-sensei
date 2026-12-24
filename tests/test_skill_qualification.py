@@ -1958,6 +1958,15 @@ class OptionalMethodPackTests(unittest.TestCase):
                 load_opt_in_method_pack(p_idx)
             self.assertEqual(ctx.exception.code, "pack_index_digest_mismatch")
 
+            p_matrix = _copy()
+            matrix_path = p_matrix / "role-matrix.json"
+            matrix_doc = json.loads(matrix_path.read_text(encoding="utf-8"))
+            matrix_doc["evaluations"].pop()
+            matrix_path.write_text(json.dumps(matrix_doc), encoding="utf-8")
+            with self.assertRaises(Refusal) as ctx:
+                load_opt_in_method_pack(p_matrix)
+            self.assertEqual(ctx.exception.code, "role_matrix_digest_mismatch")
+
             p_no_req = _copy()
             (p_no_req / "methods" / "prove-it-works" / "METHOD.md").unlink()
             with self.assertRaises(Refusal) as ctx:
@@ -2007,6 +2016,14 @@ class OptionalMethodPackTests(unittest.TestCase):
         self.assertEqual(ref_doc["decision"], "refused")
         ref_codes = {r["code"] for r in ref_doc["reasons"]}
         self.assertTrue({"forbidden_effect", "unsupported_capability", "unsupported_role"} <= ref_codes)
+
+        absent = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "examples" / "skill-methods" / "generate_pack.py"),
+             "--without-pack", "--select", "pstack.principle-prove-it-works", "--role", "qa", "--required"],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(absent.returncode, 2, absent.stderr)
+        self.assertIn("--without-pack", json.loads(absent.stdout)["reasons"][0]["detail"])
 
     def test_pack_selection_obeys_role_review_even_when_eligible(self):
         import json
