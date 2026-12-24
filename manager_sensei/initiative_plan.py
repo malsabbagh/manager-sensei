@@ -24,6 +24,7 @@ from .core import (
     sha,
     validate_native_plan,
 )
+from .initiative_fixtures import NOTES_CRITERIA, matches_notes_intake
 from .initiative_schema import (
     DEFAULT_INITIATIVE_LIMITS,
     KNOWN_INITIATIVE_PROFILES,
@@ -93,7 +94,39 @@ def _profile_set(
     return selected
 
 
-def _normalize_request(request: dict[str, Any]) -> dict[str, Any]:
+class RequirementMappingRequired(Refusal):
+    """An offline source needs an authored design before it can offer a plan."""
+
+    def __init__(self, request: dict[str, Any], requirements: list[str], reason: str):
+        super().__init__("requirement_mapping_required", reason, 3)
+        self.interview = {
+            key: request.get(key) for key in (
+                "initiative_id", "input_kind", "goal", "requirement_ref", "repository", "base_commit",
+                "decision_owner", "examples", "constraints", "non_goals",
+            )
+        }
+        # Preserve every supplied line, including duplicates. Suggested identifiers
+        # are local to this intake and confer no authority to implement anything.
+        self.interview.update(
+            request_sha256=sha(request), design_rationale=None, trade_off=None,
+            integration_check=None, release_check=None,
+            requirements=[
+                {"requirement_id": f"R{i}", "text": text, "observable_outcome": None,
+                 "responsibility": None, "output_name": None, "depends_on": [],
+                 "write_paths": [], "independent_check": None}
+                for i, text in enumerate(requirements, 1)
+            ],
+            questions=[
+                reason,
+                "Which observable outcome and independent check verify each requirement?",
+                "Which stories own the modules, interfaces and allowed writes, and what must finish first?",
+                "Which combined behavior and landing evidence must be verified separately?",
+            ],
+            next_action="Review the worksheet with the owner. Use --mapping for a bounded design or validate an explicit plan.",
+        )
+
+
+def _normalize_request(request: dict[str, Any], *, mapped: bool = False) -> dict[str, Any]:
     require(type(request) is dict, "invalid_contract", "Initiative request must be a JSON object.")
     input_kind = request.get("input_kind", "prd")
     require(
@@ -104,18 +137,20 @@ def _normalize_request(request: dict[str, Any]) -> dict[str, Any]:
     title = request.get("title") or request.get("goal") or "Initiative"
     require(type(title) is str and bool(title.strip()), "invalid_contract", "Request requires a nonempty title or goal.")
     goal = request.get("goal") or title
+    require(type(goal) is str and bool(goal.strip()), "invalid_contract", "Request needs a textual goal.")
     initiative_id = _slug(str(request.get("initiative_id") or title.lower()), "init-plan")
     repository = str(request.get("repository") or "sensei/workspace")
     base_commit = str(request.get("base_commit") or _DEFAULT_BASE_COMMIT)
     decision_owner = str(request.get("decision_owner") or "initiative-owner")
     requirement_ref = str(request.get("requirement_ref") or f"docs/requirements/{initiative_id}.md")
-    raw_req = request.get("requirement_text") or request.get("requirements") or request.get("supplied_requirements") or [goal]
-    if isinstance(raw_req, str):
-        supplied_requirements = [raw_req.strip()] if raw_req.strip() else [goal]
-    elif isinstance(raw_req, list) and all(type(x) is str and x.strip() for x in raw_req) and raw_req:
-        supplied_requirements = list(dict.fromkeys(x.strip() for x in raw_req))
-    else:
-        supplied_requirements = [goal]
+    inputs = [request[k] for k in ("requirements", "requirement_text", "supplied_requirements") if k in request]
+    raw_req = inputs[0] if inputs else [goal]
+    supplied_requirements = [raw_req] if type(raw_req) is str else raw_req
+    if (type(supplied_requirements) is not list or not supplied_requirements
+            or any(type(x) is not str or not x.strip() for x in supplied_requirements)):
+        raise RequirementMappingRequired(request, [], "Supply a nonempty requirement for each mandatory outcome.")
+    if len(inputs) > 1 or len(set(supplied_requirements)) != len(supplied_requirements):
+        raise RequirementMappingRequired(request, supplied_requirements, "Resolve duplicate or competing requirement inputs.")
     requirement_sha256 = str(
         request.get("requirement_sha256")
         or sha({"input_kind": input_kind, "ref": requirement_ref, "requirements": supplied_requirements})
@@ -130,6 +165,23 @@ def _normalize_request(request: dict[str, Any]) -> dict[str, Any]:
             slice_mode = "single_story"
         else:
             slice_mode = "multi_phase"
+    require(slice_mode in ("single_story", "multi_story", "multi_phase"), "invalid_contract", "Unknown slice mode.")
+    if mapped:
+        require(slice_mode in ("multi_phase", "multi_story"), "invalid_contract", "A mapping needs a multi-story intake.")
+    elif slice_mode != "single_story":
+        if not matches_notes_intake(input_kind, [goal], supplied_requirements):
+            raise RequirementMappingRequired(
+                request, supplied_requirements,
+                "The offline multi-story examples do not cover this request. Supply a requirement-to-story mapping.",
+            )
+        defers_search = input_kind == "business_requirement"
+        ref = request.get("defer_decision_ref")
+        if request.get("defer_search", False) is not defers_search or (
+            defers_search and (type(ref) is not str or not ref.strip() or request.get("decision_owner") != "product-director")
+        ):
+            raise RequirementMappingRequired(request, supplied_requirements, "Provide the owner's explicit deferral decision.")
+    elif len(supplied_requirements) != 1 or request.get("defer_search"):
+        raise RequirementMappingRequired(request, supplied_requirements, "Map each outcome and any deferral explicitly.")
     return {
         "input_kind": input_kind,
         "initiative_id": initiative_id,
@@ -149,7 +201,7 @@ def _normalize_request(request: dict[str, Any]) -> dict[str, Any]:
         "slice_mode": slice_mode,
         "allow_shared_single_story_check": bool(request.get("allow_shared_single_story_check", slice_mode == "single_story")),
         "defer_search": bool(request.get("defer_search", False)),
-        "defer_decision_ref": str(request.get("defer_decision_ref") or "ADR-DEFER-SEARCH-001"),
+        "defer_decision_ref": request.get("defer_decision_ref"),
         "ambiguous_outcomes": list(request.get("ambiguous_outcomes") or []),
         "baseline_required": bool(request.get("baseline_required", True)),
         "baseline_exemption_reason": request.get("baseline_exemption_reason"),
@@ -326,8 +378,8 @@ def _build_single_story_plan(
     original_criteria = [
         {
             "criterion_id": "C-fix",
-            "description": norm["goal"],
-            "observable_outcome": f"Verified fix behavior for: {norm['goal']}",
+            "description": norm["supplied_requirements"][0],
+            "observable_outcome": norm["supplied_requirements"][0],
             "priority": "must",
             "origin": "supplied",
             "non_waivable": True,
@@ -337,31 +389,6 @@ def _build_single_story_plan(
     selected_criterion_ids = ["C-fix"]
     deferred_criteria: list[dict[str, str]] = []
     decision_refs = list(norm["decision_references"])
-
-    if norm["defer_search"]:
-        original_criteria.append({
-            "criterion_id": "C-search",
-            "description": "Search indexing and retrieval follow-up.",
-            "observable_outcome": "Search returns persisted items matching query.",
-            "priority": "could",
-            "origin": "supplied",
-            "non_waivable": False,
-            "scope_kind": "feature",
-        })
-        deferred_criteria.append({
-            "criterion_id": "C-search",
-            "reason": "Deferred from first single-story fix slice by owner decision.",
-            "scope": "follow_up",
-            "decision_ref": norm["defer_decision_ref"],
-            "owner": norm["decision_owner"],
-        })
-        decision_refs.append({
-            "decision_id": "DEC-defer-search",
-            "kind": "deferral",
-            "owner": norm["decision_owner"],
-            "authority_ref": norm["defer_decision_ref"],
-            "scope": "C-search",
-        })
 
     qa_shared = ["S1", "F-fix"] if shared else []
     obligations = [
@@ -623,44 +650,14 @@ def _build_multi_phase_plan(
     osha = None if norm["missing_oracle"] else norm["oracle_sha256"]
     policy = _policy_snapshot(norm)
 
-    original_criteria = [
-        {
-            "criterion_id": "C-store",
-            "description": "Storage module persists and audits saved records deterministically.",
-            "observable_outcome": "Saved records survive write/read cycles with integrity digest.",
-            "priority": "must",
-            "origin": "supplied",
-            "non_waivable": True,
-            "scope_kind": "story",
-        },
-        {
-            "criterion_id": "C-save",
-            "description": "Save flow connects browser and service modules to storage interface.",
-            "observable_outcome": "Submitting save persists record via I-save-api and I-storage-rw.",
-            "priority": "must",
-            "origin": "supplied",
-            "non_waivable": True,
-            "scope_kind": "story",
-        },
-        {
-            "criterion_id": "C-restart",
-            "description": "Saved records remain available across full service restart.",
-            "observable_outcome": "Integrated check confirms saved record is returned after restart.",
-            "priority": "must",
-            "origin": "supplied",
-            "non_waivable": True,
-            "scope_kind": "integration",
-        },
-        {
-            "criterion_id": "C-landed",
-            "description": "Release verification confirms landed save feature integrity.",
-            "observable_outcome": "Release verification passes on the landed candidate.",
-            "priority": "must",
-            "origin": "supplied",
-            "non_waivable": True,
-            "scope_kind": "release",
-        },
-    ]
+    original_criteria = copy.deepcopy(NOTES_CRITERIA)
+    if norm["input_kind"] == "business_requirement":
+        # The business request supplies an outcome, not these four design details.
+        for criterion in original_criteria:
+            criterion["origin"] = "derived"
+    else:
+        for criterion, text in zip(original_criteria, norm["supplied_requirements"], strict=True):
+            criterion["description"] = text
     selected_criterion_ids = ["C-store", "C-save", "C-restart", "C-landed"]
     deferred_criteria: list[dict[str, str]] = []
     decision_refs = list(norm["decision_references"])

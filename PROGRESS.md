@@ -339,6 +339,14 @@ The workflow reruns on every push. No package-registry release is claimed.
 
 ## Initiative planning, execution, and notes rehearsal
 
+- **Standalone skills follow-up to #93.** The [planning skill](.agents/skills/manager-sensei-plan/SKILL.md)
+  can return an interview and validate an owner-supplied offline mapping
+  for one feature. [Current gates](docs/initiative-execution.md) check the
+  recorded subject against a clean local Git checkout. The [optional pack](docs/skill-methods.md)
+  checks reviewed decisions per receiving role. The [Notes preflight](docs/notes-rehearsal.md)
+  requires qualified QA capabilities. The live generated-application pilot
+  (#106) and opt-in model proposal source (#107) remain separate work.
+
 - **#79 Initiative planning** (PR [#82](https://github.com/malsabbagh/manager-sensei/pull/82), merged `ac35cbd03e63b2994e53d70e237565bc93367f7e`):
   added the closed `sensei.manager.initiative.plan/1.0` schema, deterministic
   validator/planner, opt-in v2 coordinator journal (`PRAGMA user_version = 2`),

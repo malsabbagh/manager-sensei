@@ -11,6 +11,9 @@
 
 ## Common diagnostic codes
 
+- `requirement_mapping_required` means there is no usable draft. Save `data.interview`, review each question and follow the [worksheet example](intake.md). Do not pass the interview to `admit`.
+- `incomplete_mapping` or `missing_mapping_input` means a decision is missing. Ask for the named fields. For `stale_mapping` or `fixture_requirement_mismatch`, start from the original request and verify the exact source, requirement text and design before regenerating the proposal. Keep prior evidence separate.
+
 - `unresolved_questions` / `missing_oracle`: draft is incomplete for `--for-admission`. Run `initiative interview --plan PLAN` and ask the `decision_owner` only for the listed material gaps.
 - `unavailable_route` / `profile_digest_mismatch`: the plan binds a profile absent from or mismatched with `--trusted-profiles`. Update the plan to use a qualified trusted profile or hold until the profile is qualified.
 - `component_check_substitution` / `missing_integration_check`: a cross-story criterion (such as restart durability across `S1` and `S2`) is only covered at `gate_stage: "story"`. Bind an `integration` obligation on the integrated candidate.

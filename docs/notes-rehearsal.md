@@ -14,9 +14,27 @@ and application restart.”**
 | Stage | Scope | Status / exit | What it proves |
 | --- | --- | --- | --- |
 | Stage 1 · Fixture-backed orchestration | Installed Manager + disposable Git repo (`O`, `A`, `B`, `B_bad`, `B_landed`) + standalone `qa_oracle.py` + controlled producer responses | Implemented, exit `0` | Deterministic schema, approvals, two v1 child journals, three Reviews (Review 3 with `settlement_target: null`), negative/tampering controls, `supersede`, crash windows, cleanup, and offline readback. |
-| Stage 2 · Requirement-driven execution | Live [Code #101](https://github.com/malsabbagh/code-sensei/issues/101), actual [Code #100](https://github.com/malsabbagh/code-sensei/issues/100) build receipts, independent Review [#681](https://github.com/malsabbagh/review-sensei/issues/681) (plus live `cloud-ollama` CLI when `OLLAMA_API_KEY` is configured), real Docker + Playwright QA ([#19](https://github.com/malsabbagh/qa-sensei/issues/19)–[#23](https://github.com/malsabbagh/qa-sensei/issues/23)) | Dynamically probed; exits `3` (`held_missing_external_prerequisites`, `fabricated_passes: 0`) when prerequisites are absent, or runs end-to-end via `stage2_driver.py` on qualified `linux/amd64` | End-to-end requirement-driven delivery with zero preselected output hashes, real OCI build provenance, and real browser + container + datastore verification. |
+| Stage 2 · Requirement-driven execution | Live [Code #101](https://github.com/malsabbagh/code-sensei/issues/101), actual [Code #100](https://github.com/malsabbagh/code-sensei/issues/100) build receipts, independent Review [#681](https://github.com/malsabbagh/review-sensei/issues/681) (plus live `cloud-ollama` CLI when `OLLAMA_API_KEY` is configured), real Docker + Playwright QA ([#19](https://github.com/malsabbagh/qa-sensei/issues/19)–[#23](https://github.com/malsabbagh/qa-sensei/issues/23)) | Dynamically probed; exits `3` (`held_missing_external_prerequisites`, `fabricated_passes: 0`) when prerequisites are absent, or runs end-to-end via `stage2_driver.py` on qualified `linux/amd64` | Exercises proposal and review routes and a controlled browser and datastore fixture. See the evidence limits below. |
+
+## Evidence limits
+
+The Stage 2 driver builds a QA fixture image before generating the stories.
+It varies the fixture mode and reuses that archive for candidate and landing
+checks. Different receipt IDs cannot prove that either generated tree produced
+the image. Keep these results separate from acceptance of the generated
+application. [Pilot #106](https://github.com/malsabbagh/manager-sensei/issues/106)
+requires independent builds and checks of the actual candidate and landing,
+a settled integrated review and a native Manager decision. A successful CI job
+can include a report with unresolved findings. Inspect the report itself.
 
 ## Prerequisites
+
+For Stage 2, check `qa-sensei capabilities --profiles --json` on the
+execution host. Both `container-service/1` and `browser-journey/1` must
+report `installed`, `qualified` and `available` as `true`, with an empty
+`missing_prerequisites` list. A held preflight exits 3
+before the driver or any provider starts.
+
 
 - Python `3.11+` (stdlib only; zero peer imports required for Stage 1 or `qa_oracle.py`).
 - `git` available on `PATH` for generating the disposable rehearsal repository.

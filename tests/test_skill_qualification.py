@@ -1511,6 +1511,7 @@ class OptionalMethodPackTests(unittest.TestCase):
             sel_ok = select_opt_in_method(
                 role="qa",
                 requested_skill_id=manifest["skill_id"],
+                pack_role_matrix=evaluate_opt_in_role_matrix(),
                 pack_catalog=cat,
                 pack_texts=texts,
             )
@@ -1624,6 +1625,7 @@ class OptionalMethodPackTests(unittest.TestCase):
         sel_valid = select_opt_in_method(
             role="code",
             requested_skill_id="pstack.principle-prove-it-works",
+            pack_role_matrix=evaluate_opt_in_role_matrix(),
             pack_catalog=sub_cat,
             pack_texts={"pstack.principle-prove-it-works": root_text, "pstack.tdd": tdd_text},
             optional_methods=[opt],
@@ -1658,6 +1660,7 @@ class OptionalMethodPackTests(unittest.TestCase):
         sel_missing = select_opt_in_method(
             role="code",
             requested_skill_id="pstack.principle-prove-it-works",
+            pack_role_matrix=evaluate_opt_in_role_matrix(),
             pack_catalog=sub_cat,
             pack_texts={"pstack.principle-prove-it-works": root_text},
             optional_methods=[opt],
@@ -1734,15 +1737,49 @@ class OptionalMethodPackTests(unittest.TestCase):
         self.assertEqual(sel_req_tampered["decision"], "refused")
         self.assertIn("content_digest_mismatch", {r["code"] for r in sel_req_tampered["reasons"]})
 
-        sel_req_ok = select_opt_in_method(
-            role="code",
-            requested_skill_id="root.req-parent",
-            policy=req_pol,
-            pack_catalog=req_cat,
-            pack_texts={"root.req-parent": req_text, "dep.req-child": child_text},
-        )
+        req_texts = {"root.req-parent": req_text, "dep.req-child": child_text}
+        selection = dict(role="code", requested_skill_id="root.req-parent", policy=req_pol,
+                         pack_catalog=req_cat, pack_texts=req_texts)
+        rows = []
+        for sid, manifest in req_cat.items():
+            admission = evaluate_admission(
+                manifest, role="code", policy=req_pol, catalog=req_cat, method_text=req_texts[sid],
+            )
+            rows.append({
+                **{k: manifest[k] for k in ("skill_id", "version", "content_sha256", "adaptation_sha256")},
+                **{k: admission[k] for k in ("manifest_sha256", "policy_sha256", "qualification_sha256")},
+                "role": "code", "policy": req_pol, "result": "eligible", "reasons": [],
+                "effective_text_sha256": manifest["content_sha256"], "review_status": "reviewed_passive_opt_in",
+                "review_decision": "adopted_passive_opt_in",
+                "human_review": {"reviewer": "synthetic", "decision_ref": "test-only", "decided_at": "2026-12-22"},
+            })
+
+        def select(reviews, required=False):
+            matrix = {"schema": METHOD_PACK_MATRIX_SCHEMA, "evaluations": reviews}
+            matrix["matrix_sha256"] = sha(matrix)
+            return select_opt_in_method(**selection, required=required, pack_role_matrix=matrix)
+
+        sel_req_ok = select(rows)
         self.assertEqual(sel_req_ok["decision"], "selected")
         self.assertEqual([i["skill_id"] for i in sel_req_ok["included"]], ["root.req-parent", "dep.req-child"])
+        for decision, status in (("deferred", "reviewed_deferred"), ("rejected", "reviewed_rejected"),
+                                 ("pending_human_review", "pending")):
+            with self.subTest(decision=decision):
+                child = dict(rows[1], review_decision=decision, review_status=status)
+                if status == "pending":
+                    child.pop("human_review")
+                for required in (True, False):
+                    out = select([rows[0], child], required=required)
+                    self.assertEqual(out["decision"], "refused" if required else "base_job_usable")
+                    self.assertFalse(out["included"] or out["observed"])
+        self.assertEqual(select(rows[:1])["decision"], "base_job_usable")
+        for required, decision in ((False, "base_job_usable"), (True, "refused")):
+            with self.subTest(required=required):
+                without_matrix = select_opt_in_method(**selection, required=required)
+                self.assertEqual(without_matrix["decision"], decision)
+                details = without_matrix["reasons"] if required else without_matrix["omitted"][0]["details"]
+                self.assertEqual([reason["code"] for reason in details], ["role_matrix_required"])
+                self.assertEqual(without_matrix["included"], [])
 
     def test_nested_optional_dependency_with_ineligible_required_child_is_omitted(self):
         catalog = build_pstack_0_15_49_catalog()
@@ -1926,6 +1963,33 @@ class OptionalMethodPackTests(unittest.TestCase):
                 load_opt_in_method_pack(p_idx)
             self.assertEqual(ctx.exception.code, "pack_index_digest_mismatch")
 
+            p_matrix = _copy()
+            matrix_path = p_matrix / "role-matrix.json"
+            matrix_doc = json.loads(matrix_path.read_text(encoding="utf-8"))
+            matrix_doc["evaluations"].pop()
+            matrix_path.write_text(json.dumps(matrix_doc), encoding="utf-8")
+            with self.assertRaises(Refusal) as ctx:
+                load_opt_in_method_pack(p_matrix)
+            self.assertEqual(ctx.exception.code, "role_matrix_digest_mismatch")
+
+            incomplete = _copy()
+            matrix_path = incomplete / "role-matrix.json"
+            matrix_doc = json.loads(matrix_path.read_text(encoding="utf-8"))
+            del matrix_doc["evaluations"][0]["review_decision"]
+            del matrix_doc["matrix_sha256"]
+            matrix_doc["matrix_sha256"] = sha(matrix_doc)
+            matrix_path.write_text(json.dumps(matrix_doc), encoding="utf-8")
+            index_path = incomplete / "index.json"
+            index_doc = json.loads(index_path.read_text(encoding="utf-8"))
+            del index_doc["index_sha256"]
+            index_doc["role_matrix_sha256"] = matrix_doc["matrix_sha256"]
+            index_doc["index_sha256"] = sha(index_doc)
+            index_path.write_text(json.dumps(index_doc), encoding="utf-8")
+            with self.assertRaises(Refusal) as ctx:
+                load_opt_in_method_pack(incomplete)
+            self.assertEqual(ctx.exception.code, "invalid_role_matrix")
+            self.assertIn("Regenerate the pack", ctx.exception.message)
+
             p_no_req = _copy()
             (p_no_req / "methods" / "prove-it-works" / "METHOD.md").unlink()
             with self.assertRaises(Refusal) as ctx:
@@ -1975,6 +2039,98 @@ class OptionalMethodPackTests(unittest.TestCase):
         self.assertEqual(ref_doc["decision"], "refused")
         ref_codes = {r["code"] for r in ref_doc["reasons"]}
         self.assertTrue({"forbidden_effect", "unsupported_capability", "unsupported_role"} <= ref_codes)
+
+        absent = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "examples" / "skill-methods" / "generate_pack.py"),
+             "--without-pack", "--select", "pstack.principle-prove-it-works", "--role", "qa", "--required"],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(absent.returncode, 2, absent.stderr)
+        self.assertIn("--without-pack", json.loads(absent.stdout)["reasons"][0]["detail"])
+
+    def test_pack_selection_obeys_role_review_even_when_eligible(self):
+        import json
+        import subprocess
+        import sys
+        import tempfile
+
+        script = ROOT / "examples/skill-methods/generate_pack.py"
+        row = next(r for r in PSTACK_0_15_49_ROLE_DECISIONS
+                   if r["role"] == "qa" and r["skill_id"] == "pstack.principle-prove-it-works")
+        for decision in ("deferred", "rejected", "pending_human_review", "adopted_passive_opt_in"):
+            with self.subTest(decision=decision), tempfile.TemporaryDirectory() as tmp:
+                records = [] if decision == "pending_human_review" else [
+                    dict(row, decision=decision, reviewer="synthetic", decision_ref="test-only")
+                ]
+                pack = build_opt_in_method_pack(role_decisions=records)
+                for name, data in pack["files"].items():
+                    path = Path(tmp) / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(data)
+                for required in (False, True):
+                    with self.subTest(required=required):
+                        proc = subprocess.run(
+                            [sys.executable, "-I", "-B", str(script), "--pack-dir", tmp,
+                             "--select", row["skill_id"], "--role", "qa"]
+                            + (["--required"] if required else []),
+                            cwd=tmp, text=True, capture_output=True, timeout=15,
+                        )
+                        result = json.loads(proc.stdout)
+                        approved = decision == "adopted_passive_opt_in"
+                        self.assertEqual(result["decision"], "selected" if approved else
+                                         ("refused" if required else "base_job_usable"))
+                        self.assertEqual(proc.returncode, 2 if required and not approved else 0)
+                        self.assertIs(result["dispatch_allowed"], approved or not required)
+                        self.assertEqual(bool(result["included"]), approved)
+                        self.assertFalse(result["observed"] or result["activated"] or result["grants_authority"])
+                        if not approved:
+                            self.assertIn(decision, json.dumps(result["reasons"] if required else result["omitted"]))
+
+    def test_pack_selection_drops_unreviewed_optional_context(self):
+        key = "pstack.principle-prove-it-works"
+        root = "pstack.principle-test-behavior-not-implementation"
+        record = next(r for r in PSTACK_0_15_49_ROLE_DECISIONS
+                      if r["role"] == "qa" and r["skill_id"] == root)
+        matrix = evaluate_opt_in_role_matrix(role_decisions=[record])
+        catalog = build_pstack_0_15_49_catalog()
+        opt = {k: catalog[key][k] for k in ("skill_id", "version", "content_sha256", "adaptation_sha256")}
+        result = select_opt_in_method(
+            role="qa", requested_skill_id=root, required=True,
+            pack_catalog=catalog, pack_texts=PSTACK_0_15_49_ADOPTED_TEXTS,
+            pack_role_matrix=matrix, optional_methods=[opt],
+        )
+        self.assertEqual(result["decision"], "selected")
+        self.assertEqual([r["skill_id"] for r in result["included"]], [root])
+        self.assertEqual(result["omitted"][0]["skill_id"], key)
+        self.assertEqual(result["omitted"][0]["reason"], "pending_human_review")
+        self.assertFalse(result["observed"])
+
+    def test_pack_selection_binds_the_actual_review_policy_role_and_digest(self):
+        sid = "pstack.principle-prove-it-works"
+        selection = dict(role="qa", requested_skill_id=sid, pack_catalog=build_pstack_0_15_49_catalog(),
+                         pack_texts=PSTACK_0_15_49_ADOPTED_TEXTS)
+        matrix = evaluate_opt_in_role_matrix()
+        cell = next(x for x in matrix["evaluations"] if x["role"] == "qa" and x["skill_id"] == sid)
+        for bad in ([cell, cell], [dict(cell, policy_sha256="0"*64)],
+                    [dict(cell, qualification_sha256="1"*64)], [dict(cell, human_review={})],
+                    [dict(cell, delivery_authorized=True)], [dict(cell, publication="published")],
+                    [dict(cell, review_decision="deferred")]):
+            with self.subTest(mutation=bad[0]["review_decision"], size=len(bad)):
+                changed = dict(matrix, evaluations=bad)
+                changed.pop("matrix_sha256")
+                changed["matrix_sha256"] = sha(changed)
+                with self.assertRaises(Refusal):
+                    select_opt_in_method(**selection, pack_role_matrix=changed)
+        with self.assertRaises(Refusal):
+            select_opt_in_method(**selection, pack_role_matrix=dict(matrix, matrix_sha256="2"*64))
+        stricter = dict(default_role_policy("qa"), permitted_effects=["read_source"])
+        with self.assertRaises(Refusal) as mismatch:
+            select_opt_in_method(**selection, pack_role_matrix=matrix, policy=stricter)
+        self.assertEqual(mismatch.exception.code, "role_evidence_mismatch")
+        other = dict(matrix, evaluations=[x for x in matrix["evaluations"] if x["role"] != "qa"])
+        other.pop("matrix_sha256")
+        other["matrix_sha256"] = sha(other)
+        self.assertEqual(select_opt_in_method(**selection, pack_role_matrix=other)["decision"], "base_job_usable")
 
     def test_role_decision_ingestion_valid_synthetic_and_refusals(self):
         import tempfile

@@ -117,7 +117,46 @@ and `initiative`. Malformed scopes exit `2`. Precedence is strictly:
 - `pre-merge` can pass (`0`) while `release` and `initiative` remain held (`3`).
 - Authorized deferred criteria allow scoped feature passes (`0`) while holding
   `initiative` (`3`) with the deferred ID and decision owner surfaced.
-- `--require-current` blocks `passed` on checkout/policy drift or inaccessible checkouts.
+
+### Checking the current checkout
+
+Without `--require-current` a gate reports retained evidence. With it, the
+requested scope also needs a matching clean Git worktree. Use the admitted
+`source.repository` root. Relative paths resolve from the invocation directory.
+Use an absolute path to invoke the gate from different directories. If a
+relative path has no checkout in that invocation directory, the probe reports
+`missing_checkout`. A subdirectory of the checkout cannot establish currentness.
+The other scopes in the response still describe their historical evidence.
+
+- Story checks bind the candidate assessed by the story obligations. A Code
+  handoff starts at the story base. Its receipt must name the resulting
+  `candidate_commit` or `candidate.commit`. Every claim must agree with those checks.
+- Feature, phase and pre-merge checks use the selected scope's pre-merge or
+  integration obligations. If only story evidence exists, it must name one
+  candidate. Supply an explicit `subject.base_commit` on each check receipt
+  matching its handoff's `--resolved-base-commit`. Missing, conflicting or
+  unverifiable bindings hold the current gate.
+- Release and initiatives with a required landing also need correspondence
+  from that integrated candidate to the landed commit and a separately
+  verified build and QA observation. The landed tree must match the build, and
+  any tree pinned by the assessed candidate evidence must match the landed
+  build tree. If no release check applies, initiative scope uses the assessed
+  pre-merge or integration candidate.
+
+Manager checks the request, receipt and journal revision. The admitted
+`source.base_commit` must exist in the verified commit's local history.
+Manager checks the commit and tree and repeats the worktree inspection
+to detect staged, tracked or non-ignored untracked changes.
+It disables interactive Git, transports, lazy fetching, hooks, optional index
+writes and filesystem monitoring. Shallow, partial or alternate object
+stores, clean filters, submodules and hidden index entries cannot be qualified
+by this probe. A missing prerequisite, failed probe or observed change results
+in exit 3 with `current_candidate.status=not_verified`. A currentness hold
+preserves a higher-priority `failed` or `needs_decision` outcome. Inspect its `reason`
+and the selected scope's blockers before taking further action. Use a complete
+checkout or obtain the missing evidence through the normal workflow. Never
+repair a historical receipt by editing SQLite. No checkout is fetched, changed,
+approved or delivered by this command.
 
 Setting `MANAGER_INITIATIVE_DISABLED=1` blocks fresh `advance` and
 `supersede --commit` mutations (`initiative_disabled`, exit `3`) while keeping

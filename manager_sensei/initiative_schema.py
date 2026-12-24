@@ -23,11 +23,13 @@ from .core import (
     ident,
     load,
     load_bytes,
+    now,
     parse,
     path_scope,
     require,
     sha,
 )
+from .initiative_fixtures import unrelated_fixture
 
 PLAN_SCHEMA = "sensei.manager.initiative.plan/1.0"
 STATUS_SCHEMA = "sensei.manager.initiative.status/1.0"
@@ -1165,6 +1167,31 @@ def validate_initiative_plan(
                     collector.add("invalid_contract", "malformed", "field_type", f"original_criteria[{i}].non_waivable", "non_waivable must be boolean.", exit_code=2)
                 if crit["scope_kind"] not in _SCOPE_KINDS:
                     collector.add("invalid_contract", "malformed", "scope_kind", f"original_criteria[{i}].scope_kind", f"Invalid scope_kind: {crit['scope_kind']!r}.", exit_code=2)
+
+    if unrelated_fixture(plan, criteria_by_id):
+        collector.add(
+            "fixture_requirement_mismatch", "policy_refusal", "requirement_mapping", "original_criteria",
+            "The Notes example does not represent the supplied requirements. Provide an explicit reviewed mapping.",
+            exit_code=3,
+        )
+
+    if type(sp) is dict and sp.get("source_id") == "offline-mapping-v1":
+        supplied = plan["supplied_requirements"]
+        digests = source.get("input_digests") if type(source) is dict else None
+        if not (
+            type(supplied) is list and type(digests) is dict
+            and _is_sha256(digests.get("request")) and _is_sha256(digests.get("mapping"))
+            and digests.get("requirement") == source.get("requirement_sha256") == sha({
+                "input_kind": source.get("input_kind"), "ref": source.get("requirement_ref"),
+                "requirements": supplied,
+            })
+            and {cid: c["description"] for cid, c in criteria_by_id.items() if c["origin"] == "supplied"}
+            == {f"C-R{i}": text for i, text in enumerate(supplied, 1)}
+        ):
+            collector.add(
+                "stale_mapping", "policy_refusal", "requirement_mapping", "supplied_requirements",
+                "The mapped criteria must retain the original requirement IDs, text and source digests.", exit_code=3,
+            )
 
     selected_ids: list[str] = []
     if _check_id_list(collector, plan["selected_criterion_ids"], "selected_criterion_ids", allow_empty=False):

@@ -510,8 +510,10 @@ v2_payload = {
     "schema": "sensei.qa.capabilities/2.0",
     "schema_digests": {"oracle": "a" * 64},
     "profiles": [
-        {"id": "container-service/1", "qualified": True, "available": True},
-        {"id": "browser-journey/1", "qualified": True, "available": True},
+        {"id": "container-service/1", "qualified": True, "available": True,
+         "installed": True, "missing_prerequisites": []},
+        {"id": "browser-journey/1", "qualified": True, "available": True,
+         "installed": True, "missing_prerequisites": []},
     ],
 }
 with mock.patch("shutil.which", side_effect=lambda name: "/usr/bin/qa-sensei" if name == "qa-sensei" else None):
@@ -527,6 +529,22 @@ assert by_id_v2["qa-container-runtime"]["available"]
 assert by_id_v2["qa-browser-runtime"]["available"]
 assert not by_id_v2["code-requirement-route"]["available"]
 assert not by_id_v2["review-app-approval-separation"]["available"]
+# Keep the peer commands absent to stop before execution. Test the actual
+# preflight with negative or incomplete profile descriptors.
+rejected_profiles = [
+    [dict(p, **changes) for p in v2_payload["profiles"]]
+    for changes in ({"qualified": False}, {"available": False}, {"installed": False},
+                    {"qualified": "false"}, {"missing_prerequisites": ["unsupported_platform"]})
+]
+for key in ("installed", "missing_prerequisites"):
+    rejected_profiles.append([{k: v for k, v in p.items() if k != key} for p in v2_payload["profiles"]])
+for profiles in rejected_profiles:
+    rejected = dict(v2_payload, profiles=profiles)
+    with mock.patch("shutil.which", side_effect=lambda name: f"/bin/{name}" if name in ("qa-sensei", "docker", "chromium") else None):
+        with mock.patch.object(mod.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=json.dumps(rejected), stderr="")):
+            report, code = mod.run_stage_2(live_llm=False)
+    assert code == 3
+    assert {"qa-container-runtime", "qa-browser-runtime"} <= set(report["missing_external_routes"]), profiles
 print("STAGE2_PROBE_OK")
 """
         proc = subprocess.run(

@@ -46,7 +46,7 @@ If something is missing, stop with zero unintended writes:
 | --- | --- | --- | --- | --- |
 | `--version`, `capabilities --json`, `--help` | Installed CLI | None | None | No |
 | `plan --input`, `validate --plan`, `interview --plan` | Input/plan JSON | Stdout only (redirected file if caller saves it) | None | No |
-| `initiative plan`, `initiative validate`, `initiative interview` | Request/plan JSON, optional `--trusted-profiles` / `--answers` | Stdout only; `--render-out PATH` writes one new Markdown file (refuses overwrite) | None | No for stdout/draft; confirm target path before writing outside scratch |
+| `initiative plan`, `initiative validate`, `initiative interview` | Request or plan, optional `--mapping`, `--trusted-profiles` or `--answers` | Stdout by default. `--render-out PATH` writes one new Markdown file and refuses overwrite. | None | Confirm the target before writing outside scratch. |
 | `init`, `initiative admit`, `initiative approve`, `initiative supersede --commit`, `claim`, `dispatch`, `submit`, `advance` | Plan/journal | Creates/mutates SQLite journal (`*.sqlite`, `children/`) | Local journal mutation (and optional peer CLI dispatch) | Out of scope for planning; require explicit user authorization and hand off to workflow operations |
 
 This skill never invents approval references, tool availability, budgets, or deferrals; never picks a new account, provider, model, or budget; and never admits, approves, dispatches, implements, merges, or deploys.
@@ -58,11 +58,12 @@ This skill never invents approval references, tool availability, budgets, or def
    - Use `manager-sensei plan --input ...` (or `--native` for the 5-stage native bug template) only when the user specifically wants the fixed `sensei.manager.plan/1.0` workflow.
 2. **Collect material inputs without guessing**:
    - Confirm goal, desired outcome, non-goals, decision owner, repository, immutable base commit, constraints, and observable acceptance criteria.
-   - Note: `initiative plan` fills generic defaults if fields are omitted and uses a deterministic save/storage template for multi-phase drafts. Treat its output as a starting draft to edit for the user's domain, then re-bind digests and re-validate.
+   - Both offline proposal sources cover a bounded single-story job and the reviewed Notes examples. For another multi-story request, preserve the exact requirements and use the [intake interview](references/intake.md) to draft a design. Compare all proposed outcomes, dependencies and checks to the request even if an older CLI reports a valid example.
    - If an outcome, oracle, or deferral decision is missing, record it explicitly in `ambiguous_outcomes` / `missing_oracle: true` or ask only for the material missing decision. Never fabricate `authority_ref`, `oracle_sha256`, or `qualified: true`.
 3. **Generate the draft and extract the handoff payload**:
    - Every subcommand returns a `sensei.manager.command/1.0` JSON envelope on stdout.
-   - Save **`data`** for a fixed plan (`manager-sensei plan`) and **`data.plan`** for an initiative (`manager-sensei initiative plan`).
+   - Save **`data`** for a fixed plan and **`data.plan`** for an initiative when a plan exists. On `requirement_mapping_required` (exit 3), return **`data.interview`** with the proposed mapping, open decisions and source digest. It cannot be used as a plan.
+   - For one feature with two to eight mandatory outcomes, complete the [worksheet](references/intake.md) with the owner. Run `manager-sensei initiative plan --input REQUEST --mapping WORKSHEET --trusted-profiles PROFILES --json`. Compare each `R1`, `R2`, … to the exact criterion text, dependency, allowed paths and independent check. Use an explicit plan for wider graphs or deferrals.
    - Preserve `diagnostics`, `effective_plan_digest`, and `revision_digest` from the envelope.
 4. **Validate and interview**:
    - Fixed plan: run `manager-sensei validate --plan PLAN` and `manager-sensei interview --plan PLAN`.
@@ -77,6 +78,7 @@ This skill never invents approval references, tool availability, budgets, or def
 
 Stop and report instead of continuing when:
 - Required CLI or subcommand is missing, or `MANAGER_INITIATIVE_DISABLED=1` blocks `initiative plan`.
+- A generated example conflicts with a supplied outcome or `fixture_requirement_mismatch` holds validation. Stop, preserve the original text and ask for the missing design. Recomputing hashes cannot fix a wrong design.
 - `validate` returns exit `2` (malformed contract, unknown field, cycle, invalid path, limit exceeded) or exit `3` (policy refusal, `unresolved_questions`, `missing_oracle`, `unavailable_route`, `non_waivable_deferred`, `omitted_criteria`, `component_check_substitution`, `unenforceable_budget_cap`, `stale_approval`, `digest_mismatch`).
 - The user asks to admit a journal, record approvals, dispatch work, or inspect an existing run: stop planning and hand off to workflow operations.
 - A requested `--render-out` path already exists or is a protected path (CLI refuses with `output_exists` or `protected_path`, exit `3`).
@@ -93,6 +95,7 @@ Stop and report instead of continuing when:
 Bundled synthetic inputs live in `assets/` and runnable commands live in `references/examples.md`:
 - One-story repair (`assets/small-fix-request.json`): exit `0`, valid draft in `awaiting_approval`, no journal or `children/` created.
 - Two-story durable-notes PRD (`assets/notes-prd-request.json`): exit `0`, two phases (`P1`/`P2`), two stories (`S1`/`S2`), and an integration restart obligation (`OB-F-save-restart-int` for `C-restart`) required even when both stories pass individually.
+- [Two-worker handoff](references/intake.md) returns the intake worksheet on exit `3`. The completed example maps two supplied lines to a validated, unapproved draft on exit `0`.
 - Ambiguity, cycles, unbound checks, unavailable profiles, unauthorized deferral, and criterion-edit invalidation: exit `2` or `3` with specific diagnostic codes and zero journal writes.
 - Fixed bounded-workflow plan (`assets/g34-request.json`): exit `0` for `plan`, `validate`, and `interview`, saving `data` (not `data.plan`).
 

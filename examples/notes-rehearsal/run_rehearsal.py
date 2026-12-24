@@ -32,7 +32,7 @@ from manager_sensei.core import behavior_digest, sha
 from manager_sensei.initiative_exec import InjectedCrash, advance_initiative, record_initiative_receipt
 from manager_sensei.initiative_plan import derive_story_native_plan
 from manager_sensei.initiative_profiles import (
-    BROWSER_QA_PROFILE, CONTAINER_QA_PROFILE, UNIT_QA_PROFILE, qualify_qa_adapter,
+    UNIT_QA_PROFILE, qualify_qa_adapter,
 )
 from manager_sensei.initiative_schema import KNOWN_INITIATIVE_PROFILES, with_computed_digests
 from manager_sensei.initiative_store import InitiativeJournal
@@ -704,11 +704,13 @@ def _probe_qa_v2_capabilities(qa_bin: str | None) -> dict[str, Any]:
     if not isinstance(payload, dict) or payload.get("schema") != "sensei.qa.capabilities/2.0":
         return empty
     raw_profiles = payload.get("profiles") if isinstance(payload.get("profiles"), list) else []
-    profiles = {
-        p["id"]: p
-        for p in raw_profiles
-        if isinstance(p, dict) and isinstance(p.get("id"), str)
-    }
+    profiles = {}
+    for profile in raw_profiles:
+        if not isinstance(profile, dict) or not isinstance(profile.get("id"), str):
+            return empty
+        if profile["id"] in profiles:
+            return empty
+        profiles[profile["id"]] = profile
     schema_digests = payload.get("schema_digests") if isinstance(payload.get("schema_digests"), dict) else {}
     return {
         "available": True,
@@ -770,27 +772,22 @@ def run_stage_2(
     code_caps = _probe_code_capabilities(code_bin)
     review_caps = _probe_review_capabilities(review_bin)
     qa_v2 = _probe_qa_v2_capabilities(qa_bin)
-    qa_profiles = qa_v2["profiles"]
-    container_p = qa_profiles.get("container-service/1") or {}
-    browser_p = qa_profiles.get("browser-journey/1") or {}
-
-    has_browser = any(shutil.which(b) for b in ("chromium", "google-chrome", "playwright"))
-    has_container = any(shutil.which(c) for c in ("docker", "podman"))
     unit_q = qualify_qa_adapter(UNIT_QA_PROFILE, ["local_runner", "receipt_export"])
-    browser_q = qualify_qa_adapter(BROWSER_QA_PROFILE, ["browser_runtime", "dom_capture", "receipt_export"] if has_browser else ["receipt_export"])
-    container_q = qualify_qa_adapter(CONTAINER_QA_PROFILE, ["container_runtime", "isolated_network", "receipt_export"] if has_container else ["receipt_export"])
-    container_ready = bool(container_q["qualified"] or (container_p.get("qualified") and container_p.get("available")))
-    browser_ready = bool(browser_q["qualified"] or (browser_p.get("qualified") and browser_p.get("available")))
-    container_detail = (
-        "qa-sensei v2 container-service/1 qualified and available"
-        if (container_p.get("qualified") and container_p.get("available"))
-        else f"Container/dependency lifecycle runtime: {container_q.get('hold_reason') or 'present'}"
-    )
-    browser_detail = (
-        "qa-sensei v2 browser-journey/1 qualified and available"
-        if (browser_p.get("qualified") and browser_p.get("available"))
-        else f"Real browser assertions runtime: {browser_q.get('hold_reason') or 'present'}"
-    )
+
+    def runtime(profile_id: str) -> tuple[bool, str]:
+        # Stage 2 needs the installed QA v2 profile. Executable discovery
+        # cannot establish its platform support or override a negative result.
+        profile = qa_v2["profiles"].get(profile_id, {})
+        ready = (
+            profile.get("qualified") is True and profile.get("available") is True
+            and profile.get("installed") is True
+            and profile.get("missing_prerequisites") == []
+        )
+        detail = "qualified and available" if ready else "held, inspect qa-sensei capabilities --profiles --json"
+        return ready, f"qa-sensei v2 {profile_id} {detail}"
+
+    container_ready, container_detail = runtime("container-service/1")
+    browser_ready, browser_detail = runtime("browser-journey/1")
     prerequisites = [
         {"id": "code-sensei-cli", "available": bool(code_bin and code_caps["has_build_receipt"]), "owner": "malsabbagh/code-sensei#100", "detail": "Build provenance receipt route (Code #100)"},
         {"id": "code-requirement-route", "available": bool(code_caps["has_requirement_route"]), "owner": "malsabbagh/code-sensei#101", "detail": "Requirement-driven non-hash-pinned Code route (Code #101)"},

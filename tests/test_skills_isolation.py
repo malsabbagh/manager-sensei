@@ -272,6 +272,13 @@ class SkillInstallSafetyTests(unittest.TestCase):
                         "LC_ALL": "C",
                     }
 
+                    # Apple's Git launcher initializes its xcrun cache in TMPDIR.
+                    # Snapshot all bytes after that prerequisite so a leaked stage,
+                    # overwritten cache or any other added file still fails the test.
+                    subprocess.run(["git", "--version"], cwd=root, env=base_env,
+                                   capture_output=True, check=True, timeout=15)
+                    initial_tmp = _snapshot_tree(tmp_stage)
+
                     # Refusal: missing skill in commit creates nothing in target.
                     r_miss = _run_sh(install_sh, cwd=root, env={**base_env, "REVIEWED_SHA": no_skill_sha}, strict=strict)
                     self.assertNotEqual(r_miss.returncode, 0)
@@ -303,7 +310,7 @@ class SkillInstallSafetyTests(unittest.TestCase):
                     )
                     self.assertNotEqual(r_tar.returncode, 0)
                     self.assertFalse((target / ".agents").exists())
-                    self.assertEqual(list(tmp_stage.iterdir()), [])
+                    self.assertEqual(_snapshot_tree(tmp_stage), initial_tmp)
 
                     # Refusal: symlinked destination refused untouched.
                     link_target = root / "link-target"
@@ -323,7 +330,7 @@ class SkillInstallSafetyTests(unittest.TestCase):
                     self.assertNotIn("DIRTY WORKING TREE LEAK", inst_text)
                     self.assertNotIn("REV2 MARKER", inst_text)
                     self.assertFalse((dst / "DIRTY_UNTRACKED.txt").exists())
-                    self.assertEqual(list(tmp_stage.iterdir()), [])
+                    self.assertEqual(_snapshot_tree(tmp_stage), initial_tmp)
                     rev1_snap = _snapshot_tree(dst)
 
                     # Interrupted replacement (swap mv fails) -> backup restored, original bytes intact!
@@ -444,14 +451,14 @@ class SkillInstallSafetyTests(unittest.TestCase):
                     self.assertNotIn("DIRTY WORKING TREE LEAK", upd_text)
                     self.assertFalse((dst / "DIRTY_UNTRACKED.txt").exists())
                     self.assertEqual([p.name for p in dst.parent.iterdir()], [skill])
-                    self.assertEqual(list(tmp_stage.iterdir()), [])
+                    self.assertEqual(_snapshot_tree(tmp_stage), initial_tmp)
 
                     # Clean Remove verified against REV2.
                     r_rm = _run_sh(remove_sh, cwd=root, env={**base_env, "PREV_SHA": rev2_sha}, strict=strict)
                     self.assertEqual(r_rm.returncode, 0, r_rm.stderr)
                     self.assertFalse(dst.exists())
                     self.assertEqual(list(dst.parent.iterdir()), [])
-                    self.assertEqual(list(tmp_stage.iterdir()), [])
+                    self.assertEqual(_snapshot_tree(tmp_stage), initial_tmp)
 
     def test_plan_install_md_safe_under_plain_sh_and_set_eu(self):
         self._run_install_doc_scenarios(
@@ -507,6 +514,36 @@ class ManagerSenseiPlanIsolationTests(unittest.TestCase):
             caps = json.loads(cap_out)["data"]
             self.assertTrue({"plan", "validate", "interview", "initiative"} <= set(caps["operations"]))
             self.assertIs(caps["initiative_starts_enabled"], True)
+
+            # Run the actual non-Notes recipe with Manager alone. Preserve the
+            # editable questions and never pass this worksheet to admission.
+            intake, complete = _extract_sh_blocks(skill_dst / "references" / "intake.md")
+            held = root / "intake"
+            held.mkdir()
+            result = _run_sh(intake, cwd=held, env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(sorted(p.name for p in held.iterdir()), ["handoff.envelope.json", "handoff.interview.json"])
+            worksheet = json.loads((held / "handoff.interview.json").read_text())
+            intake_doc = json.loads((skill_dst / "assets" / "handoff-request.json").read_text())
+            self.assertEqual([row["text"] for row in worksheet["requirements"]], intake_doc["requirements"])
+            self.assertTrue(worksheet["questions"])
+            self.assertIsNone(json.loads((held / "handoff.envelope.json").read_text())["data"]["plan"])
+            oracle = (skill_dst / intake_doc["oracle_ref"]).read_bytes()
+            self.assertEqual(hashlib.sha256(oracle).hexdigest(), intake_doc["oracle_sha256"])
+            completed = _run_sh(complete, cwd=held, env=env)
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            candidate = json.loads((held / "handoff.plan.json").read_text())
+            self.assertEqual(candidate["supplied_requirements"], intake_doc["requirements"])
+            self.assertEqual(candidate["stories"][1]["predecessor_story_ids"], ["S1"])
+            self.assertEqual(candidate["stories"][1]["inputs"][0]["output_name"], "checkpoint-v1")
+            check = json.loads((held / "handoff.validate.json").read_text())["data"]
+            self.assertTrue(check["valid"])
+            self.assertTrue(check["missing_authority"])
+            self.assertEqual(check["revision_digest"], candidate["history"]["revision_digest"])
+            self.assertEqual(sorted(p.name for p in held.iterdir()), sorted([
+                "handoff.envelope.json", "handoff.interview.json", "handoff.proposal.json",
+                "handoff.plan.json", "handoff.validate.json", "handoff.questions.json",
+            ]))
 
             blocks = _extract_sh_blocks(skill_dst / "references" / "examples.md")
             # Blocks 0..3: small-fix, notes-prd, g34 fixed plan, ambiguous request.

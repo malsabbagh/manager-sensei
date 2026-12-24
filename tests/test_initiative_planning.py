@@ -92,6 +92,7 @@ class InitiativePlanningTests(unittest.TestCase):
         self.assertEqual(effective_plan_digest(p1), effective_plan_digest(p2))
         self.assertEqual(len(p1["phases"]), 1)
         self.assertEqual(len(p1["stories"]), 1)
+        self.assertEqual(p1["original_criteria"][0]["description"], req["requirements"][0])
         roles = {o["role"] for o in p1["obligations"]}
         self.assertTrue({"review", "qa", "manager"} <= roles)
         res = validate_initiative_plan(p1, trusted_profiles=KNOWN_INITIATIVE_PROFILES, for_admission=True, return_diagnostics=True)
@@ -121,6 +122,7 @@ class InitiativePlanningTests(unittest.TestCase):
         self.assertTrue(any(o["gate_stage"] == "release" and o["criterion_id"] == "C-landed" for o in prd_plan["obligations"]))
 
         # Verify authorized deferral in business_requirement fixture stays visible.
+        self.assertEqual([c["description"] for c in prd_plan["original_criteria"]], prd_req["requirements"])
         deferred_ids = {d["criterion_id"] for d in biz_plan["deferred_criteria"]}
         self.assertIn("C-search", deferred_ids)
         self.assertNotIn("C-search", biz_plan["selected_criterion_ids"])
@@ -648,6 +650,292 @@ class InitiativePlanningTests(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, "invalid_approval")
             finally:
                 j.close()
+
+    def test_offline_planners_return_a_traceable_interview_for_other_domains(self):
+        cases = [
+            ("review-evidence", "Qualify exact Git evidence", [
+                "Keep both paths of an edited rename and report a deletion through the installed launcher.",
+                "Hold a missing, binary or inseparable obligation for independent verification.",
+            ]),
+            ("artifact-handoff", "Move an artifact between two different harnesses", [
+                "Carry the exact approved artifact across the two harnesses.",
+                "Reconcile an interruption without repeating a submission.",
+            ]),
+        ]
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            request = root / "request.json"
+            for name, goal, requirements in cases:
+                doc = dict(_load_json("notes-prd-request.json"), initiative_id=name, title=goal, goal=goal,
+                           repository=f"synthetic/{name}", base_commit=sha({"repo": name})[:40],
+                           requirement_ref=f"requirements/{name}.json", requirements=requirements,
+                           oracle_ref=f"checks/{name}.json", examples=[goal], non_goals=["No publishing."])
+                request.write_text(json.dumps(doc))
+                for source in ("deterministic", "alternate"):
+                    with self.subTest(name=name, source=source):
+                        report = root / f"{name}-{source}.md"
+                        args = ("initiative", "plan", "--input", str(request), "--proposal-source", source,
+                                "--trusted-profiles", str(EXAMPLES / "trusted-profiles.json"), "--render-out", str(report))
+                        rc, result = _run_cli(*args)
+                        self.assertEqual(rc, 3)
+                        data = result["data"]
+                        self.assertFalse(data["valid"])
+                        self.assertIsNone(data["plan"])
+                        self.assertIsNone(data["effective_plan_digest"])
+                        self.assertEqual(data["diagnostics"][0]["code"], "requirement_mapping_required")
+                        draft = data["interview"]
+                        self.assertEqual(draft["repository"], doc["repository"])
+                        self.assertEqual(draft["base_commit"], doc["base_commit"])
+                        self.assertEqual([r["text"] for r in draft["requirements"]], requirements)
+                        self.assertEqual(len({r["requirement_id"] for r in draft["requirements"]}), 2)
+                        self.assertTrue(all(r["observable_outcome"] is None for r in draft["requirements"]))
+                        self.assertTrue(draft["questions"])
+                        self.assertNotIn("C-save", json.dumps(data))
+                        self.assertEqual(_run_cli(*args)[1]["data"], data)
+                        self.assertEqual(list(root.iterdir()), [request])
+
+    def test_changed_notes_inputs_and_unapproved_deferrals_do_not_generate_a_fixture(self):
+        request = _load_json("notes-prd-request.json")
+        business = _load_json("notes-bizreq-request.json")
+        for doc in (dict(request, requirements=request["requirements"] + ["An unrelated fifth outcome."]),
+                    dict(request, goal="Verify a rename"), dict(request, requirements=[]),
+                    dict(request, requirements=[" "]), dict(request, requirements=[None]),
+                    dict(request, requirements=request["requirements"] * 2),
+                    dict(request, requirement_text="Another outcome"), dict(request, defer_search=True),
+                    dict(business, defer_decision_ref=None)):
+            for source in (DeterministicProposalSource(), AlternateDraftProposalSource()):
+                with self.subTest(source=source.source_id, goal=doc["goal"]):
+                    with self.assertRaises(Refusal) as ctx:
+                        build_initiative_plan(doc, source=source, trusted_profiles=KNOWN_INITIATIVE_PROFILES)
+                    self.assertEqual(ctx.exception.exit_code, 3)
+
+    def test_rehashed_unrelated_fixture_cannot_validate_or_be_admitted(self):
+        for source in (DeterministicProposalSource(), AlternateDraftProposalSource()):
+            original = build_initiative_plan(_load_json("notes-prd-request.json"), source=source,
+                                             trusted_profiles=KNOWN_INITIATIVE_PROFILES)
+            legacy = copy.deepcopy(original)
+            legacy["goals"] = ["Check independent evidence of edited renames and deletions."]
+            legacy["supplied_requirements"] = ["Exercise an installed launcher.", "Hold missing evidence."]
+            legacy["source"].update(repository="synthetic/review", requirement_ref="requirements/review.json")
+            legacy["source"]["requirement_sha256"] = sha(legacy["supplied_requirements"])
+            legacy["source"]["input_digests"]["requirement"] = legacy["source"]["requirement_sha256"]
+            legacy = with_computed_digests(legacy)
+            with TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                path = root / "legacy.json"
+                path.write_text(json.dumps(legacy))
+                rc, result = _run_cli("initiative", "validate", "--plan", str(path), "--for-admission",
+                                      "--trusted-profiles", str(EXAMPLES / "trusted-profiles.json"))
+                self.assertEqual(rc, 3)
+                self.assertIn("fixture_requirement_mismatch", json.dumps(result))
+                j = InitiativeJournal(root / "journal.sqlite", create=True)
+                try:
+                    with self.assertRaises(Refusal):
+                        j.admit(legacy, "bad-plan", expected_seq=0, trusted_profiles=KNOWN_INITIATIVE_PROFILES)
+                    self.assertEqual(j.db.execute("SELECT COUNT(*) FROM plan_revision").fetchone()[0], 0)
+                finally:
+                    j.close()
+
+    def test_single_story_accepts_the_legacy_text_field_and_holds_conflicting_inputs(self):
+        request = _load_json("small-fix-request.json")
+        del request["goal"]
+        text, = request.pop("requirements")
+        request["requirement_text"] = text
+        plan = build_initiative_plan(request, trusted_profiles=KNOWN_INITIATIVE_PROFILES)
+        self.assertEqual(plan["supplied_requirements"], [text])
+        with self.assertRaises(Refusal) as ctx:
+            build_initiative_plan(dict(request, requirements=["Another outcome."]),
+                                  trusted_profiles=KNOWN_INITIATIVE_PROFILES)
+        self.assertEqual(ctx.exception.code, "requirement_mapping_required")
+
+    def test_authored_plan_can_reuse_notes_criterion_ids_with_its_own_requirements(self):
+        plan = build_initiative_plan(_load_json("notes-prd-request.json"), trusted_profiles=KNOWN_INITIATIVE_PROFILES)
+        plan["selected_proposal"].update(source_kind="operator_design", source_id="archive-operator-design")
+        plan["goals"] = ["Qualify an archival workflow."]
+        requirements = ["Catalog scanned records.", "Queue archiving.", "Verify the archive.", "Verify restored records."]
+        plan["supplied_requirements"] = requirements
+        plan["source"]["requirement_sha256"] = sha(requirements)
+        plan["source"]["input_digests"]["requirement"] = sha(requirements)
+        for criterion, requirement in zip(plan["original_criteria"], requirements, strict=True):
+            criterion["description"] = requirement
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "operator-plan.json"
+            path.write_text(json.dumps(with_computed_digests(plan)))
+            rc, report = _run_cli("initiative", "validate", "--plan", str(path), "--for-admission",
+                                  "--trusted-profiles", str(EXAMPLES / "trusted-profiles.json"))
+            self.assertEqual(rc, 0, report["data"]["diagnostics"])
+
+    def test_editable_mapping_builds_non_fixture_drafts_without_dispatch(self):
+        profiles = str(EXAMPLES / "trusted-profiles.json")
+        handoff = REPO_ROOT / ".agents" / "skills" / "manager-sensei-plan" / "assets" / "handoff-request.json"
+        base = json.loads(handoff.read_bytes())
+        for goal, outcomes, dependencies in (
+            (base["goal"], base["requirements"], [[], ["R1"]]),
+            ("Qualify installed review evidence.",
+             ["Preserve old and new paths of an edited rename.", "Keep unavailable binary evidence pending.",
+              "Report deleted paths without postimages."], [[], [], ["R1"]]),
+        ):
+            with self.subTest(goal=goal), TemporaryDirectory() as tmp:
+                request, mapping, saved = (Path(tmp) / name for name in ("request.json", "mapping.json", "plan.json"))
+                doc = dict(base, title=goal, goal=goal, requirements=outcomes, write_paths=["src"],
+                           non_goals=["No production activity."], examples=[goal], oracle_ref="checks/fixture.json",
+                           oracle_sha256=sha({"checks": outcomes}), max_handoffs=20)
+                request.write_text(json.dumps(doc))
+                args = ("initiative", "plan", "--input", str(request), "--trusted-profiles", profiles)
+                rc, initial = _run_cli(*args)
+                self.assertEqual(rc, 3)
+                worksheet = initial["data"]["interview"]
+                worksheet.update(design_rationale="Split ownership at the artifact boundary.",
+                                 trade_off="Separate operators must agree on the versioned output.",
+                                 integration_check="Verify the combined result for " + goal,
+                                 release_check="Repeat the same journey on a separately built landing.")
+                for i, row in enumerate(worksheet["requirements"]):
+                    row.update(observable_outcome=outcomes[i], responsibility=f"Implement {outcomes[i]}",
+                               output_name=f"artifact-{i}", depends_on=dependencies[i], write_paths=[f"src/unit{i}"],
+                               independent_check=f"Observe {outcomes[i]} with a separate process.")
+                mapping.write_text(json.dumps(worksheet))
+                args += ("--mapping", str(mapping))
+                rc, result = _run_cli(*args)
+                self.assertEqual(rc, 0, str(result)[:550])
+                plan = result["data"]["plan"]
+                self.assertTrue(result["data"]["valid"])
+                self.assertEqual(plan["source"]["input_digests"]["mapping"], sha(worksheet))
+                self.assertEqual(plan["supplied_requirements"], outcomes)
+                self.assertEqual([c["description"] for c in plan["original_criteria"] if c["origin"] == "supplied"], outcomes)
+                self.assertEqual([s["predecessor_story_ids"] for s in plan["stories"]],
+                                 [[r.replace("R", "S") for r in deps] for deps in dependencies])
+                self.assertEqual(len(plan["interfaces"]), sum(map(len, dependencies)))
+                self.assertEqual(len(plan["stories"]), len(outcomes))
+                self.assertNotIn("C-save", json.dumps(plan))
+                self.assertEqual(plan["approvals"], {"behavior": None, "implementation": None, "baseline": None, "child_approvals": {}})
+                for i, row in enumerate(worksheet["requirements"]):
+                    self.assertEqual(plan["stories"][i]["write_paths"], row["write_paths"])
+                    self.assertTrue(any(o["role"] == "qa" and o["expected_observation"] == row["independent_check"]
+                                        and o["oracle_sha256"] == doc["oracle_sha256"] for o in plan["obligations"]))
+                self.assertTrue({"integration", "release"} <= {o["gate_stage"] for o in plan["obligations"]})
+                for row in worksheet["requirements"]:
+                    self.assertTrue(any(
+                        ob["criterion_id"] == "C-" + row["requirement_id"]
+                        and ob["gate_stage"] == "integration" and ob["subject_selection"] == "integrated_candidate"
+                        for ob in plan["obligations"]
+                    ))
+                saved.write_text(json.dumps(plan))
+                for _ in range(2):
+                    rc, validation = _run_cli("initiative", "validate", "--for-admission", "--plan", str(saved),
+                                              "--trusted-profiles", profiles)
+                    self.assertEqual(rc, 0, validation)
+                    self.assertEqual(validation["data"]["revision_digest"], plan["history"]["revision_digest"])
+                    self.assertTrue(validation["data"]["missing_authority"])
+                self.assertEqual(set(Path(tmp).iterdir()), {request, mapping, saved})
+
+                for change in ("description", "origin", "requirement", "missing_digest"):
+                    altered = copy.deepcopy(plan)
+                    if change == "requirement":
+                        altered["supplied_requirements"][0] = "Replace the supplied requirement."
+                    elif change == "missing_digest":
+                        del altered["source"]["input_digests"]["mapping"]
+                    else:
+                        altered["original_criteria"][0][change] = "derived" if change == "origin" else "Save a note."
+                    saved.write_text(json.dumps(with_computed_digests(altered)))
+                    rc, report = _run_cli("initiative", "validate", "--for-admission", "--plan", str(saved),
+                                          "--trusted-profiles", profiles)
+                    self.assertEqual(rc, 3, change)
+                    self.assertIn("stale_mapping", [d["code"] for d in report["data"]["diagnostics"]])
+
+                for field, value in (("text", "Another outcome"), ("requirement_id", "R99"), ("depends_on", ["R1"]),
+                                     ("write_paths", ["secrets/other"]), ("independent_check", ""),
+                                     ("approval", "invented")):
+                    bad = copy.deepcopy(worksheet)
+                    bad["requirements"][0][field] = value
+                    mapping.write_text(json.dumps(bad))
+                    self.assertNotEqual(_run_cli(*args)[0], 0, field)
+                mapping.write_text(json.dumps(worksheet))
+                for change in ({"base_commit": "7"*40}, {"repository": "other/repo"}, {"requirements": outcomes[:-1]}):
+                    request.write_text(json.dumps(dict(doc, **change)))
+                    self.assertNotEqual(_run_cli(*args)[0], 0, change)
+
+    def test_mapping_validates_release_policy_design_fields_and_relative_write_scopes(self):
+        assets = REPO_ROOT / ".agents/skills/manager-sensei-plan/assets"
+        base = json.loads((assets / "handoff-request.json").read_bytes())
+        worksheet = json.loads((assets / "handoff-mapping.json").read_bytes())
+        with TemporaryDirectory() as tmp:
+            request, mapping = (Path(tmp) / name for name in ("request.json", "mapping.json"))
+            args = ("initiative", "plan", "--input", str(request), "--mapping", str(mapping),
+                    "--trusted-profiles", str(assets / "trusted-profiles.json"))
+            request.write_text(json.dumps(base))
+            for field in ("design_rationale", "trade_off", "integration_check", "release_check"):
+                for invalid in (None, "", 7):
+                    with self.subTest(field=field, value=invalid):
+                        mapping.write_text(json.dumps(dict(worksheet, **{field: invalid})))
+                        rc, data = _run_cli(*args)
+                        self.assertEqual((rc, data["error"]["code"]), (3, "incomplete_mapping"))
+
+                incomplete = dict(worksheet)
+                del incomplete[field]
+                mapping.write_text(json.dumps(incomplete))
+                rc, data = _run_cli(*args)
+                self.assertEqual((rc, data["error"]["code"]), (2, "invalid_contract"))
+
+            doc = dict(base, input_kind="business_requirement", release_check_required=False, write_paths=["src"])
+            request.write_text(json.dumps(doc))
+            worksheet.update(request_sha256=sha(doc), input_kind=doc["input_kind"], release_check=None)
+            worksheet["requirements"][0]["write_paths"] = ["src/café"]
+            worksheet["requirements"][1]["write_paths"] = ["src/worker"]
+            mapping.write_text(json.dumps(worksheet))
+            rc, data = _run_cli(*args)
+            self.assertEqual(rc, 0, data)
+            plan = data["data"]["plan"]
+            self.assertIs(plan["policy_snapshot"]["release_check_required"], False)
+            self.assertFalse(any(ob["gate_stage"] == "release" for ob in plan["obligations"]))
+            self.assertEqual([c["description"] for c in plan["original_criteria"] if c["origin"] == "supplied"],
+                             doc["requirements"])
+            self.assertEqual(plan["stories"][0]["write_paths"], ["src/café"])
+
+            for bad in ("/src/worker", "src/../worker"):
+                with self.subTest(path=bad):
+                    altered = copy.deepcopy(worksheet)
+                    altered["requirements"][1]["write_paths"] = [bad]
+                    mapping.write_text(json.dumps(altered))
+                    rc, data = _run_cli(*args)
+                    self.assertEqual(rc, 2)
+                    self.assertEqual(data["error"]["code"], "invalid_scope")
+
+            worksheet["requirements"][1]["depends_on"] = ["R9"]
+            mapping.write_text(json.dumps(worksheet))
+            rc, data = _run_cli(*args)
+            self.assertEqual((rc, data["error"]["code"]), (3, "invalid_dependency"))
+            self.assertIn("R9", data["error"]["message"])
+
+    def test_mapping_holds_incomplete_budget_untrusted_profile_or_stale_oracle(self):
+        assets = REPO_ROOT / ".agents/skills/manager-sensei-plan/assets"
+        base = json.loads((assets / "handoff-request.json").read_bytes())
+        mapped = json.loads((assets / "handoff-mapping.json").read_bytes())
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            intake, mapping, profiles, render = (folder / p for p in ("input.json", "map.json", "profiles.json", "report.md"))
+            args = ("initiative", "plan", "--input", str(intake), "--mapping", str(mapping),
+                    "--trusted-profiles", str(profiles), "--render-out", str(render))
+            for change, expected in (({"max_handoffs": 12}, "budget_exceeded"),
+                                     ({"oracle_sha256": None}, "missing_oracle"),
+                                     ({"code_profile": "not-trusted"}, "unavailable_route"),
+                                     ({"base_commit": "0" * 40}, "invalid_source"),
+                                     ({"approvals": {"behavior": "invented"}}, "unsupported_mapping_input"),
+                                     ({"defer_search": True}, "unsupported_mapping_input")):
+                with self.subTest(change=change):
+                    doc = dict(base, **change)
+                    intake.write_text(json.dumps(doc))
+                    mapping.write_text(json.dumps(dict(mapped, request_sha256=sha(doc), base_commit=doc["base_commit"])))
+                    profiles.write_bytes((assets / "trusted-profiles.json").read_bytes())
+                    rc, result = _run_cli(*args)
+                    self.assertEqual(rc, 3, str(result)[:360])
+                    self.assertIn(expected, json.dumps(result))
+                    self.assertFalse(render.exists())
+            intake.write_text(json.dumps(base))
+            mapping.write_text(json.dumps(mapped))
+            profiles.write_text("{}")
+            self.assertEqual(_run_cli(*args)[0], 3)
+            self.assertEqual(_run_cli(*args, "--proposal-source", "alternate")[0], 2)
+            self.assertFalse(render.exists())
 
     def test_multi_phase_honors_custom_write_paths(self):
         req = _load_json("notes-prd-request.json")

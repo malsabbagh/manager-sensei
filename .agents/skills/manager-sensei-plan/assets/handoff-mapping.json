@@ -1,0 +1,58 @@
+{
+  "initiative_id": "artifact-handoff",
+  "input_kind": "prd",
+  "goal": "Transfer a verified result to a second worker without repeating work after interruption.",
+  "requirement_ref": "requirements/handoff.json",
+  "repository": "synthetic/workers",
+  "base_commit": "4444444444444444444444444444444444444444",
+  "decision_owner": "workflow-owner",
+  "examples": [
+    "A changed artifact is refused before submission."
+  ],
+  "constraints": [
+    "Keep the original operation ID and accounting record."
+  ],
+  "non_goals": [
+    "No production workers or external services."
+  ],
+  "request_sha256": "e4f26a3dbcff376a2e57baef67f961c7a4198fe580e9aa54308479b5b84758f7",
+  "design_rationale": "Write the checkpoint before the receiver can retry. Reconciliation must use the original operation ID.",
+  "trade_off": "The receiver depends on a versioned checkpoint and a readable operation history.",
+  "integration_check": "Drop the reply and substitute a different artifact. No replacement reaches the receiver and the prior charge stays recorded.",
+  "release_check": "Repeat the changed-byte and lost-reply journeys against a separately built landing with a fresh store.",
+  "requirements": [
+    {
+      "requirement_id": "R1",
+      "text": "The receiving worker accepts only the artifact digest recorded at the first checkpoint.",
+      "observable_outcome": "Only matching bytes reach the receiver. Substitution stops before submission.",
+      "responsibility": "Record the checkpoint and verify the incoming digest.",
+      "output_name": "checkpoint-v1",
+      "depends_on": [],
+      "write_paths": [
+        "src/workers/checkpoint"
+      ],
+      "independent_check": "Transfer matching bytes, then change one byte. Observe acceptance followed by zero new submissions."
+    },
+    {
+      "requirement_id": "R2",
+      "text": "After a lost reply, reconcile the original operation without a second submission.",
+      "observable_outcome": "A lost reply results in one submission and one charge after restart.",
+      "responsibility": "Reconcile the recorded operation against the original checkpoint.",
+      "output_name": "recovery-receipt-v1",
+      "depends_on": [
+        "R1"
+      ],
+      "write_paths": [
+        "src/workers/recovery"
+      ],
+      "independent_check": "Drop the reply after acceptance. Restart, query the same ID and count exactly one submission and one charge."
+    }
+  ],
+  "questions": [
+    "The offline multi-story examples do not cover this request. Supply a requirement-to-story mapping.",
+    "Which observable outcome and independent check verify each requirement?",
+    "Which stories own the modules, interfaces and allowed writes, and what must finish first?",
+    "Which combined behavior and landing evidence must be verified separately?"
+  ],
+  "next_action": "Review the worksheet with the owner. Use --mapping for a bounded design or validate an explicit plan."
+}

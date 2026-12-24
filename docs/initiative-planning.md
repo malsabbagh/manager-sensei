@@ -24,6 +24,51 @@ Ambiguous requests (for example, [ambiguous-request.json](../examples/initiative
 surface targeted unresolved interview questions rather than guessing criteria
 or binding unverified checks.
 
+## Mapping a different multi-story requirement
+
+The built-in `deterministic` and `alternate` sources support a single
+outcome and the reviewed Notes examples. For other multi-story intakes,
+`initiative plan` exits 3 with `requirement_mapping_required`,
+`data.valid=false`, `data.plan=null` and an editable `data.interview`.
+Save the interview separately. Each supplied line has an ordered identifier.
+Missing, conflicting or duplicate requirements need an owner decision first.
+Use one of `requirements`, `requirement_text` or `supplied_requirements`.
+A single-story request can use a single string. If a request supplies more
+than one of these fields, select a single source before planning. The
+single-story planner can use a title as the goal. Supply an explicit goal
+for the worksheet.
+
+For one feature with two to eight mandatory outcomes, complete the
+[offline worksheet](../.agents/skills/manager-sensei-plan/references/intake.md).
+Specify the scope, trusted profiles, independent oracle, baseline and
+handoff limits in the intake. For each line, preserve its original text,
+give an observable outcome and identify the responsible module, allowed
+writes, named output, independent check and at most one earlier output it
+requires. Supply a combined check. If `release_check_required` is `true`, the
+worksheet needs a separate `release_check` and the plan records a release
+obligation. When it is `false`, leave the worksheet's `release_check` as `null`.
+
+The following example uses synthetic profiles and a synthetic oracle.
+Run it from the repository root.
+
+```sh
+assets=.agents/skills/manager-sensei-plan/assets
+manager-sensei initiative plan --input "$assets/handoff-request.json" \
+  --mapping "$assets/handoff-mapping.json" \
+  --trusted-profiles "$assets/trusted-profiles.json" --json
+```
+
+The result retains the request and worksheet digests. Verify each
+`R1` → `C-R1` → `S1` relationship, including the combined obligations.
+Validation checks structure and bindings. The owner still evaluates the
+meaning and adequacy of the proposed checks. Revalidate the saved
+`data.plan` with the same registry. The route makes no provider calls,
+creates no journal and grants no authority. Use a separately authored
+plan for deferrals, baseline exemptions or more complex dependencies.
+The CLI refuses combining `--mapping` with `--proposal-source`.
+An incomplete, invalid or stale worksheet returns a JSON `error` with a
+code and message. Regenerate the worksheet when the saved request changes.
+
 ## Planning roles and early QA check binding
 
 Each initiative separates three planning responsibilities:
