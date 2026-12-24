@@ -123,7 +123,7 @@ def register_initiative_parser(sub) -> None:
     p.add_argument("--obligation-id")
     p.add_argument("--resolved-base-commit")
     p.add_argument("--code-admission-sha256")
-    p.add_argument("--predecessor-receipts")
+    p.add_argument("--predecessor-receipts", help="Preserve inputs for exact command replay. The journal supplies predecessor authority.")
     p.add_argument("--render-out")
 
     p = init_sub.add_parser("record", help="Record a verified receipt against an initiative handoff.")

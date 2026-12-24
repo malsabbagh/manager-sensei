@@ -417,7 +417,8 @@ def _run_known_bad_control(r: _Runner, info: dict[str, Any], plan_path: Path, ro
     seq = _approve_all(r, db, seq, "bad", eff, bsha, allow_det=True)
 
     seq, _ = _step(r, db, rcpts, seq, "bad-s1", "H-bad-S1", "story", c["O"],
-                   _rcpt("H-bad-S1", "code", "propose_patch", "story", "passed", c["O"], sid="S1"), sid="S1")
+                   _rcpt("H-bad-S1", "code", "propose_patch", "story", "passed", c["O"],
+                         sid="S1", extra={"candidate_commit": c["A"]}), sid="S1")
     s1_qa, s1_rc = r.oracle("C-store", repo, c["A"], qa_tmp / "s1")
     assert s1_rc == 0
     for ob_id, role, purpose, out in (

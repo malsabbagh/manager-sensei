@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from initiative_fixtures import BASE_COMMIT as COMMIT_O, plan_with_git_source
 from manager_sensei.core import Journal, Refusal, sha
 from manager_sensei.initiative_exec import advance_initiative, commit_supersede, record_initiative_receipt
 from manager_sensei.initiative_plan import build_initiative_plan
@@ -19,7 +20,6 @@ from manager_sensei.initiative_store import InitiativeJournal, journal_user_vers
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 EXAMPLES = REPO_ROOT / "examples" / "initiative"
-COMMIT_O = "2222222222222222222222222222222222222222"
 
 
 def _load(name: str) -> dict:
@@ -31,7 +31,7 @@ class M4BoundaryCalibrationTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             t = Path(tmp)
             v2_db = t / "initiative.sqlite"
-            plan = _load("notes-initiative-plan.json")
+            plan = plan_with_git_source(_load("notes-initiative-plan.json"), t / "checkout")
             j = InitiativeJournal(v2_db, create=True)
             try:
                 adm = j.admit(plan, "cmd-admit", expected_seq=0, trusted_profiles=KNOWN_INITIATIVE_PROFILES)

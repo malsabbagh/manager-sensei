@@ -7,10 +7,12 @@ import shutil
 import subprocess
 import sys
 import unittest
+from contextlib import chdir
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+from initiative_fixtures import BASE_COMMIT as COMMIT_O, plan_with_git_source
 from manager_sensei.core import Refusal, sha
 from manager_sensei.initiative_exec import advance_initiative, record_initiative_receipt
 from manager_sensei.initiative_gate import evaluate_initiative_gate
@@ -19,7 +21,11 @@ from manager_sensei.initiative_schema import KNOWN_INITIATIVE_PROFILES, with_com
 from manager_sensei.initiative_store import InitiativeJournal
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples" / "initiative"
-COMMIT_O = "2222222222222222222222222222222222222222"
+
+
+def _ready_fixture_journal(db_path: Path, plan: dict, *, checkout: Path | None = None) -> tuple[InitiativeJournal, int]:
+    repository = checkout if checkout is not None else db_path.parent / "checkout"
+    return _ready_journal(db_path, plan_with_git_source(plan, repository))
 
 
 def _ready_journal(db_path: Path, plan: dict) -> tuple[InitiativeJournal, int]:
@@ -59,11 +65,11 @@ def _run_story(j: InitiativeJournal, seq: int, story_id: str, *, base: str = COM
 
 
 def _pass_all_pre_merge(j: InitiativeJournal, seq: int, plan: dict) -> int:
-    seq = _run_story(j, seq, "S1")
+    seq = _run_story(j, seq, "S1", candidate=COMMIT_O)
     for ob in plan["obligations"]:
         if ob["owning_scope"] == "S1":
             seq = _run_ob(j, seq, ob)
-    seq = _run_story(j, seq, "S2", preds={"S1": {"state": "passed", "effects": "confirmed"}})
+    seq = _run_story(j, seq, "S2", candidate=COMMIT_O, preds={"S1": {"state": "passed", "effects": "confirmed"}})
     for ob in plan["obligations"]:
         if ob["gate_stage"] in ("story", "integration") and ob["owning_scope"] != "S1":
             seq = _run_ob(j, seq, ob)
@@ -89,7 +95,7 @@ class InitiativeGateTests(unittest.TestCase):
     def test_all_six_scopes_and_delivery_authorized_always_false(self):
         plan = json.loads((EXAMPLES / "notes-initiative-plan.json").read_text(encoding="utf-8"))
         with TemporaryDirectory() as tmp:
-            j, _seq = _ready_journal(Path(tmp) / "initiative.sqlite", plan)
+            j, _seq = _ready_fixture_journal(Path(tmp) / "initiative.sqlite", plan)
             try:
                 for scope in ("story:S1", "feature:F-save", "phase:P1", "pre-merge", "release", "initiative"):
                     dec, code = evaluate_initiative_gate(j, scope=scope)
@@ -101,7 +107,7 @@ class InitiativeGateTests(unittest.TestCase):
     def test_pre_merge_passes_while_release_and_initiative_held(self):
         plan = json.loads((EXAMPLES / "notes-initiative-plan.json").read_text(encoding="utf-8"))
         with TemporaryDirectory() as tmp:
-            j, seq = _ready_journal(Path(tmp) / "initiative.sqlite", plan)
+            j, seq = _ready_fixture_journal(Path(tmp) / "initiative.sqlite", plan)
             try:
                 seq = _pass_all_pre_merge(j, seq, plan)
                 pre_dec, pre_rc = evaluate_initiative_gate(j, scope="pre-merge")
@@ -116,7 +122,7 @@ class InitiativeGateTests(unittest.TestCase):
     def test_gate_precedence_failed_over_needs_decision_over_blocked_over_passed(self):
         plan = json.loads((EXAMPLES / "notes-initiative-plan.json").read_text(encoding="utf-8"))
         with TemporaryDirectory() as tmp:
-            j, seq = _ready_journal(Path(tmp) / "initiative.sqlite", plan)
+            j, seq = _ready_fixture_journal(Path(tmp) / "initiative.sqlite", plan)
             try:
                 seq = _run_story(j, seq, "S1")
                 s1_rev = next(o for o in plan["obligations"] if o["obligation_id"] == "OB-S1-review")
@@ -131,7 +137,7 @@ class InitiativeGateTests(unittest.TestCase):
         biz_req = json.loads((EXAMPLES / "notes-bizreq-request.json").read_text(encoding="utf-8"))
         plan = build_initiative_plan(biz_req, trusted_profiles=KNOWN_INITIATIVE_PROFILES)
         with TemporaryDirectory() as tmp:
-            j, seq = _ready_journal(Path(tmp) / "initiative.sqlite", plan)
+            j, seq = _ready_fixture_journal(Path(tmp) / "initiative.sqlite", plan)
             try:
                 seq = _pass_all_pre_merge(j, seq, plan)
                 feat_dec, feat_rc = evaluate_initiative_gate(j, scope="feature:F-save")
@@ -147,7 +153,7 @@ class InitiativeGateTests(unittest.TestCase):
     def test_require_current_blocks_on_drift_or_inaccessible_checkout(self):
         plan = json.loads((EXAMPLES / "notes-initiative-plan.json").read_text(encoding="utf-8"))
         with TemporaryDirectory() as tmp:
-            j, seq = _ready_journal(Path(tmp) / "initiative.sqlite", plan)
+            j, seq = _ready_fixture_journal(Path(tmp) / "initiative.sqlite", plan)
             try:
                 seq = _pass_all_pre_merge(j, seq, plan)
                 for reason in ("checkout_drift", "checkout_inaccessible"):
@@ -162,13 +168,13 @@ class InitiativeGateTests(unittest.TestCase):
 
     def test_require_current_without_probe_refuses_nonexistent_relative_slug(self):
         plan = json.loads((EXAMPLES / "notes-initiative-plan.json").read_text(encoding="utf-8"))
-        plan["source"]["repository"] = "synthetic/notes-cli"
-        plan = with_computed_digests(plan)
         with TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "initiative.sqlite"
-            j, seq = _ready_journal(db_path, plan)
+            with chdir(tmp):
+                j, seq = _ready_fixture_journal(db_path, plan, checkout=Path("notes-cli"))
             try:
-                _pass_all_pre_merge(j, seq, plan)
+                with chdir(tmp):
+                    _pass_all_pre_merge(j, seq, plan)
                 dec, rc = evaluate_initiative_gate(j, scope="pre-merge", require_current=True)
                 self.assertEqual(rc, 3)
                 self.assertEqual(dec["current_candidate"], {"status": "not_verified", "reason": "missing_checkout"})
@@ -190,7 +196,7 @@ class InitiativeGateTests(unittest.TestCase):
     def test_malformed_scope_exits_2(self):
         plan = json.loads((EXAMPLES / "notes-initiative-plan.json").read_text(encoding="utf-8"))
         with TemporaryDirectory() as tmp:
-            j, _seq = _ready_journal(Path(tmp) / "initiative.sqlite", plan)
+            j, _seq = _ready_fixture_journal(Path(tmp) / "initiative.sqlite", plan)
             try:
                 for bad in ("", "badscope", "story:", "unknown:S1"):
                     with self.assertRaises(Refusal) as ctx:
@@ -239,20 +245,21 @@ class CurrentCheckoutTests(unittest.TestCase):
                               text=True, check=True, timeout=15).stdout.strip()
 
     def journal(self, *, repository=None, mismatch=False, source=None, tree=None, unbound=False,
-                plan_base=None, no_output=False, landing_extra=None):
-        self.plan["source"].update(repository=repository or str(self.repo), base_commit=plan_base or self.base)
+                pre_merge_commit=None, no_output=False, landing_extra=None):
+        self.plan["source"].update(repository=repository or str(self.repo), base_commit=self.base)
         plan = with_computed_digests(self.plan)
         journal, seq = _ready_journal(self.db, plan)
         try:
             for sid, base, candidate in (("S1", self.base, self.story), ("S2", self.story, self.candidate)):
-                seq = _run_story(journal, seq, sid, base=base, candidate=None if no_output else candidate,
-                                 preds={"S1": {"state": "passed", "effects": "confirmed"}} if sid == "S2" else None)
+                with chdir(self.root):
+                    seq = _run_story(journal, seq, sid, base=base, candidate=None if no_output and sid == "S2" else candidate,
+                                     preds={"S1": {"state": "passed", "effects": "confirmed"}} if sid == "S2" else None)
                 for ob in plan["obligations"]:
                     if ob["owning_scope"] == sid:
                         seq = _run_ob(journal, seq, ob, commit=candidate)
             for ob in plan["obligations"]:
                 if ob["gate_stage"] == "integration":
-                    commit = self.story if mismatch and "restart" in ob["obligation_id"] else self.candidate
+                    commit = self.story if mismatch and "restart" in ob["obligation_id"] else pre_merge_commit or self.candidate
                     seq = _run_ob(journal, seq, ob, commit=commit, extra={"subject": {}} if unbound else {})
             release = next(o for o in plan["obligations"] if o["gate_stage"] == "release")
             artifact = sha({"bundle": 1})
@@ -330,9 +337,12 @@ class CurrentCheckoutTests(unittest.TestCase):
         self.gate(current=False)
 
     def test_subdirectory_is_not_the_recorded_root(self):
-        subdir = self.repo / "folder"
+        subdir = self.source / "qualified"
+        self.git("worktree", "move", str(self.repo), str(subdir), repo=self.source)
+        self.repo = subdir
+        self.journal()
+        self.git("worktree", "move", str(subdir), str(self.root / "moved"), repo=self.source)
         subdir.mkdir()
-        self.journal(repository=str(subdir))
         self.gate(reason="checkout_root_mismatch")
 
     def test_conflicting_integration_receipts_do_not_pick_a_convenient_commit(self):
@@ -356,7 +366,9 @@ class CurrentCheckoutTests(unittest.TestCase):
         self.gate("release", "landing_commit_mismatch")
 
     def test_recorded_base_must_be_in_the_candidate_history(self):
-        self.journal(plan_base=self.landed)
+        other_commit = self.git("commit-tree", self.tree, "-m", "Different local history")
+        self.journal(pre_merge_commit=other_commit)
+        self.git("checkout", "-q", other_commit)
         self.gate(current=False)
         self.gate(reason="checkout_source_mismatch")
 
