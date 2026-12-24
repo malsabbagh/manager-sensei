@@ -6,14 +6,17 @@ import os
 import subprocess
 import sys
 import unittest
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
 
+from initiative_fixtures import BASE_COMMIT as COMMIT_O, CANDIDATE_COMMIT, INDEPENDENT_COMMIT, plan_with_git_source
 from manager_sensei.core import Journal, MAX_ARTIFACTS, MAX_BYTES, Refusal, sha
 from manager_sensei.initiative_exec import (
     advance_initiative, pin_child_identity, record_initiative_receipt, verify_child_journal,
 )
+from manager_sensei.initiative_plan import derive_story_native_plan
 from manager_sensei.initiative_profiles import (
     BROWSER_QA_PROFILE, CONTAINER_QA_PROFILE, REQUIREMENT_CODE_PROFILE,
     admit_requirement_code, qualify_qa_adapter, validate_evidence_bounds,
@@ -24,12 +27,12 @@ from manager_sensei.initiative_store import InitiativeJournal, journal_user_vers
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 EXAMPLES = REPO_ROOT / "examples" / "initiative"
-COMMIT_O = "2222222222222222222222222222222222222222"
 COMMIT_A, COMMIT_B, COMMIT_LANDED = "a" * 40, "b" * 40, "c" * 40
 
 
 def _admit_notes(db_path: Path) -> tuple[InitiativeJournal, dict, str]:
     plan = json.loads((EXAMPLES / "notes-initiative-plan.json").read_text(encoding="utf-8"))
+    plan = plan_with_git_source(plan, db_path.parent / "checkout")
     j = InitiativeJournal(db_path, create=True)
     adm = j.admit(plan, "cmd-admit", expected_seq=0, trusted_profiles=KNOWN_INITIATIVE_PROFILES)
     return j, plan, adm["effective_plan_digest"]
@@ -162,6 +165,70 @@ class InitiativeProfileAndProvenanceTests(unittest.TestCase):
 
 
 class InitiativeExecutionFlowTests(unittest.TestCase):
+    def test_explicit_child_approval_requires_the_override_commit(self):
+        with TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "initiative.sqlite"
+            j, plan, eff = _admit_notes(db_path)
+            with closing(j):
+                missing_base = "f" * 40
+                seq = _complete_baseline_and_approve(j, eff)
+                digest = derive_story_native_plan(plan, "S1", missing_base)["child_behavior_digest"]
+                for kind in ("child_behavior", "child_implementation"):
+                    seq = j.approve(
+                        f"approve-{kind}", seq, kind, f"auth:{kind}", "product-owner", digest,
+                        story_id="S1", resolved_base_commit=missing_base,
+                    )["seq"]
+                with self.assertRaises(Refusal) as ctx:
+                    advance_initiative(j, command_id="advance-override", expected_seq=seq, handoff_id="H-override",
+                                       step="story", story_id="S1", resolved_base_commit=missing_base)
+                self.assertEqual(ctx.exception.code, "unverified_source_commit")
+                self.assertEqual(j.status_summary()["journal_sequence"], seq)
+                self.assertFalse((db_path.parent / "children").exists())
+
+    def test_first_story_at_an_override_requires_both_child_decisions(self):
+        with TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "initiative.sqlite"
+            j, plan, eff = _admit_notes(db_path)
+            try:
+                seq = _complete_baseline_and_approve(j, eff)
+                digest = derive_story_native_plan(plan, "S1", INDEPENDENT_COMMIT)["child_behavior_digest"]
+
+                def advance() -> tuple[int, dict]:
+                    return _run_cli(
+                        "initiative", "advance", "--db", str(db_path), "--command-id", "cmd-override",
+                        "--expected-seq", str(seq), "--handoff-id", "H-override", "--step", "story",
+                        "--story-id", "S1", "--resolved-base-commit", INDEPENDENT_COMMIT,
+                    )
+
+                for kind in ("child_behavior", "child_implementation"):
+                    rc, result = advance()
+                    self.assertEqual((rc, result["error"]["code"]), (3, "missing_child_approval"))
+                    self.assertEqual(j.status_summary()["journal_sequence"], seq)
+                    self.assertFalse((db_path.parent / "children").exists())
+                    rc, result = _run_cli(
+                        "initiative", "approve", "--db", str(db_path), "--command-id", f"cmd-{kind}",
+                        "--expected-seq", str(seq), "--kind", kind, "--authority-ref", f"auth:{kind}",
+                        "--owner", "product-owner", "--digest", digest, "--story-id", "S1",
+                        "--resolved-base-commit", INDEPENDENT_COMMIT,
+                    )
+                    self.assertEqual(rc, 0, result)
+                    seq = result["data"]["seq"]
+
+                rc, result = advance()
+                self.assertEqual(rc, 0, result)
+                binding = result["data"]["child_binding"]
+                self.assertEqual(binding["resolved_base_commit"], INDEPENDENT_COMMIT)
+                child = Journal(Path(binding["path"]))
+                try:
+                    native, _ = child._workflow()
+                    self.assertEqual(native["source"]["base_commit"], INDEPENDENT_COMMIT)
+                    self.assertEqual(native["approvals"]["behavior"]["authority_ref"], "auth:child_behavior")
+                    self.assertEqual(native["approvals"]["implementation"]["authority_ref"], "auth:child_implementation")
+                finally:
+                    child.close()
+            finally:
+                j.close()
+
     def test_full_two_file_flow_baseline_to_release(self):
         with TemporaryDirectory() as tmp:
             j, plan, eff = _admit_notes(Path(tmp) / "initiative.sqlite")
@@ -217,6 +284,13 @@ class InitiativeExecutionFlowTests(unittest.TestCase):
                 seq = _complete_baseline_and_approve(j, eff)
                 s1 = advance_initiative(j, command_id="cmd-s1-tamper", expected_seq=seq, handoff_id="H-s1-t",
                                         step="story", story_id="S1", resolved_base_commit=COMMIT_O)
+                with self.assertRaises(Refusal) as ctx:
+                    record_initiative_receipt(
+                        j, command_id="cmd-s1-wrong-base", expected_seq=s1["seq"], handoff_id="H-s1-t",
+                        receipt=_rcpt("code", "H-s1-t", story="S1", purpose="propose_patch", base=INDEPENDENT_COMMIT,
+                                      extra={"candidate_commit": CANDIDATE_COMMIT}),
+                    )
+                self.assertEqual(ctx.exception.code, "receipt_mismatch")
                 seq = record_initiative_receipt(
                     j, command_id="cmd-s1-t-rec", expected_seq=s1["seq"], handoff_id="H-s1-t",
                     receipt=_rcpt("code", "H-s1-t", story="S1", purpose="propose_patch"),
@@ -299,7 +373,8 @@ class InitiativeExecutionFlowTests(unittest.TestCase):
                 seq = record_initiative_receipt(
                     j, command_id="cmd-s1-code-rec", expected_seq=s1["seq"], handoff_id="H-s1-code",
                     # Canonical receipt carrying outcome='passed' without redundant state/effects keys.
-                    receipt=_rcpt("code", "H-s1-code", story="S1", purpose="propose_patch"),
+                    receipt=_rcpt("code", "H-s1-code", story="S1", purpose="propose_patch",
+                                  extra={"candidate_commit": CANDIDATE_COMMIT}),
                 )["seq"]
                 # Later QA/review/continuity receipts on S1 must not shadow S1's code receipt.
                 for ob in plan["obligations"]:
@@ -313,9 +388,19 @@ class InitiativeExecutionFlowTests(unittest.TestCase):
                             receipt=_rcpt(ob["role"], f"H-p-{ob['obligation_id']}", ob=ob["obligation_id"],
                                           story="S1", purpose=ob["purpose"], gate_stage=ob["gate_stage"]),
                         )["seq"]
+                with self.assertRaises(Refusal) as ctx:
+                    advance_initiative(j, command_id="cmd-s2-override", expected_seq=seq, handoff_id="H-s2-override",
+                                       step="story", story_id="S2", resolved_base_commit=COMMIT_O)
+                self.assertEqual(ctx.exception.code, "missing_child_approval")
+                self.assertEqual(j.status_summary()["journal_sequence"], seq)
                 s2 = advance_initiative(j, command_id="cmd-s2-auto", expected_seq=seq, handoff_id="H-s2-auto",
-                                        step="story", story_id="S2", resolved_base_commit=COMMIT_O)
+                                        step="story", story_id="S2", resolved_base_commit=CANDIDATE_COMMIT)
                 self.assertEqual(s2["story_id"], "S2")
+                self.assertEqual(s2["child_binding"]["resolved_base_commit"], CANDIDATE_COMMIT)
+                with closing(Journal(Path(s2["child_binding"]["path"]))) as child:
+                    native, _ = child._workflow()
+                    for kind in ("behavior", "implementation"):
+                        self.assertEqual(native["approvals"][kind]["authority_ref"], f"auth:{kind}:1:derived:S2")
             finally:
                 j.close()
 
@@ -330,7 +415,8 @@ class InitiativeExecutionFlowTests(unittest.TestCase):
                                          step="story", story_id="S1", resolved_base_commit=COMMIT_O)
                 seq2 = record_initiative_receipt(
                     j2, command_id="cmd-s1c-rec", expected_seq=s1c["seq"], handoff_id="H-s1c",
-                    receipt=_rcpt("code", "H-s1c", story="S1", purpose="propose_patch"),
+                    receipt=_rcpt("code", "H-s1c", story="S1", purpose="propose_patch",
+                                  extra={"outputs": {"storage-schema-v1": {"commit": CANDIDATE_COMMIT}}}),
                 )["seq"]
             finally:
                 j2.close()
@@ -340,7 +426,7 @@ class InitiativeExecutionFlowTests(unittest.TestCase):
             rc_bad, payload_bad = _run_cli(
                 "initiative", "advance", "--db", str(db_cli), "--command-id", "cmd-s2-bad",
                 "--expected-seq", str(seq2), "--handoff-id", "H-s2-bad", "--step", "story",
-                "--story-id", "S2", "--resolved-base-commit", COMMIT_O,
+                "--story-id", "S2", "--resolved-base-commit", CANDIDATE_COMMIT,
                 "--predecessor-receipts", str(bad_preds),
             )
             self.assertEqual(rc_bad, 2, payload_bad)
@@ -351,11 +437,43 @@ class InitiativeExecutionFlowTests(unittest.TestCase):
             rc_ok, payload_ok = _run_cli(
                 "initiative", "advance", "--db", str(db_cli), "--command-id", "cmd-s2-cli",
                 "--expected-seq", str(seq2), "--handoff-id", "H-s2-cli", "--step", "story",
-                "--story-id", "S2", "--resolved-base-commit", COMMIT_O,
+                "--story-id", "S2", "--resolved-base-commit", CANDIDATE_COMMIT,
                 "--predecessor-receipts", str(preds),
             )
             self.assertEqual(rc_ok, 0, payload_ok)
             self.assertEqual(payload_ok["data"]["story_id"], "S2")
+
+    def test_successor_requires_a_qualified_retained_candidate(self):
+        cases = (
+            ({}, CANDIDATE_COMMIT, "missing_predecessor_output"),
+            ({"candidate_commit": CANDIDATE_COMMIT, "partial": True}, CANDIDATE_COMMIT, "missing_predecessor_output"),
+            ({"candidate_commit": CANDIDATE_COMMIT, "effects": "unknown"}, CANDIDATE_COMMIT, "missing_predecessor_output"),
+            ({"outputs": {"storage-schema-v1": {"commit": CANDIDATE_COMMIT, "outcome": "failed"}}},
+             CANDIDATE_COMMIT, "missing_predecessor_output"),
+            ({"candidate_commit": INDEPENDENT_COMMIT}, INDEPENDENT_COMMIT, "unverified_source_commit"),
+        )
+        for output, base, reason in cases:
+            with self.subTest(output=output), TemporaryDirectory() as tmp:
+                j, _plan, eff = _admit_notes(Path(tmp) / "initiative.sqlite")
+                try:
+                    seq = _complete_baseline_and_approve(j, eff)
+                    first = advance_initiative(j, command_id="advance-first", expected_seq=seq, handoff_id="H-first",
+                                               step="story", story_id="S1")
+                    seq = record_initiative_receipt(
+                        j, command_id="record-first", expected_seq=first["seq"], handoff_id="H-first",
+                        receipt=_rcpt("code", "H-first", story="S1", purpose="propose_patch", extra=output),
+                    )["seq"]
+                    with self.assertRaises(Refusal) as ctx:
+                        advance_initiative(
+                            j, command_id="advance-second", expected_seq=seq, handoff_id="H-second",
+                            step="story", story_id="S2", resolved_base_commit=base,
+                            predecessor_receipts={"S1": {"state": "passed", "candidate_commit": base}},
+                        )
+                    self.assertEqual(ctx.exception.code, reason)
+                    self.assertEqual(j.status_summary()["journal_sequence"], seq)
+                    self.assertFalse((Path(tmp) / "children" / "S2.rev1.sqlite").exists())
+                finally:
+                    j.close()
 
     def test_gate_stage_mismatch_refused_in_record(self):
         with TemporaryDirectory() as tmp:
@@ -368,7 +486,8 @@ class InitiativeExecutionFlowTests(unittest.TestCase):
                                         step="story", story_id="S1", resolved_base_commit=COMMIT_O)
                 seq = record_initiative_receipt(
                     j, command_id="cmd-s1-gs-rec", expected_seq=s1["seq"], handoff_id="H-s1-gs",
-                    receipt=_rcpt("code", "H-s1-gs", story="S1", purpose="propose_patch"),
+                    receipt=_rcpt("code", "H-s1-gs", story="S1", purpose="propose_patch",
+                                  extra={"candidate_commit": COMMIT_O}),
                 )["seq"]
                 a_rev = advance_initiative(j, command_id="cmd-rev-gs", expected_seq=seq, handoff_id="H-rev-gs",
                                            step="obligation", obligation_id="OB-S1-review", resolved_base_commit=COMMIT_O)

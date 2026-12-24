@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from initiative_fixtures import BASE_COMMIT as COMMIT_O, plan_with_git_source
 from manager_sensei.core import Refusal, sha
 from manager_sensei.initiative_exec import (
     InjectedCrash, advance_initiative, commit_supersede, handoff_action,
@@ -17,11 +18,11 @@ from manager_sensei.initiative_schema import KNOWN_INITIATIVE_PROFILES
 from manager_sensei.initiative_store import InitiativeJournal
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples" / "initiative"
-COMMIT_O = "2222222222222222222222222222222222222222"
 
 
 def _ready_journal(db_path: Path) -> tuple[InitiativeJournal, int, str]:
     plan = json.loads((EXAMPLES / "notes-initiative-plan.json").read_text(encoding="utf-8"))
+    plan = plan_with_git_source(plan, db_path.parent / "checkout")
     j = InitiativeJournal(db_path, create=True)
     adm = j.admit(plan, "cmd-admit", expected_seq=0, trusted_profiles=KNOWN_INITIATIVE_PROFILES)
     eff = adm["effective_plan_digest"]

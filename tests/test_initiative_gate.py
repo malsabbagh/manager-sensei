@@ -5,9 +5,11 @@ import json
 import subprocess
 import sys
 import unittest
+from contextlib import chdir
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from initiative_fixtures import BASE_COMMIT as COMMIT_O, plan_with_git_source
 from manager_sensei.core import Refusal, sha
 from manager_sensei.initiative_exec import advance_initiative, record_initiative_receipt
 from manager_sensei.initiative_gate import evaluate_initiative_gate
@@ -16,10 +18,10 @@ from manager_sensei.initiative_schema import KNOWN_INITIATIVE_PROFILES, with_com
 from manager_sensei.initiative_store import InitiativeJournal
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples" / "initiative"
-COMMIT_O = "2222222222222222222222222222222222222222"
 
 
-def _ready_journal(db_path: Path, plan: dict) -> tuple[InitiativeJournal, int]:
+def _ready_journal(db_path: Path, plan: dict, *, checkout: Path | None = None) -> tuple[InitiativeJournal, int]:
+    plan = plan_with_git_source(plan, checkout if checkout is not None else db_path.parent / "checkout")
     j = InitiativeJournal(db_path, create=True)
     adm = j.admit(plan, "cmd-admit", expected_seq=0, trusted_profiles=KNOWN_INITIATIVE_PROFILES)
     eff = adm["effective_plan_digest"]
@@ -49,6 +51,7 @@ def _run_story(j: InitiativeJournal, seq: int, story_id: str, *, base: str = COM
         receipt={"schema": "sensei.manager.initiative.receipt/1.0", "handoff_id": hid,
                  "role": "code", "purpose": "propose_patch", "story_id": story_id,
                  "subject": {"base_commit": base, "story_id": story_id}, "outcome": "passed",
+                 "candidate_commit": base,
                  "artifacts": [{"kind": "native_receipt", "sha256": sha({"s": story_id}), "bytes": 16}]},
     )["seq"]
 
@@ -155,13 +158,13 @@ class InitiativeGateTests(unittest.TestCase):
 
     def test_require_current_without_probe_refuses_nonexistent_relative_slug(self):
         plan = json.loads((EXAMPLES / "notes-initiative-plan.json").read_text(encoding="utf-8"))
-        plan["source"]["repository"] = "synthetic/notes-cli"
-        plan = with_computed_digests(plan)
         with TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "initiative.sqlite"
-            j, seq = _ready_journal(db_path, plan)
+            with chdir(tmp):
+                j, seq = _ready_journal(db_path, plan, checkout=Path("notes-cli"))
             try:
-                _pass_all_pre_merge(j, seq, plan)
+                with chdir(tmp):
+                    _pass_all_pre_merge(j, seq, plan)
                 dec, rc = evaluate_initiative_gate(j, scope="pre-merge", require_current=True)
                 self.assertEqual(rc, 3)
                 self.assertEqual(dec["current_candidate"], {"status": "not_verified", "reason": "missing_checkout"})
