@@ -16,8 +16,10 @@ Every gate evaluation emits `delivery_ledger` (`schema: "sensei.manager.delivery
 
 - **`contract_snapshot`:** frozen `initiative_id`, `plan_revision`,
   `effective_plan_digest`, `revision_digest`, `repository`, `base_commit`,
-  `supplied_requirements`, `mandatory_criteria`, and per-story `write_paths`,
-  `excluded_scope`, `permitted_effects`, and `criterion_ids`.
+  `supplied_requirements`, `mandatory_criteria`, `obligations` (id, role,
+  owning_scope, gate_stage, criterion_id, purpose), `obligations_count`, and
+  per-story `write_paths`, `excluded_scope`, `permitted_effects`, and
+  `criterion_ids`.
 - **`obligations` / `criteria`:** joins each criterion → obligation →
   expected subject → actual peer receipt, enforcing:
   1. Exact `plan_revision`, `effective_plan_digest`, and `repository` match.
@@ -30,8 +32,12 @@ Every gate evaluation emits `delivery_ledger` (`schema: "sensei.manager.delivery
   5. Per-criterion behavioral check observations (`checks` / `criteria_results`)
      so structurally valid all-green metadata with an omitted, failed, or
      skipped mandatory criterion fails the join.
-  6. Cross-receipt exact subject consistency within each `(owning_scope, gate_stage)`
-     bucket (`candidate_commit`, `tree`, and `base_commit`).
+  6. Cross-receipt exact subject consistency within each story bucket (or
+     `(owning_scope, gate_stage)` bucket for feature/integration/baseline/release
+     obligations): `candidate_commit` and `tree` mismatches always block;
+     `base_commit` mismatches are always reported in `cross_receipt_blockers`
+     and promote to blocking `ledger_blockers` when `require_current=True`
+     (preserving historical `current=False` readback compatibility).
   7. No substitution of producer self-attestation (`implemented`/`tested`/`all_green`)
      for independent QA or Review verification.
 - **`role_summary`:** separately reports `verified`, `failed`, `held`, and
@@ -46,6 +52,11 @@ Each criterion and obligation is classified as `verified`, `failed`, `held`, or
 
 Replaying `evaluate_initiative_gate(...)` over frozen receipts is read-only and
 produces an identical `ledger_sha256` with zero dispatches or journal writes.
+
+- `runtime_out_of_scope_changes` (list of strings or `true`) is accepted on
+  any peer obligation receipt (`code`, `review`, `qa`, `manager`) because
+  `record_initiative_receipt` validates envelope bindings without rejecting
+  supplemental observation fields.
 
 Limitations: the ledger can only detect out-of-scope paths, runtime mutations,
 or skipped checks that are present in independent peer receipts or verified by

@@ -66,6 +66,7 @@ def _run_story_and_obs(
     skip_qa: bool = False,
     skip_review: bool = False,
     qa_candidate: str = CAND,
+    qa_base: str = BASE,
     qa_tree: str = TREE,
     qa_revision: int | None = None,
     qa_eff: str | None = None,
@@ -109,7 +110,7 @@ def _run_story_and_obs(
             continue
         adv = advance_initiative(
             j, command_id=f"adv-{oid}", expected_seq=seq, handoff_id=f"H-{oid}",
-            step="obligation", obligation_id=oid, resolved_base_commit=BASE,
+            step="obligation", obligation_id=oid, resolved_base_commit=qa_base if role == "qa" else BASE,
         )
         base_rcpt = {
             "schema": "sensei.manager.initiative.receipt/1.0",
@@ -122,7 +123,7 @@ def _run_story_and_obs(
             "effective_plan_digest": (qa_eff if qa_eff is not None else eff) if role == "qa" else eff,
             "subject": {
                 "repository": plan["source"]["repository"],
-                "base_commit": BASE,
+                "base_commit": qa_base if role == "qa" else BASE,
                 "tree": qa_tree if role == "qa" else TREE,
             },
             "candidate_commit": qa_candidate if role == "qa" else CAND,
@@ -329,6 +330,42 @@ class TestDeliveryLedger(unittest.TestCase):
                 self.assertNotEqual(after_dec["effective_plan_digest"], eff)
                 # Prior revision receipts are retained as history, not valid approvals on the new revision.
                 self.assertGreaterEqual(len(j.events()), 1)
+            finally:
+                j.close()
+
+    def test_cross_receipt_base_mismatch_reported_and_blocks_when_require_current(self) -> None:
+        raw_plan = self._load_plan()
+        with TemporaryDirectory() as tmp:
+            j, seq, eff, plan = _setup_journal(Path(tmp), raw_plan)
+            try:
+                _run_story_and_obs(j, seq, plan, eff, qa_base=CAND)
+                hist_dec, hist_rc = evaluate_initiative_gate(j, scope="pre-merge", require_current=False)
+                self.assertEqual(hist_rc, 0)
+                self.assertTrue(any("ledger_cross_receipt_base_mismatch" in b for b in hist_dec["delivery_ledger"]["cross_receipt_blockers"]))
+                self.assertFalse(any("ledger_cross_receipt_base_mismatch" in b for b in hist_dec["delivery_ledger"]["ledger_blockers"]))
+
+                curr_dec, curr_rc = evaluate_initiative_gate(j, scope="pre-merge", require_current=True)
+                self.assertEqual(curr_rc, 3)
+                self.assertTrue(any("ledger_cross_receipt_base_mismatch" in b for b in curr_dec["delivery_ledger"]["ledger_blockers"]))
+            finally:
+                j.close()
+
+    def test_runtime_out_of_scope_on_review_receipt_and_full_obligations_snapshot(self) -> None:
+        raw_plan = self._load_plan()
+        with TemporaryDirectory() as tmp:
+            j, seq, eff, plan = _setup_journal(Path(tmp), raw_plan)
+            try:
+                _run_story_and_obs(
+                    j, seq, plan, eff,
+                    review_extra={"runtime_out_of_scope_changes": ["changed error text outside scope"]},
+                )
+                dec, rc = evaluate_initiative_gate(j, scope="pre-merge")
+                self.assertEqual(rc, 3)
+                self.assertTrue(any("ledger_out_of_scope_runtime_behavior:OB-S1-review" in b for b in dec["delivery_ledger"]["ledger_blockers"]))
+                snap = dec["delivery_ledger"]["contract_snapshot"]
+                self.assertEqual(len(snap["obligations"]), snap["obligations_count"])
+                self.assertGreater(snap["obligations_count"], 0)
+                self.assertIn("obligation_id", snap["obligations"][0])
             finally:
                 j.close()
 

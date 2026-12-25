@@ -187,6 +187,18 @@ def _build_contract_snapshot(plan: dict[str, Any], meta: dict[str, Any]) -> dict
             if isinstance(s, dict) and isinstance(s.get("story_id"), str)
         },
         "obligations_count": len(plan.get("obligations") or ()),
+        "obligations": [
+            {
+                "obligation_id": o.get("obligation_id"),
+                "role": o.get("role"),
+                "owning_scope": o.get("owning_scope"),
+                "gate_stage": o.get("gate_stage"),
+                "criterion_id": o.get("criterion_id"),
+                "purpose": o.get("purpose"),
+            }
+            for o in (plan.get("obligations") or ())
+            if isinstance(o, dict)
+        ],
     }
 
 
@@ -259,7 +271,7 @@ def _evaluate_obligation_join(
                 failed_joins.append(f"ledger_qa_export_unverified:{oid}")
 
         # 5. Per-criterion behavioral check observation (never trust all-green metadata alone).
-        if crit_obs and isinstance(cid, str):
+        if isinstance(cid, str) and crit_obs:
             c_status = crit_obs.get(cid)
             if c_status is None:
                 failed_joins.append(f"ledger_missing_criterion_observation:{oid}:{cid}")
@@ -269,10 +281,16 @@ def _evaluate_obligation_join(
                 failed_joins.append(f"ledger_skipped_mandatory_check:{oid}:{cid}")
             elif c_status not in ("passed", "pass", "verified"):
                 failed_joins.append(f"ledger_criterion_unverified:{oid}:{cid}:{c_status}")
-        elif isinstance(rcpt.get("checks"), list) and isinstance(cid, str):
-            # Present empty checks list on a passing QA receipt means nothing was observed.
-            if role == "qa" and len(rcpt["checks"]) == 0 and ev is not None and ev.get("outcome") == "passed":
-                failed_joins.append(f"ledger_empty_qa_checks:{oid}:{cid}")
+        if (
+            role == "qa"
+            and isinstance(rcpt.get("checks"), list)
+            and len(rcpt["checks"]) == 0
+            and isinstance(cid, str)
+            and cid not in crit_obs
+            and ev is not None
+            and ev.get("outcome") == "passed"
+        ):
+            failed_joins.append(f"ledger_empty_qa_checks:{oid}:{cid}")
 
     failed_joins = list(dict.fromkeys(failed_joins))
     new_blockers = [
@@ -374,8 +392,11 @@ def build_delivery_ledger(
                 (oid, str(ob.get("role") or "unknown"), row["observed_subject"])
             )
 
-    # Cross-receipt subject consistency join within each (owning_scope, gate_stage) bucket:
-    # individually valid receipts from different candidate_commit or tree values must hold.
+    # Cross-receipt subject consistency join within each story/stage bucket:
+    # candidate_commit and tree mismatches always block. base_commit mismatches
+    # are always recorded in cross_receipt_blockers and promote to blocking
+    # ledger_blockers when require_current=True (preserving historical readback
+    # compatibility for pre-existing current=False checks).
     cross_receipt_blockers: list[str] = []
     for bucket, entries in sorted(by_scope_candidates.items()):
         commits = {
