@@ -297,12 +297,15 @@ ENTRYPOINT ["python3", "-m", "src.storage.server"]
 BASELINE_STORE_PY = '''"""Memory-only baseline note store (lost on restart)."""
 from __future__ import annotations
 
+import re
 import threading
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
 MAX_TEXT_LENGTH = 8192
+MAX_TITLE_LENGTH = 256
+_NOTE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 
 def _utc_now() -> str:
@@ -333,14 +336,21 @@ class NoteStore:
     def create_note(self, *, title: str = "", text: object, note_id: str | None = None) -> dict[str, str]:
         if not isinstance(text, str) or not text.strip() or len(text) > MAX_TEXT_LENGTH:
             raise ValueError("note text must be a nonempty string within limit")
-        if not isinstance(title, str) or len(title) > 256:
+        if not isinstance(title, str) or len(title) > MAX_TITLE_LENGTH:
             raise ValueError("note title must be a string within limit")
-        nid = note_id or uuid.uuid4().hex[:16]
+        if note_id is None:
+            nid = uuid.uuid4().hex[:16]
+        else:
+            if not isinstance(note_id, str) or not _NOTE_ID_RE.fullmatch(note_id):
+                raise ValueError("invalid note id")
+            nid = note_id
         ts = _utc_now()
-        rec = {"id": nid, "title": title, "text": text, "created_at": ts, "updated_at": ts}
         with self._lock:
+            if nid in self._notes:
+                raise ValueError("note id already exists")
+            rec = {"id": nid, "title": title, "text": text, "created_at": ts, "updated_at": ts}
             self._notes[nid] = rec
-        return dict(rec)
+            return dict(rec)
 
     def update_note(self, note_id: str, *, text: object, title: object = None) -> dict[str, str]:
         raise NotImplementedError("baseline does not implement durable update")
@@ -708,6 +718,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ..browser.ui import render_index, render_note_detail
 
 MAX_BODY_BYTES = 65536
+MAX_TITLE_LENGTH = 256
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -768,7 +779,9 @@ class NotesService:
         }
 
     def list_notes(self) -> list[dict[str, str]]:
-        if self.mode != "memory" and self.datastore_url:
+        if self.mode != "memory":
+            if not self.datastore_url:
+                raise RuntimeError("datastore URL is not configured")
             st, body = _http_json(f"{self.datastore_url}/notes")
             if st != 200:
                 raise RuntimeError(f"datastore list failed with HTTP {st}")
@@ -778,7 +791,9 @@ class NotesService:
             return [dict(self._memory[k]) for k in sorted(self._memory)]
 
     def get_note(self, note_id: str) -> dict[str, str] | None:
-        if self.mode != "memory" and self.datastore_url:
+        if self.mode != "memory":
+            if not self.datastore_url:
+                raise RuntimeError("datastore URL is not configured")
             quoted = urllib.parse.quote(note_id, safe="")
             st, body = _http_json(f"{self.datastore_url}/notes/{quoted}")
             if st == 404:
@@ -791,9 +806,13 @@ class NotesService:
             return dict(rec) if rec else None
 
     def create_note(self, *, title: str, text: object) -> tuple[int, dict[str, object]]:
+        if not isinstance(title, str) or len(title) > MAX_TITLE_LENGTH:
+            return 400, {"error": "note title must be a string within limit"}
         if not isinstance(text, str) or not text.strip():
             return 400, {"error": "note text must not be empty or whitespace"}
-        if self.mode != "memory" and self.datastore_url:
+        if self.mode != "memory":
+            if not self.datastore_url:
+                return 503, {"error": "datastore URL is not configured"}
             return _http_json(
                 f"{self.datastore_url}/notes",
                 method="POST",
@@ -807,7 +826,10 @@ class NotesService:
             self._memory[nid] = rec
         return 201, rec
 
+    # Datastore server (src/storage/server.py) accepts POST /notes/<id> with {"text": str, "title": str|None} and returns 200/400/404.
     def update_note(self, note_id: str, *, text: object, title: object = None) -> tuple[int, dict[str, object]]:
+        if title is not None and (not isinstance(title, str) or len(title) > MAX_TITLE_LENGTH):
+            return 400, {"error": "note title must be a string within limit"}
         if not isinstance(text, str) or not text.strip():
             return 400, {"error": "note text must not be empty or whitespace"}
 # __PILOT106_UPDATE_NOTE_BODY__
@@ -950,7 +972,9 @@ if __name__ == "__main__":
 
 _UPDATE_NOTE_MARKER = "# __PILOT106_UPDATE_NOTE_BODY__"
 _DURABLE_UPDATE_NOTE_BODY = (
-    '        if self.mode != "memory" and self.datastore_url:\n'
+    '        if self.mode != "memory":\n'
+    '            if not self.datastore_url:\n'
+    '                return 503, {"error": "datastore URL is not configured"}\n'
     '            quoted = urllib.parse.quote(note_id, safe="")\n'
     '            payload: dict[str, object] = {"text": text}\n'
     '            if title is not None:\n'
@@ -959,7 +983,9 @@ _DURABLE_UPDATE_NOTE_BODY = (
 )
 _FAULT_MEMORY_UPDATE_NOTE_BODY = (
     '        # Fault control B_bad: caches edits in memory and omits datastore update.\n'
-    '        if self.mode != "memory" and self.datastore_url:\n'
+    '        if self.mode != "memory":\n'
+    '            if not self.datastore_url:\n'
+    '                return 503, {"error": "datastore URL is not configured"}\n'
     '            existing = self.get_note(note_id)\n'
     '            if existing is None:\n'
     '                return 404, {"error": "not found"}\n'
@@ -975,7 +1001,9 @@ _FAULT_MEMORY_UPDATE_NOTE_BODY = (
 )
 _BASELINE_UPDATE_NOTE_BODY = (
     '        # Baseline O: caches edits in memory without forwarding to datastore.\n'
-    '        if self.mode != "memory" and self.datastore_url:\n'
+    '        if self.mode != "memory":\n'
+    '            if not self.datastore_url:\n'
+    '                return 503, {"error": "datastore URL is not configured"}\n'
     '            existing = self.get_note(note_id)\n'
     '            if existing is None:\n'
     '                return 404, {"error": "not found"}\n'
@@ -1130,20 +1158,15 @@ def _implement_story(
 
     if story_id == "S1":
         spec = (
-            "Make a minimal, clean implementation of durable note storage in `src/storage/store.py` ONLY.\n"
+            "Make a minimal, clean edit to `src/storage/store.py` ONLY.\n"
             "Requirements:\n"
-            "- Pure Python 3.11+ stdlib only; no bare except:; no unittest/pytest/tempfile test code.\n"
-            "- Keep the exact public interface expected by read-only `src/storage/server.py` below:\n"
-            "  `NoteStore(data_dir=None, *, volume_id=None)`, `health()`, `create_note(title='', text=..., note_id=None)`, "
-            "`update_note(note_id, *, text=..., title=None)`, `get_note(note_id)`, `list_notes()`.\n"
-            "- Persist `notes.json` atomically via `tempfile.mkstemp` + `os.write` loop + `os.fsync` + `os.replace` under `self._lock`.\n"
-            "- `create_note` validates `text` (str, nonempty after strip, len<=8192), `title` (str, len<=256), and optional `note_id` "
-            "(matching `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`, rejecting duplicates with `ValueError`).\n"
+            "- Keep `create_note`, `get_note`, `list_notes`, `health`, `MAX_TEXT_LENGTH`, `MAX_TITLE_LENGTH`, and `_NOTE_ID_RE` intact (no breaking API changes).\n"
+            "- ONLY add atomic `notes.json` load/persist (`_atomic_write_json` using `tempfile.mkstemp` + `os.write` loop + `os.fsync` + `os.replace`, plus `_persist()` called from `create_note` and `update_note` under `self._lock`) and implement `update_note`.\n"
             "- `update_note(note_id, *, text=..., title=None)` requires valid `note_id` and non-empty `text` (raising `ValueError` on invalid input "
             "and `KeyError` if missing, leaving existing note untouched); when `title is None`, preserve the existing title; "
             "keep `id` and `created_at` immutable; guarantee `updated_at != existing['updated_at']` (advance by 1ms if clock matches).\n"
-            "- `health()` returns `{'ok': True, 'mode': 'durable' if data_dir else 'memory', 'instance_id': ..., 'start_identity': ..., 'volume_id': ..., 'note_count': int}`.\n"
-            "- Do NOT refactor unrelated helpers or invent unrequested sentinel APIs; keep the file concise and focused."
+            "- Update `health()` `mode` to `'durable' if self.data_dir is not None else 'memory'`.\n"
+            "- Pure Python 3.11+ stdlib only; no bare except:; no unittest/pytest/tempfile test code; no unrequested sentinel APIs."
         )
         ds_server = repo / "src/storage/server.py"
         readonly_ctx = (
@@ -1155,18 +1178,20 @@ def _implement_story(
         spec = (
             "Make a MINIMAL surgical edit to `src/service/app.py` ONLY.\n"
             "Requirements:\n"
-            "- Keep `_http_json`, `health`, `list_notes`, `get_note`, `create_note`, `create_server`, all routes, docstrings, and `main()` VERBATIM.\n"
-            "- ONLY replace the memory-only block inside `NotesService.update_note` (where `if self.mode != \"memory\" and self.datastore_url:` currently caches edits in `self._memory`) "
-            "so it forwards valid edits to the datastore:\n"
+            "- Keep `MAX_TITLE_LENGTH`, `_http_json`, `health`, `list_notes`, `get_note`, `create_note`, `create_server`, all routes, comments, docstrings, and `main()` VERBATIM.\n"
+            "- ONLY replace the memory-only block inside `if self.mode != \"memory\":` in `NotesService.update_note`, keeping the `if not self.datastore_url: return 503, {\"error\": \"datastore URL is not configured\"}` guard intact, "
+            "so it forwards valid edits to the datastore (`POST /notes/<id>`):\n"
             "  ```python\n"
-            "  if self.mode != \"memory\" and self.datastore_url:\n"
+            "  if self.mode != \"memory\":\n"
+            "      if not self.datastore_url:\n"
+            "          return 503, {\"error\": \"datastore URL is not configured\"}\n"
             "      quoted = urllib.parse.quote(note_id, safe=\"\")\n"
             "      payload: dict[str, object] = {\"text\": text}\n"
             "      if title is not None:\n"
             "          payload[\"title\"] = title\n"
             "      return _http_json(f\"{self.datastore_url}/notes/{quoted}\", method=\"POST\", payload=payload)\n"
             "  ```\n"
-            "- Do NOT change `main()`, `NOTES_MODE` handling, `_http_json` normalization, response shapes, or unrelated methods.\n"
+            "- Do NOT change `main()`, `NOTES_MODE` handling, `MAX_TITLE_LENGTH`, `_http_json` normalization, validation order, or unrelated methods.\n"
             "- Pure Python 3.11+ stdlib only; no bare except:; no unittest/pytest test code."
         )
         readonly_ctx = ""
