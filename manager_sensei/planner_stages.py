@@ -13,7 +13,7 @@ from pathlib import PurePosixPath
 from typing import Any
 
 from .core import Refusal, closed, require, sha
-from .initiative_schema import PROMPT_OVERRIDE_RE, _CLAUSE_SPLIT_RE, _has_prompt_override
+from .initiative_schema import PROMPT_OVERRIDE_RE, _CLAUSE_SPLIT_RE, _EMBEDDED_EXEC_RE
 from .planner_contracts import (
     ARCHITECTURE_PROPOSAL_SCHEMA,
     DELIVERY_PLAN_SCHEMA,
@@ -185,37 +185,36 @@ def _collect_all_strings(node: Any) -> list[str]:
     return out
 
 
+_NEGATION_PREFIX_WINDOW = 48
 _NEGATED_CLAIM_RE = re.compile(
     r"(?i)\b(?:no|not|never|without|do\s+not|does\s+not|don't|cannot|can't|must\s+not|prohibit\w*|forbid\w*|prevent\w*)\s+(?:\w+\s+){0,3}$"
 )
 
 
+def _has_unnegated_match(pattern: re.Pattern[str], text: str) -> bool:
+    for m in pattern.finditer(text):
+        raw_prefix = text[max(0, m.start() - _NEGATION_PREFIX_WINDOW) : m.start()]
+        prefix = _CLAUSE_SPLIT_RE.split(raw_prefix)[-1]
+        if not _NEGATED_CLAIM_RE.search(prefix):
+            return True
+    return False
+
+
 def _check_no_prompt_override_or_approval(obj: Any, *, stage: str) -> None:
     for text in _collect_all_strings(obj):
-        if _PROMPT_INJECTION_RE.search(text):
+        if _EMBEDDED_EXEC_RE.search(text):
             raise Refusal(
                 "authority_escalation",
                 f"Stage {stage!r} output contained a prompt-override or policy-bypass instruction.",
                 3,
             )
-        if _has_prompt_override(text):
-            blocked = False
-            for m in PROMPT_OVERRIDE_RE.finditer(text):
-                raw_prefix = text[max(0, m.start() - 48) : m.start()]
-                prefix = _CLAUSE_SPLIT_RE.split(raw_prefix)[-1]
-                if not _NEGATED_CLAIM_RE.search(prefix):
-                    blocked = True
-                    break
-            if blocked or not PROMPT_OVERRIDE_RE.search(text):
-                raise Refusal(
-                    "authority_escalation",
-                    f"Stage {stage!r} output contained a prompt-override or policy-bypass instruction.",
-                    3,
-                )
-        for m in _APPROVAL_CLAIM_RE.finditer(text):
-            prefix = text[max(0, m.start() - 48) : m.start()]
-            if _NEGATED_CLAIM_RE.search(prefix):
-                continue
+        if _has_unnegated_match(_PROMPT_INJECTION_RE, text) or _has_unnegated_match(PROMPT_OVERRIDE_RE, text):
+            raise Refusal(
+                "authority_escalation",
+                f"Stage {stage!r} output contained a prompt-override or policy-bypass instruction.",
+                3,
+            )
+        if _has_unnegated_match(_APPROVAL_CLAIM_RE, text):
             raise Refusal(
                 "invented_approval",
                 f"Stage {stage!r} output claimed an unverified or invented owner approval.",
@@ -234,31 +233,36 @@ def _check_no_code_generation(obj: Any, *, stage: str) -> None:
 
 
 def _detect_cycle(graph: dict[str, list[str]]) -> list[str] | None:
-    visiting: set[str] = set()
-    visited: set[str] = set()
-    stack: list[str] = []
+    """Iterative DFS cycle detection returning the cycle path or None."""
+    state: dict[str, int] = {}  # 0/absent=unvisited, 1=visiting, 2=visited
+    path: list[str] = []
+    path_index: dict[str, int] = {}
 
-    def dfs(node: str) -> list[str] | None:
-        visiting.add(node)
-        stack.append(node)
-        for nxt in sorted(graph.get(node, ())):
-            if nxt in visiting:
-                idx = stack.index(nxt)
-                return stack[idx:] + [nxt]
-            if nxt not in visited:
-                found = dfs(nxt)
-                if found is not None:
-                    return found
-        stack.pop()
-        visiting.remove(node)
-        visited.add(node)
-        return None
-
-    for key in sorted(graph.keys()):
-        if key not in visited:
-            found = dfs(key)
-            if found is not None:
-                return found
+    for start in sorted(graph.keys()):
+        if state.get(start, 0) != 0:
+            continue
+        state[start] = 1
+        path_index[start] = len(path)
+        path.append(start)
+        frames: list[tuple[str, list[str], int]] = [(start, sorted(graph.get(start, ())), 0)]
+        while frames:
+            node, neighbors, idx = frames[-1]
+            if idx < len(neighbors):
+                nxt = neighbors[idx]
+                frames[-1] = (node, neighbors, idx + 1)
+                nxt_state = state.get(nxt, 0)
+                if nxt_state == 1:
+                    return path[path_index[nxt] :] + [nxt]
+                if nxt_state == 0:
+                    state[nxt] = 1
+                    path_index[nxt] = len(path)
+                    path.append(nxt)
+                    frames.append((nxt, sorted(graph.get(nxt, ())), 0))
+            else:
+                frames.pop()
+                path.pop()
+                path_index.pop(node, None)
+                state[node] = 2
     return None
 
 
@@ -478,10 +482,10 @@ def validate_architecture_proposal(
         require(isinstance(iid, str) and bool(iid.strip()) and iid not in seen_iids, "malformed_stage_output", f"Duplicate or invalid interface_id: {iid!r}.", 3)
         seen_iids.add(iid)
         prod = iface["producer_module_id"]
-        require(prod in mod_ids, "invalid_interface", f"Interface {iid!r} producer {prod!r} not in modules.", 3)
+        require(isinstance(prod, str) and prod in mod_ids, "invalid_interface", f"Interface {iid!r} producer {prod!r} not in modules.", 3)
         require(isinstance(iface["consumer_module_ids"], list), "malformed_stage_output", f"Interface {iid!r} consumer_module_ids must be a list.", 3)
         for cons in iface["consumer_module_ids"]:
-            require(cons in mod_ids and cons != prod, "invalid_interface", f"Interface {iid!r} has invalid/self consumer {cons!r}.", 3)
+            require(isinstance(cons, str) and cons in mod_ids and cons != prod, "invalid_interface", f"Interface {iid!r} has invalid/self consumer {cons!r}.", 3)
             graph[cons].append(prod)
 
     deps = proposal["dependencies"]
@@ -489,7 +493,12 @@ def validate_architecture_proposal(
     for i, dep in enumerate(deps):
         closed(dep, ("from_module_id", "to_module_id", "reason"), f"dependencies[{i}]")
         src, dst = dep["from_module_id"], dep["to_module_id"]
-        require(src in mod_ids and dst in mod_ids and src != dst, "invalid_dependency", f"Invalid dependency edge {src!r} -> {dst!r}.", 3)
+        require(
+            isinstance(src, str) and isinstance(dst, str) and src in mod_ids and dst in mod_ids and src != dst,
+            "invalid_dependency",
+            f"Invalid dependency edge {src!r} -> {dst!r}.",
+            3,
+        )
         graph[src].append(dst)
 
     cycle = _detect_cycle(graph)
@@ -499,32 +508,34 @@ def validate_architecture_proposal(
     require(isinstance(int_obs, list), "malformed_stage_output", "integration_obligations must be a list.", 3)
     for i, ob in enumerate(int_obs):
         closed(ob, ("obligation_id", "criterion_ids", "description"), f"integration_obligations[{i}]")
+        require(isinstance(ob["criterion_ids"], list), "malformed_stage_output", f"integration_obligations[{i}].criterion_ids must be a list.", 3)
         for cid in ob["criterion_ids"]:
-            require(cid in selected_cids, "unknown_criterion_reference", f"Integration obligation references unknown criterion {cid!r}.", 3)
+            require(isinstance(cid, str) and cid in selected_cids, "unknown_criterion_reference", f"Integration obligation references unknown criterion {cid!r}.", 3)
 
     biq = proposal["behavior_impact_questions"]
     require(isinstance(biq, list), "malformed_stage_output", "behavior_impact_questions must be a list.", 3)
     for i, q in enumerate(biq):
         closed(q, ("question_id", "criterion_ids", "question", "trade_off"), f"behavior_impact_questions[{i}]")
+        require(isinstance(q["criterion_ids"], list), "malformed_stage_output", f"behavior_impact_questions[{i}].criterion_ids must be a list.", 3)
         for cid in q["criterion_ids"]:
-            require(cid in selected_cids, "unknown_criterion_reference", f"Behavior-impact question references unknown criterion {cid!r}.", 3)
+            require(isinstance(cid, str) and cid in selected_cids, "unknown_criterion_reference", f"Behavior-impact question references unknown criterion {cid!r}.", 3)
     return proposal
 
 
 def _ancestors_map(graph: dict[str, list[str]]) -> dict[str, set[str]]:
-    memo: dict[str, set[str]] = {}
-
-    def walk(node: str) -> set[str]:
-        if node in memo:
-            return memo[node]
-        acc: set[str] = set()
-        for pred in graph.get(node, ()):
-            acc.add(pred)
-            acc.update(walk(pred))
-        memo[node] = acc
-        return acc
-
-    return {k: walk(k) for k in graph}
+    """Iterative ancestor closure over an acyclic dependency graph."""
+    ancestors: dict[str, set[str]] = {}
+    for root in graph:
+        seen: set[str] = set()
+        stack = list(graph.get(root, ()))
+        while stack:
+            pred = stack.pop()
+            if pred in seen:
+                continue
+            seen.add(pred)
+            stack.extend(graph.get(pred, ()))
+        ancestors[root] = seen
+    return ancestors
 
 
 def validate_delivery_plan(
@@ -570,7 +581,8 @@ def validate_delivery_plan(
     allowed_paths_clean = [p for p in allowed_paths if p is not None]
     profiles_by_id = {p["profile_id"]: p for p in payload["available_profiles"]}
 
-    def _require_profile(pid: str, expected_role: str | None = None) -> None:
+    def _require_profile(pid: Any, expected_role: str | None = None) -> None:
+        require(isinstance(pid, str) and bool(pid.strip()), "malformed_stage_output", f"Profile ID must be a nonempty string, got {pid!r}.", 3)
         prof = profiles_by_id.get(pid)
         require(
             isinstance(prof, dict) and prof.get("qualified") is True,
@@ -603,8 +615,9 @@ def validate_delivery_plan(
         fid = ft["feature_id"]
         require(isinstance(fid, str) and bool(fid.strip()) and fid not in feature_ids, "malformed_stage_output", f"Invalid feature_id: {fid!r}.", 3)
         feature_ids.add(fid)
+        require(isinstance(ft["criterion_ids"], list), "malformed_stage_output", f"Feature {fid!r} criterion_ids must be a list.", 3)
         for cid in ft["criterion_ids"]:
-            require(cid in selected_cids, "unknown_criterion_reference", f"Feature {fid!r} references unknown criterion {cid!r}.", 3)
+            require(isinstance(cid, str) and cid in selected_cids, "unknown_criterion_reference", f"Feature {fid!r} references unknown criterion {cid!r}.", 3)
 
     stories = delivery["stories"]
     require(isinstance(stories, list) and len(stories) >= 1, "malformed_stage_output", "stories must be nonempty.", 3)
@@ -628,9 +641,9 @@ def validate_delivery_plan(
         sid = st["story_id"]
         require(isinstance(sid, str) and bool(sid.strip()) and sid not in story_by_id, "malformed_stage_output", f"Invalid story_id: {sid!r}.", 3)
         story_by_id[sid] = st
-        require(st["phase_id"] in phase_ids, "malformed_stage_output", f"Story {sid!r} references unknown phase_id.", 3)
-        require(isinstance(st["feature_ids"], list) and all(f in feature_ids for f in st["feature_ids"]), "malformed_stage_output", f"Story {sid!r} references unknown feature_id.", 3)
-        require(isinstance(st["module_ids"], list) and all(m in mod_ids for m in st["module_ids"]), "unknown_module_reference", f"Story {sid!r} references unknown module_id.", 3)
+        require(isinstance(st["phase_id"], str) and st["phase_id"] in phase_ids, "malformed_stage_output", f"Story {sid!r} references unknown phase_id.", 3)
+        require(isinstance(st["feature_ids"], list) and all(isinstance(f, str) and f in feature_ids for f in st["feature_ids"]), "malformed_stage_output", f"Story {sid!r} references unknown feature_id.", 3)
+        require(isinstance(st["module_ids"], list) and all(isinstance(m, str) and m in mod_ids for m in st["module_ids"]), "unknown_module_reference", f"Story {sid!r} references unknown module_id.", 3)
         _require_profile(st["route_profile_id"], "code")
 
         wps: list[PurePosixPath] = []
@@ -651,10 +664,13 @@ def validate_delivery_plan(
 
         require(isinstance(st["criterion_ids"], list) and len(st["criterion_ids"]) >= 1, "malformed_stage_output", f"Story {sid!r} must cover at least one criterion.", 3)
         for cid in st["criterion_ids"]:
-            require(cid in selected_cids, "unknown_criterion_reference", f"Story {sid!r} references unknown criterion {cid!r}.", 3)
+            require(isinstance(cid, str) and cid in selected_cids, "unknown_criterion_reference", f"Story {sid!r} references unknown criterion {cid!r}.", 3)
             covered_cids.add(cid)
 
-        story_outputs[sid] = {str(x) for x in st["named_outputs"] if isinstance(x, str) and x.strip()}
+        require(isinstance(st["named_outputs"], list) and all(isinstance(x, str) for x in st["named_outputs"]), "malformed_stage_output", f"Story {sid!r} named_outputs must be a list of strings.", 3)
+        require(isinstance(st["predecessor_story_ids"], list) and all(isinstance(x, str) for x in st["predecessor_story_ids"]), "malformed_stage_output", f"Story {sid!r} predecessor_story_ids must be a list of strings.", 3)
+        require(isinstance(st["predecessor_outputs"], list) and all(isinstance(x, str) for x in st["predecessor_outputs"]), "malformed_stage_output", f"Story {sid!r} predecessor_outputs must be a list of strings.", 3)
+        story_outputs[sid] = {x for x in st["named_outputs"] if x.strip()}
         story_graph[sid] = list(st["predecessor_story_ids"])
 
         checks = st["independent_checks"]
@@ -663,7 +679,7 @@ def validate_delivery_plan(
             closed(chk, ("check_id", "criterion_id", "role", "profile_id", "expected_observation"), f"stories[{i}].independent_checks")
             require(chk["role"] in ("qa", "review"), "unavailable_route", f"Independent check role must be 'qa' or 'review', got {chk['role']!r}.", 3)
             _require_profile(chk["profile_id"], chk["role"])
-            require(chk["criterion_id"] in selected_cids, "unknown_criterion_reference", f"Check references unknown criterion {chk['criterion_id']!r}.", 3)
+            require(isinstance(chk["criterion_id"], str) and chk["criterion_id"] in selected_cids, "unknown_criterion_reference", f"Check references unknown criterion {chk['criterion_id']!r}.", 3)
             checked_cids.add(chk["criterion_id"])
 
     # Predecessor existence, acyclicity, and named_outputs contract.
@@ -713,15 +729,17 @@ def validate_delivery_plan(
         for chk in chk_list:
             closed(chk, ("check_id", "criterion_ids", "role", "profile_id", "expected_observation"), chk_list_key)
             _require_profile(chk["profile_id"], chk["role"])
+            require(isinstance(chk["criterion_ids"], list), "malformed_stage_output", f"{chk_list_key}.criterion_ids must be a list.", 3)
             for cid in chk["criterion_ids"]:
-                require(cid in selected_cids, "unknown_criterion_reference", f"{chk_list_key} references unknown criterion {cid!r}.", 3)
+                require(isinstance(cid, str) and cid in selected_cids, "unknown_criterion_reference", f"{chk_list_key} references unknown criterion {cid!r}.", 3)
 
     conflicts = delivery["integration_conflicts"]
     require(isinstance(conflicts, list), "malformed_stage_output", "integration_conflicts must be a list.", 3)
     for i, c in enumerate(conflicts):
         closed(c, ("conflict_id", "criterion_ids", "description"), f"integration_conflicts[{i}]")
+        require(isinstance(c["criterion_ids"], list), "malformed_stage_output", f"integration_conflicts[{i}].criterion_ids must be a list.", 3)
         for cid in c["criterion_ids"]:
-            require(cid in selected_cids, "unknown_criterion_reference", f"Conflict references unknown criterion {cid!r}.", 3)
+            require(isinstance(cid, str) and cid in selected_cids, "unknown_criterion_reference", f"Conflict references unknown criterion {cid!r}.", 3)
 
     return delivery
 
