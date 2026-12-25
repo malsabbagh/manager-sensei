@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .core import HEX, ID, Refusal, now, require, sha
+from .delivery_ledger import build_delivery_ledger
 from .initiative_current import verify_current
 from .initiative_profiles import verify_build_provenance
 from .initiative_schema import DECISION_SCHEMA, effective_plan_digest, revision_digest
@@ -320,6 +321,22 @@ def evaluate_initiative_gate(
     scopes_out.append(eval_group("initiative", "initiative", obligations, dec=all_dec, blk=init_blk, global_ops=True))
 
     selected = next(s for s in scopes_out if s["scope_id"] == scope)
+    delivery_ledger = build_delivery_ledger(
+        plan,
+        meta,
+        approvals,
+        evidence_rows,
+        handoffs_by_id,
+        artifacts,
+        scope=scope,
+        selected_obligations=selected["obligations"],
+        ob_eval=ob_eval,
+        require_current=require_current,
+    )
+    if delivery_ledger["ledger_blockers"]:
+        selected["blockers"] = list(dict.fromkeys([*selected["blockers"], *delivery_ledger["ledger_blockers"]]))
+        if selected["status"] == "passed":
+            selected["status"] = "blocked"
     # A current check is scoped. A landed checkout cannot also be required to
     # be every prior story head, and unrequested scopes retain historical results.
     current_candidate = None
@@ -353,6 +370,7 @@ def evaluate_initiative_gate(
         "usage": {"max_handoffs": max_h, "handoffs_used": used_h, "handoffs_reserved": reserved_h,
                   "handoffs_remaining": remaining, "unknown_usage": unknown_usage,
                   "tokens": None, "provider_cost": None, "provider_time": None},
-        "current_candidate": current_candidate, "delivery_authorized": False,
+        "current_candidate": current_candidate, "delivery_ledger": delivery_ledger,
+        "delivery_authorized": False,
         "evaluated_at": now(), "summary_markdown": summary,
     }, exit_code
