@@ -44,9 +44,15 @@ def register_initiative_parser(sub) -> None:
     proposals.add_argument("--mapping", help="Completed offline requirements worksheet bound to this input.")
     proposals.add_argument(
         "--proposal-source",
-        choices=("deterministic", "alternate"),
+        choices=("deterministic", "alternate", "model"),
         default="deterministic",
     )
+    p.add_argument("--planner-config", help="JSON config defining default/per-stage routes and budgets for --proposal-source model.")
+    p.add_argument("--method-pack", help="Optional path to a reviewed method pack directory for persona guidance.")
+    p.add_argument("--persona-methods", help="Optional JSON file declaring per-persona requested methods.")
+    p.add_argument("--clarifications", help="Optional JSON file containing owner answers to prior interview questions.")
+    p.add_argument("--prior-draft", help="Optional JSON file containing a frozen prior planner draft for partial replan or zero-call replay.")
+    p.add_argument("--plan-receipt-out", help="Optional path to write the non-sensitive planner run receipt (created exclusively).")
     p.add_argument("--trusted-profiles")
     p.add_argument("--render-out")
 
@@ -237,6 +243,16 @@ def _cmd_plan(args) -> tuple[dict, int]:
     )
     request = load(args.input)
     trusted_profiles = _load_optional(args.trusted_profiles)
+    if args.proposal_source == "model":
+        require(args.planner_config is not None, "missing_planner_config", "--proposal-source model requires --planner-config.", 2)
+        from .planner_contracts import resolve_stage_routes
+        planner_cfg = load(args.planner_config)
+        resolve_stage_routes(planner_cfg)
+        raise Refusal(
+            "model_planner_not_wired",
+            "Planner routes and contracts validated; live stage orchestration is wired in #118.",
+            3,
+        )
     source = (
         DeterministicProposalSource()
         if args.proposal_source == "deterministic"

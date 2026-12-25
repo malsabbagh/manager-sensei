@@ -1,0 +1,506 @@
+"""Closed contracts, route resolution, and budget enforcement for live initiative planning (#113).
+
+Defines the versioned stage input/output schema identifiers, the common stage
+input envelope validator, deterministic default + per-stage route resolution
+with zero hidden fallback, and hard call/byte/time budget accounting.
+"""
+from __future__ import annotations
+
+import os
+import time
+from dataclasses import dataclass, field
+from typing import Any
+from urllib.parse import urlparse
+
+from .core import COMMIT, HEX, Refusal, closed, require, sha
+
+PLANNER_CONFIG_SCHEMA = "sensei.manager.planner-config/1.0"
+PRODUCT_INPUT_SCHEMA = "sensei.manager.product-input/1.0"
+PRODUCT_BRIEF_SCHEMA = "sensei.manager.product-brief/1.0"
+ARCHITECTURE_INPUT_SCHEMA = "sensei.manager.architecture-input/1.0"
+ARCHITECTURE_PROPOSAL_SCHEMA = "sensei.manager.architecture-proposal/1.0"
+DELIVERY_INPUT_SCHEMA = "sensei.manager.delivery-input/1.0"
+DELIVERY_PLAN_SCHEMA = "sensei.manager.delivery-plan/1.0"
+STAGE_RECEIPT_SCHEMA = "sensei.manager.stage-receipt/1.0"
+PLANNER_RUN_RECEIPT_SCHEMA = "sensei.manager.planner-run-receipt/1.0"
+
+PLANNER_STAGES: tuple[str, ...] = ("product", "architect", "tech_lead")
+
+STAGE_INPUT_SCHEMAS: dict[str, str] = {
+    "product": PRODUCT_INPUT_SCHEMA,
+    "architect": ARCHITECTURE_INPUT_SCHEMA,
+    "tech_lead": DELIVERY_INPUT_SCHEMA,
+}
+
+STAGE_OUTPUT_SCHEMAS: dict[str, str] = {
+    "product": PRODUCT_BRIEF_SCHEMA,
+    "architect": ARCHITECTURE_PROPOSAL_SCHEMA,
+    "tech_lead": DELIVERY_PLAN_SCHEMA,
+}
+
+ENVELOPE_FIELDS: tuple[str, ...] = (
+    "schema",
+    "stage",
+    "subject",
+    "request_digest",
+    "upstream",
+    "payload",
+)
+
+UPSTREAM_REF_FIELDS: tuple[str, ...] = (
+    "artifact_id",
+    "artifact_digest",
+    "projection_digest",
+)
+
+SUBJECT_FIELDS: tuple[str, ...] = ("repo", "base", "head")
+
+_ROUTE_KEYS: frozenset[str] = frozenset({
+    "provider",
+    "model",
+    "endpoint",
+    "api_key_env",
+    "timeout_seconds",
+    "allow_custom_endpoint",
+})
+
+_LIMIT_KEYS: frozenset[str] = frozenset({
+    "max_calls",
+    "max_total_bytes",
+    "max_request_bytes",
+    "max_response_bytes",
+    "max_total_seconds",
+    "stage_timeout_seconds",
+})
+
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+
+SUPPORTED_PROVIDERS: dict[str, dict[str, Any]] = {
+    "local-ollama": {
+        "protocol": "ollama",
+        "default_endpoint": "http://127.0.0.1:11434/api/chat",
+        "default_api_key_env": None,
+        "requires_api_key": False,
+        "requires_explicit_endpoint": False,
+    },
+    "cloud-ollama": {
+        "protocol": "ollama",
+        "default_endpoint": "https://ollama.com/api/chat",
+        "default_api_key_env": "OLLAMA_API_KEY",
+        "requires_api_key": True,
+        "requires_explicit_endpoint": False,
+    },
+    "deepseek": {
+        "protocol": "openai",
+        "default_endpoint": "https://api.deepseek.com/chat/completions",
+        "default_api_key_env": "DEEPSEEK_API_KEY",
+        "requires_api_key": True,
+        "requires_explicit_endpoint": False,
+    },
+    "openrouter": {
+        "protocol": "openai",
+        "default_endpoint": "https://openrouter.ai/api/v1/chat/completions",
+        "default_api_key_env": "OPENROUTER_API_KEY",
+        "requires_api_key": True,
+        "requires_explicit_endpoint": False,
+    },
+    "openai-compatible": {
+        "protocol": "openai",
+        "default_endpoint": None,
+        "default_api_key_env": "OPENAI_API_KEY",
+        "requires_api_key": True,
+        "requires_explicit_endpoint": True,
+    },
+}
+
+DEFAULT_PLANNER_LIMITS: dict[str, Any] = {
+    "max_calls": 6,
+    "max_total_bytes": 524288,
+    "max_request_bytes": 131072,
+    "max_response_bytes": 131072,
+    "max_total_seconds": 300.0,
+    "stage_timeout_seconds": 120.0,
+}
+
+
+@dataclass(frozen=True)
+class ResolvedStageRoute:
+    """Validated effective route for one planner stage."""
+
+    stage: str
+    provider: str
+    protocol: str
+    model: str
+    endpoint: str
+    api_key_env: str | None
+    timeout_seconds: float
+    overridden: bool
+
+    def public_summary(self) -> dict[str, str]:
+        """Return non-secret route metadata safe for receipts and diagnostics."""
+        return {"provider": self.provider, "model": self.model}
+
+
+@dataclass
+class PlannerBudget:
+    """Hard call, byte, and wall-time budget shared across all calls including repairs."""
+
+    max_calls: int = DEFAULT_PLANNER_LIMITS["max_calls"]
+    max_total_bytes: int = DEFAULT_PLANNER_LIMITS["max_total_bytes"]
+    max_request_bytes: int = DEFAULT_PLANNER_LIMITS["max_request_bytes"]
+    max_response_bytes: int = DEFAULT_PLANNER_LIMITS["max_response_bytes"]
+    max_total_seconds: float = DEFAULT_PLANNER_LIMITS["max_total_seconds"]
+    stage_timeout_seconds: float = DEFAULT_PLANNER_LIMITS["stage_timeout_seconds"]
+    calls_used: int = 0
+    bytes_sent: int = 0
+    bytes_received: int = 0
+    _started_at: float = field(default_factory=time.monotonic, repr=False)
+
+    @property
+    def total_bytes(self) -> int:
+        return self.bytes_sent + self.bytes_received
+
+    @property
+    def elapsed_seconds(self) -> float:
+        return max(0.0, time.monotonic() - self._started_at)
+
+    def check_before_call(self, *, request_bytes: int) -> None:
+        if self.calls_used >= self.max_calls:
+            raise Refusal(
+                "budget_exceeded",
+                f"Planner call budget exhausted ({self.calls_used}/{self.max_calls}).",
+                3,
+            )
+        if request_bytes > self.max_request_bytes:
+            raise Refusal(
+                "budget_exceeded",
+                f"Stage request size {request_bytes} exceeds max_request_bytes ({self.max_request_bytes}).",
+                3,
+            )
+        if self.total_bytes + request_bytes > self.max_total_bytes:
+            raise Refusal(
+                "budget_exceeded",
+                f"Planner byte budget would be exceeded ({self.total_bytes + request_bytes}/{self.max_total_bytes}).",
+                3,
+            )
+        if self.elapsed_seconds >= self.max_total_seconds:
+            raise Refusal(
+                "budget_exceeded",
+                f"Planner time budget exhausted ({self.elapsed_seconds:.2f}s/{self.max_total_seconds:.2f}s).",
+                3,
+            )
+
+    def record_attempt(self, *, request_bytes: int) -> int:
+        self.check_before_call(request_bytes=request_bytes)
+        self.calls_used += 1
+        self.bytes_sent += request_bytes
+        return self.calls_used
+
+    def record_response(self, *, response_bytes: int) -> None:
+        if response_bytes > self.max_response_bytes:
+            raise Refusal(
+                "budget_exceeded",
+                f"Stage response size {response_bytes} exceeds max_response_bytes ({self.max_response_bytes}).",
+                3,
+            )
+        self.bytes_received += response_bytes
+        if self.total_bytes > self.max_total_bytes:
+            raise Refusal(
+                "budget_exceeded",
+                f"Planner byte budget exceeded after response ({self.total_bytes}/{self.max_total_bytes}).",
+                3,
+            )
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "max_calls": self.max_calls,
+            "calls_used": self.calls_used,
+            "max_total_bytes": self.max_total_bytes,
+            "max_request_bytes": self.max_request_bytes,
+            "max_response_bytes": self.max_response_bytes,
+            "bytes_sent": self.bytes_sent,
+            "bytes_received": self.bytes_received,
+            "total_bytes": self.total_bytes,
+            "max_total_seconds": self.max_total_seconds,
+            "stage_timeout_seconds": self.stage_timeout_seconds,
+            "elapsed_seconds": round(self.elapsed_seconds, 4),
+        }
+
+
+def _unwrap_planner_config(config: dict[str, Any]) -> dict[str, Any]:
+    require(isinstance(config, dict), "invalid_planner_config", "Planner config must be a JSON object.", 2)
+    if "planner" in config:
+        allowed_outer = {"schema", "planner"}
+        extra = set(config.keys()) - allowed_outer
+        require(not extra, "invalid_planner_config", f"Unexpected top-level planner config keys: {', '.join(sorted(extra))}.", 2)
+        if "schema" in config:
+            require(
+                config["schema"] == PLANNER_CONFIG_SCHEMA,
+                "invalid_planner_config",
+                f"Unsupported planner config schema: {config['schema']!r}.",
+                2,
+            )
+        inner = config["planner"]
+        require(isinstance(inner, dict), "invalid_planner_config", "'planner' config entry must be a JSON object.", 2)
+        return inner
+    return config
+
+
+def build_planner_budget(config: dict[str, Any] | None = None) -> PlannerBudget:
+    """Build and validate a ``PlannerBudget`` from optional config limits."""
+    raw_limits: dict[str, Any] = {}
+    if config is not None:
+        inner = _unwrap_planner_config(config)
+        supplied = inner.get("limits")
+        if supplied is not None:
+            require(isinstance(supplied, dict), "invalid_planner_config", "planner.limits must be a JSON object.", 2)
+            extra = set(supplied.keys()) - _LIMIT_KEYS
+            require(not extra, "invalid_planner_config", f"Unknown planner.limits keys: {', '.join(sorted(extra))}.", 2)
+            raw_limits = supplied
+    merged = {**DEFAULT_PLANNER_LIMITS, **raw_limits}
+    for key in ("max_calls", "max_total_bytes", "max_request_bytes", "max_response_bytes"):
+        val = merged[key]
+        require(type(val) is int and val >= 1, "invalid_planner_config", f"planner.limits.{key} must be a positive integer.", 2)
+    for key in ("max_total_seconds", "stage_timeout_seconds"):
+        val = merged[key]
+        require(
+            isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0,
+            "invalid_planner_config",
+            f"planner.limits.{key} must be a positive number.",
+            2,
+        )
+    return PlannerBudget(
+        max_calls=int(merged["max_calls"]),
+        max_total_bytes=int(merged["max_total_bytes"]),
+        max_request_bytes=int(merged["max_request_bytes"]),
+        max_response_bytes=int(merged["max_response_bytes"]),
+        max_total_seconds=float(merged["max_total_seconds"]),
+        stage_timeout_seconds=float(merged["stage_timeout_seconds"]),
+    )
+
+
+def _validate_endpoint(provider: str, endpoint: str, *, allow_custom_endpoint: bool) -> str:
+    require(isinstance(endpoint, str) and bool(endpoint.strip()), "unavailable_route", f"Empty endpoint for provider {provider!r}.", 3)
+    parsed = urlparse(endpoint.strip())
+    require(
+        parsed.scheme in ("http", "https") and bool(parsed.hostname),
+        "unavailable_route",
+        f"Invalid endpoint URL scheme/host for provider {provider!r}.",
+        3,
+    )
+    host = (parsed.hostname or "").lower()
+    if provider == "local-ollama" and host not in _LOOPBACK_HOSTS and not allow_custom_endpoint:
+        raise Refusal(
+            "unavailable_route",
+            f"local-ollama endpoint host {host!r} is not loopback; set allow_custom_endpoint=true to permit it.",
+            3,
+        )
+    spec = SUPPORTED_PROVIDERS[provider]
+    default_ep = spec["default_endpoint"]
+    if default_ep is not None and endpoint.strip() != default_ep and not allow_custom_endpoint:
+        raise Refusal(
+            "unavailable_route",
+            f"Custom endpoint override for provider {provider!r} requires allow_custom_endpoint=true.",
+            3,
+        )
+    if provider != "local-ollama" and parsed.scheme != "https" and host not in _LOOPBACK_HOSTS:
+        raise Refusal(
+            "unavailable_route",
+            f"Non-loopback endpoint for provider {provider!r} must use https.",
+            3,
+        )
+    return endpoint.strip()
+
+
+def resolve_stage_routes(
+    config: dict[str, Any],
+    *,
+    env: dict[str, str] | None = None,
+    require_credentials: bool = True,
+) -> dict[str, ResolvedStageRoute]:
+    """Resolve and validate one effective route per planning stage with zero hidden fallback."""
+    inner = _unwrap_planner_config(config)
+    allowed_inner = {"schema", "default", "stages", "limits"}
+    extra_inner = set(inner.keys()) - allowed_inner
+    require(
+        not extra_inner,
+        "invalid_planner_config",
+        f"Unknown planner config keys: {', '.join(sorted(extra_inner))}.",
+        2,
+    )
+    default_cfg = inner.get("default")
+    require(isinstance(default_cfg, dict), "unavailable_route", "planner.default must specify provider and model.", 3)
+    extra_def = set(default_cfg.keys()) - _ROUTE_KEYS
+    require(not extra_def, "invalid_planner_config", f"Unknown planner.default keys: {', '.join(sorted(extra_def))}.", 2)
+
+    stages_cfg = inner.get("stages") or {}
+    require(isinstance(stages_cfg, dict), "invalid_planner_config", "planner.stages must be a JSON object.", 2)
+    unknown_stages = set(stages_cfg.keys()) - set(PLANNER_STAGES)
+    require(
+        not unknown_stages,
+        "unavailable_route",
+        f"Unknown planner stage override(s): {', '.join(sorted(unknown_stages))}.",
+        3,
+    )
+
+    budget = build_planner_budget(config)
+    active_env = os.environ if env is None else env
+    resolved: dict[str, ResolvedStageRoute] = {}
+
+    for stage in PLANNER_STAGES:
+        override = stages_cfg.get(stage)
+        if override is not None:
+            require(isinstance(override, dict), "invalid_planner_config", f"planner.stages.{stage} must be a JSON object.", 2)
+            extra_ov = set(override.keys()) - _ROUTE_KEYS
+            require(
+                not extra_ov,
+                "invalid_planner_config",
+                f"Unknown planner.stages.{stage} keys: {', '.join(sorted(extra_ov))}.",
+                2,
+            )
+            effective = {**default_cfg, **override}
+            # Changing provider without explicitly specifying endpoint/api_key_env must not inherit
+            # the default provider's endpoint or credential variable name.
+            if "provider" in override and override["provider"] != default_cfg.get("provider"):
+                if "endpoint" not in override:
+                    effective.pop("endpoint", None)
+                if "api_key_env" not in override:
+                    effective.pop("api_key_env", None)
+            overridden = True
+        else:
+            effective = dict(default_cfg)
+            overridden = False
+
+        provider = effective.get("provider")
+        require(
+            isinstance(provider, str) and provider in SUPPORTED_PROVIDERS,
+            "unavailable_route",
+            f"Unsupported planner provider for stage {stage!r}: {provider!r}.",
+            3,
+        )
+        spec = SUPPORTED_PROVIDERS[provider]
+
+        model = effective.get("model")
+        require(
+            isinstance(model, str) and bool(model.strip()),
+            "unavailable_route",
+            f"Missing or empty model ID for stage {stage!r} (provider {provider!r}).",
+            3,
+        )
+        model = model.strip()
+
+        allow_custom = bool(effective.get("allow_custom_endpoint", False))
+        endpoint = effective.get("endpoint")
+        if endpoint is None:
+            if spec["requires_explicit_endpoint"]:
+                raise Refusal(
+                    "unavailable_route",
+                    f"Provider {provider!r} for stage {stage!r} requires an explicit endpoint.",
+                    3,
+                )
+            endpoint = spec["default_endpoint"]
+        endpoint = _validate_endpoint(provider, str(endpoint), allow_custom_endpoint=allow_custom)
+
+        api_key_env = effective.get("api_key_env", spec["default_api_key_env"])
+        if api_key_env is not None:
+            require(
+                isinstance(api_key_env, str) and bool(api_key_env.strip()),
+                "unavailable_route",
+                f"Invalid api_key_env for stage {stage!r}.",
+                3,
+            )
+            api_key_env = api_key_env.strip()
+
+        if require_credentials and spec["requires_api_key"]:
+            require(
+                api_key_env is not None and bool((active_env.get(api_key_env) or "").strip()),
+                "missing_credentials",
+                f"Missing credential environment variable {api_key_env!r} for stage {stage!r} (provider {provider!r}).",
+                3,
+            )
+
+        timeout = effective.get("timeout_seconds", budget.stage_timeout_seconds)
+        require(
+            isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and timeout > 0,
+            "invalid_planner_config",
+            f"Invalid timeout_seconds for stage {stage!r}.",
+            2,
+        )
+        resolved[stage] = ResolvedStageRoute(
+            stage=stage,
+            provider=provider,
+            protocol=str(spec["protocol"]),
+            model=model,
+            endpoint=endpoint,
+            api_key_env=api_key_env,
+            timeout_seconds=min(float(timeout), budget.max_total_seconds),
+            overridden=overridden,
+        )
+
+    return resolved
+
+
+def validate_stage_input_envelope(envelope: dict[str, Any], *, expected_stage: str | None = None) -> dict[str, Any]:
+    """Validate the closed common stage input envelope ``sensei.manager.<stage>-input/1.0``."""
+    closed(envelope, ENVELOPE_FIELDS, "stage_input_envelope")
+    stage = envelope["stage"]
+    require(stage in PLANNER_STAGES, "invalid_contract", f"Unknown planner stage: {stage!r}.", 2)
+    if expected_stage is not None:
+        require(stage == expected_stage, "invalid_contract", f"Expected stage {expected_stage!r}, got {stage!r}.", 2)
+    require(
+        envelope["schema"] == STAGE_INPUT_SCHEMAS[stage],
+        "unsupported_schema",
+        f"Stage {stage!r} requires schema {STAGE_INPUT_SCHEMAS[stage]!r}, got {envelope['schema']!r}.",
+        2,
+    )
+    subject = envelope["subject"]
+    closed(subject, SUBJECT_FIELDS, "stage_input_envelope.subject")
+    require(isinstance(subject["repo"], str) and bool(subject["repo"].strip()), "invalid_contract", "subject.repo must be nonempty text.", 2)
+    require(isinstance(subject["base"], str) and COMMIT.fullmatch(subject["base"]) is not None, "invalid_source", "subject.base must be an immutable commit hash.", 2)
+    if subject["head"] is not None:
+        require(isinstance(subject["head"], str) and COMMIT.fullmatch(subject["head"]) is not None, "invalid_source", "subject.head must be a commit hash or null.", 2)
+    require(isinstance(envelope["request_digest"], str) and HEX.fullmatch(envelope["request_digest"]) is not None, "invalid_contract", "request_digest must be a 64-hex SHA-256.", 2)
+    upstream = envelope["upstream"]
+    require(isinstance(upstream, list), "invalid_contract", "upstream must be a list.", 2)
+    for idx, ref in enumerate(upstream):
+        closed(ref, UPSTREAM_REF_FIELDS, f"stage_input_envelope.upstream[{idx}]")
+        require(isinstance(ref["artifact_id"], str) and bool(ref["artifact_id"].strip()), "invalid_contract", "upstream.artifact_id must be nonempty text.", 2)
+        for key in ("artifact_digest", "projection_digest"):
+            require(isinstance(ref[key], str) and HEX.fullmatch(ref[key]) is not None, "invalid_contract", f"upstream.{key} must be a 64-hex SHA-256.", 2)
+    payload = envelope["payload"]
+    require(isinstance(payload, dict), "invalid_contract", "payload must be a JSON object.", 2)
+    expected_digest = sha({
+        "schema": envelope["schema"],
+        "stage": envelope["stage"],
+        "subject": envelope["subject"],
+        "upstream": envelope["upstream"],
+        "payload": envelope["payload"],
+    })
+    require(envelope["request_digest"] == expected_digest, "invalid_contract", "request_digest does not match envelope contents.", 2)
+    return envelope
+
+
+__all__ = [
+    "ARCHITECTURE_INPUT_SCHEMA",
+    "ARCHITECTURE_PROPOSAL_SCHEMA",
+    "DEFAULT_PLANNER_LIMITS",
+    "DELIVERY_INPUT_SCHEMA",
+    "DELIVERY_PLAN_SCHEMA",
+    "ENVELOPE_FIELDS",
+    "PLANNER_CONFIG_SCHEMA",
+    "PLANNER_RUN_RECEIPT_SCHEMA",
+    "PLANNER_STAGES",
+    "PRODUCT_BRIEF_SCHEMA",
+    "PRODUCT_INPUT_SCHEMA",
+    "STAGE_INPUT_SCHEMAS",
+    "STAGE_OUTPUT_SCHEMAS",
+    "STAGE_RECEIPT_SCHEMA",
+    "SUBJECT_FIELDS",
+    "SUPPORTED_PROVIDERS",
+    "UPSTREAM_REF_FIELDS",
+    "PlannerBudget",
+    "ResolvedStageRoute",
+    "build_planner_budget",
+    "resolve_stage_routes",
+    "validate_stage_input_envelope",
+]
