@@ -1,0 +1,244 @@
+"""Tests for ManagerSensei #106 multi-story notes edit-and-restart pilot harness."""
+from __future__ import annotations
+
+import importlib.util
+import json
+import sys
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+PILOT_DIR = REPO_ROOT / "examples" / "pilot-106"
+
+
+def _load_pilot_module():
+    saved_path = list(sys.path)
+    try:
+        spec = importlib.util.spec_from_file_location("run_pilot_106", PILOT_DIR / "run_pilot_106.py")
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    finally:
+        sys.path[:] = saved_path
+
+
+class TestPilot106(unittest.TestCase):
+    def test_offline_dry_run_passes_full_journal_ledger_and_negative_controls(self) -> None:
+        mod = _load_pilot_module()
+        with TemporaryDirectory() as td:
+            rep, rc = mod.run_pilot(
+                live=False,
+                work_dir=Path(td) / "work",
+                max_provider_calls=64,
+                manager_cmd=[sys.executable, "-m", "manager_sensei"],
+            )
+        self.assertEqual(rc, 0, json.dumps(rep, indent=2))
+        self.assertEqual(rep["pilot_status"], "passed")
+        self.assertEqual(rep["mode"], "offline_dry_run")
+        self.assertIs(rep["delivery_authorized"], False)
+        self.assertEqual(rep["fabricated_passes"], 0)
+        self.assertEqual(rep["metrics"]["provider_calls"], 0)
+        self.assertTrue(rep["metrics"]["qa_ok"])
+        self.assertTrue(rep["metrics"]["all_reviews_approved"])
+        self.assertTrue(rep["metrics"]["all_stories_verified"])
+        self.assertTrue(rep["metrics"]["manager_gate_passed"])
+        self.assertTrue(rep["metrics"]["all_negative_controls_blocked"])
+        self.assertTrue(rep["manager_gate"]["resume_identical_ledger"])
+        self.assertTrue(rep["offline_readback_ok"])
+        self.assertTrue(rep["cleanup"]["disposable_repo_deleted"])
+        self.assertEqual(rep["qa_matrix"]["O"]["verdict"], "failed")
+        self.assertEqual(rep["qa_matrix"]["B"]["verdict"], "passed")
+        self.assertEqual(rep["qa_matrix"]["B_bad"]["verdict"], "failed")
+        self.assertEqual(rep["qa_matrix"]["B_landed"]["verdict"], "passed")
+        self.assertEqual(rep["manager_gate"]["delivery_ledger_schema"], "sensei.manager.delivery-ledger/1.0")
+        for key in ("missing_qa", "swapped_commit", "self_claim_for_qa", "unapproved_review"):
+            self.assertTrue(rep["manager_gate"]["negative_controls"][key]["blocked"], key)
+        swapped = rep["manager_gate"]["negative_controls"]["swapped_commit"]
+        self.assertEqual(swapped["decision"], "blocked")
+        self.assertIn("ledger_cross_receipt_commit_mismatch:S2|pre-release", swapped["blockers"])
+        self.assertTrue(any("OB-S1-integrated" in b for b in rep["manager_gate"]["negative_controls"]["missing_qa"]["blockers"]))
+        self.assertTrue(any("Receipt role 'code' != handoff role 'qa'" in b for b in rep["manager_gate"]["negative_controls"]["self_claim_for_qa"]["blockers"]))
+        self.assertTrue(any("OB-S1-review" in b for b in rep["manager_gate"]["negative_controls"]["unapproved_review"]["blockers"]))
+
+    def test_live_mode_fails_closed_when_prerequisites_missing(self) -> None:
+        mod = _load_pilot_module()
+        with patch.object(mod.shutil, "which", return_value=None), patch.dict("os.environ", {"OLLAMA_API_KEY": ""}, clear=False):
+            rep, rc = mod.run_pilot(live=True, work_dir=None, max_provider_calls=64)
+        self.assertEqual(rc, 3)
+        self.assertEqual(rep["pilot_status"], "held_missing_external_prerequisites")
+        self.assertIs(rep["delivery_authorized"], False)
+        self.assertEqual(rep["fabricated_passes"], 0)
+        self.assertIn("missing_env:OLLAMA_API_KEY", rep["missing_prerequisites"])
+        self.assertIn("missing_cli:qa-sensei", rep["missing_prerequisites"])
+
+    def test_fault_and_baseline_substitutions_differ_from_target(self) -> None:
+        import types
+        mod = _load_pilot_module()
+        self.assertNotEqual(mod.FAULT_BAD_APP_PY, mod.TARGET_APP_PY)
+        self.assertNotEqual(mod.BASELINE_APP_PY, mod.TARGET_APP_PY)
+        self.assertIn("omits datastore update", mod.FAULT_BAD_APP_PY)
+        self.assertIn("without forwarding to datastore", mod.BASELINE_APP_PY)
+        for src in (mod.TARGET_APP_PY, mod.FAULT_BAD_APP_PY, mod.BASELINE_APP_PY):
+            self.assertNotIn("__PILOT106_UPDATE_NOTE_BODY__", src)
+        self.assertIn('self._memory[note_id] = updated', mod.FAULT_BAD_APP_PY)
+        # Verify fault-control NotesService.update_note caches edits in memory without POSTing to datastore.
+        ns: dict = {"__name__": "src.service.app", "__package__": "src.service"}
+        fake_ui = types.ModuleType("src.browser.ui")
+        fake_ui.render_index = lambda *a, **kw: b""
+        fake_ui.render_note_detail = lambda *a, **kw: b""
+        pkg = types.ModuleType("src")
+        browser_pkg = types.ModuleType("src.browser")
+        svc_pkg = types.ModuleType("src.service")
+        with patch.dict(sys.modules, {"src": pkg, "src.browser": browser_pkg, "src.browser.ui": fake_ui, "src.service": svc_pkg}):
+            exec(compile(mod.FAULT_BAD_APP_PY, "fault_app.py", "exec"), ns)
+        called_post = []
+        orig_http = ns["_http_json"]
+        def spy_http(url, *, method="GET", payload=None, timeout=5.0):
+            if method == "POST":
+                called_post.append(url)
+                raise AssertionError("B_bad must not POST edits to datastore")
+            return 200, {"id": "n1", "title": "t", "text": "orig", "created_at": "2026-01-01T00:00:00+00:00", "updated_at": "2026-01-01T00:00:00+00:00"}
+        ns["_http_json"] = spy_http
+        svc = ns["NotesService"](datastore_url="http://ds.invalid:8081", mode="durable")
+        st, updated = svc.update_note("n1", text="edited")
+        self.assertEqual(st, 200)
+        self.assertEqual(updated["text"], "edited")
+        self.assertEqual(called_post, [])
+        self.assertIn("n1", svc._memory)
+        self.assertIsNotNone(orig_http)
+
+    def test_review_envelope_offline_digests_match_payload_bytes(self) -> None:
+        import subprocess
+        mod = _load_pilot_module()
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "-C", str(repo), "init", "-b", "main"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.invalid"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+            (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "a.py"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "base"], check=True, capture_output=True)
+            base_sha = mod._git(repo, "rev-parse", "HEAD")
+            (repo / "a.py").write_text("x = 2\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "a.py"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "head"], check=True, capture_output=True)
+            head_sha = mod._git(repo, "rev-parse", "HEAD")
+            diff_bytes = mod._git(repo, "diff", "--no-ext-diff", "--no-textconv", "--binary", base_sha, head_sha, "--", binary=True)
+            rev = mod._run_review(
+                review_bin=None, repo=repo, base_sha=base_sha, head_sha=head_sha,
+                diff_sha256=mod._sha256_bytes(diff_bytes), policy_sha256="a" * 64,
+                work_dir=root / "reviews", review_id="R-test", live_llm=False,
+                model="fixture-v1", budget=mod.ProviderBudget(),
+            )
+            env = rev["result_envelope"]
+            self.assertEqual(env["request_sha256"], rev["request_sha256"])
+            self.assertEqual(env["result_sha256"], mod._sha256_bytes(rev["result_bytes"]))
+            self.assertEqual(env["outcome_sha256"], mod._sha256_bytes(rev["outcome_bytes"]))
+
+    def test_review_missing_cli_output_fails_closed_incomplete(self) -> None:
+        import subprocess
+        from types import SimpleNamespace
+        mod = _load_pilot_module()
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "-C", str(repo), "init", "-b", "main"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.invalid"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+            (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "a.py"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "base"], check=True, capture_output=True)
+            base_sha = mod._git(repo, "rev-parse", "HEAD")
+            (repo / "a.py").write_text("x = 2\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "a.py"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "head"], check=True, capture_output=True)
+            head_sha = mod._git(repo, "rev-parse", "HEAD")
+            diff_bytes = mod._git(repo, "diff", "--no-ext-diff", "--no-textconv", "--binary", base_sha, head_sha, "--", binary=True)
+            diff_sha = mod._sha256_bytes(diff_bytes)
+
+            def fake_run(cmd, **_kw):
+                if "plan" in cmd:
+                    return SimpleNamespace(
+                        returncode=0,
+                        stdout=json.dumps({"inventory": {"diff_sha256": diff_sha, "paths": ["a.py"], "hunks": [{"path": "a.py", "index": 0}]}}),
+                        stderr="",
+                    )
+                # Simulate review CLI exiting 0 WITHOUT writing --output JSON file.
+                return SimpleNamespace(returncode=0, stdout="", stderr="missing output")
+
+            with patch.object(mod, "_run_cmd", side_effect=fake_run):
+                rev = mod._run_review(
+                    review_bin="review-sensei", repo=repo, base_sha=base_sha, head_sha=head_sha,
+                    diff_sha256=diff_sha, policy_sha256="a" * 64,
+                    work_dir=root / "reviews", review_id="R-missing", live_llm=True,
+                    model="m", budget=mod.ProviderBudget(),
+                )
+            self.assertEqual(rev["verdict"], "incomplete")
+            self.assertFalse(rev["result_envelope"]["coverage_complete"])
+
+    def test_review_live_passes_symbol_context_and_instructions(self) -> None:
+        import subprocess
+        from types import SimpleNamespace
+        mod = _load_pilot_module()
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "-C", str(repo), "init", "-b", "main"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.invalid"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+            (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "a.py"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "base"], check=True, capture_output=True)
+            base_sha = mod._git(repo, "rev-parse", "HEAD")
+            (repo / "a.py").write_text("x = 2\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "a.py"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "head"], check=True, capture_output=True)
+            head_sha = mod._git(repo, "rev-parse", "HEAD")
+            diff_bytes = mod._git(repo, "diff", "--no-ext-diff", "--no-textconv", "--binary", base_sha, head_sha, "--", binary=True)
+            diff_sha = mod._sha256_bytes(diff_bytes)
+
+            captured_cmds: list[list[str]] = []
+
+            def fake_run(cmd, **_kw):
+                captured_cmds.append(list(cmd))
+                if "plan" in cmd:
+                    return SimpleNamespace(
+                        returncode=0,
+                        stdout=json.dumps({"inventory": {"diff_sha256": diff_sha, "paths": ["a.py"], "hunks": [{"path": "a.py", "index": 0}]}}),
+                        stderr="",
+                    )
+                if "envelope" in cmd:
+                    return SimpleNamespace(returncode=0, stdout="{}", stderr="")
+                out_idx = cmd.index("--output") + 1
+                Path(cmd[out_idx]).write_text(json.dumps({"summary": "ok", "comments": [], "coverage": {"complete": True}}), encoding="utf-8")
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            with patch.object(mod, "_run_cmd", side_effect=fake_run):
+                rev = mod._run_review(
+                    review_bin="review-sensei", repo=repo, base_sha=base_sha, head_sha=head_sha,
+                    diff_sha256=diff_sha, policy_sha256="a" * 64,
+                    work_dir=root / "reviews", review_id="R-ctx", live_llm=True,
+                    model="m", budget=mod.ProviderBudget(),
+                )
+            self.assertEqual(rev["verdict"], "approved")
+            live_cmd = next(c for c in captured_cmds if "--provider" in c)
+            self.assertIn("--context-root", live_cmd)
+            self.assertEqual(live_cmd[live_cmd.index("--context-root") + 1], str(repo))
+            self.assertIn("--enable-symbol-context", live_cmd)
+            self.assertIn("--symbol-context-allowed-path", live_cmd)
+            self.assertEqual(live_cmd[live_cmd.index("--symbol-context-allowed-path") + 1], "src/**")
+            self.assertIn("--instructions", live_cmd)
+            instr = live_cmd[live_cmd.index("--instructions") + 1]
+            self.assertIn("KeyError -> 404", instr)
+            self.assertIn("_http_json", instr)
+
+
+if __name__ == "__main__":
+    unittest.main()

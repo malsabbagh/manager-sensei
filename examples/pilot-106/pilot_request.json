@@ -1,0 +1,45 @@
+{
+  "initiative_id": "notes-edit-restart-106",
+  "input_kind": "prd",
+  "slice_mode": "multi_phase",
+  "title": "Edit a saved note and verify persistence across reload and restart",
+  "goal": "A person edits a saved note, sees the saved confirmation and exact changed text, and returns after reload and service restart to the same note with unchanged created_at, updated updated_at, and preserved unrelated notes.",
+  "requirement_ref": "docs/requirements/pilot-106-notes-edit-restart.md",
+  "requirements": [
+    "Durable storage update with stable ID, immutable created_at, updated updated_at on edit, and rejection of malformed input without overwriting existing data (C-store).",
+    "Service and browser edit flow with saved confirmation, exact changed text, reopen same note, preserved unrelated notes, and visible failure on malformed edit without overwriting data (C-edit).",
+    "Integrated restart persistence across app container replacement while datastore persists, with fresh browser verification and fault control catching lost edits (C-restart)."
+  ],
+  "examples": [
+    "Create Note 1 and Note 2 -> malformed edit on Note 1 shows error and preserves Note 1 -> valid edit shows Saved and updates updated_at while keeping created_at and Note 2 -> replace app container -> fresh browser verifies Note 1 edited text and timestamps plus Note 2 intact."
+  ],
+  "non_goals": [
+    "No production deployment or remote product merge.",
+    "No cloud sync or multi-user authentication."
+  ],
+  "constraints": [
+    "Pure Python 3.11+ stdlib only in the disposable notes application.",
+    "One bounded Code writer per story; independent Review for each story and integrated diff.",
+    "Independent OCI image builds directly from git archive of candidate B and landed B_landed.",
+    "Every gate reports delivery_authorized=false and fabricated_passes=0."
+  ],
+  "decision_owner": "pilot-owner",
+  "repository": "synthetic/notes-edit-restart-106",
+  "base_commit": "0000000000000000000000000000000000000000",
+  "baseline_required": true,
+  "release_check_required": true,
+  "hosted_review_required": false,
+  "code_profile": "cli:code-sensei",
+  "review_profile": "cli:review-sensei:local-ollama",
+  "qa_profile": "cli:qa-sensei",
+  "manager_profile": "cli:manager-sensei",
+  "oracle_ref": "examples/pilot-106/expected_oracle.json",
+  "oracle_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "write_paths": [
+    "src/storage/",
+    "src/service/",
+    "src/browser/"
+  ],
+  "max_handoffs": 32,
+  "per_task_attempts": 1
+}

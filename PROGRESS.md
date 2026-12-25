@@ -577,6 +577,33 @@ replay, and `#119` installed-wheel live qualification):
   qualification (owned by Daybreak); `#106` remains open pending four-CLI
   delivery acceptance.
 
+## Live #106 four-CLI delivery acceptance
+
+- Real multi-story `notes-edit-restart-106` delivery passed live on
+  `ubuntu-latest` (`linux/x86_64`) across installed `manager-sensei 0.1.0a1`,
+  `code-sensei 0.1.0a1` (`9e7f11b4`), `qa-sensei 0.1.0a2` (`2ed28da7`), and
+  `review-sensei 0.9.11` (`58c8150987`) via
+  [run `51852499414`, job `160308398933`](https://github.com/malsabbagh/manager-sensei/actions/runs/51852499414/job/160308398933)
+  (`bd4d51d`, `5` provider calls, `243.094s`, `delivery_authorized: false`,
+  `fabricated_passes: 0`).
+- `S1`/`S2` passed `code-sensei delivery-integrity reconcile`
+  (`verified_pass`) and live `review-sensei` `0.9.11` with trusted base-snapshot
+  symbol context (`R-S1`, `R-S2`, `R-int-OB` all `approved`).
+- Independent `git archive` Docker builds + real Playwright Chromium QA matrix:
+  `O=failed`, `B=passed`, `B_bad=failed`, `B_landed=passed` (all
+  `cleanup_status: "clean"`), distinct `pre_merge` (`br-ed86de0459265f55`) and
+  `landed` (`br-50b0815fb47b811a`) build receipts.
+- Manager `#120` `sensei.manager.delivery-ledger/1.0` passed
+  (`pre_merge_decision: "passed"`, `initiative_decision: "passed"`,
+  `resume_identical_ledger: true`, `offline_readback_ok: true`,
+  `disposable_repo_deleted: true`), blocking all 4 negative controls
+  (`missing_qa`, `self_claim_for_qa`, `swapped_commit`, `unapproved_review`).
+- Companion push run `51852493499` / `160308379851` honestly held before
+  `B_landed` on a live `R-S1-r4` finding (`_next_updated_at` lock sleep / clock
+  drift). See [docs/pilot-106.md](docs/pilot-106.md) for exact SHAs, digests,
+  and scope limits (`review_install.py` / `code-sensei` `0.9.5` pin vs `0.9.11`,
+  `#121` Daybreak separate, `#123`–`#126` excluded).
+
 ## Recording future progress
 
 Use a milestone issue for each bounded roadmap item. Record its acceptance

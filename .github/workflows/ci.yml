@@ -346,6 +346,94 @@ jobs:
           path: ${{ runner.temp }}/stage2-report.json
           if-no-files-found: warn
 
+  pilot-106:
+    name: pilot-106
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: '3.12'
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          repository: malsabbagh/code-sensei
+          ref: 9e7f11b41ffe99c23bbbb4e59e31aed4317860be
+          path: pilot106-src/code
+          persist-credentials: false
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          repository: malsabbagh/qa-sensei
+          ref: 2ed28da76a78c07f0bb88273e0767fb19d637f41
+          path: pilot106-src/qa
+          persist-credentials: false
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          repository: malsabbagh/review-sensei
+          ref: 58c815098713f0ecbf036161a006f882d4f2b937
+          path: pilot106-src/review
+          persist-credentials: false
+      - name: Install all four Sensei wheels and Playwright Chromium
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker info --format '{{.ServerVersion}} {{.OSType}}/{{.Architecture}}'
+          python -m pip install "build>=1.2,<2" "setuptools>=77,<85" wheel playwright
+          python -m playwright install --with-deps chromium
+          mkdir -p "$RUNNER_TEMP/pilot106-wheels"
+          python -m pip wheel --no-deps --no-build-isolation --wheel-dir "$RUNNER_TEMP/pilot106-wheels" \
+            . pilot106-src/code pilot106-src/qa pilot106-src/review
+          python -m pip install "$RUNNER_TEMP/pilot106-wheels"/*.whl
+          qa-sensei capabilities --profiles --json
+      - name: Run live #106 multi-story notes edit-and-restart pilot
+        shell: bash
+        env:
+          OLLAMA_API_KEY: ${{ secrets.OLLAMA_API_KEY }}
+          PILOT_106_MODEL: deepseek-v4.1-flash:1214-cloud
+        run: |
+          set -euo pipefail
+          # Allow unprivileged user namespaces for Playwright Chromium on Ubuntu 24.04 runners.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          rc=0
+          python examples/pilot-106/run_pilot_106.py \
+            --live \
+            --max-provider-calls 64 \
+            --work-dir "$RUNNER_TEMP/pilot106-work" \
+            --output "$RUNNER_TEMP/pilot106-report.json" || rc=$?
+          if [ -f "$RUNNER_TEMP/pilot106-report.json" ]; then
+            cat "$RUNNER_TEMP/pilot106-report.json"
+          fi
+          if [ "$rc" -ne 0 ]; then
+            exit "$rc"
+          fi
+          python - "$RUNNER_TEMP/pilot106-report.json" <<'PY'
+          import json, sys
+          rep = json.loads(open(sys.argv[1], encoding="utf-8").read())
+          assert rep["pilot_status"] == "passed", rep
+          assert rep["mode"] == "live"
+          assert rep["delivery_authorized"] is False
+          assert rep["fabricated_passes"] == 0
+          assert rep["build_receipts"]["distinct_identities"] is True
+          assert rep["build_receipts"]["built_from_git_archive"] is True
+          assert rep["metrics"]["qa_ok"] is True
+          assert rep["metrics"]["all_reviews_approved"] is True
+          assert rep["metrics"]["all_stories_verified"] is True
+          assert rep["stories"]["S1"]["integrity_status"] == "verified_pass"
+          assert rep["stories"]["S2"]["integrity_status"] == "verified_pass"
+          assert rep["metrics"]["manager_gate_passed"] is True
+          assert rep["metrics"]["all_negative_controls_blocked"] is True
+          assert rep["offline_readback_ok"] is True
+          print("PILOT_106_LIVE_ACCEPTED", json.dumps(rep["metrics"], sort_keys=True))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: pilot-106-report
+          path: ${{ runner.temp }}/pilot106-report.json
+          if-no-files-found: warn
+
   m2-live-lock:
     name: m2-live-lock
     runs-on: ubuntu-latest

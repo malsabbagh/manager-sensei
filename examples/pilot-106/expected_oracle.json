@@ -1,0 +1,57 @@
+{
+  "schema": "sensei.manager.pilot-106-oracle/1.0",
+  "issue": "malsabbagh/manager-sensei#106",
+  "frozen_before_generation": true,
+  "max_provider_calls": 64,
+  "criteria": {
+    "C-store": {
+      "story_id": "S1",
+      "must_satisfy": [
+        "create_returns_stable_id_created_at_and_updated_at",
+        "edit_preserves_id_and_created_at_and_updates_updated_at",
+        "malformed_edit_empty_whitespace_non_string_or_oversized_rejected_without_overwrite",
+        "edit_persists_across_store_reload_from_disk",
+        "unrelated_notes_remain_unchanged"
+      ]
+    },
+    "C-edit": {
+      "story_id": "S2",
+      "must_satisfy": [
+        "browser_creates_note1_and_unrelated_note2",
+        "malformed_edit_returns_400_shows_visible_error_banner_and_preserves_note1",
+        "valid_edit_shows_saved_confirmation_and_exact_edited_text",
+        "reopen_same_note_shows_stable_id_immutable_created_at_and_changed_updated_at",
+        "unrelated_note2_preserved_verbatim"
+      ]
+    },
+    "C-restart": {
+      "scope": "integrated",
+      "must_satisfy": [
+        "baseline_O_fails_restart_persistence_with_clean_cleanup",
+        "app_container_replaced_with_new_instance_id_same_datastore_and_volume",
+        "fresh_clean_browser_context_reads_edited_note1_same_id_immutable_created_at_changed_updated_at",
+        "unrelated_note2_intact_after_app_restart",
+        "fault_control_B_bad_loses_edit_after_restart_with_clean_cleanup"
+      ]
+    },
+    "C-release": {
+      "scope": "release",
+      "must_satisfy": [
+        "independent_build_from_git_archive_B_landed_distinct_from_B",
+        "distinct_build_receipt_and_operation_id_with_verified_lineage",
+        "full_edit_and_restart_journey_passes_on_B_landed_with_clean_cleanup"
+      ]
+    }
+  },
+  "negative_controls": [
+    "missing_mandatory_qa_receipt_blocked",
+    "swapped_commit_receipt_blocked",
+    "false_producer_self_claim_blocked",
+    "unapproved_review_verdict_blocked"
+  ],
+  "authority_invariants": {
+    "delivery_authorized": false,
+    "fabricated_passes": 0,
+    "zero_planning_triggered_dispatch": true
+  }
+}
