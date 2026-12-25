@@ -14,11 +14,15 @@ PILOT_DIR = REPO_ROOT / "examples" / "pilot-106"
 
 
 def _load_pilot_module():
-    spec = importlib.util.spec_from_file_location("run_pilot_106", PILOT_DIR / "run_pilot_106.py")
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    saved_path = list(sys.path)
+    try:
+        spec = importlib.util.spec_from_file_location("run_pilot_106", PILOT_DIR / "run_pilot_106.py")
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    finally:
+        sys.path[:] = saved_path
 
 
 class TestPilot106(unittest.TestCase):
@@ -55,6 +59,9 @@ class TestPilot106(unittest.TestCase):
         swapped = rep["manager_gate"]["negative_controls"]["swapped_commit"]
         self.assertEqual(swapped["decision"], "blocked")
         self.assertIn("ledger_cross_receipt_commit_mismatch:S2|pre-release", swapped["blockers"])
+        self.assertTrue(any("OB-S1-integrated" in b for b in rep["manager_gate"]["negative_controls"]["missing_qa"]["blockers"]))
+        self.assertTrue(any("Receipt role 'code' != handoff role 'qa'" in b for b in rep["manager_gate"]["negative_controls"]["self_claim_for_qa"]["blockers"]))
+        self.assertTrue(any("OB-S1-review" in b for b in rep["manager_gate"]["negative_controls"]["unapproved_review"]["blockers"]))
 
     def test_live_mode_fails_closed_when_prerequisites_missing(self) -> None:
         mod = _load_pilot_module()
@@ -68,11 +75,37 @@ class TestPilot106(unittest.TestCase):
         self.assertIn("missing_cli:qa-sensei", rep["missing_prerequisites"])
 
     def test_fault_and_baseline_substitutions_differ_from_target(self) -> None:
+        import types
         mod = _load_pilot_module()
         self.assertNotEqual(mod.FAULT_BAD_APP_PY, mod.TARGET_APP_PY)
         self.assertNotEqual(mod.BASELINE_APP_PY, mod.TARGET_APP_PY)
         self.assertIn("omits datastore update", mod.FAULT_BAD_APP_PY)
         self.assertIn('NOTES_MODE", "memory"', mod.BASELINE_APP_PY)
+        # Verify fault-control NotesService.update_note caches edits in memory without POSTing to datastore.
+        ns: dict = {"__name__": "src.service.app", "__package__": "src.service"}
+        fake_ui = types.ModuleType("src.browser.ui")
+        fake_ui.render_index = lambda *a, **kw: b""
+        fake_ui.render_note_detail = lambda *a, **kw: b""
+        pkg = types.ModuleType("src")
+        browser_pkg = types.ModuleType("src.browser")
+        svc_pkg = types.ModuleType("src.service")
+        with patch.dict(sys.modules, {"src": pkg, "src.browser": browser_pkg, "src.browser.ui": fake_ui, "src.service": svc_pkg}):
+            exec(compile(mod.FAULT_BAD_APP_PY, "fault_app.py", "exec"), ns)
+        called_post = []
+        orig_http = ns["_http_json"]
+        def spy_http(url, *, method="GET", payload=None, timeout=5.0):
+            if method == "POST":
+                called_post.append(url)
+                raise AssertionError("B_bad must not POST edits to datastore")
+            return 200, {"id": "n1", "title": "t", "text": "orig", "created_at": "2026-01-01T00:00:00+00:00", "updated_at": "2026-01-01T00:00:00+00:00"}
+        ns["_http_json"] = spy_http
+        svc = ns["NotesService"](datastore_url="http://ds.invalid:8081", mode="durable")
+        st, updated = svc.update_note("n1", text="edited")
+        self.assertEqual(st, 200)
+        self.assertEqual(updated["text"], "edited")
+        self.assertEqual(called_post, [])
+        self.assertIn("n1", svc._memory)
+        self.assertIsNotNone(orig_http)
 
     def test_review_envelope_offline_digests_match_payload_bytes(self) -> None:
         import subprocess

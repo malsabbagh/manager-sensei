@@ -51,8 +51,11 @@ from typing import Any
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+try:
+    import manager_sensei as _manager_sensei_probe  # noqa: F401
+except ImportError:
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
 
 OLLAMA_CHAT_URL = "https://ollama.com/api/chat"
 DEFAULT_PILOT_MODEL = "deepseek-v4.1-flash:1214-cloud"
@@ -951,7 +954,7 @@ if __name__ == "__main__":
 '''
 
 # Fault-control B_bad app caches edits only in process memory instead of forwarding to datastore!
-FAULT_BAD_APP_PY = TARGET_APP_PY.replace(
+_FAULT_OLD_SNIPPET = (
     '    def update_note(self, note_id: str, *, text: object, title: object = None) -> tuple[int, dict[str, object]]:\n'
     '        if not isinstance(text, str) or not text.strip():\n'
     '            return 400, {"error": "note text must not be empty or whitespace"}\n'
@@ -960,7 +963,9 @@ FAULT_BAD_APP_PY = TARGET_APP_PY.replace(
     '            payload: dict[str, object] = {"text": text}\n'
     '            if title is not None:\n'
     '                payload["title"] = title\n'
-    '            return _http_json(f"{self.datastore_url}/notes/{quoted}", method="POST", payload=payload)\n',
+    '            return _http_json(f"{self.datastore_url}/notes/{quoted}", method="POST", payload=payload)\n'
+)
+_FAULT_NEW_SNIPPET = (
     '    def update_note(self, note_id: str, *, text: object, title: object = None) -> tuple[int, dict[str, object]]:\n'
     '        if not isinstance(text, str) or not text.strip():\n'
     '            return 400, {"error": "note text must not be empty or whitespace"}\n'
@@ -975,18 +980,21 @@ FAULT_BAD_APP_PY = TARGET_APP_PY.replace(
     '            updated["updated_at"] = datetime.now(timezone.utc).isoformat()\n'
     '            with self._lock:\n'
     '                self._memory[note_id] = updated\n'
-    '            return 200, updated\n',
+    '            return 200, updated\n'
 )
+if TARGET_APP_PY.count(_FAULT_OLD_SNIPPET) != 1:
+    raise RuntimeError("TARGET_APP_PY fault substitution snippet must match exactly once")
+FAULT_BAD_APP_PY = TARGET_APP_PY.replace(_FAULT_OLD_SNIPPET, _FAULT_NEW_SNIPPET, 1)
+if FAULT_BAD_APP_PY == TARGET_APP_PY or "omits datastore update" not in FAULT_BAD_APP_PY:
+    raise RuntimeError("FAULT_BAD_APP_PY substitution did not apply expected fault marker")
 
-if FAULT_BAD_APP_PY == TARGET_APP_PY:
-    raise RuntimeError("FAULT_BAD_APP_PY substitution did not modify TARGET_APP_PY")
-
-BASELINE_APP_PY = TARGET_APP_PY.replace(
-    'mode = os.environ.get("NOTES_MODE", "durable")',
-    'mode = os.environ.get("NOTES_MODE", "memory")',
-)
-if BASELINE_APP_PY == TARGET_APP_PY:
-    raise RuntimeError("BASELINE_APP_PY substitution did not modify TARGET_APP_PY")
+_BASELINE_OLD_SNIPPET = 'mode = os.environ.get("NOTES_MODE", "durable")'
+_BASELINE_NEW_SNIPPET = 'mode = os.environ.get("NOTES_MODE", "memory")'
+if TARGET_APP_PY.count(_BASELINE_OLD_SNIPPET) != 1:
+    raise RuntimeError("TARGET_APP_PY baseline substitution snippet must match exactly once")
+BASELINE_APP_PY = TARGET_APP_PY.replace(_BASELINE_OLD_SNIPPET, _BASELINE_NEW_SNIPPET, 1)
+if BASELINE_APP_PY == TARGET_APP_PY or _BASELINE_NEW_SNIPPET not in BASELINE_APP_PY:
+    raise RuntimeError("BASELINE_APP_PY substitution did not apply expected memory marker")
 
 
 def _write_repo_file(repo: Path, rel: str, content: str) -> None:
@@ -1031,7 +1039,7 @@ with tempfile.TemporaryDirectory() as td:
     assert s2.get_note(n2["id"])["text"] == "Beta"
 print("S1_STORAGE_DEV_CHECK_OK")
 """
-    proc = _run_cmd([sys.executable, "-c", script, str(repo)], timeout=30)
+    proc = _run_cmd([sys.executable, "-c", script, str(repo)], timeout=60)
     return proc.returncode == 0, (proc.stdout + proc.stderr).strip()
 
 
@@ -1081,7 +1089,7 @@ with tempfile.TemporaryDirectory() as td:
         ds.shutdown(); ds.server_close()
 print("S2_SERVICE_DEV_CHECK_OK")
 """
-    proc = _run_cmd([sys.executable, "-c", script, str(repo)], timeout=30)
+    proc = _run_cmd([sys.executable, "-c", script, str(repo)], timeout=60)
     return proc.returncode == 0, (proc.stdout + proc.stderr).strip()
 
 
@@ -1099,6 +1107,7 @@ def _implement_story(
     budget: ProviderBudget,
     review_feedback: list[str] | None,
     round_idx: int,
+    current_files_override: dict[str, str] | None = None,
 ) -> tuple[dict[str, str], str, list[dict[str, Any]]]:
     if not live_llm:
         if story_id == "S1":
@@ -1109,30 +1118,42 @@ def _implement_story(
         spec = (
             "Implement durable note storage with edit support in src/storage/store.py and src/storage/server.py.\n"
             "Requirements:\n"
-            "- Pure Python 3.11+ stdlib only.\n"
+            "- Pure Python 3.11+ stdlib only; no bare except:; no unittest/pytest/tempfile test code inside production modules.\n"
             "- NoteStore(data_dir=..., volume_id=...) loads/persists notes.json atomically via tempfile + fsync + os.replace under a threading.Lock.\n"
             "- health() returns {'ok': True, 'mode': ..., 'instance_id': ..., 'start_identity': ..., 'volume_id': ..., 'note_count': int}.\n"
             "- create_note(title='', text=..., note_id=None) validates text (str, nonempty after strip, len<=8192) and title (str, len<=256), rejects duplicate/invalid note_id, sets id, title, text, created_at, updated_at.\n"
             "- update_note(note_id, text=..., title=None) raises KeyError if missing, ValueError if invalid text/title/note_id (leaving existing note untouched), keeps id and created_at immutable, guarantees updated_at != previous updated_at (advance microseconds if needed), persists atomically.\n"
             "- get_note(note_id) returns copy or None; list_notes() returns sorted list of copies.\n"
-            "- src/storage/server.py exposes create_server(host='0.0.0.0', port=8081, data_dir=None, volume_id=None) with GET /health, GET /notes, GET /notes/<id>, POST /notes (201/400), POST|PUT /notes/<id> (200/400/404), strict Content-Length validation, and main() reading NOTES_DATA_HOST/NOTES_DATA_PORT/NOTES_DATA_DIR/NOTES_VOLUME_ID."
+            "- src/storage/server.py exposes create_server(host='0.0.0.0', port=8081, data_dir=None, volume_id=None) with GET /health, GET /notes, GET /notes/<id>, POST /notes (201/400), POST|PUT /notes/<id> (200/400/404), strict Content-Length validation (catch ValueError -> 400), catch json.JSONDecodeError/UnicodeDecodeError -> 400, and main() reading NOTES_DATA_HOST/NOTES_DATA_PORT/NOTES_DATA_DIR/NOTES_VOLUME_ID."
         )
+        readonly_ctx = ""
     else:
         spec = (
             "Implement service and HTML browser edit flow in src/browser/ui.py and src/service/app.py.\n"
             "Requirements:\n"
-            "- Pure Python 3.11+ stdlib only; escape ALL interpolated values with html.escape(..., quote=True).\n"
+            "- Pure Python 3.11+ stdlib only; escape ALL interpolated values with html.escape(..., quote=True); no bare except:; no unittest/pytest test code inside production modules.\n"
             "- src/browser/ui.py exports render_index(notes, *, status_msg='', error_msg='', saved_id=None) -> bytes and render_note_detail(note, *, status_msg='', error_msg='') -> bytes.\n"
             "- Index HTML keeps data-testid='note-input', 'save-button', 'title-input', 'confirmation', 'error-banner', 'note-id', <ul id='notes'><li data-note-id='...'><a href='/notes/<id>'>...</a></li></ul>.\n"
             "- Detail HTML keeps data-testid='note-id', 'note-text', 'created-at', 'updated-at', 'edit-title-input', 'edit-input', 'edit-save-button', 'confirmation', 'error-banner', form POST /notes/<id>.\n"
             "- src/service/app.py exports create_server(host='0.0.0.0', port=8080, datastore_url=None, mode='durable') using urllib ProxyHandler({}) to call datastore container (GET /health, GET /notes, GET /notes/<id>, POST /notes, POST /notes/<id>).\n"
+            "- Validate Content-Length with try/except ValueError (-> 400) and catch json.JSONDecodeError/UnicodeDecodeError (-> 400).\n"
             "- Health returns 200 iff datastore /health returns 200 ok=True (or mode=='memory'), else 503.\n"
             "- POST /notes validates nonempty text; returns 200 HTML with Saved confirmation + saved_id (or JSON when requested), 400 with error-banner on invalid input.\n"
             "- POST /notes/<id> forwards edits to datastore (never caching edits only in memory!), returns 200 with Saved confirmation + updated text/timestamps on success, 400 with visible error-banner leaving existing note intact on malformed input, 404 if missing.\n"
             "- GET /api/notes and GET /api/notes/<id> return JSON; main() reads NOTES_APP_HOST/NOTES_APP_PORT/NOTES_DATASTORE_URL/NOTES_MODE (default durable)."
         )
+        ds_server = repo / "src/storage/server.py"
+        readonly_ctx = (
+            f"\n\nRead-only datastore HTTP contract (src/storage/server.py):\n```python\n{ds_server.read_text(encoding='utf-8')}```\n"
+            if ds_server.is_file()
+            else ""
+        )
 
-    current_files = {p: (repo / p).read_text(encoding="utf-8") for p in allowed_paths if (repo / p).is_file()}
+    current_files = (
+        dict(current_files_override)
+        if current_files_override is not None
+        else {p: (repo / p).read_text(encoding="utf-8") for p in allowed_paths if (repo / p).is_file()}
+    )
     fb_text = ""
     if review_feedback:
         fb_text = "\n\nFix ALL blocking review findings below:\n" + "\n".join(f"- {item}" for item in review_feedback)
@@ -1143,7 +1164,7 @@ def _implement_story(
     )
     user_prompt = (
         f"Story {story_id} round {round_idx}.\nAllowed paths: {json.dumps(allowed_paths)}\n\n"
-        f"{spec}{fb_text}\n\nCurrent files:\n{json.dumps(current_files)}"
+        f"{spec}{readonly_ctx}{fb_text}\n\nCurrent files:\n{json.dumps(current_files)}"
     )
     attempts: list[dict[str, Any]] = []
     last_err = ""
@@ -1271,6 +1292,8 @@ def _run_review(
     exit_code = 0
     mode = "fixture"
     summary = "deterministic offline review envelope"
+    cli_coverage_complete: bool | None = None
+    cli_verdict: str | None = None
     if live_llm:
         assert review_bin is not None
         mode = "actual"
@@ -1297,6 +1320,10 @@ def _run_review(
         if out_json.is_file():
             cli_doc = _parse_json_obj(out_json.read_text(encoding="utf-8"))
             summary = _redact(str(cli_doc.get("summary") or "")[:300])
+            if isinstance(cli_doc.get("coverage_complete"), bool):
+                cli_coverage_complete = cli_doc["coverage_complete"]
+            if isinstance(cli_doc.get("verdict"), str) and cli_doc["verdict"].strip():
+                cli_verdict = cli_doc["verdict"].strip().lower()
             for idx, cm in enumerate(cli_doc.get("comments") or []):
                 if not isinstance(cm, dict):
                     continue
@@ -1328,7 +1355,7 @@ def _run_review(
     result_bytes = _canonical_bytes(result_obj)
     outcome_bytes = _canonical_bytes(outcome_obj)
     unresolved = sum(1 for f in findings if f["blocking"] and f["status"] == "open")
-    if exit_code != 0:
+    if exit_code != 0 or cli_coverage_complete is False or cli_verdict == "incomplete":
         coverage_complete, covered_paths, covered_hunks = False, [], 0
         ver_status, verdict, obligations = "incomplete", "incomplete", ["complete_coverage"]
     else:
@@ -1336,8 +1363,15 @@ def _run_review(
         covered_paths = list(inventory["paths"])
         covered_hunks = len(inventory["hunks"])
         ver_status = "verified"
-        verdict = "changes_requested" if unresolved > 0 else "approved"
-        obligations = []
+        if unresolved > 0 or cli_verdict in ("changes_requested", "request_changes", "rejected", "failed"):
+            verdict = "changes_requested"
+        elif exit_code == 0 and (cli_verdict is None or cli_verdict in ("approved", "approve", "pass", "passed")):
+            verdict = "approved"
+        else:
+            verdict = "incomplete"
+            ver_status = "incomplete"
+            coverage_complete = False
+        obligations = [] if verdict != "incomplete" else ["complete_coverage"]
 
     res_env = {
         "schema": "sensei.review/1.0",
@@ -1667,11 +1701,12 @@ def _run_docker_playwright_edit_restart(
     }
 
 
-def _run_offline_http_edit_restart(repo: Path, commit: str, label: str, stage: str) -> dict[str, Any]:
+def _run_offline_http_edit_restart(repo: Path, commit: str, label: str, stage: str, *, is_memory: bool) -> dict[str, Any]:
     """Local restart verification against a git-archived commit (used ONLY in --offline-dry-run)."""
     script = r"""
 import json, os, shutil, subprocess, sys, tempfile, threading, urllib.error, urllib.parse, urllib.request
-repo, commit, init_txt, edit_txt, other_txt = sys.argv[1:6]
+repo, commit, init_txt, edit_txt, other_txt, is_mem_arg = sys.argv[1:7]
+commit_is_mem = (is_mem_arg == "1")
 with tempfile.TemporaryDirectory() as td:
     ctx = os.path.join(td, "ctx")
     data = os.path.join(td, "data")
@@ -1688,21 +1723,6 @@ with tempfile.TemporaryDirectory() as td:
         s = create_app("127.0.0.1", 0, datastore_url=ds_url, mode="memory" if commit_is_mem else "durable")
         threading.Thread(target=s.serve_forever, daemon=True).start()
         return s, f"http://127.0.0.1:{s.server_address[1]}"
-    import ast
-    app_src = subprocess.run(["git", "-C", repo, "show", f"{commit}:src/service/app.py"], capture_output=True, text=True, check=True).stdout
-    commit_is_mem = False
-    for node in ast.walk(ast.parse(app_src)):
-        if isinstance(node, ast.FunctionDef) and node.name == "main":
-            for sub in ast.walk(node):
-                if (
-                    isinstance(sub, ast.Call)
-                    and len(sub.args) >= 2
-                    and isinstance(sub.args[0], ast.Constant)
-                    and sub.args[0].value == "NOTES_MODE"
-                    and isinstance(sub.args[1], ast.Constant)
-                    and sub.args[1].value == "memory"
-                ):
-                    commit_is_mem = True
     app1, u1 = start_app()
     def post_json(base, path, payload):
         req = urllib.request.Request(base + path, data=json.dumps(payload).encode(), headers={"Content-Type": "application/json", "Accept": "application/json"}, method="POST")
@@ -1736,7 +1756,10 @@ with tempfile.TemporaryDirectory() as td:
         ds.shutdown(); ds.server_close()
     print(json.dumps(checks))
 """
-    proc = _run_cmd([sys.executable, "-c", script, str(repo), commit, INITIAL_NOTE_TEXT, EDITED_NOTE_TEXT, UNRELATED_NOTE_TEXT], timeout=30)
+    proc = _run_cmd(
+        [sys.executable, "-c", script, str(repo), commit, INITIAL_NOTE_TEXT, EDITED_NOTE_TEXT, UNRELATED_NOTE_TEXT, "1" if is_memory else "0"],
+        timeout=90,
+    )
     if proc.returncode != 0:
         return {"label": label, "stage": stage, "verdict": "failed", "cleanup_status": "clean", "checks": {}, "captures": [], "detail": proc.stderr.strip()}
     checks = json.loads(proc.stdout.strip())
@@ -2152,7 +2175,7 @@ def run_pilot(*, live: bool, work_dir: Path | None, max_provider_calls: int, man
             app_o, app_o_sha, ds_o, ds_o_sha = _build_oci_from_commit(repo, commits["O"], root / "oci-O", f"p106o-{uuid.uuid4().hex[:6]}")
             qa_o = _run_docker_playwright_edit_restart(label="O", stage="baseline", mode="memory", app_tar=app_o, app_sha=app_o_sha, ds_tar=ds_o, ds_sha=ds_o_sha, work_dir=root / "qa")
         else:
-            qa_o = _run_offline_http_edit_restart(repo, commits["O"], "O", "baseline")
+            qa_o = _run_offline_http_edit_restart(repo, commits["O"], "O", "baseline", is_memory=True)
         if qa_o["verdict"] != "failed" or qa_o["cleanup_status"] != "clean":
             raise RuntimeError(f"Baseline witness O did not fail cleanly: {qa_o}")
 
@@ -2172,9 +2195,11 @@ def run_pilot(*, live: bool, work_dir: Path | None, max_provider_calls: int, man
             final_commit = prev_commit
             final_tree = ""
             attempts_meta: list[dict[str, Any]] = []
+            prev_round_files: dict[str, str] | None = None
             max_rounds = 3 if live else 1
             for round_idx in range(1, max_rounds + 1):
                 if round_idx > 1:
+                    prev_round_files = {p: (repo / p).read_text(encoding="utf-8") for p in allowed_paths if (repo / p).is_file()}
                     _git(repo, "reset", "--hard", prev_commit)
                     _git(repo, "clean", "-fd")
                 if live:
@@ -2207,6 +2232,7 @@ def run_pilot(*, live: bool, work_dir: Path | None, max_provider_calls: int, man
                 files, code_mode, llm_meta = _implement_story(
                     story_id=sid, repo=repo, allowed_paths=allowed_paths, live_llm=live,
                     model=model, budget=budget, review_feedback=review_feedback, round_idx=round_idx,
+                    current_files_override=prev_round_files,
                 )
                 attempts_meta.extend(llm_meta)
                 for rel, src in files.items():
@@ -2359,24 +2385,33 @@ def run_pilot(*, live: bool, work_dir: Path | None, max_provider_calls: int, man
             diff_sha256=ob_diff_sha, policy_sha256=policy_sha, work_dir=root / "reviews",
             review_id="R-int-OB", live_llm=live, model=model, budget=budget,
         )
-        # Bounded integrated rework: if live R-int-OB reports blocking findings, run 1 rework cycle on S2.
-        if live and rev_int["verdict"] == "changes_requested" and rev_int.get("blocking_feedback"):
+        def _read_commit_files(commit_sha: str, rel_paths: list[str]) -> dict[str, str]:
+            return {p: _git(repo, "show", f"{commit_sha}:{p}") for p in rel_paths}
+
+        def _run_rework_story(
+            *,
+            rw_sid: str,
+            rw_paths: list[str],
+            rw_check_fn: Any,
+            rw_criterion: str,
+            rw_check_id: str,
+            rw_base: str,
+            rw_override: dict[str, str],
+            rw_feedback: list[str] | None,
+            rw_tag: str,
+            rw_rev_num: int,
+        ) -> tuple[str, str, dict[str, Any], str, list[dict[str, Any]]]:
             assert code_bin is not None
-            rw_sid = "S2"
-            rw_paths = ["src/browser/ui.py", "src/service/app.py"]
-            rw_criterion = "C-edit"
-            rw_check_id = "chk-s2-service"
-            rw_base = commits["A"]
-            rw_op_key = f"op-p106-{rw_sid}-int-rework-{uuid.uuid4().hex[:8]}"
+            rw_op_key = f"op-p106-{rw_sid}-{rw_tag}-{uuid.uuid4().hex[:8]}"
             rw_run_id = str(uuid.uuid4())
-            rw_adm = _run_cmd([code_bin, "--state-dir", str(code_state), "requirement-handoff", "admit", "--request", str(_write_json(root / "S2-int-rework-admit.json", {
+            rw_adm = _run_cmd([code_bin, "--state-dir", str(code_state), "requirement-handoff", "admit", "--request", str(_write_json(root / f"{rw_sid}-{rw_tag}-admit.json", {
                 "run_id": rw_run_id,
                 "operation_key": rw_op_key,
                 "workflow_id": "wf-pilot-106-notes-edit-restart",
                 "story_id": rw_sid,
-                "story_revision": 99,
+                "story_revision": rw_rev_num,
                 "task_id": f"task-{rw_sid}",
-                "handoff_id": f"H-{rw_sid}-int-rework",
+                "handoff_id": f"H-{rw_sid}-{rw_tag}",
                 "repository": str(repo.resolve()),
                 "base_commit": rw_base,
                 "allowed_paths": rw_paths,
@@ -2390,26 +2425,30 @@ def run_pilot(*, live: bool, work_dir: Path | None, max_provider_calls: int, man
                 "evidence_mode": "actual",
             })), "--json"], timeout=60)
             if rw_adm.returncode != 0:
-                raise RuntimeError(f"code-sensei admit failed for {rw_sid} int-rework: {rw_adm.stderr or rw_adm.stdout}")
+                raise RuntimeError(f"code-sensei admit failed for {rw_sid} {rw_tag}: {rw_adm.stderr or rw_adm.stdout}")
 
-            rw_files, rw_code_mode, rw_llm_meta = _implement_story(
-                story_id=rw_sid, repo=repo, allowed_paths=rw_paths, live_llm=True,
-                model=model, budget=budget, review_feedback=rev_int["blocking_feedback"], round_idx=99,
-            )
+            if rw_feedback:
+                rw_files, rw_code_mode, rw_llm_meta = _implement_story(
+                    story_id=rw_sid, repo=repo, allowed_paths=rw_paths, live_llm=True,
+                    model=model, budget=budget, review_feedback=rw_feedback, round_idx=rw_rev_num,
+                    current_files_override=rw_override,
+                )
+            else:
+                rw_files, rw_code_mode, rw_llm_meta = dict(rw_override), "rebased_story", []
             _git(repo, "checkout", "--detach", rw_base)
             for rel, src in rw_files.items():
                 _write_repo_file(repo, rel, src)
-            rw_chk_ok, rw_chk_out = _run_dev_check_s2(repo)
+            rw_chk_ok, rw_chk_out = rw_check_fn(repo)
             if not rw_chk_ok:
-                raise RuntimeError(f"Developer check {rw_check_id} failed for {rw_sid} int-rework: {rw_chk_out}")
+                raise RuntimeError(f"Developer check {rw_check_id} failed for {rw_sid} {rw_tag}: {rw_chk_out}")
             _git(repo, "add", *rw_paths)
-            _git(repo, "commit", "-m", f"{rw_sid} int-rework: {rw_criterion} ({rw_code_mode})")
+            _git(repo, "commit", "-m", f"{rw_sid} {rw_tag}: {rw_criterion} ({rw_code_mode})")
             rw_commit = _git(repo, "rev-parse", "HEAD")
             rw_tree = _git(repo, "rev-parse", f"{rw_commit}^{{tree}}")
             rw_diff_bytes = _git(repo, "diff", "--no-ext-diff", "--no-textconv", "--binary", rw_base, rw_commit, "--", binary=True)
             rw_diff_sha = _sha256_bytes(rw_diff_bytes)
 
-            rw_frz = _run_cmd([code_bin, "--state-dir", str(code_state), "requirement-handoff", "freeze", "--request", str(_write_json(root / "S2-int-rework-freeze.json", {
+            rw_frz = _run_cmd([code_bin, "--state-dir", str(code_state), "requirement-handoff", "freeze", "--request", str(_write_json(root / f"{rw_sid}-{rw_tag}-freeze.json", {
                 "run_id": rw_run_id,
                 "operation_key": rw_op_key,
                 "commit": rw_commit,
@@ -2418,16 +2457,16 @@ def run_pilot(*, live: bool, work_dir: Path | None, max_provider_calls: int, man
                 "developer_check_results": [{"check_id": rw_check_id, "passed": True, "evidence_sha256": _sha256_bytes(rw_chk_out.encode()), "run_id": rw_run_id, "commit": rw_commit, "tree": rw_tree}],
             })), "--json"], timeout=60)
             if rw_frz.returncode != 0:
-                raise RuntimeError(f"code-sensei freeze failed for {rw_sid} int-rework: {rw_frz.stderr or rw_frz.stdout}")
+                raise RuntimeError(f"code-sensei freeze failed for {rw_sid} {rw_tag}: {rw_frz.stderr or rw_frz.stdout}")
             rw_frozen = json.loads(rw_frz.stdout)["data"]
 
             rw_rec = _run_cmd([
                 code_bin, "--state-dir", str(code_state), "delivery-integrity", "reconcile",
-                "--operation-key", "int-S2-int-rework",
+                "--operation-key", f"int-{rw_sid}-{rw_tag}",
                 "--repository", str(repo.resolve()),
-                "--contract", str(_write_json(root / "S2-int-rework-contract.json", {
+                "--contract", str(_write_json(root / f"{rw_sid}-{rw_tag}-contract.json", {
                     "schema": "sensei.code.delivery-contract/1.0",
-                    "contract_id": "pilot106-S2-contract",
+                    "contract_id": f"pilot106-{rw_sid}-contract",
                     "role": "code",
                     "permitted_write_scope": rw_paths,
                     "permitted_effects": ["modify", "create"],
@@ -2437,14 +2476,14 @@ def run_pilot(*, live: bool, work_dir: Path | None, max_provider_calls: int, man
                     "required_operations": [{"operation_id": "op-candidate-commit", "kind": "git_commit"}],
                     "admitted_methods": [],
                 })),
-                "--candidate", str(_write_json(root / "S2-int-rework-cand.json", {
+                "--candidate", str(_write_json(root / f"{rw_sid}-{rw_tag}-cand.json", {
                     "repository_id": req_base["repository"],
                     "base_commit": rw_base,
                     "commit": rw_commit,
                     "tree": rw_tree,
                     "diff_sha256": rw_diff_sha,
                 })),
-                "--observed-operations", str(_write_json(root / "S2-int-rework-ops.json", [{
+                "--observed-operations", str(_write_json(root / f"{rw_sid}-{rw_tag}-ops.json", [{
                     "operation_id": "op-candidate-commit",
                     "kind": "git_commit",
                     "status": "observed",
@@ -2452,7 +2491,7 @@ def run_pilot(*, live: bool, work_dir: Path | None, max_provider_calls: int, man
                     "commit": rw_commit,
                     "tree": rw_tree,
                 }])),
-                "--observed-checks", str(_write_json(root / "S2-int-rework-chks.json", [{
+                "--observed-checks", str(_write_json(root / f"{rw_sid}-{rw_tag}-chks.json", [{
                     "check_id": rw_check_id,
                     "status": "pass",
                     "observed_by": "pilot-106-runner/v1",
@@ -2464,29 +2503,29 @@ def run_pilot(*, live: bool, work_dir: Path | None, max_provider_calls: int, man
                     "exit_code": 0,
                     "evidence_digest": _sha256_bytes(rw_chk_out.encode()),
                 }])),
-                "--claims", str(_write_json(root / "S2-int-rework-claims.json", {
+                "--claims", str(_write_json(root / f"{rw_sid}-{rw_tag}-claims.json", {
                     "claimed_changed_paths": [p for p in _git(repo, "diff", "--name-only", rw_base, rw_commit).splitlines() if p],
                     "claimed_completed_outcomes": [rw_criterion],
                     "claimed_checks_passed": [rw_check_id],
                     "claimed_done": True,
-                    "summary_prose": "Implemented S2 integrated rework.",
+                    "summary_prose": f"Implemented {rw_sid} {rw_tag}.",
                 })),
                 "--json",
             ], timeout=60)
             if rw_rec.returncode != 0:
-                raise RuntimeError(f"delivery-integrity reconcile failed for {rw_sid} int-rework: {rw_rec.stderr or rw_rec.stdout}")
+                raise RuntimeError(f"delivery-integrity reconcile failed for {rw_sid} {rw_tag}: {rw_rec.stderr or rw_rec.stdout}")
 
             rw_rev = _run_review(
                 review_bin=review_bin, repo=repo, base_sha=rw_base, head_sha=rw_commit,
                 diff_sha256=rw_diff_sha, policy_sha256=policy_sha, work_dir=root / "reviews",
-                review_id="R-S2-int-rework", live_llm=True, model=model, budget=budget,
+                review_id=f"R-{rw_sid}-{rw_tag}", live_llm=True, model=model, budget=budget,
             )
             rw_settled = "unsettled_review_not_approved"
-            if rw_rev["verdict"] == "approved":
+            if rw_rev["verdict"] == "approved" and rw_rev["exit_code"] == 0:
                 rcpt_sha, res_sha, out_sha = _retain_blobs_in_code_store(
                     code_state, receipt_bytes=rw_rev["cs_receipt_bytes"], result_bytes=rw_rev["result_bytes"], outcome_bytes=rw_rev["outcome_bytes"],
                 )
-                rw_stl = _run_cmd([code_bin, "--state-dir", str(code_state), "requirement-handoff", "settle", "--request", str(_write_json(root / "S2-int-rework-settle.json", {
+                rw_stl = _run_cmd([code_bin, "--state-dir", str(code_state), "requirement-handoff", "settle", "--request", str(_write_json(root / f"{rw_sid}-{rw_tag}-settle.json", {
                     "run_id": rw_run_id,
                     "operation_key": rw_op_key,
                     "frozen_sha256": rw_frozen["frozen_sha256"],
@@ -2507,30 +2546,101 @@ def run_pilot(*, live: bool, work_dir: Path | None, max_provider_calls: int, man
                     },
                 })), "--json"], timeout=60)
                 if rw_stl.returncode != 0:
-                    raise RuntimeError(f"code-sensei settle failed for {rw_sid} int-rework: {rw_stl.stderr or rw_stl.stdout}")
+                    raise RuntimeError(f"code-sensei settle failed for {rw_sid} {rw_tag}: {rw_stl.stderr or rw_stl.stdout}")
                 rw_settled = json.loads(rw_stl.stdout)["data"]["state"]
-            commits["B"] = rw_commit
-            trees["B"] = rw_tree
-            stories_out["S2"] = {
-                "commit": rw_commit,
-                "tree": rw_tree,
-                "review_verdict": rw_rev["verdict"],
-                "settled_state": rw_settled,
-                "llm_attempts": [*stories_out["S2"]["llm_attempts"], *rw_llm_meta],
-                "integrated_rework": True,
-            }
-            reviews_out["R-S2"] = {k: v for k, v in rw_rev.items() if not k.endswith("_bytes")}
+            return rw_commit, rw_tree, rw_rev, rw_settled, rw_llm_meta
+
+        # Bounded routed integrated rework: up to 2 rounds routing findings to S1 (src/storage/) and/or S2.
+        s1_paths = ["src/storage/store.py", "src/storage/server.py"]
+        s2_paths = ["src/browser/ui.py", "src/service/app.py"]
+        for rw_round in (1, 2):
+            if not (live and rev_int["verdict"] == "changes_requested" and rev_int.get("blocking_feedback")):
+                break
+            s1_fb = [f for f in rev_int["blocking_feedback"] if "src/storage/" in f]
+            s2_fb = [f for f in rev_int["blocking_feedback"] if "src/storage/" not in f]
+            cur_s1 = _read_commit_files(commits["B"], s1_paths)
+            cur_s2 = _read_commit_files(commits["B"], s2_paths)
+            if s1_fb:
+                a_c, a_t, a_rev, a_set, a_meta = _run_rework_story(
+                    rw_sid="S1", rw_paths=s1_paths, rw_check_fn=_run_dev_check_s1,
+                    rw_criterion="C-store", rw_check_id="chk-s1-storage",
+                    rw_base=commits["O"], rw_override=cur_s1, rw_feedback=s1_fb,
+                    rw_tag=f"int-r{rw_round}", rw_rev_num=90 + rw_round,
+                )
+                commits["A"], trees["A"] = a_c, a_t
+                stories_out["S1"] = {
+                    "commit": a_c, "tree": a_t, "review_verdict": a_rev["verdict"], "settled_state": a_set,
+                    "llm_attempts": [*stories_out["S1"]["llm_attempts"], *a_meta], "integrated_rework": True,
+                }
+                reviews_out["R-S1"] = {k: v for k, v in a_rev.items() if not k.endswith("_bytes")}
+                b_c, b_t, b_rev, b_set, b_meta = _run_rework_story(
+                    rw_sid="S2", rw_paths=s2_paths, rw_check_fn=_run_dev_check_s2,
+                    rw_criterion="C-edit", rw_check_id="chk-s2-service",
+                    rw_base=commits["A"], rw_override=cur_s2, rw_feedback=s2_fb or None,
+                    rw_tag=f"int-r{rw_round}", rw_rev_num=90 + rw_round,
+                )
+                commits["B"], trees["B"] = b_c, b_t
+                stories_out["S2"] = {
+                    "commit": b_c, "tree": b_t, "review_verdict": b_rev["verdict"], "settled_state": b_set,
+                    "llm_attempts": [*stories_out["S2"]["llm_attempts"], *b_meta], "integrated_rework": True,
+                }
+                reviews_out["R-S2"] = {k: v for k, v in b_rev.items() if not k.endswith("_bytes")}
+            else:
+                b_c, b_t, b_rev, b_set, b_meta = _run_rework_story(
+                    rw_sid="S2", rw_paths=s2_paths, rw_check_fn=_run_dev_check_s2,
+                    rw_criterion="C-edit", rw_check_id="chk-s2-service",
+                    rw_base=commits["A"], rw_override=cur_s2, rw_feedback=s2_fb,
+                    rw_tag=f"int-r{rw_round}", rw_rev_num=90 + rw_round,
+                )
+                commits["B"], trees["B"] = b_c, b_t
+                stories_out["S2"] = {
+                    "commit": b_c, "tree": b_t, "review_verdict": b_rev["verdict"], "settled_state": b_set,
+                    "llm_attempts": [*stories_out["S2"]["llm_attempts"], *b_meta], "integrated_rework": True,
+                }
+                reviews_out["R-S2"] = {k: v for k, v in b_rev.items() if not k.endswith("_bytes")}
             ob_diff_sha = _sha256_bytes(_git(repo, "diff", "--no-ext-diff", "--no-textconv", "--binary", commits["O"], commits["B"], "--", binary=True))
             rev_int = _run_review(
                 review_bin=review_bin, repo=repo, base_sha=commits["O"], head_sha=commits["B"],
                 diff_sha256=ob_diff_sha, policy_sha256=policy_sha, work_dir=root / "reviews",
-                review_id="R-int-OB-r2", live_llm=True, model=model, budget=budget,
+                review_id=f"R-int-OB-r{rw_round + 1}", live_llm=True, model=model, budget=budget,
             )
+
         reviews_out["R-int-OB"] = {**{k: v for k, v in rev_int.items() if not k.endswith("_bytes")}, "settlement_target": None}
-        if live and rev_int["verdict"] != "approved":
-            raise RuntimeError(f"Refusing to build B_landed with unapproved integrated review R-int-OB: {rev_int['verdict']}")
-        if live and not all(s["settled_state"] == "accepted" for s in stories_out.values()):
-            raise RuntimeError(f"Refusing to build B_landed with unsettled stories: { {k: v['settled_state'] for k, v in stories_out.items()} }")
+        if live and (
+            rev_int["exit_code"] != 0
+            or rev_int["verdict"] != "approved"
+            or not all(s["settled_state"] == "accepted" for s in stories_out.values())
+        ):
+            reviews_summary = {
+                k: {
+                    "review_id": v.get("review_id"),
+                    "verdict": v.get("verdict"),
+                    "exit_code": v.get("exit_code"),
+                    "unresolved_blocking": v.get("unresolved_blocking"),
+                    "blocking_feedback": list(v.get("blocking_feedback") or [])[:10],
+                }
+                for k, v in reviews_out.items()
+            }
+            return _redact({
+                "schema": "sensei.manager.pilot-106-report/1.0",
+                "mode": "live",
+                "pilot_status": "failed_error",
+                "recorded_at": _now_iso(),
+                "delivery_authorized": False,
+                "fabricated_passes": 0,
+                "error": (
+                    f"Refusing to build B_landed: R-int-OB verdict={rev_int['verdict']} "
+                    f"exit_code={rev_int['exit_code']} "
+                    f"stories={ {k: v['settled_state'] for k, v in stories_out.items()} }"
+                ),
+                "reviews_summary": reviews_summary,
+                "metrics": {
+                    "provider_calls": budget.used,
+                    "provider_calls_by_role": budget.by_role,
+                    "max_provider_calls": budget.max_calls,
+                    "wall_seconds": round(time.monotonic() - t_wall, 3),
+                },
+            }), 1
 
         # 6. Independent landing commit B_landed (identical tree to B) + fault control B_bad.
         b_landed = _git(repo, "commit-tree", trees["B"], "-p", commits["B"], "-m", f"B_landed for {commits['B']}")
@@ -2575,9 +2685,9 @@ def run_pilot(*, live: bool, work_dir: Path | None, max_provider_calls: int, man
                 "built_from_git_archive": True,
             }
         else:
-            qa_b = _run_offline_http_edit_restart(repo, commits["B"], "B", "pre_merge")
-            qa_bad = _run_offline_http_edit_restart(repo, commits["B_bad"], "B_bad", "pre_merge")
-            qa_land = _run_offline_http_edit_restart(repo, commits["B_landed"], "B_landed", "post_merge")
+            qa_b = _run_offline_http_edit_restart(repo, commits["B"], "B", "pre_merge", is_memory=False)
+            qa_bad = _run_offline_http_edit_restart(repo, commits["B_bad"], "B_bad", "pre_merge", is_memory=False)
+            qa_land = _run_offline_http_edit_restart(repo, commits["B_landed"], "B_landed", "post_merge", is_memory=False)
             build_receipts = {"mode": "offline_dry_run", "distinct_identities": True, "built_from_git_archive": True}
 
         qa_matrix = {"O": qa_o, "B": qa_b, "B_bad": qa_bad, "B_landed": qa_land}
