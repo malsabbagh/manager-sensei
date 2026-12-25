@@ -80,7 +80,10 @@ class TestPilot106(unittest.TestCase):
         self.assertNotEqual(mod.FAULT_BAD_APP_PY, mod.TARGET_APP_PY)
         self.assertNotEqual(mod.BASELINE_APP_PY, mod.TARGET_APP_PY)
         self.assertIn("omits datastore update", mod.FAULT_BAD_APP_PY)
-        self.assertIn('NOTES_MODE", "memory"', mod.BASELINE_APP_PY)
+        self.assertIn("without forwarding to datastore", mod.BASELINE_APP_PY)
+        for src in (mod.TARGET_APP_PY, mod.FAULT_BAD_APP_PY, mod.BASELINE_APP_PY):
+            self.assertNotIn("__PILOT106_UPDATE_NOTE_BODY__", src)
+        self.assertIn('self._memory[note_id] = updated', mod.FAULT_BAD_APP_PY)
         # Verify fault-control NotesService.update_note caches edits in memory without POSTing to datastore.
         ns: dict = {"__name__": "src.service.app", "__package__": "src.service"}
         fake_ui = types.ModuleType("src.browser.ui")

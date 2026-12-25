@@ -693,7 +693,7 @@ def render_note_detail(
     ).encode("utf-8")
 '''
 
-TARGET_APP_PY = '''"""HTTP notes service backed by the persistent datastore container."""
+_APP_PY_TEMPLATE = '''"""HTTP notes service backed by the persistent datastore container."""
 from __future__ import annotations
 
 import json
@@ -810,12 +810,7 @@ class NotesService:
     def update_note(self, note_id: str, *, text: object, title: object = None) -> tuple[int, dict[str, object]]:
         if not isinstance(text, str) or not text.strip():
             return 400, {"error": "note text must not be empty or whitespace"}
-        if self.mode != "memory" and self.datastore_url:
-            quoted = urllib.parse.quote(note_id, safe="")
-            payload: dict[str, object] = {"text": text}
-            if title is not None:
-                payload["title"] = title
-            return _http_json(f"{self.datastore_url}/notes/{quoted}", method="POST", payload=payload)
+# __PILOT106_UPDATE_NOTE_BODY__
         from datetime import datetime, timezone
         with self._lock:
             existing = self._memory.get(note_id)
@@ -945,7 +940,7 @@ def main() -> None:
     host = os.environ.get("NOTES_APP_HOST", "0.0.0.0")
     port = int(os.environ.get("NOTES_APP_PORT", "8080"))
     ds_url = os.environ.get("NOTES_DATASTORE_URL")
-    mode = os.environ.get("NOTES_MODE", "durable")
+    mode = os.environ.get("NOTES_MODE") or ("durable" if ds_url else "memory")
     create_server(host, port, datastore_url=ds_url, mode=mode).serve_forever()
 
 
@@ -953,22 +948,16 @@ if __name__ == "__main__":
     main()
 '''
 
-# Fault-control B_bad app caches edits only in process memory instead of forwarding to datastore!
-_FAULT_OLD_SNIPPET = (
-    '    def update_note(self, note_id: str, *, text: object, title: object = None) -> tuple[int, dict[str, object]]:\n'
-    '        if not isinstance(text, str) or not text.strip():\n'
-    '            return 400, {"error": "note text must not be empty or whitespace"}\n'
+_UPDATE_NOTE_MARKER = "# __PILOT106_UPDATE_NOTE_BODY__"
+_DURABLE_UPDATE_NOTE_BODY = (
     '        if self.mode != "memory" and self.datastore_url:\n'
     '            quoted = urllib.parse.quote(note_id, safe="")\n'
     '            payload: dict[str, object] = {"text": text}\n'
     '            if title is not None:\n'
     '                payload["title"] = title\n'
-    '            return _http_json(f"{self.datastore_url}/notes/{quoted}", method="POST", payload=payload)\n'
+    '            return _http_json(f"{self.datastore_url}/notes/{quoted}", method="POST", payload=payload)'
 )
-_FAULT_NEW_SNIPPET = (
-    '    def update_note(self, note_id: str, *, text: object, title: object = None) -> tuple[int, dict[str, object]]:\n'
-    '        if not isinstance(text, str) or not text.strip():\n'
-    '            return 400, {"error": "note text must not be empty or whitespace"}\n'
+_FAULT_MEMORY_UPDATE_NOTE_BODY = (
     '        # Fault control B_bad: caches edits in memory and omits datastore update.\n'
     '        if self.mode != "memory" and self.datastore_url:\n'
     '            existing = self.get_note(note_id)\n'
@@ -977,24 +966,41 @@ _FAULT_NEW_SNIPPET = (
     '            from datetime import datetime, timezone\n'
     '            updated = dict(existing)\n'
     '            updated["text"] = text\n'
+    '            if isinstance(title, str):\n'
+    '                updated["title"] = title\n'
     '            updated["updated_at"] = datetime.now(timezone.utc).isoformat()\n'
     '            with self._lock:\n'
     '                self._memory[note_id] = updated\n'
-    '            return 200, updated\n'
+    '            return 200, updated'
 )
-if TARGET_APP_PY.count(_FAULT_OLD_SNIPPET) != 1:
-    raise RuntimeError("TARGET_APP_PY fault substitution snippet must match exactly once")
-FAULT_BAD_APP_PY = TARGET_APP_PY.replace(_FAULT_OLD_SNIPPET, _FAULT_NEW_SNIPPET, 1)
+_BASELINE_UPDATE_NOTE_BODY = (
+    '        # Baseline O: caches edits in memory without forwarding to datastore.\n'
+    '        if self.mode != "memory" and self.datastore_url:\n'
+    '            existing = self.get_note(note_id)\n'
+    '            if existing is None:\n'
+    '                return 404, {"error": "not found"}\n'
+    '            from datetime import datetime, timezone\n'
+    '            updated = dict(existing)\n'
+    '            updated["text"] = text\n'
+    '            if isinstance(title, str):\n'
+    '                updated["title"] = title\n'
+    '            updated["updated_at"] = datetime.now(timezone.utc).isoformat()\n'
+    '            with self._lock:\n'
+    '                self._memory[note_id] = updated\n'
+    '            return 200, updated'
+)
+if _APP_PY_TEMPLATE.count(_UPDATE_NOTE_MARKER) != 1:
+    raise RuntimeError("_APP_PY_TEMPLATE must contain _UPDATE_NOTE_MARKER exactly once")
+TARGET_APP_PY = _APP_PY_TEMPLATE.replace(_UPDATE_NOTE_MARKER, _DURABLE_UPDATE_NOTE_BODY, 1)
+FAULT_BAD_APP_PY = _APP_PY_TEMPLATE.replace(_UPDATE_NOTE_MARKER, _FAULT_MEMORY_UPDATE_NOTE_BODY, 1)
+BASELINE_APP_PY = _APP_PY_TEMPLATE.replace(_UPDATE_NOTE_MARKER, _BASELINE_UPDATE_NOTE_BODY, 1)
+for _name, _src in (("TARGET_APP_PY", TARGET_APP_PY), ("FAULT_BAD_APP_PY", FAULT_BAD_APP_PY), ("BASELINE_APP_PY", BASELINE_APP_PY)):
+    if _UPDATE_NOTE_MARKER in _src:
+        raise RuntimeError(f"{_name} still contains unsubstituted marker")
 if FAULT_BAD_APP_PY == TARGET_APP_PY or "omits datastore update" not in FAULT_BAD_APP_PY:
-    raise RuntimeError("FAULT_BAD_APP_PY substitution did not apply expected fault marker")
-
-_BASELINE_OLD_SNIPPET = 'mode = os.environ.get("NOTES_MODE", "durable")'
-_BASELINE_NEW_SNIPPET = 'mode = os.environ.get("NOTES_MODE", "memory")'
-if TARGET_APP_PY.count(_BASELINE_OLD_SNIPPET) != 1:
-    raise RuntimeError("TARGET_APP_PY baseline substitution snippet must match exactly once")
-BASELINE_APP_PY = TARGET_APP_PY.replace(_BASELINE_OLD_SNIPPET, _BASELINE_NEW_SNIPPET, 1)
-if BASELINE_APP_PY == TARGET_APP_PY or _BASELINE_NEW_SNIPPET not in BASELINE_APP_PY:
-    raise RuntimeError("BASELINE_APP_PY substitution did not apply expected memory marker")
+    raise RuntimeError("FAULT_BAD_APP_PY did not apply expected fault marker")
+if BASELINE_APP_PY == TARGET_APP_PY or "without forwarding to datastore" not in BASELINE_APP_PY:
+    raise RuntimeError("BASELINE_APP_PY did not apply expected baseline marker")
 
 
 def _write_repo_file(repo: Path, rel: str, content: str) -> None:
@@ -1111,43 +1117,51 @@ def _implement_story(
 ) -> tuple[dict[str, str], str, list[dict[str, Any]]]:
     if not live_llm:
         if story_id == "S1":
-            return {"src/storage/store.py": TARGET_STORE_PY, "src/storage/server.py": BASELINE_SERVER_PY}, "deterministic_local", []
-        return {"src/browser/ui.py": TARGET_UI_PY, "src/service/app.py": TARGET_APP_PY}, "deterministic_local", []
+            return {"src/storage/store.py": TARGET_STORE_PY}, "deterministic_local", []
+        return {"src/service/app.py": TARGET_APP_PY}, "deterministic_local", []
 
     if story_id == "S1":
         spec = (
-            "Implement durable note storage with edit support in src/storage/store.py and src/storage/server.py.\n"
+            "Make a minimal, clean implementation of durable note storage in `src/storage/store.py` ONLY.\n"
             "Requirements:\n"
-            "- Pure Python 3.11+ stdlib only; no bare except:; no unittest/pytest/tempfile test code inside production modules.\n"
-            "- NoteStore(data_dir=..., volume_id=...) loads/persists notes.json atomically via tempfile + fsync + os.replace under a threading.Lock.\n"
-            "- health() returns {'ok': True, 'mode': ..., 'instance_id': ..., 'start_identity': ..., 'volume_id': ..., 'note_count': int}.\n"
-            "- create_note(title='', text=..., note_id=None) validates text (str, nonempty after strip, len<=8192) and title (str, len<=256), rejects duplicate/invalid note_id, sets id, title, text, created_at, updated_at.\n"
-            "- update_note(note_id, text=..., title=None) raises KeyError if missing, ValueError if invalid text/title/note_id (leaving existing note untouched), keeps id and created_at immutable, guarantees updated_at != previous updated_at (advance microseconds if needed), persists atomically.\n"
-            "- get_note(note_id) returns copy or None; list_notes() returns sorted list of copies.\n"
-            "- src/storage/server.py exposes create_server(host='0.0.0.0', port=8081, data_dir=None, volume_id=None) with GET /health, GET /notes, GET /notes/<id>, POST /notes (201/400), POST|PUT /notes/<id> (200/400/404), strict Content-Length validation (catch ValueError -> 400), catch json.JSONDecodeError/UnicodeDecodeError -> 400, and main() reading NOTES_DATA_HOST/NOTES_DATA_PORT/NOTES_DATA_DIR/NOTES_VOLUME_ID."
-        )
-        readonly_ctx = ""
-    else:
-        spec = (
-            "Implement service and HTML browser edit flow in src/browser/ui.py and src/service/app.py.\n"
-            "Requirements:\n"
-            "- Pure Python 3.11+ stdlib only; escape ALL interpolated values with html.escape(..., quote=True); no bare except:; no unittest/pytest test code inside production modules.\n"
-            "- src/browser/ui.py exports render_index(notes, *, status_msg='', error_msg='', saved_id=None) -> bytes and render_note_detail(note, *, status_msg='', error_msg='') -> bytes.\n"
-            "- Index HTML keeps data-testid='note-input', 'save-button', 'title-input', 'confirmation', 'error-banner', 'note-id', <ul id='notes'><li data-note-id='...'><a href='/notes/<id>'>...</a></li></ul>.\n"
-            "- Detail HTML keeps data-testid='note-id', 'note-text', 'created-at', 'updated-at', 'edit-title-input', 'edit-input', 'edit-save-button', 'confirmation', 'error-banner', form POST /notes/<id>.\n"
-            "- src/service/app.py exports create_server(host='0.0.0.0', port=8080, datastore_url=None, mode='durable') using urllib ProxyHandler({}) to call datastore container (GET /health, GET /notes, GET /notes/<id>, POST /notes, POST /notes/<id>).\n"
-            "- Validate Content-Length with try/except ValueError (-> 400) and catch json.JSONDecodeError/UnicodeDecodeError (-> 400).\n"
-            "- Health returns 200 iff datastore /health returns 200 ok=True (or mode=='memory'), else 503.\n"
-            "- POST /notes validates nonempty text; returns 200 HTML with Saved confirmation + saved_id (or JSON when requested), 400 with error-banner on invalid input.\n"
-            "- POST /notes/<id> forwards edits to datastore (never caching edits only in memory!), returns 200 with Saved confirmation + updated text/timestamps on success, 400 with visible error-banner leaving existing note intact on malformed input, 404 if missing.\n"
-            "- GET /api/notes and GET /api/notes/<id> return JSON; main() reads NOTES_APP_HOST/NOTES_APP_PORT/NOTES_DATASTORE_URL/NOTES_MODE (default durable)."
+            "- Pure Python 3.11+ stdlib only; no bare except:; no unittest/pytest/tempfile test code.\n"
+            "- Keep the exact public interface expected by read-only `src/storage/server.py` below:\n"
+            "  `NoteStore(data_dir=None, *, volume_id=None)`, `health()`, `create_note(title='', text=..., note_id=None)`, "
+            "`update_note(note_id, *, text=..., title=None)`, `get_note(note_id)`, `list_notes()`.\n"
+            "- Persist `notes.json` atomically via `tempfile.mkstemp` + `os.write` loop + `os.fsync` + `os.replace` under `self._lock`.\n"
+            "- `create_note` validates `text` (str, nonempty after strip, len<=8192), `title` (str, len<=256), and optional `note_id` "
+            "(matching `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`, rejecting duplicates with `ValueError`).\n"
+            "- `update_note(note_id, *, text=..., title=None)` requires valid `note_id` and non-empty `text` (raising `ValueError` on invalid input "
+            "and `KeyError` if missing, leaving existing note untouched); when `title is None`, preserve the existing title; "
+            "keep `id` and `created_at` immutable; guarantee `updated_at != existing['updated_at']` (advance by 1ms if clock matches).\n"
+            "- `health()` returns `{'ok': True, 'mode': 'durable' if data_dir else 'memory', 'instance_id': ..., 'start_identity': ..., 'volume_id': ..., 'note_count': int}`.\n"
+            "- Do NOT refactor unrelated helpers or invent unrequested sentinel APIs; keep the file concise and focused."
         )
         ds_server = repo / "src/storage/server.py"
         readonly_ctx = (
-            f"\n\nRead-only datastore HTTP contract (src/storage/server.py):\n```python\n{ds_server.read_text(encoding='utf-8')}```\n"
+            f"\n\nRead-only caller (`src/storage/server.py` — do NOT modify):\n```python\n{ds_server.read_text(encoding='utf-8')}```\n"
             if ds_server.is_file()
             else ""
         )
+    else:
+        spec = (
+            "Make a MINIMAL surgical edit to `src/service/app.py` ONLY.\n"
+            "Requirements:\n"
+            "- Keep `_http_json`, `health`, `list_notes`, `get_note`, `create_note`, `create_server`, all routes, docstrings, and `main()` VERBATIM.\n"
+            "- ONLY replace the memory-only block inside `NotesService.update_note` (where `if self.mode != \"memory\" and self.datastore_url:` currently caches edits in `self._memory`) "
+            "so it forwards valid edits to the datastore:\n"
+            "  ```python\n"
+            "  if self.mode != \"memory\" and self.datastore_url:\n"
+            "      quoted = urllib.parse.quote(note_id, safe=\"\")\n"
+            "      payload: dict[str, object] = {\"text\": text}\n"
+            "      if title is not None:\n"
+            "          payload[\"title\"] = title\n"
+            "      return _http_json(f\"{self.datastore_url}/notes/{quoted}\", method=\"POST\", payload=payload)\n"
+            "  ```\n"
+            "- Do NOT change `main()`, `NOTES_MODE` handling, `_http_json` normalization, response shapes, or unrelated methods.\n"
+            "- Pure Python 3.11+ stdlib only; no bare except:; no unittest/pytest test code."
+        )
+        readonly_ctx = ""
 
     current_files = (
         dict(current_files_override)
@@ -2185,8 +2199,8 @@ def run_pilot(*, live: bool, work_dir: Path | None, max_provider_calls: int, man
         reviews_out: dict[str, Any] = {}
         prev_commit = commits["O"]
         story_specs = [
-            ("S1", ["src/storage/store.py", "src/storage/server.py"], _run_dev_check_s1, "C-store", "chk-s1-storage"),
-            ("S2", ["src/browser/ui.py", "src/service/app.py"], _run_dev_check_s2, "C-edit", "chk-s2-service"),
+            ("S1", ["src/storage/store.py"], _run_dev_check_s1, "C-store", "chk-s1-storage"),
+            ("S2", ["src/service/app.py"], _run_dev_check_s2, "C-edit", "chk-s2-service"),
         ]
         for sid, allowed_paths, check_fn, criterion, check_id in story_specs:
             review_feedback: list[str] | None = None
@@ -2196,7 +2210,7 @@ def run_pilot(*, live: bool, work_dir: Path | None, max_provider_calls: int, man
             final_tree = ""
             attempts_meta: list[dict[str, Any]] = []
             prev_round_files: dict[str, str] | None = None
-            max_rounds = 3 if live else 1
+            max_rounds = 4 if live else 1
             for round_idx in range(1, max_rounds + 1):
                 if round_idx > 1:
                     prev_round_files = {p: (repo / p).read_text(encoding="utf-8") for p in allowed_paths if (repo / p).is_file()}
@@ -2551,8 +2565,8 @@ def run_pilot(*, live: bool, work_dir: Path | None, max_provider_calls: int, man
             return rw_commit, rw_tree, rw_rev, rw_settled, rw_llm_meta
 
         # Bounded routed integrated rework: up to 2 rounds routing findings to S1 (src/storage/) and/or S2.
-        s1_paths = ["src/storage/store.py", "src/storage/server.py"]
-        s2_paths = ["src/browser/ui.py", "src/service/app.py"]
+        s1_paths = ["src/storage/store.py"]
+        s2_paths = ["src/service/app.py"]
         for rw_round in (1, 2):
             if not (live and rev_int["verdict"] == "changes_requested" and rev_int.get("blocking_feedback")):
                 break
