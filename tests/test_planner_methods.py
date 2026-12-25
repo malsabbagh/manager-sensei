@@ -143,11 +143,78 @@ class TestPlannerPersonaMethods(unittest.TestCase):
         unobserved = mark_observed_methods(sel, b'{"stage":"product","payload":{}}')
         self.assertEqual(unobserved["observed"], [])
 
-        # Wire bytes WITH the exact method text -> observed records the method.
+        # Wire bytes WITH exact method_guidance entry -> observed records the method.
         method_text = sel["selected"][0]["text"]
-        observed = mark_observed_methods(sel, f'{{"method_guidance":{json.dumps(method_text)}}}')
+        observed = mark_observed_methods(sel, json.dumps({"method_guidance": [method_text]}))
         self.assertEqual(len(observed["observed"]), 1)
         self.assertEqual(observed["observed"][0]["skill_id"], "pstack.principle-prove-it-works")
+
+        # Structured method_guidance entry matching exact skill_id and text -> observed.
+        observed_obj = mark_observed_methods(
+            sel,
+            json.dumps({"method_guidance": [{"skill_id": "pstack.principle-prove-it-works", "text": method_text}]}),
+        )
+        self.assertEqual(len(observed_obj["observed"]), 1)
+
+        # False-positive controls: partial fragment or text inside an unrelated field must NOT be observed.
+        fp_fragment = mark_observed_methods(sel, json.dumps({"method_guidance": [method_text[:40]]}))
+        self.assertEqual(fp_fragment["observed"], [])
+        fp_wrong_field = mark_observed_methods(sel, json.dumps({"envelope": {"quoted": method_text}}))
+        self.assertEqual(fp_wrong_field["observed"], [])
+        fp_wrong_id = mark_observed_methods(
+            sel,
+            json.dumps({"method_guidance": [{"skill_id": "other.skill", "text": method_text}]}),
+        )
+        self.assertEqual(fp_wrong_id["observed"], [])
+
+    def test_policy_sha256_mismatch_invalidates_persona_decision(self) -> None:
+        bad_policy_decision = [
+            {
+                "reviewer": "malsabbagh",
+                "decision_ref": "stale-policy",
+                "decided_at": "2026-12-25T06:00:00Z",
+                "persona": "planner_tech_lead",
+                "skill_id": "pstack.principle-prove-it-works",
+                "content_sha256": "3d6c482e341974cfcb8d19ebf66fb1d4274d8673af35e36d3c231a6aa9e03f25",
+                "effective_text_sha256": "3d6c482e341974cfcb8d19ebf66fb1d4274d8673af35e36d3c231a6aa9e03f25",
+                "policy_sha256": "0" * 64,
+                "max_context_bytes": DEFAULT_MAX_CONTEXT_BYTES,
+                "decision": "adopted_passive_opt_in",
+            }
+        ]
+        with self.assertRaises(Refusal) as ctx:
+            select_planner_persona_methods(
+                persona="planner_tech_lead",
+                requested_methods=[{"skill_id": "pstack.principle-prove-it-works", "required": True}],
+                pack_dir=PACK_DIR,
+                persona_decisions=bad_policy_decision,
+            )
+        self.assertEqual(ctx.exception.code, "unqualified_method")
+
+    def test_matrix_distinguishes_deferred_and_rejected_upstream_methods(self) -> None:
+        pack = load_opt_in_method_pack(PACK_DIR)
+        matrix = evaluate_planner_persona_matrix(pack=pack)
+        arch_rows = {r["skill_id"]: r for r in matrix["evaluations"] if r["persona"] == "planner_architect"}
+        self.assertEqual(arch_rows["pstack.blast-radius"]["review_decision"], "deferred_by_upstream")
+        self.assertEqual(arch_rows["pstack.setup-pstack"]["review_decision"], "rejected_by_upstream")
+        self.assertEqual(arch_rows["pstack.principle-prove-it-works"]["review_decision"], "blocked_by_policy")
+
+    def test_cumulative_context_bytes_limit_across_multiple_requests(self) -> None:
+        # First optional request consumes the budget; second optional request is omitted cleanly.
+        pack = load_opt_in_method_pack(PACK_DIR)
+        method_bytes = len(pack["texts"]["pstack.principle-prove-it-works"])
+        sel = select_planner_persona_methods(
+            persona="planner_tech_lead",
+            requested_methods=[
+                {"skill_id": "pstack.principle-prove-it-works", "required": False},
+                {"skill_id": "pstack.principle-prove-it-works", "required": False},
+            ],
+            pack_dir=PACK_DIR,
+            max_context_bytes=method_bytes,
+        )
+        self.assertEqual(len(sel["selected"]), 1)
+        self.assertEqual(len(sel["omitted"]), 1)
+        self.assertEqual(sel["omitted"][0]["reason"], "context_bytes_exceeded")
 
     def test_tampered_pack_file_refuses_pre_call(self) -> None:
         with TemporaryDirectory() as tmp:

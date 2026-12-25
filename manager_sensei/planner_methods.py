@@ -68,6 +68,7 @@ PLANNER_PERSONA_DECISIONS: tuple[dict[str, Any], ...] = (
         "skill_id": "pstack.principle-prove-it-works",
         "content_sha256": "3d6c482e341974cfcb8d19ebf66fb1d4274d8673af35e36d3c231a6aa9e03f25",
         "effective_text_sha256": "3d6c482e341974cfcb8d19ebf66fb1d4274d8673af35e36d3c231a6aa9e03f25",
+        "policy_sha256": "14d90dfdfa70af29b3a7ad7ac6a7c7033fef4bf593759a7140fa19187cac4718",
         "max_context_bytes": DEFAULT_MAX_CONTEXT_BYTES,
         "decision": "adopted_passive_opt_in",
     },
@@ -173,8 +174,7 @@ def _match_persona_decision(
             continue
         if item.get("max_context_bytes") != max_context_bytes:
             continue
-        # If the decision pins a policy_sha256, require an exact match.
-        if item.get("policy_sha256") is not None and item["policy_sha256"] != policy_sha256:
+        if item.get("policy_sha256") != policy_sha256:
             continue
         return item
     return None
@@ -257,7 +257,12 @@ def evaluate_planner_persona_matrix(
                     review_decision = "pending_human_review"
                     review_status = "pending_human_review"
             else:
-                review_decision = "blocked_by_policy"
+                if excluded == "deferred":
+                    review_decision = "deferred_by_upstream"
+                elif excluded == "rejected":
+                    review_decision = "rejected_by_upstream"
+                else:
+                    review_decision = "blocked_by_policy"
                 review_status = "not_applicable"
 
             q_sha = _persona_qualification_sha(
@@ -450,25 +455,58 @@ def mark_observed_methods(
     selection_record: dict[str, Any],
     transmitted_request_bytes: bytes | str,
 ) -> dict[str, Any]:
-    """Return a copy of ``selection_record`` with ``observed`` verified against exact wire bytes."""
+    """Return a copy of ``selection_record`` with ``observed`` verified by exact JSON field match.
+
+    Parses the transmitted JSON wire payload and checks ``method_guidance``
+    entries strictly (no loose substring matching), so unrelated fragments,
+    prefixes, or quotes appearing in other fields are never recorded as observed.
+    """
     wire_text = (
-        transmitted_request_bytes.decode("utf-8", errors="ignore")
+        transmitted_request_bytes.decode("utf-8", errors="strict")
         if isinstance(transmitted_request_bytes, (bytes, bytearray))
         else str(transmitted_request_bytes)
     )
+    try:
+        parsed = json.loads(wire_text)
+    except ValueError:
+        parsed = None
+
     observed: list[dict[str, str]] = []
-    for item in selection_record.get("selected") or ():
-        if not isinstance(item, dict):
-            continue
-        body = item.get("text")
-        if isinstance(body, str) and body and (
-            body in wire_text or json.dumps(body, ensure_ascii=False)[1:-1] in wire_text
-        ):
-            observed.append({
-                "skill_id": str(item.get("skill_id") or ""),
-                "version": str(item.get("version") or ""),
-                "content_sha256": str(item.get("content_sha256") or ""),
-            })
+    guidance_field = parsed.get("method_guidance") if isinstance(parsed, dict) else None
+    if isinstance(guidance_field, list):
+        for item in selection_record.get("selected") or ():
+            if not isinstance(item, dict):
+                continue
+            sid = str(item.get("skill_id") or "")
+            body = item.get("text")
+            if not isinstance(body, str) or not body:
+                continue
+            matched = False
+            for entry in guidance_field:
+                if isinstance(entry, str) and entry == body:
+                    matched = True
+                    break
+                if isinstance(entry, dict) and entry.get("skill_id") == sid and entry.get("text") == body:
+                    matched = True
+                    break
+            if matched:
+                observed.append({
+                    "skill_id": sid,
+                    "version": str(item.get("version") or ""),
+                    "content_sha256": str(item.get("content_sha256") or ""),
+                })
+    elif isinstance(guidance_field, str):
+        for item in selection_record.get("selected") or ():
+            if not isinstance(item, dict):
+                continue
+            sid = str(item.get("skill_id") or "")
+            body = item.get("text")
+            if isinstance(body, str) and body and guidance_field == body:
+                observed.append({
+                    "skill_id": sid,
+                    "version": str(item.get("version") or ""),
+                    "content_sha256": str(item.get("content_sha256") or ""),
+                })
     updated = dict(selection_record)
     updated["observed"] = observed
     return updated
