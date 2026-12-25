@@ -388,6 +388,41 @@ class TestPlannerProjectionsAndTransport(unittest.TestCase):
             self.assertEqual(proc2.returncode, 3)
             self.assertEqual(json.loads(proc2.stdout)["error"]["code"], "missing_credentials")
 
+    def test_delivery_input_projects_owner_decisions_and_changes_digest(self) -> None:
+        req = _sample_request()
+        pm_brief = _sample_pm_brief()
+        arch = _sample_arch_proposal()
+
+        env_base, fields_base, _ = project_delivery_input(
+            req, pm_brief, arch, available_profiles=KNOWN_INITIATIVE_PROFILES,
+        )
+        validate_stage_input_envelope(env_base, expected_stage="tech_lead")
+        self.assertIn("owner_decisions", fields_base)
+        self.assertEqual(env_base["payload"]["owner_decisions"], [])
+
+        env_dec, _, _ = project_delivery_input(
+            req, pm_brief, arch, available_profiles=KNOWN_INITIATIVE_PROFILES,
+            owner_decisions=[{
+                "question_id": "CF-1",
+                "scope": "tech_lead",
+                "owner": "owner",
+                "answer": "Isolate rename helper in src/evidence/rename_audit.py.",
+                "extra_unlisted": "SENTINEL_UNLISTED_DECISION_FIELD",
+            }],
+        )
+        validate_stage_input_envelope(env_dec, expected_stage="tech_lead")
+        self.assertNotEqual(env_dec["request_digest"], env_base["request_digest"])
+        self.assertEqual(env_dec["payload"]["owner_decisions"], [{
+            "question_id": "CF-1",
+            "scope": "tech_lead",
+            "owner": "owner",
+            "answer": "Isolate rename helper in src/evidence/rename_audit.py.",
+        }])
+        serialized = json.dumps(env_dec)
+        self.assertNotIn("SENTINEL_UNLISTED_DECISION_FIELD", serialized)
+        self.assertNotIn("SENTINEL_PM_ASSUMPTION_MUST_NOT_CROSS", serialized)
+        self.assertNotIn("SENTINEL_ARCH_RATIONALE_MUST_NOT_CROSS", serialized)
+
 
 if __name__ == "__main__":
     unittest.main()

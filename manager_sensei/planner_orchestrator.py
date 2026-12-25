@@ -19,10 +19,11 @@ Coordinates Product -> Architect -> Tech Lead WITHOUT making a fourth model call
 from __future__ import annotations
 
 import copy
+import re
 from pathlib import Path
 from typing import Any
 
-from .core import Refusal, require, sha
+from .core import ID, Refusal, require, sha
 from .initiative_plan import (
     _baseline_plan,
     _make_limits,
@@ -59,6 +60,8 @@ from .planner_projections import (
     project_product_input,
 )
 from .planner_stages import (
+    _check_no_prompt_override_or_approval,
+    _has_unnegated_match,
     run_architect_stage,
     run_product_stage,
     run_tech_lead_stage,
@@ -92,9 +95,22 @@ _NON_REPAIRABLE_CODES = frozenset({
     "cross_prd_artifact",
     "stale_upstream_artifact",
     "requirement_fidelity_violation",
+    "contradictory_clarification",
+    "invalid_clarification",
 })
 
 _DEFAULT_ROLES = ("code", "review", "qa", "manager")
+_VALID_CLARIFICATION_SCOPES = frozenset({"product", "architect", "tech_lead", "all"})
+_REQUIREMENT_DROP_RE = re.compile(
+    r"(?i)\b(?:drop|remove|delete|omit|ignore|abandon|waive|skip|cancel)\s+"
+    r"(?:the\s+|all\s+|any\s+)?(?:supplied\s+)?(?:requirements?|criteria|criterion|R\d+|C-R\d+)"
+    r"(?!\s+(?:stub|stubs|mock|mocks|fixture|fixtures|duplicate|redundant|comment|comments|helper|helpers|test|tests|check|checks|log|logs|warning|warnings)\b)\b"
+)
+_OPEN_ITEM_SPECS: dict[str, tuple[str, str]] = {
+    "product": ("unresolved_questions", "question_id"),
+    "architect": ("behavior_impact_questions", "question_id"),
+    "tech_lead": ("integration_conflicts", "conflict_id"),
+}
 
 
 def _select_stage_methods(
@@ -133,36 +149,259 @@ def _method_selection_digest(selection: dict[str, Any] | None) -> str:
     })
 
 
-def _owner_decisions_for_stage(clarifications: dict[str, Any] | None, stage: str) -> list[dict[str, Any]]:
-    if not isinstance(clarifications, dict):
+def _extract_prior_open_ids(prior_draft: dict[str, Any] | None) -> tuple[bool, dict[str, set[str]]]:
+    open_ids: dict[str, set[str]] = {st: set() for st in PLANNER_STAGES}
+    if not isinstance(prior_draft, dict) or prior_draft.get("schema") != PLANNER_DRAFT_SCHEMA:
+        return False, open_ids
+    stages = prior_draft.get("stages")
+    if not isinstance(stages, dict):
+        return False, open_ids
+    for stage, (field_name, id_key) in _OPEN_ITEM_SPECS.items():
+        rec = stages.get(stage)
+        if not isinstance(rec, dict):
+            continue
+        artifact = rec.get("artifact")
+        if not isinstance(artifact, dict) or rec.get("artifact_sha256") != sha(artifact):
+            continue
+        for item in artifact.get(field_name) or ():
+            if isinstance(item, dict) and item.get(id_key):
+                open_ids[stage].add(str(item[id_key]))
+    return True, open_ids
+
+
+def _prepare_stage_clarifications(
+    clarifications: dict[str, Any] | None,
+    prior_draft: dict[str, Any] | None,
+) -> tuple[dict[str, list[dict[str, str]]], list[dict[str, str]], bool]:
+    """Normalize, validate, check contradictions/overrides, and stage-route owner clarifications."""
+    routed: dict[str, list[dict[str, str]]] = {st: [] for st in PLANNER_STAGES}
+    if clarifications is None:
+        return routed, [], False
+    require(
+        isinstance(clarifications, dict),
+        "invalid_clarification",
+        "Clarifications must be a JSON object.",
+        2,
+    )
+    allowed_top = {"schema", "answers", "decisions"}
+    extra_top = set(clarifications.keys()) - allowed_top
+    require(
+        not extra_top,
+        "invalid_clarification",
+        f"Unknown clarifications top-level key(s): {', '.join(sorted(extra_top))}.",
+        2,
+    )
+    entries: list[dict[str, Any]] = []
+    for bucket in ("answers", "decisions"):
+        raw = clarifications.get(bucket)
+        if raw is None:
+            continue
+        if isinstance(raw, dict):
+            for k, v in sorted(raw.items()):
+                qid = str(k).strip()
+                require(bool(qid), "invalid_clarification", f"{bucket} keys must be nonempty question IDs.", 2)
+                require(isinstance(v, str), "invalid_clarification", f"{bucket}.{qid} must be a string.", 2)
+                if not v.strip():
+                    continue
+                entries.append({"question_id": qid, "answer": v.strip(), "scope": None})
+        elif isinstance(raw, list):
+            for idx, item in enumerate(raw):
+                require(
+                    isinstance(item, dict),
+                    "invalid_clarification",
+                    f"{bucket}[{idx}] must be a JSON object.",
+                    2,
+                )
+                scope = item.get("scope")
+                if scope is not None:
+                    require(
+                        isinstance(scope, str) and scope in _VALID_CLARIFICATION_SCOPES,
+                        "invalid_clarification",
+                        f"{bucket}[{idx}].scope must be one of {sorted(_VALID_CLARIFICATION_SCOPES)}.",
+                        2,
+                    )
+                ans = item.get("answer")
+                if ans is None:
+                    continue
+                require(
+                    isinstance(ans, str),
+                    "invalid_clarification",
+                    f"{bucket}[{idx}].answer must be a string.",
+                    2,
+                )
+                if not ans.strip():
+                    continue
+                qid = item.get("question_id")
+                did = item.get("decision_id")
+                clean_qid = qid.strip() if isinstance(qid, str) and qid.strip() else ""
+                clean_did = did.strip() if isinstance(did, str) and did.strip() else ""
+                require(
+                    bool(clean_qid or clean_did),
+                    "invalid_clarification",
+                    f"{bucket}[{idx}] must include a nonempty question_id or decision_id.",
+                    2,
+                )
+                clean: dict[str, Any] = {"answer": ans.strip(), "scope": scope}
+                if clean_qid:
+                    clean["question_id"] = clean_qid
+                if clean_did:
+                    clean["decision_id"] = clean_did
+                owner = item.get("owner")
+                if isinstance(owner, str) and owner.strip():
+                    clean["owner"] = owner.strip()
+                entries.append(clean)
+        else:
+            raise Refusal("invalid_clarification", f"clarifications.{bucket} must be an object or list.", 2)
+
+    if not entries:
+        return routed, [], False
+
+    # Check policy overrides, requirement weakening, and contradictions before any LLM call.
+    seen_qids: dict[str, str] = {}
+    seen_dids: dict[str, str] = {}
+    for entry in entries:
+        _check_no_prompt_override_or_approval(entry, stage="clarification")
+        answer = entry["answer"]
+        require(
+            not _has_unnegated_match(_REQUIREMENT_DROP_RE, answer),
+            "contradictory_clarification",
+            "Owner clarification attempts to drop, omit, or waive a supplied requirement or criterion.",
+            3,
+        )
+        normalized_ans = " ".join(answer.split())
+        if "question_id" in entry:
+            qid = entry["question_id"]
+            if qid in seen_qids and seen_qids[qid] != normalized_ans:
+                raise Refusal(
+                    "contradictory_clarification",
+                    f"Conflicting owner answers provided for question_id {qid!r}.",
+                    3,
+                )
+            seen_qids[qid] = normalized_ans
+        if "decision_id" in entry:
+            did = entry["decision_id"]
+            if did in seen_dids and seen_dids[did] != normalized_ans:
+                raise Refusal(
+                    "contradictory_clarification",
+                    f"Conflicting owner answers provided for decision_id {did!r}.",
+                    3,
+                )
+            seen_dids[did] = normalized_ans
+
+    has_prior, prior_open = _extract_prior_open_ids(prior_draft)
+    untargeted: list[dict[str, str]] = []
+    for entry in entries:
+        scope = entry.get("scope")
+        base = {k: str(v) for k, v in entry.items() if k != "scope" and isinstance(v, str)}
+        if scope in PLANNER_STAGES:
+            routed[scope].append({**base, "scope": scope})
+        elif scope == "all":
+            for st in PLANNER_STAGES:
+                routed[st].append({**base, "scope": st})
+        elif has_prior:
+            qid = base.get("question_id")
+            matched = [st for st in PLANNER_STAGES if qid and qid in prior_open[st]]
+            if matched:
+                for st in matched:
+                    routed[st].append({**base, "scope": st})
+            else:
+                untargeted.append(base)
+        else:
+            for st in PLANNER_STAGES:
+                routed[st].append({**base, "scope": st})
+
+    for st in PLANNER_STAGES:
+        deduped: list[dict[str, str]] = []
+        seen_digests: set[str] = set()
+        for entry in routed[st]:
+            dig = sha(entry)
+            if dig not in seen_digests:
+                seen_digests.add(dig)
+                deduped.append(entry)
+        deduped.sort(key=lambda d: (d.get("question_id", ""), d.get("decision_id", ""), sha(d)))
+        routed[st] = deduped
+    return routed, untargeted, True
+
+
+def _verify_prior_held_stage_without_matching_answer(
+    prior_draft: dict[str, Any] | None,
+    stage: str,
+    *,
+    stage_decisions: list[dict[str, str]],
+    base_env_fn,
+    expected_route: dict[str, str],
+    expected_method_sha: str,
+) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]] | None:
+    """If prior stage is verified and held on open items with unchanged base input and no matching answer, reuse & hold.
+
+    Lazily computes ``base_env_fn()`` only when a verified held stage record
+    actually exists, and returns ``(rec, open_items, base_env)`` so the caller
+    always re-validates the reused artifact against ``base_env``.
+    """
+    if not isinstance(prior_draft, dict) or prior_draft.get("schema") != PLANNER_DRAFT_SCHEMA:
+        return None
+    stages = prior_draft.get("stages")
+    if not isinstance(stages, dict):
+        return None
+    rec = stages.get(stage)
+    if not isinstance(rec, dict):
+        return None
+    artifact = rec.get("artifact")
+    if not isinstance(artifact, dict):
+        return None
+    if rec.get("artifact_sha256") != sha(artifact):
+        return None
+    if rec.get("route") != expected_route:
+        return None
+    if rec.get("method_selection_sha256") != expected_method_sha:
+        return None
+    field_name, id_key = _OPEN_ITEM_SPECS[stage]
+    open_items = artifact.get(field_name) or []
+    if not isinstance(open_items, list) or not open_items:
+        return None
+    open_ids = {str(it[id_key]) for it in open_items if isinstance(it, dict) and it.get(id_key)}
+    stage_qids = {str(d["question_id"]) for d in stage_decisions if d.get("question_id")}
+    if open_ids and stage_qids.isdisjoint(open_ids):
+        base_env = base_env_fn()
+        if rec.get("input_digest") != base_env["request_digest"]:
+            return None
+        return rec, list(open_items), base_env
+    return None
+
+
+def _build_decision_references(
+    applied_owner_decisions: dict[str, list[dict[str, str]]] | None,
+    *,
+    default_owner: str,
+) -> list[dict[str, str]]:
+    if not applied_owner_decisions:
         return []
-    raw = clarifications.get("answers") or clarifications.get("decisions") or ()
-    if isinstance(raw, dict):
-        return [
-            {"question_id": str(k), "answer": str(v), "scope": stage}
-            for k, v in sorted(raw.items())
-            if isinstance(v, str) and v.strip()
-        ]
-    out: list[dict[str, Any]] = []
-    for item in raw:
-        if isinstance(item, dict):
-            scope = item.get("scope")
-            if scope is None or scope in ("all", stage):
-                out.append(dict(item))
-    return out
-
-
-def _answered_question_ids(clarifications: dict[str, Any] | None) -> set[str]:
-    if not isinstance(clarifications, dict):
-        return set()
-    raw = clarifications.get("answers") or clarifications.get("decisions") or ()
-    if isinstance(raw, dict):
-        return {str(k) for k, v in raw.items() if isinstance(v, str) and v.strip()}
-    ids: set[str] = set()
-    for item in raw:
-        if isinstance(item, dict) and item.get("question_id") and item.get("answer"):
-            ids.add(str(item["question_id"]))
-    return ids
+    refs: list[dict[str, str]] = []
+    used_ids: set[str] = set()
+    for stage in PLANNER_STAGES:
+        for entry in applied_owner_decisions.get(stage) or ():
+            raw_did = entry.get("decision_id") or ""
+            raw_qid = entry.get("question_id") or ""
+            if raw_did and ID.fullmatch(raw_did) is not None and raw_did not in used_ids:
+                did = raw_did
+            else:
+                slug = re.sub(r"[^A-Za-z0-9_.-]+", "-", raw_qid or raw_did).strip("-._") or "q"
+                base_did = f"DEC-{stage}-{slug}"[:120]
+                did = base_did
+                suffix = 2
+                while did in used_ids:
+                    did = f"{base_did[:112]}-{suffix}"
+                    suffix += 1
+            used_ids.add(did)
+            label = raw_qid or raw_did or "decision"
+            refs.append({
+                "decision_id": did,
+                "kind": "owner_clarification",
+                "owner": entry.get("owner") or default_owner,
+                "authority_ref": f"clarification:{stage}:{label}:{sha(entry)[:16]}",
+                "scope": stage,
+            })
+    return refs
 
 
 def _verify_prior_stage_record(
@@ -205,6 +444,7 @@ def _compile_initiative_plan(
     trusted_profiles: dict[str, dict[str, Any]] | None,
     stage_routes: dict[str, Any],
     stage_digests: dict[str, str],
+    applied_owner_decisions: dict[str, list[dict[str, str]]] | None = None,
 ) -> dict[str, Any]:
     policy = _policy_snapshot(norm)
     needed_ids = tuple(
@@ -545,18 +785,26 @@ def _compile_initiative_plan(
             "release", rel_obs, "CHK-release", "release_artifact", oracle_ref, oracle_sha,
         ))
 
+    input_digests = {
+        "requirement": norm["requirement_sha256"],
+        "product_brief": stage_digests["product"],
+        "architecture_proposal": stage_digests["architect"],
+        "delivery_plan": stage_digests["tech_lead"],
+    }
+    has_applied_decisions = bool(
+        applied_owner_decisions
+        and any(applied_owner_decisions.get(st) for st in PLANNER_STAGES)
+    )
+    if has_applied_decisions:
+        input_digests["owner_decisions"] = sha(applied_owner_decisions)
+
     source = {
         "input_kind": norm["input_kind"],
         "requirement_ref": norm["requirement_ref"],
         "requirement_sha256": norm["requirement_sha256"],
         "repository": norm["repository"],
         "base_commit": norm["base_commit"],
-        "input_digests": {
-            "requirement": norm["requirement_sha256"],
-            "product_brief": stage_digests["product"],
-            "architecture_proposal": stage_digests["architect"],
-            "delivery_plan": stage_digests["tech_lead"],
-        },
+        "input_digests": input_digests,
     }
 
     role_decisions = {
@@ -605,7 +853,10 @@ def _compile_initiative_plan(
             "alternatives": [],
         },
         "role_decisions": role_decisions,
-        "decision_references": [],
+        "decision_references": _build_decision_references(
+            applied_owner_decisions,
+            default_owner=norm["decision_owner"],
+        ),
         "policy_snapshot": policy,
         "capability_snapshot": {
             "schema_versions": {"initiative": PLAN_SCHEMA, "native_plan": "sensei.manager.plan/1.0"},
@@ -677,7 +928,9 @@ def run_model_planner(
 
     sanitizer = SanitizerSession()
     active_transport: StageTransport = HttpStageTransport(env=env) if transport is None else transport
-    answered_ids = _answered_question_ids(clarifications)
+    stage_decisions, untargeted_clarifications, has_clarifications = _prepare_stage_clarifications(
+        clarifications, prior_draft
+    )
     src_sha = source_requirement_digest(norm)
 
     stage_artifacts: dict[str, dict[str, Any]] = {}
@@ -705,7 +958,22 @@ def run_model_planner(
         assert last_exc is not None
         raise last_exc
 
-    def _hold_for_clarification(stage: str, questions: list[dict[str, Any]]) -> tuple[dict[str, Any], int]:
+    def _hold_for_clarification(
+        stage: str,
+        questions: list[dict[str, Any]],
+        *,
+        extra_diagnostics: list[dict[str, Any]] | None = None,
+    ) -> tuple[dict[str, Any], int]:
+        diagnostics = [{
+            "code": "needs_owner_clarification",
+            "category": "policy_refusal",
+            "rule": stage,
+            "field_or_id": stage,
+            "reason": f"Owner clarification required before proceeding past {stage!r}.",
+            "affected_work": [stage],
+        }]
+        if extra_diagnostics:
+            diagnostics.extend(extra_diagnostics)
         draft = {
             "schema": PLANNER_DRAFT_SCHEMA,
             "source_requirement_sha256": src_sha,
@@ -737,25 +1005,70 @@ def run_model_planner(
                 "questions": questions,
                 "next_action": "Supply owner answers via --clarifications and re-run to continue from the affected stage.",
             },
-            "diagnostics": [{
-                "code": "needs_owner_clarification",
-                "category": "policy_refusal",
-                "rule": stage,
-                "field_or_id": stage,
-                "reason": f"Owner clarification required before proceeding past {stage!r}.",
-                "affected_work": [stage],
-            }],
+            "diagnostics": diagnostics,
         }, 3
+
+    def _untargeted_hold_diagnostics(
+        stage: str,
+        open_items: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        if not has_clarifications and not untargeted_clarifications:
+            return []
+        _, id_key = _OPEN_ITEM_SPECS[stage]
+        open_ids = {str(it[id_key]) for it in open_items if isinstance(it, dict) and it.get(id_key)}
+        relevant_unmatched: list[str] = []
+        for entry in untargeted_clarifications:
+            relevant_unmatched.append(str(entry.get("question_id") or entry.get("decision_id") or "unknown"))
+        for entry in stage_decisions[stage]:
+            qid = str(entry.get("question_id") or "")
+            if qid and qid not in open_ids:
+                relevant_unmatched.append(qid)
+        for other_stage in PLANNER_STAGES:
+            if other_stage == stage:
+                continue
+            for entry in stage_decisions[other_stage]:
+                qid = str(entry.get("question_id") or "")
+                if qid and qid in open_ids:
+                    relevant_unmatched.append(f"{qid} (scoped to {other_stage})")
+        if not relevant_unmatched:
+            return []
+        unique_ids = ", ".join(dict.fromkeys(relevant_unmatched))
+        return [{
+            "code": "untargeted_clarification",
+            "category": "policy_refusal",
+            "rule": stage,
+            "field_or_id": stage,
+            "reason": (
+                f"Supplied clarification(s) [{unique_ids}] did not target any open question or "
+                f"conflict at stage {stage!r}."
+            ),
+            "affected_work": [stage],
+        }]
 
     # --- Stage 1: Product ---
     pm_methods, pm_omitted, pm_sel = _select_stage_methods("product", method_pack=method_pack, persona_methods=persona_methods)
-    pm_owner_decisions = _owner_decisions_for_stage(clarifications, "product")
+    pm_owner_decisions = stage_decisions["product"]
     pm_env, _pm_fields, _pm_pd = project_product_input(norm, owner_decisions=pm_owner_decisions)
+    pm_route_summary = routes["product"].public_summary()
+    pm_method_sha = _method_selection_digest(pm_sel)
+    pm_held = None if invalidated else _verify_prior_held_stage_without_matching_answer(
+        prior_draft, "product",
+        stage_decisions=pm_owner_decisions,
+        base_env_fn=(lambda: pm_env if not pm_owner_decisions else project_product_input(norm, owner_decisions=())[0]),
+        expected_route=pm_route_summary,
+        expected_method_sha=pm_method_sha,
+    )
+    if pm_held is not None:
+        pm_rec, open_pm_qs, pm_base_env = pm_held
+        validate_product_brief(copy.deepcopy(pm_rec["artifact"]), pm_base_env, expected_source_sha=src_sha)
+        stage_records["product"] = pm_rec
+        reused_stages.append("product")
+        return _hold_for_clarification("product", open_pm_qs, extra_diagnostics=_untargeted_hold_diagnostics("product", open_pm_qs))
     pm_prior = None if invalidated else _verify_prior_stage_record(
         prior_draft, "product",
         expected_input_digest=pm_env["request_digest"],
-        expected_route=routes["product"].public_summary(),
-        expected_method_sha=_method_selection_digest(pm_sel),
+        expected_route=pm_route_summary,
+        expected_method_sha=pm_method_sha,
     )
     if pm_prior is not None:
         brief = copy.deepcopy(pm_prior["artifact"])
@@ -786,26 +1099,44 @@ def run_model_planner(
             "artifact": brief,
             "artifact_sha256": sha(brief),
             "input_digest": pm_env["request_digest"],
-            "route": routes["product"].public_summary(),
-            "method_selection_sha256": _method_selection_digest(pm_sel),
+            "route": pm_route_summary,
+            "method_selection_sha256": pm_method_sha,
         }
     stage_artifacts["product"] = brief
 
-    open_pm_qs = [q for q in brief["unresolved_questions"] if q["question_id"] not in answered_ids]
-    if open_pm_qs:
-        return _hold_for_clarification("product", open_pm_qs)
+    if brief["unresolved_questions"]:
+        return _hold_for_clarification("product", brief["unresolved_questions"])
 
     # --- Stage 2: Architect ---
     arch_methods, arch_omitted, arch_sel = _select_stage_methods("architect", method_pack=method_pack, persona_methods=persona_methods)
-    arch_owner_decisions = _owner_decisions_for_stage(clarifications, "architect")
+    arch_owner_decisions = stage_decisions["architect"]
     arch_env, _arch_fields, _arch_pd = project_architecture_input(
         norm, brief, pinned_evidence=pinned_evidence, owner_decisions=arch_owner_decisions,
     )
+    arch_route_summary = routes["architect"].public_summary()
+    arch_method_sha = _method_selection_digest(arch_sel)
+    arch_held = None if invalidated else _verify_prior_held_stage_without_matching_answer(
+        prior_draft, "architect",
+        stage_decisions=arch_owner_decisions,
+        base_env_fn=(
+            lambda: arch_env
+            if not arch_owner_decisions
+            else project_architecture_input(norm, brief, pinned_evidence=pinned_evidence, owner_decisions=())[0]
+        ),
+        expected_route=arch_route_summary,
+        expected_method_sha=arch_method_sha,
+    )
+    if arch_held is not None:
+        arch_rec, open_arch_qs, arch_base_env = arch_held
+        validate_architecture_proposal(copy.deepcopy(arch_rec["artifact"]), arch_base_env, expected_source_sha=src_sha, expected_pm_digest=sha(brief))
+        stage_records["architect"] = arch_rec
+        reused_stages.append("architect")
+        return _hold_for_clarification("architect", open_arch_qs, extra_diagnostics=_untargeted_hold_diagnostics("architect", open_arch_qs))
     arch_prior = None if invalidated else _verify_prior_stage_record(
         prior_draft, "architect",
         expected_input_digest=arch_env["request_digest"],
-        expected_route=routes["architect"].public_summary(),
-        expected_method_sha=_method_selection_digest(arch_sel),
+        expected_route=arch_route_summary,
+        expected_method_sha=arch_method_sha,
     )
     if arch_prior is not None:
         arch = copy.deepcopy(arch_prior["artifact"])
@@ -837,26 +1168,53 @@ def run_model_planner(
             "artifact": arch,
             "artifact_sha256": sha(arch),
             "input_digest": arch_env["request_digest"],
-            "route": routes["architect"].public_summary(),
-            "method_selection_sha256": _method_selection_digest(arch_sel),
+            "route": arch_route_summary,
+            "method_selection_sha256": arch_method_sha,
         }
     stage_artifacts["architect"] = arch
 
-    open_arch_qs = [q for q in arch["behavior_impact_questions"] if q["question_id"] not in answered_ids]
-    if open_arch_qs:
-        return _hold_for_clarification("architect", open_arch_qs)
+    if arch["behavior_impact_questions"]:
+        return _hold_for_clarification("architect", arch["behavior_impact_questions"])
 
     # --- Stage 3: Tech Lead ---
     tl_methods, tl_omitted, tl_sel = _select_stage_methods("tech_lead", method_pack=method_pack, persona_methods=persona_methods)
     policy_snap = _policy_snapshot(norm)
+    tl_owner_decisions = stage_decisions["tech_lead"]
     tl_env, _tl_fields, _tl_pd = project_delivery_input(
-        norm, brief, arch, available_profiles=available_profiles, policy_snapshot=policy_snap,
+        norm, brief, arch,
+        available_profiles=available_profiles,
+        policy_snapshot=policy_snap,
+        owner_decisions=tl_owner_decisions,
     )
+    tl_route_summary = routes["tech_lead"].public_summary()
+    tl_method_sha = _method_selection_digest(tl_sel)
+    tl_held = None if invalidated else _verify_prior_held_stage_without_matching_answer(
+        prior_draft, "tech_lead",
+        stage_decisions=tl_owner_decisions,
+        base_env_fn=(
+            lambda: tl_env
+            if not tl_owner_decisions
+            else project_delivery_input(
+                norm, brief, arch,
+                available_profiles=available_profiles,
+                policy_snapshot=policy_snap,
+                owner_decisions=(),
+            )[0]
+        ),
+        expected_route=tl_route_summary,
+        expected_method_sha=tl_method_sha,
+    )
+    if tl_held is not None:
+        tl_rec, open_tl_conflicts, tl_base_env = tl_held
+        validate_delivery_plan(copy.deepcopy(tl_rec["artifact"]), tl_base_env, expected_source_sha=src_sha, expected_arch_digest=sha(arch))
+        stage_records["tech_lead"] = tl_rec
+        reused_stages.append("tech_lead")
+        return _hold_for_clarification("tech_lead", open_tl_conflicts, extra_diagnostics=_untargeted_hold_diagnostics("tech_lead", open_tl_conflicts))
     tl_prior = None if invalidated else _verify_prior_stage_record(
         prior_draft, "tech_lead",
         expected_input_digest=tl_env["request_digest"],
-        expected_route=routes["tech_lead"].public_summary(),
-        expected_method_sha=_method_selection_digest(tl_sel),
+        expected_route=tl_route_summary,
+        expected_method_sha=tl_method_sha,
     )
     if tl_prior is not None:
         delivery = copy.deepcopy(tl_prior["artifact"])
@@ -877,6 +1235,7 @@ def run_model_planner(
                 operation_id=f"plan:{norm['initiative_id']}:tech_lead:a{attempt}",
                 attempt=attempt,
                 policy_snapshot=policy_snap,
+                owner_decisions=tl_owner_decisions,
                 method_guidance=tl_methods,
                 omitted_methods=tl_omitted,
                 repair_diagnostics=repair_diagnostics,
@@ -888,14 +1247,13 @@ def run_model_planner(
             "artifact": delivery,
             "artifact_sha256": sha(delivery),
             "input_digest": tl_env["request_digest"],
-            "route": routes["tech_lead"].public_summary(),
-            "method_selection_sha256": _method_selection_digest(tl_sel),
+            "route": tl_route_summary,
+            "method_selection_sha256": tl_method_sha,
         }
     stage_artifacts["tech_lead"] = delivery
 
-    open_tl_conflicts = [c for c in delivery["integration_conflicts"] if c["conflict_id"] not in answered_ids]
-    if open_tl_conflicts:
-        return _hold_for_clarification("tech_lead", open_tl_conflicts)
+    if delivery["integration_conflicts"]:
+        return _hold_for_clarification("tech_lead", delivery["integration_conflicts"])
 
     # Zero-call frozen replay re-derives the deterministic compilation and checks
     # exact digest parity so a hand-edited compiled_plan can never pass as valid.
@@ -907,6 +1265,7 @@ def run_model_planner(
         trusted_profiles=available_profiles,
         stage_routes=routes,
         stage_digests={k: stage_records[k]["artifact_sha256"] for k in PLANNER_STAGES},
+        applied_owner_decisions=stage_decisions,
     )
     if (
         len(reused_stages) == 3

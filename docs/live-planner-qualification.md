@@ -174,3 +174,77 @@ discover -s tests -v`), proving:
   [#106](https://github.com/malsabbagh/manager-sensei/issues/106) (four-CLI
   multi-story implementation, restart, and landed artifact verification) is
   intentionally OPEN and unverified by this planning qualification.
+
+## Tech Lead clarification partial replan & P-Stack live qualification
+
+Base commit on `main`: `351f891cc9bf3f638143709124e307aec44dea7c`.
+Candidate wheel: `manager_sensei-0.1.0a1-py3-none-any.whl`
+(`sha256: 2150faff541cb8b3240db302d78adfeee12d7a24b7dc1b4b51ae52aff3a75d9a`).
+All runs executed outside the checkout with `PYTHONPATH` unset against
+`local-ollama` (`deepseek-v4.1-flash:1214-cloud` default, `glm-5.2:cloud`
+architect override, `deepseek-v4-pro:cloud` tech_lead override).
+
+### Gap reproduced and fixed (#118 / #119 / #107)
+
+On `351f891`, `project_delivery_input` and `run_tech_lead_stage` omitted
+`owner_decisions`, so answering a Tech Lead `integration_conflicts` item left
+`tl_env["request_digest"]` unchanged, reused the stale conflicted artifact, and
+silently dropped the conflict by ID. The regression test failed on unpatched
+`351f891` (`0 != 3: Unrevised conflicted Tech Lead draft must remain held`).
+
+Fixed by:
+- projecting allowlisted `owner_decisions` into `DeliveryInput/v1` and
+  threading them through `run_tech_lead_stage` / `TECH_LEAD_SYSTEM_PROMPT`;
+- removing silent `answered_ids` filtering and keeping holds when answers are
+  missing, blank, untargeted, or wrong-stage (while invalidating stale holds if
+  the underlying base input changes);
+- enforcing closed clarification top-level keys, deduplication, contradiction /
+  requirement-drop / override checks before any LLM call;
+- recording redacted decision provenance in `decision_references` and
+  `source.input_digests.owner_decisions` (only when decisions apply) without
+  mutating `supplied_requirements`;
+- enforcing `role in ("qa", "review")` on `integration_checks` and
+  `release_checks` in `validate_delivery_plan` (repairable inside Stage 3
+  instead of failing post-call during plan compilation).
+
+### Installed-wheel live results (wheel `2150faff...`)
+
+| Qualification | Case | Calls | Reused | Executed | Replay | Grader / Check | Effective plan digest |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Qual A (3-input oracle) | `review244` | 4 | `[]` | `product, architect, tech_lead` | `0` calls, `replayed`, empty cwd | 14/14 PASS | `9bfe931b1b7672787970037a866c5c63aa96e7d6f4244ad1ae8cd34f35d8f499` |
+| Qual A (3-input oracle) | `audit_export` | 3 | `[]` | `product, architect, tech_lead` | `0` calls, `replayed`, empty cwd | 14/14 PASS | `59977d79134ae77f0103ad7f56328aec4db3c4315815537c6f55136471bf7d99` |
+| Qual A (3-input oracle) | `notes` | 3 | `[]` | `product, architect, tech_lead` | `0` calls, `replayed`, empty cwd | 14/14 PASS | `a566963329fa915c586eeff332d85c86c8ecc92cd531fccc92f20371863547ef` |
+| Qual B (Tech Lead clarification replan) | `audit_export` (`TL-QUAL-1`) | 1 | `product, architect` | `tech_lead` | `0` calls, `replayed`, empty cwd | 14/14 PASS; `src/audit/verifier_checks.py` added | `342ce8b0acd8acfad3dd4dec046efb45b0bd495fe487d223e8b5b2e66234a0a6` |
+| Qual C (Tech Lead P-Stack method) | `review244` (`pstack.principle-prove-it-works` v`0.15.49`) | 4 | `[]` | `product, architect, tech_lead` | `0` calls, `replayed`, empty cwd | PM/Arch `[]`; TL `selected`+`observed` (`3d6c482e...`) | `caa9d9e867a1cc103780d5e281b71680c6e9b93488fe0a0b91c9eddf06e2be15` |
+
+Qual B digest verification:
+- `product` and `architect` `input_digest` and `artifact_sha256` remained
+  identical across V1 and V2.
+- `tech_lead` `input_digest` changed from
+  `28b0a61ee128c9ef81b970257f0f494c91c0d8ff7e57d2e295494c16424627a0` to
+  `b60b2e295ba89323ad0eacff21ffac4bbbb36e29291ad8b18ef5baad399ba7da`;
+  `artifact_sha256` changed from
+  `d79161f6a2c8509fe44e211dbc3a00beeda878d2ffe08671f0b47230989f39bf` to
+  `68ea82dc81219179f0885dcf6aafa1f3e0cf9e4dc9e8bb7782878e868a8872cb`.
+- `decision_references` recorded `DEC-tech_lead-TL-QUAL-1`
+  (`kind: "owner_clarification"`, `owner: "compliance-owner"`,
+  `scope: "tech_lead"`,
+  `authority_ref: "clarification:tech_lead:TL-QUAL-1:be16907af648c73c"`) with
+  `source.input_digests.owner_decisions: 5db23ac8464b3e642dfad28baa20e4c232d93dc9e02421787baedb3eaac50234`
+  and no raw answer text. `supplied_requirements` remained verbatim unchanged;
+  `delivery_authorized: false`.
+- Installed-CLI negative hold controls against a held Tech Lead draft (`CF-1`):
+  - missing clarifications → exit `3`, `calls_made: 0`, `plan: null`,
+    `["needs_owner_clarification"]`;
+  - untargeted clarification (`OTHER-99`) → exit `3`, `calls_made: 0`,
+    `plan: null`, `["needs_owner_clarification", "untargeted_clarification"]`.
+- Qual A `notes` first attempt emitted a `review` profile for
+  `release_checks[0]` and was refused by `OB-release` capability validation;
+  retry passed 14/14 in 3 calls. Qual C `audit_export` hit stochastic model
+  validation refusals (`fabricated_evidence_refused` / missing `write_paths` on
+  `S0`); `review244` passed in 4 calls with `pstack.principle-prove-it-works`
+  (`content_sha256: 3d6c482e341974cfcb8d19ebf66fb1d4274d8673af35e36d3c231a6aa9e03f25`)
+  observed on `tech_lead` only while `product` and `architect` remained empty.
+- Privacy scope note: custom-source local input projection is tested, not a
+  universal qualification of `#121` across all security-sensitive contexts
+  (Daybreak workflow remains authoritative for sanitizer qualification).

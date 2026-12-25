@@ -85,8 +85,8 @@ TECH_LEAD_SYSTEM_PROMPT = (
     "features (list of {feature_id, name, outcome, criterion_ids}), "
     "stories (list of {story_id, title, outcome, phase_id, feature_ids, module_ids, criterion_ids, write_paths, "
     "route_profile_id, predecessor_story_ids, predecessor_outputs, named_outputs, independent_checks}), "
-    "integration_checks (list of {check_id, criterion_ids, role, profile_id, expected_observation}), "
-    "release_checks (list of {check_id, criterion_ids, role, profile_id, expected_observation}), "
+    "integration_checks (list of {check_id, criterion_ids, role, profile_id, expected_observation} with role in 'qa'|'review'), "
+    "release_checks (list of {check_id, criterion_ids, role, profile_id, expected_observation} with role in 'qa'|'review'), "
     "integration_conflicts (list of {conflict_id, criterion_ids, description}), "
     "trade_offs (list of str), risks (list of str). "
     "Each story.independent_checks item MUST have exact keys: {check_id, criterion_id, role, profile_id, expected_observation} "
@@ -96,7 +96,8 @@ TECH_LEAD_SYSTEM_PROMPT = (
     "(3) Every story.write_paths MUST be safe relative paths inside payload.allowed_write_paths; concurrent (unordered) stories MUST NOT share overlapping write_paths. "
     "(4) predecessor_story_ids MUST be acyclic and every item in predecessor_outputs MUST appear in a predecessor story's named_outputs. "
     "(5) Never claim tests already passed, never fabricate evidence, never weaken PM criteria, and never grant approvals. "
-    "(6) Only populate integration_conflicts for concrete incompatibilities that prevent two supplied criteria from being satisfied (otherwise return [])."
+    "(6) Only populate integration_conflicts for concrete incompatibilities that prevent two supplied criteria from being satisfied (otherwise return []); "
+    "when payload.owner_decisions is non-empty, incorporate those owner decisions into the affected stories, write_paths, and checks and return integration_conflicts: [] unless an owner decision directly contradicts a supplied criterion or policy constraint."
 )
 
 _PRODUCT_BRIEF_FIELDS = (
@@ -735,6 +736,12 @@ def validate_delivery_plan(
         require(isinstance(chk_list, list), "malformed_stage_output", f"{chk_list_key} must be a list.", 3)
         for chk in chk_list:
             closed(chk, ("check_id", "criterion_ids", "role", "profile_id", "expected_observation"), chk_list_key)
+            require(
+                chk["role"] in ("qa", "review"),
+                "malformed_stage_output",
+                f"{chk_list_key} role must be 'qa' or 'review', got {chk['role']!r}.",
+                3,
+            )
             _require_profile(chk["profile_id"], chk["role"])
             require(isinstance(chk["criterion_ids"], list) and all(isinstance(cid, str) for cid in chk["criterion_ids"]), "malformed_stage_output", f"{chk_list_key}.criterion_ids must be a list of strings.", 3)
             for cid in chk["criterion_ids"]:
@@ -868,6 +875,7 @@ def run_tech_lead_stage(
     operation_id: str,
     attempt: int = 1,
     policy_snapshot: dict[str, Any] | None = None,
+    owner_decisions: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
     method_guidance: list[dict[str, Any]] | None = None,
     omitted_methods: list[dict[str, Any]] | None = None,
     repair_diagnostics: list[dict[str, Any]] | None = None,
@@ -879,6 +887,7 @@ def run_tech_lead_stage(
         architecture_proposal,
         available_profiles=available_profiles,
         policy_snapshot=policy_snapshot,
+        owner_decisions=owner_decisions,
         repair_diagnostics=repair_diagnostics,
     )
     src_sha = source_requirement_digest(norm_request)
