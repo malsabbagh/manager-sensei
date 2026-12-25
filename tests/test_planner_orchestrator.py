@@ -278,6 +278,36 @@ class TestPlannerOrchestrator(unittest.TestCase):
         self.assertEqual(replay["receipt"]["reused_stages"], ["product", "architect", "tech_lead"])
         self.assertEqual(replay["effective_plan_digest"], res["effective_plan_digest"])
 
+        # Tampered compiled_plan inside prior_draft (even with valid stage digests) is refused (RS-A5A7E3).
+        tampered_compiled = copy.deepcopy(res["draft"])
+        tampered_compiled["compiled_plan"]["title"] = "Tampered title"
+        tamp_tx = ScriptedTransport([])
+        with self.assertRaises(Refusal) as ctx_tamp:
+            run_model_planner(
+                req,
+                planner_config=CFG,
+                transport=tamp_tx,
+                trusted_profiles=KNOWN_INITIATIVE_PROFILES,
+                prior_draft=tampered_compiled,
+            )
+        self.assertEqual(ctx_tamp.exception.code, "stale_compiled_plan")
+        self.assertEqual(len(tamp_tx.calls), 0)
+
+        # Smuggled approval metadata inside compiled_plan is also refused (sha parity).
+        smuggled_approval = copy.deepcopy(res["draft"])
+        smuggled_approval["compiled_plan"]["approvals"]["behavior"] = {"owner": "spoof"}
+        smug_tx = ScriptedTransport([])
+        with self.assertRaises(Refusal) as ctx_smug:
+            run_model_planner(
+                req,
+                planner_config=CFG,
+                transport=smug_tx,
+                trusted_profiles=KNOWN_INITIATIVE_PROFILES,
+                prior_draft=smuggled_approval,
+            )
+        self.assertEqual(ctx_smug.exception.code, "stale_compiled_plan")
+        self.assertEqual(len(smug_tx.calls), 0)
+
     def test_targeted_repair_sends_diagnostics_only_and_succeeds(self) -> None:
         req = _request()
         brief = _pm_brief(req)
@@ -293,6 +323,8 @@ class TestPlannerOrchestrator(unittest.TestCase):
         retry_wire = json.dumps(tx.calls[3]["messages"])
         self.assertIn("repair_diagnostics", retry_wire)
         self.assertIn("missing_criterion_coverage", retry_wire)
+        self.assertNotIn("prior_draft", retry_wire)
+        self.assertNotIn("persona_methods", retry_wire)
 
     def test_exhausted_repair_budget_holds_without_extra_calls(self) -> None:
         req = _request()
@@ -391,6 +423,22 @@ class TestPlannerOrchestrator(unittest.TestCase):
         self.assertEqual(len(tx_tamp.calls), 2)
         self.assertEqual(res_tamp["receipt"]["reused_stages"], ["product"])
 
+        # Changing only tech_lead route invalidates tech_lead while reusing PM + Architect.
+        cfg_route = copy.deepcopy(CFG)
+        cfg_route["stages"]["tech_lead"]["model"] = "tl-model-v2"
+        tx_route = ScriptedTransport([delivery])
+        res_route, rc5 = run_model_planner(
+            req,
+            planner_config=cfg_route,
+            transport=tx_route,
+            trusted_profiles=KNOWN_INITIATIVE_PROFILES,
+            prior_draft=first["draft"],
+        )
+        self.assertEqual(rc5, 0)
+        self.assertEqual(len(tx_route.calls), 1)
+        self.assertEqual(res_route["receipt"]["reused_stages"], ["product", "architect"])
+        self.assertEqual(res_route["receipt"]["executed_stages"], ["tech_lead"])
+
     def test_notes_substitution_and_missing_credentials_stop_downstream(self) -> None:
         req = _request()
         bad_pm = _pm_brief(req)
@@ -422,6 +470,39 @@ class TestPlannerOrchestrator(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 2)
             self.assertEqual(json.loads(proc.stdout)["error"]["code"], "invalid_cli")
+
+    def test_cli_refuses_render_out_overwriting_prior_draft(self) -> None:
+        repo_root = Path(__file__).resolve().parents[1]
+        req = _request()
+        brief = _pm_brief(req)
+        arch = _arch(req, brief)
+        delivery = _delivery(req, arch)
+        res, rc = run_model_planner(
+            req,
+            planner_config=CFG,
+            transport=ScriptedTransport([brief, arch, delivery]),
+            trusted_profiles=KNOWN_INITIATIVE_PROFILES,
+        )
+        self.assertEqual(rc, 0)
+        with TemporaryDirectory() as tmp:
+            req_path = Path(tmp) / "req.json"
+            cfg_path = Path(tmp) / "cfg.json"
+            draft_path = Path(tmp) / "prior_draft.json"
+            req_path.write_text(json.dumps(req))
+            cfg_path.write_text(json.dumps(CFG))
+            original_draft = json.dumps(res["draft"])
+            draft_path.write_text(original_draft)
+            proc = subprocess.run(
+                [sys.executable, "-m", "manager_sensei", "initiative", "plan",
+                 "--input", str(req_path), "--proposal-source", "model",
+                 "--planner-config", str(cfg_path),
+                 "--prior-draft", str(draft_path),
+                 "--render-out", str(draft_path), "--json"],
+                cwd=str(repo_root),
+                capture_output=True, text=True, timeout=20,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertEqual(draft_path.read_text(), original_draft)
 
 
 if __name__ == "__main__":

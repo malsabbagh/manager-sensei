@@ -269,18 +269,19 @@ def _cmd_plan(args) -> tuple[dict, int]:
             clarifications=clarifications,
             prior_draft=prior_draft,
         )
+        model_protected = _protected_paths(
+            args.input,
+            args.trusted_profiles,
+            args.planner_config,
+            args.persona_methods,
+            args.clarifications,
+            args.prior_draft,
+        )
         if args.plan_receipt_out:
             write_render_exclusive(
                 args.plan_receipt_out,
                 canonical(result["receipt"]).decode("utf-8") + "\n",
-                protected_paths=_protected_paths(
-                    args.input,
-                    args.trusted_profiles,
-                    args.planner_config,
-                    args.persona_methods,
-                    args.clarifications,
-                    args.prior_draft,
-                ),
+                protected_paths=model_protected,
             )
         if result.get("valid") and isinstance(result.get("plan"), dict):
             summary = render_summary_markdown(result["plan"])
@@ -288,7 +289,15 @@ def _cmd_plan(args) -> tuple[dict, int]:
             _maybe_render(
                 args.render_out,
                 summary,
-                _protected_paths(args.input, args.trusted_profiles, args.planner_config),
+                _protected_paths(
+                    args.input,
+                    args.trusted_profiles,
+                    args.planner_config,
+                    args.persona_methods,
+                    args.clarifications,
+                    args.prior_draft,
+                    args.plan_receipt_out,
+                ),
             )
         else:
             result["summary_markdown"] = ""

@@ -834,23 +834,34 @@ def run_model_planner(
     if open_tl_conflicts:
         return _hold_for_clarification("tech_lead", open_tl_conflicts)
 
-    # Zero-call frozen replay preserves exact prior compiled plan & digest!
+    # Zero-call frozen replay re-derives the deterministic compilation and checks
+    # exact digest parity so a hand-edited compiled_plan can never pass as valid.
+    compiled_plan = _compile_initiative_plan(
+        norm,
+        brief,
+        arch,
+        delivery,
+        trusted_profiles=available_profiles,
+        stage_routes=routes,
+        stage_digests={k: stage_records[k]["artifact_sha256"] for k in PLANNER_STAGES},
+    )
     if (
         len(reused_stages) == 3
         and isinstance(prior_draft, dict)
         and isinstance(prior_draft.get("compiled_plan"), dict)
     ):
-        plan = copy.deepcopy(prior_draft["compiled_plan"])
-    else:
-        plan = _compile_initiative_plan(
-            norm,
-            brief,
-            arch,
-            delivery,
-            trusted_profiles=available_profiles,
-            stage_routes=routes,
-            stage_digests={k: stage_records[k]["artifact_sha256"] for k in PLANNER_STAGES},
+        prior_compiled = prior_draft["compiled_plan"]
+        expected_eff = effective_plan_digest(compiled_plan)
+        prior_eff = effective_plan_digest(prior_compiled)
+        require(
+            prior_eff == expected_eff and sha(prior_compiled) == sha(compiled_plan),
+            "stale_compiled_plan",
+            "Prior draft compiled_plan does not match deterministic compilation of its verified stages.",
+            3,
         )
+        plan = copy.deepcopy(prior_compiled)
+    else:
+        plan = compiled_plan
 
     diag = validate_initiative_plan(
         plan,
