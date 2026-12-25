@@ -225,6 +225,15 @@ class LocalPrivacyTests(unittest.TestCase):
         self.assertNotIn("Alice Smith", tx.messages[1]["content"])
         self.assertNotIn("alice.smith@example.invalid", tx.messages[1]["content"])
 
+        # Missing envelope or missing payload fails closed (RS-C4042C / RS-45E7E5).
+        from manager_sensei.core import Refusal
+        from manager_sensei.planner_transport import _apply_optional_local_sanitizer
+
+        for bad_packet in ({}, {"envelope": {}}, {"envelope": "not-a-dict"}):
+            with self.assertRaises(Refusal) as ctx:
+                _apply_optional_local_sanitizer(bad_packet)
+            self.assertEqual(ctx.exception.code, "sanitization_unavailable")
+
 
 if __name__ == "__main__":
     unittest.main()
