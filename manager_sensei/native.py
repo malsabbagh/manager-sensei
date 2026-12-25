@@ -110,6 +110,14 @@ async def _read_process(program, argv, cwd, timeout, stdout_limit, env):
                 os.killpg(transport.get_pid(), signal.SIGKILL)
             except ProcessLookupError:
                 pass
+            except PermissionError:
+                # On macOS, killpg() can raise EPERM after a fast child exits
+                # before reaping; fall back to killing the child only if live.
+                if transport.get_returncode() is None:
+                    try:
+                        transport.kill()
+                    except ProcessLookupError:
+                        pass
         if isinstance(exc, TimeoutError):
             raise Refusal("native_timeout", "The CLI deadline expired. Its effects require reconciliation.", 3) from exc
         raise

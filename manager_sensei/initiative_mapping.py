@@ -101,6 +101,8 @@ def _validate_rows(request: Row, mapping: Row) -> list[Row]:
 class MappedProposalSource:
     """Use a reviewed offline mapping without guessing which stories depend on each other."""
 
+    manages_local_projection: bool = True
+
     def __init__(self, mapping: Row):
         self.mapping = mapping
 

@@ -101,6 +101,8 @@ class LocalSanitizer:
             spans.extend(m.span("value") for m in pattern.finditer(value))
         # Prefer the longest containing span so a full address or key replaces
         # nested name-like words. Keep adjacent independent values separate.
+        # For partial overlaps, keep the accepted span intact (preserving its
+        # task-local HMAC label) and append only the protruding tail.
         accepted: list[tuple[int, int]] = []
         for start, end in sorted(
             spans, key=lambda span: (span[0], -(span[1] - span[0]))
@@ -108,7 +110,7 @@ class LocalSanitizer:
             if not accepted or start >= accepted[-1][1]:
                 accepted.append((start, end))
             elif end > accepted[-1][1]:
-                accepted[-1] = (accepted[-1][0], end)
+                accepted.append((accepted[-1][1], end))
         return accepted
 
     def text(self, value: str, *, field_name: str = "") -> Projection:

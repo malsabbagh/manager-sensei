@@ -992,6 +992,7 @@ class DeterministicProposalSource:
     """Local deterministic planner supporting PRD, business requirement, and feature request inputs."""
 
     source_id = "deterministic-planner-v1"
+    manages_local_projection: bool = True
 
     def propose(
         self,
@@ -1037,6 +1038,7 @@ class AlternateDraftProposalSource:
     """Zero-provider alternate planner producing a distinct valid proposal through the same interface."""
 
     source_id = "alternate-draft-planner-v1"
+    manages_local_projection: bool = True
 
     def propose(
         self,
@@ -1094,10 +1096,10 @@ def build_initiative_plan(
     sanitizer: LocalSanitizer | None = None,
 ) -> dict[str, Any]:
     """Normalize a request, invoke the proposal source, and return the plan with computed digests."""
-    from .initiative_mapping import MappedProposalSource
-
     planner = source if source is not None else DeterministicProposalSource()
-    if type(planner) in (DeterministicProposalSource, AlternateDraftProposalSource, MappedProposalSource):
+    # Only exact classes that explicitly declare manages_local_projection = True
+    # in their own body skip outer projection; untrusted subclasses do not inherit it.
+    if type(planner).__dict__.get("manages_local_projection") is True:
         proposal_request = request
     else:
         # A custom source may perform inference. Project its input locally while
