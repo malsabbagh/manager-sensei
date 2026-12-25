@@ -225,3 +225,35 @@ v1 journal reader (`manager_sensei.core.Journal`) explicitly detects a v2
 coordinator database (`initiative.sqlite`) and refuses to open it with error
 code `unsupported_journal` and exit code `3`. This prevents older commands
 from misinterpreting coordinator tables or mutating initiative state.
+
+## Opt-in live three-persona model planner (`--proposal-source model`)
+
+Alongside the offline `deterministic`, `alternate`, and `--mapping` paths,
+ManagerSensei supports opt-in model-driven planning via three bounded,
+single-turn persona calls orchestrated deterministically by Manager:
+
+1. **Product Manager** (`sensei.manager.product-input/1.0` -> `sensei.manager.product-brief/1.0`)
+2. **Architect** (`sensei.manager.architecture-input/1.0` -> `sensei.manager.architecture-proposal/1.0`)
+3. **Technical Lead** (`sensei.manager.delivery-input/1.0` -> `sensei.manager.delivery-plan/1.0`)
+
+Each call receives only its allowlisted projection, passes through local
+per-call sanitize-and-continue (`manager_sensei/privacy_sanitizer.py`, plus
+optional `local_sanitizer` composition when installed), and uses either
+`planner.default.{provider,model}` or an explicit per-stage override with zero
+hidden fallback. Manager never makes a fourth model call, creates no journal
+entries, and grants no approvals.
+
+```sh
+manager-sensei initiative plan \
+  --input request.json \
+  --proposal-source model \
+  --planner-config planner.json \
+  --trusted-profiles profiles.json \
+  --plan-receipt-out receipt.json \
+  --json
+```
+
+Pass `--clarifications answers.json` to supply owner answers after a hold, and
+`--prior-draft draft.json` to reuse unaffected stage artifacts or replay a
+frozen valid draft with zero model calls and an identical
+`effective_plan_digest`.

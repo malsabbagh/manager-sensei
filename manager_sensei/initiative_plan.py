@@ -1739,6 +1739,7 @@ def preview_supersede(
 __all__ = [
     "AlternateDraftProposalSource",
     "DeterministicProposalSource",
+    "ModelProposalSource",
     "ProposalSource",
     "build_initiative_plan",
     "derive_story_native_plan",
@@ -1747,3 +1748,10 @@ __all__ = [
     "render_summary_markdown",
     "write_render_exclusive",
 ]
+
+
+def __getattr__(name: str):
+    if name == "ModelProposalSource":
+        from .planner_orchestrator import ModelProposalSource
+        return ModelProposalSource
+    raise AttributeError(name)

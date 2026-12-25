@@ -261,10 +261,15 @@ def _build_user_message(sanitized_packet: dict[str, Any]) -> str:
 def _extract_method_receipt(
     method_guidance: list[dict[str, Any]] | None,
     omitted_methods: list[dict[str, Any]] | None,
-    wire_text: str,
+    user_text: str,
 ) -> dict[str, Any]:
     selected: list[dict[str, str]] = []
     observed: list[dict[str, str]] = []
+    try:
+        parsed_user = json.loads(user_text)
+    except ValueError:
+        parsed_user = None
+    wire_guidance = parsed_user.get("method_guidance") if isinstance(parsed_user, dict) else None
     for item in method_guidance or ():
         if not isinstance(item, dict):
             continue
@@ -275,8 +280,15 @@ def _extract_method_receipt(
         }
         selected.append(meta)
         body = item.get("text")
-        if isinstance(body, str) and body and body in wire_text:
-            observed.append(meta)
+        if isinstance(body, str) and body and isinstance(wire_guidance, list):
+            for entry in wire_guidance:
+                if (
+                    isinstance(entry, dict)
+                    and entry.get("skill_id") == meta["skill_id"]
+                    and entry.get("text") == body
+                ):
+                    observed.append(meta)
+                    break
     return {
         "selected": selected,
         "observed": observed,
