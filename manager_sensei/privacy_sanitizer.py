@@ -13,9 +13,8 @@ in without duplicating or bypassing existing restrictions.
 """
 from __future__ import annotations
 
-import copy
 import re
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Callable, Protocol, runtime_checkable
 
 from .core import Refusal, require
 
@@ -184,14 +183,7 @@ def _looks_unisolatable_secret(text: str) -> bool:
     return False
 
 
-class _ReplacementAllocator:
-    """Protocol-friendly helper exposed to backends for task-scoped placeholders."""
-
-    def __init__(self, session: SanitizerSession) -> None:
-        self._session = session
-
-    def placeholder_for(self, category: str, raw_value: str) -> str:
-        return self._session.placeholder_for(category, raw_value)
+PlaceholderAllocator = Callable[[str, str], str]
 
 
 @runtime_checkable
@@ -207,7 +199,7 @@ class SanitizerBackend(Protocol):
         text: str,
         *,
         field_path: str,
-        allocate_placeholder: Any,
+        allocate_placeholder: PlaceholderAllocator,
     ) -> tuple[str, list[dict[str, str]]]:
         """Return ``(sanitized_text, findings)`` where each finding has ``category`` and ``mode``."""
         ...
@@ -413,10 +405,23 @@ class SanitizerSession:
         if isinstance(node, dict):
             out: dict[str, Any] = {}
             for k, v in node.items():
-                child_path = f"{field_path}.{k}" if field_path else str(k)
-                if isinstance(k, str) and is_sensitive_field_key(k) and v not in (None, "", [], {}):
+                if not isinstance(k, str):
+                    raise Refusal(
+                        "sanitization_unavailable",
+                        f"Unsupported non-string mapping key type ({type(k).__name__}); refusing to transmit unsanitized data.",
+                        3,
+                    )
+                child_path = f"{field_path}.{k}" if field_path else k
+                sanitized_key = self._sanitize_node(k, field_path=f"{child_path}<key>", stats=stats)
+                out_key = sanitized_key
+                if out_key in out and out_key != k:
+                    suffix = 2
+                    while f"{sanitized_key}_{suffix}" in out:
+                        suffix += 1
+                    out_key = f"{sanitized_key}_{suffix}"
+                if is_sensitive_field_key(k) and v not in (None, "", [], {}):
                     if isinstance(v, str) and _PLACEHOLDER_PREFIX_RE.fullmatch(v):
-                        out[k] = v
+                        out[out_key] = v
                     else:
                         token = self.placeholder_for("sensitive_field", f"{child_path}={repr(v)}")
                         stats["replacement_count"] += 1
@@ -424,11 +429,27 @@ class SanitizerSession:
                             stats["category_counts"].get("sensitive_field", 0) + 1
                         )
                         stats["field_replacements"].append(child_path)
-                        out[k] = token
+                        out[out_key] = token
                 else:
-                    out[k] = self._sanitize_node(v, field_path=child_path, stats=stats)
+                    out[out_key] = self._sanitize_node(v, field_path=child_path, stats=stats)
             return out
-        return copy.deepcopy(node)
+        if node is None or isinstance(node, (bool, int, float)):
+            return node
+        if isinstance(node, (set, frozenset)):
+            items = list(node)
+            try:
+                items.sort(key=lambda item: repr(item))
+            except TypeError:
+                pass
+            return [
+                self._sanitize_node(item, field_path=f"{field_path}[{idx}]", stats=stats)
+                for idx, item in enumerate(items)
+            ]
+        raise Refusal(
+            "sanitization_unavailable",
+            f"Unsupported payload node type ({type(node).__name__}); refusing to transmit unsanitized data.",
+            3,
+        )
 
     def _build_receipt(
         self,
@@ -545,6 +566,7 @@ __all__ = [
     "SANITIZER_VERSION",
     "SENSITIVE_FIELD_KEYS",
     "LocalRegexSanitizerBackend",
+    "PlaceholderAllocator",
     "SanitizerBackend",
     "SanitizerSession",
     "is_sensitive_field_key",

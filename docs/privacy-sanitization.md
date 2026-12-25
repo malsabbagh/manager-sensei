@@ -62,8 +62,14 @@ deep-copied sanitized structures.
 - **Continue by default:** detecting sensitive values replaces them and sets
   `status = "sanitized"`; it does **not** introduce a review hold.
 - **Fail closed:** if the sanitizer backend is missing, invalid, or raises an
-  unexpected error, `SanitizerSession` raises `Refusal("sanitization_unavailable", ..., exit_code=3)`.
+  unexpected error — or if a payload contains non-string mapping keys,
+  `bytes`/`bytearray`/`memoryview`, or unsupported object types —
+  `SanitizerSession` raises `Refusal("sanitization_unavailable", ..., exit_code=3)`.
   Original unsanitized text is **never** sent as a fallback.
+- **Mapping keys and shape:** string mapping keys are sanitized alongside
+  values; `set`/`frozenset` elements are sanitized into sorted lists. When
+  whole-field replacement replaces a nested dict or list value under a
+  sensitive key, the sanitized value becomes an opaque placeholder string.
 - **Standalone / zero external dependency:** the default backend
   (`LocalRegexSanitizerBackend`) uses only the Python standard library and makes
   no network calls.

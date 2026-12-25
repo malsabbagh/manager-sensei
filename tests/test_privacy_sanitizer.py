@@ -230,6 +230,37 @@ class TestPrivacySanitizer(unittest.TestCase):
         self.assertEqual(sanitized["doc"], payload["doc"])
         self.assertEqual(receipt["status"], "clean")
 
+    def test_dict_keys_are_sanitized(self) -> None:
+        session = SanitizerSession()
+        payload = {SYNTH_EMAIL: "active", f"owner:{SYNTH_GH_TOKEN}": "note"}
+        sanitized, receipt = session.sanitize_payload(payload, call_path="planner.product")
+        self.assertEqual(receipt["status"], "sanitized")
+        blob = json.dumps(sanitized) + json.dumps(receipt)
+        self.assertNotIn(SYNTH_EMAIL, blob)
+        self.assertNotIn(SYNTH_GH_TOKEN, blob)
+        self.assertIn("<REDACTED_EMAIL_1>", sanitized)
+        self.assertEqual(sanitized["<REDACTED_EMAIL_1>"], "active")
+
+    def test_bytes_and_unsupported_types_fail_closed(self) -> None:
+        session = SanitizerSession()
+        for bad in (
+            {"blob": b"secret=" + SYNTH_OPENAI_KEY.encode()},
+            {"buf": bytearray(b"hello")},
+            {"mv": memoryview(b"hello")},
+            {"obj": object()},
+            {123: "non-string-key"},
+        ):
+            with self.assertRaises(Refusal) as ctx:
+                session.sanitize_payload(bad, call_path="planner.product")
+            self.assertEqual(ctx.exception.code, "sanitization_unavailable")
+            self.assertEqual(ctx.exception.exit_code, 3)
+
+    def test_set_elements_are_sanitized(self) -> None:
+        session = SanitizerSession()
+        sanitized, receipt = session.sanitize_payload({"emails": {SYNTH_EMAIL}}, call_path="planner.product")
+        self.assertEqual(receipt["status"], "sanitized")
+        self.assertEqual(sanitized["emails"], ["<REDACTED_EMAIL_1>"])
+
 
 if __name__ == "__main__":
     unittest.main()
