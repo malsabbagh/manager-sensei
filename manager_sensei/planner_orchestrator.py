@@ -466,20 +466,21 @@ def _compile_initiative_plan(
             f"CHK-{sid}-continuity", "story_candidate", oracle_ref, oracle_sha,
         ))
 
-    # Emit minimal exact integration obligations: one per feature (reusing a matching
-    # delivery.integration_checks entry when present), plus one per uncovered cross-story criterion.
+    # Emit minimal exact integration obligations: key dedup on (feature_id, criterion_id)
+    # so multi-criterion checks never double-charge the same feature/criterion pair.
     integrated_features: set[str] = set()
+    integrated_pairs: set[tuple[str, str]] = set()
     integrated_cids: set[str] = set()
-    feat_cids_map = {f["feature_id"]: list(f["criterion_ids"]) for f in delivery["features"]}
+    feat_cids_map = {f["feature_id"]: list(f.get("criterion_ids") or ()) for f in delivery["features"]}
     for ichk in delivery["integration_checks"]:
         ip = profiles[ichk["profile_id"]]
         chk_cids = list(ichk["criterion_ids"])
         cid = chk_cids[0] if chk_cids else criteria[0]["criterion_id"]
         target_fid = next(
-            (fid for fid in all_feature_ids if fid not in integrated_features and set(chk_cids) & set(feat_cids_map[fid])),
-            next((fid for fid in all_feature_ids if set(chk_cids) & set(feat_cids_map[fid])), all_feature_ids[0]),
+            (fid for fid in all_feature_ids if fid not in integrated_features and set(chk_cids) & set(feat_cids_map.get(fid, ()))),
+            next((fid for fid in all_feature_ids if set(chk_cids) & set(feat_cids_map.get(fid, ()))), all_feature_ids[0]),
         )
-        if target_fid in integrated_features and cid in integrated_cids:
+        if (target_fid, cid) in integrated_pairs:
             continue
         obligations.append(_make_obligation(
             f"OB-{ichk['check_id']}", cid, target_fid, ip,
@@ -488,6 +489,7 @@ def _compile_initiative_plan(
             "integrated_candidate", oracle_ref, oracle_sha,
         ))
         integrated_features.add(target_fid)
+        integrated_pairs.add((target_fid, cid))
         integrated_cids.add(cid)
 
     for fid in all_feature_ids:
@@ -500,6 +502,7 @@ def _compile_initiative_plan(
             f"CHK-int-{fid}", "integrated_candidate", oracle_ref, oracle_sha,
         ))
         integrated_features.add(fid)
+        integrated_pairs.add((fid, f_cids[0]))
         integrated_cids.add(f_cids[0])
 
     # Ensure every cross-story criterion has an integration obligation.

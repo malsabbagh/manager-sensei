@@ -69,8 +69,12 @@ def _detect_graph_cycle_iterative(graph: dict[str, list[str]]) -> list[str] | No
 
 
 def _path_within(child: str, prefix: str) -> bool:
+    if not isinstance(child, str) or not child.strip() or "\\" in child:
+        return False
     c = PurePosixPath(child)
     p = PurePosixPath(prefix)
+    if c.is_absolute() or ".." in c.parts or p.is_absolute() or ".." in p.parts:
+        return False
     return c == p or p in c.parents
 
 
@@ -539,18 +543,23 @@ class LivePlannerQualificationTests(unittest.TestCase):
         self.assertNotIn("alice@example.com", all_wire)
         self.assertNotIn("sk-1234567890abcdef1234567890", all_wire)
 
-        # Zero-call frozen replay with zero journal writes.
+        # Zero-call frozen replay with zero writes in the isolated working directory.
+        orig_cwd = os.getcwd()
         with tempfile.TemporaryDirectory() as tmp:
-            before = sorted(Path(tmp).iterdir())
-            replay_tx = _ScriptedTransport([])
-            replay, rrc = run_model_planner(
-                req_with_secret,
-                planner_config=cfg,
-                transport=replay_tx,
-                trusted_profiles=self.profiles,
-                prior_draft=res["draft"],
-            )
-            after = sorted(Path(tmp).iterdir())
+            os.chdir(tmp)
+            try:
+                before = sorted(Path(tmp).iterdir())
+                replay_tx = _ScriptedTransport([])
+                replay, rrc = run_model_planner(
+                    req_with_secret,
+                    planner_config=cfg,
+                    transport=replay_tx,
+                    trusted_profiles=self.profiles,
+                    prior_draft=res["draft"],
+                )
+                after = sorted(Path(tmp).iterdir())
+            finally:
+                os.chdir(orig_cwd)
             self.assertEqual(rrc, 0)
             self.assertEqual(before, after)
             self.assertEqual(len(replay_tx.calls), 0)
@@ -603,6 +612,9 @@ class LivePlannerQualificationTests(unittest.TestCase):
         )
         self.assertFalse(verdict["passed"])
         self.assertFalse(verdict["checks"]["no_unrelated_domain_substitution"])
+        self.assertFalse(_path_within("src/evidence/../../etc/passwd", "src/evidence"))
+        self.assertFalse(_path_within("/src/evidence/a.py", "src/evidence"))
+        self.assertTrue(_path_within("src/evidence/anchors.py", "src/evidence"))
 
 
 def _run_installed_cli(
