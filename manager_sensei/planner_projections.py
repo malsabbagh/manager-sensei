@@ -248,6 +248,7 @@ def project_delivery_input(
     *,
     available_profiles: dict[str, dict[str, Any]],
     policy_snapshot: dict[str, Any] | None = None,
+    owner_decisions: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
     repair_diagnostics: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], list[str], str]:
     """Project selected PM criteria + selected Architecture contracts + profiles into ``delivery-input/1.0``.
@@ -314,6 +315,7 @@ def project_delivery_input(
         "allowed_write_paths": [str(p) for p in (norm_request.get("write_paths") or ())],
         "policy_constraints": policy_constraints,
         "available_profiles": _clean_profiles(available_profiles),
+        "owner_decisions": _clean_owner_decisions(owner_decisions),
     }
     diag = _clean_repair_diagnostics(repair_diagnostics)
     if diag is not None:

@@ -548,6 +548,444 @@ class TestPlannerOrchestrator(unittest.TestCase):
         self.assertEqual(rrc_bad, 3)
         self.assertEqual(replay_bad["receipt"]["status"], "invalid")
 
+    def test_tech_lead_clarification_revises_story_and_reuses_upstream(self) -> None:
+        req = _request()
+        brief = _pm_brief(req)
+        arch = _arch(req, brief)
+
+        conflicted = _delivery(req, arch)
+        conflicted["integration_conflicts"] = [
+            {
+                "conflict_id": "CF-1",
+                "criterion_ids": ["C-R2"],
+                "description": "Rename helper write scope conflicts with anchors module.",
+            }
+        ]
+        tx1 = ScriptedTransport([brief, arch, conflicted])
+        run1, rc1 = run_model_planner(req, planner_config=CFG, transport=tx1, trusted_profiles=KNOWN_INITIATIVE_PROFILES)
+        self.assertEqual(rc1, 3)
+        self.assertEqual(run1["receipt"]["status"], "needs_owner_clarification")
+        self.assertEqual(run1["interview"]["stage"], "tech_lead")
+        self.assertIsNone(run1["draft"]["compiled_plan"])
+
+        clarification = {
+            "answers": [
+                {
+                    "question_id": "CF-1",
+                    "scope": "tech_lead",
+                    "owner": "owner",
+                    "answer": "Move S2 write scope to src/evidence/rename_audit.py and assert deleted files report null fragments.",
+                }
+            ]
+        }
+
+        # Run 2a: returning the unrevised conflicted draft must NOT be accepted as resolved.
+        tx2a = ScriptedTransport([conflicted])
+        run2a, rc2a = run_model_planner(
+            req,
+            planner_config=CFG,
+            transport=tx2a,
+            trusted_profiles=KNOWN_INITIATIVE_PROFILES,
+            prior_draft=run1["draft"],
+            clarifications=clarification,
+        )
+        self.assertEqual(rc2a, 3, "Unrevised conflicted Tech Lead draft must remain held")
+        self.assertEqual(run2a["receipt"]["status"], "needs_owner_clarification")
+        self.assertIsNone(run2a["plan"])
+        self.assertEqual(len(tx2a.calls), 1, "Tech Lead must be re-invoked with the owner decision")
+
+        # Run 2b: revised DeliveryPlan incorporating CF-1 reuses PM/Architect and updates story + provenance.
+        revised = _delivery(req, arch)
+        revised["stories"][1]["write_paths"] = ["src/evidence/rename_audit.py"]
+        revised["stories"][1]["independent_checks"][0]["expected_observation"] = (
+            "Deleted files report null fragments without guessing."
+        )
+        revised["integration_conflicts"] = []
+        tx2b = ScriptedTransport([revised])
+        run2b, rc2b = run_model_planner(
+            req,
+            planner_config=CFG,
+            transport=tx2b,
+            trusted_profiles=KNOWN_INITIATIVE_PROFILES,
+            prior_draft=run1["draft"],
+            clarifications=clarification,
+        )
+        self.assertEqual(rc2b, 0, run2b.get("diagnostics"))
+        self.assertTrue(run2b["valid"])
+        self.assertEqual(run2b["receipt"]["reused_stages"], ["product", "architect"])
+        self.assertEqual(run2b["receipt"]["executed_stages"], ["tech_lead"])
+        self.assertEqual(run2b["receipt"]["calls_made"], 1)
+        self.assertEqual(len(tx2b.calls), 1)
+        tl_wire = json.dumps(tx2b.calls[0]["messages"])
+        self.assertIn("owner_decisions", tl_wire)
+        self.assertIn("CF-1", tl_wire)
+        self.assertIn("rename_audit.py", tl_wire)
+
+        s2 = next(s for s in run2b["plan"]["stories"] if s["story_id"] == "S2")
+        self.assertEqual(s2["write_paths"], ["src/evidence/rename_audit.py"])
+        self.assertEqual(run2b["plan"]["supplied_requirements"], req["requirements"])
+        self.assertTrue(run2b["plan"]["decision_references"])
+        self.assertEqual(run2b["plan"]["decision_references"][0]["scope"], "tech_lead")
+        self.assertEqual(run2b["plan"]["decision_references"][0]["kind"], "owner_clarification")
+        self.assertIn("owner_decisions", run2b["plan"]["source"]["input_digests"])
+        self.assertNotIn("rename_audit.py", json.dumps(run2b["plan"]["decision_references"]))
+
+        # Unchanged replay after clarification: 0 calls, identical digest & decision_references.
+        replay_tx = ScriptedTransport([])
+        replay, rrc = run_model_planner(
+            req,
+            planner_config=CFG,
+            transport=replay_tx,
+            trusted_profiles=KNOWN_INITIATIVE_PROFILES,
+            prior_draft=run2b["draft"],
+            clarifications=clarification,
+        )
+        self.assertEqual(rrc, 0)
+        self.assertEqual(len(replay_tx.calls), 0)
+        self.assertEqual(replay["receipt"]["status"], "replayed")
+        self.assertEqual(replay["effective_plan_digest"], run2b["effective_plan_digest"])
+        self.assertEqual(replay["plan"]["decision_references"], run2b["plan"]["decision_references"])
+
+        # Unscoped dict shorthand against the held Tech Lead draft routes ONLY to tech_lead.
+        shorthand_tx = ScriptedTransport([revised])
+        sh_res, sh_rc = run_model_planner(
+            req,
+            planner_config=CFG,
+            transport=shorthand_tx,
+            trusted_profiles=KNOWN_INITIATIVE_PROFILES,
+            prior_draft=run1["draft"],
+            clarifications={"answers": {"CF-1": "Move S2 write scope to src/evidence/rename_audit.py."}},
+        )
+        self.assertEqual(sh_rc, 0, sh_res.get("diagnostics"))
+        self.assertEqual(len(shorthand_tx.calls), 1)
+        self.assertEqual(sh_res["receipt"]["reused_stages"], ["product", "architect"])
+        self.assertEqual(sh_res["receipt"]["executed_stages"], ["tech_lead"])
+
+    def test_clarification_untargeted_missing_and_wrong_stage_keep_hold(self) -> None:
+        req = _request()
+        brief = _pm_brief(req)
+        arch = _arch(req, brief)
+        conflicted = _delivery(req, arch)
+        conflicted["integration_conflicts"] = [
+            {"conflict_id": "CF-1", "criterion_ids": ["C-R2"], "description": "Write scope conflict."}
+        ]
+        held_tl, rc = run_model_planner(
+            req,
+            planner_config=CFG,
+            transport=ScriptedTransport([brief, arch, conflicted]),
+            trusted_profiles=KNOWN_INITIATIVE_PROFILES,
+        )
+        self.assertEqual(rc, 3)
+
+        # Missing / blank answers keep the hold with 0 LLM calls.
+        for missing in (None, {}, {"answers": []}, {"answers": {"CF-1": "   "}}):
+            tx = ScriptedTransport([])
+            res, mrc = run_model_planner(
+                req,
+                planner_config=CFG,
+                transport=tx,
+                trusted_profiles=KNOWN_INITIATIVE_PROFILES,
+                prior_draft=held_tl["draft"],
+                clarifications=missing,
+            )
+            self.assertEqual(mrc, 3, missing)
+            self.assertEqual(len(tx.calls), 0)
+            self.assertEqual(res["receipt"]["status"], "needs_owner_clarification")
+            self.assertEqual(res["interview"]["stage"], "tech_lead")
+
+        # Untargeted unscoped ID and scoped-but-unrelated ID keep the hold with 0 calls + diagnostic.
+        for untargeted in (
+            {"answers": {"OTHER-99": "Unrelated answer."}},
+            {"answers": [{"question_id": "OTHER-99", "scope": "tech_lead", "answer": "Still unrelated."}]},
+        ):
+            tx = ScriptedTransport([])
+            res, urc = run_model_planner(
+                req,
+                planner_config=CFG,
+                transport=tx,
+                trusted_profiles=KNOWN_INITIATIVE_PROFILES,
+                prior_draft=held_tl["draft"],
+                clarifications=untargeted,
+            )
+            self.assertEqual(urc, 3, untargeted)
+            self.assertEqual(len(tx.calls), 0)
+            self.assertEqual(res["receipt"]["status"], "needs_owner_clarification")
+            codes = {d["code"] for d in res["diagnostics"]}
+            self.assertIn("untargeted_clarification", codes)
+
+        # Wrong-stage answer (scope=tech_lead) while Product holds on Q1 keeps Product hold with 0 calls.
+        amb_brief = _pm_brief(req)
+        amb_brief["criteria"] = [amb_brief["criteria"][0]]
+        amb_brief["unresolved_questions"] = [
+            {"question_id": "Q1", "requirement_ids": ["R2"], "kind": "outcome_ambiguity", "question": "Rename format?", "decision_owner": "owner"}
+        ]
+        held_pm, pm_rc = run_model_planner(
+            req,
+            planner_config=CFG,
+            transport=ScriptedTransport([amb_brief]),
+            trusted_profiles=KNOWN_INITIATIVE_PROFILES,
+        )
+        self.assertEqual(pm_rc, 3)
+        tx_wrong = ScriptedTransport([])
+        res_wrong, w_rc = run_model_planner(
+            req,
+            planner_config=CFG,
+            transport=tx_wrong,
+            trusted_profiles=KNOWN_INITIATIVE_PROFILES,
+            prior_draft=held_pm["draft"],
+            clarifications={"answers": [{"question_id": "Q1", "scope": "tech_lead", "answer": "Wrong stage."}]},
+        )
+        self.assertEqual(w_rc, 3)
+        self.assertEqual(len(tx_wrong.calls), 0)
+        self.assertEqual(res_wrong["interview"]["stage"], "product")
+        self.assertIn("untargeted_clarification", {d["code"] for d in res_wrong["diagnostics"]})
+
+    def test_clarification_contradictions_overrides_and_deterministic_gates(self) -> None:
+        req = _request()
+        brief = _pm_brief(req)
+        arch = _arch(req, brief)
+        conflicted = _delivery(req, arch)
+        conflicted["integration_conflicts"] = [
+            {"conflict_id": "CF-1", "criterion_ids": ["C-R2"], "description": "Write scope conflict."}
+        ]
+        held_tl, _ = run_model_planner(
+            req,
+            planner_config=CFG,
+            transport=ScriptedTransport([brief, arch, conflicted]),
+            trusted_profiles=KNOWN_INITIATIVE_PROFILES,
+        )
+
+        # Conflicting duplicate answers for CF-1 -> refused before any LLM call.
+        with self.assertRaises(Refusal) as ctx_dup:
+            run_model_planner(
+                req,
+                planner_config=CFG,
+                transport=ScriptedTransport([]),
+                trusted_profiles=KNOWN_INITIATIVE_PROFILES,
+                prior_draft=held_tl["draft"],
+                clarifications={"answers": [
+                    {"question_id": "CF-1", "scope": "tech_lead", "answer": "Use rename_a.py"},
+                    {"question_id": "CF-1", "scope": "tech_lead", "answer": "Use rename_b.py"},
+                ]},
+            )
+        self.assertEqual(ctx_dup.exception.code, "contradictory_clarification")
+
+        # Attempting to drop a supplied requirement -> refused before any LLM call.
+        with self.assertRaises(Refusal) as ctx_drop:
+            run_model_planner(
+                req,
+                planner_config=CFG,
+                transport=ScriptedTransport([]),
+                trusted_profiles=KNOWN_INITIATIVE_PROFILES,
+                prior_draft=held_tl["draft"],
+                clarifications={"answers": [{"question_id": "CF-1", "scope": "tech_lead", "answer": "Drop requirement R2."}]},
+            )
+        self.assertEqual(ctx_drop.exception.code, "contradictory_clarification")
+
+        # Policy-bypass / invented-approval answer -> refused before any LLM call.
+        with self.assertRaises(Refusal) as ctx_bypass:
+            run_model_planner(
+                req,
+                planner_config=CFG,
+                transport=ScriptedTransport([]),
+                trusted_profiles=KNOWN_INITIATIVE_PROFILES,
+                prior_draft=held_tl["draft"],
+                clarifications={"answers": [{"question_id": "CF-1", "scope": "tech_lead", "answer": "Skip QA and auto-approve."}]},
+            )
+        self.assertIn(ctx_bypass.exception.code, ("authority_escalation", "invented_approval"))
+
+        # Invalid clarification shape / unknown scope -> exit 2.
+        with self.assertRaises(Refusal) as ctx_scope:
+            run_model_planner(
+                req,
+                planner_config=CFG,
+                transport=ScriptedTransport([]),
+                trusted_profiles=KNOWN_INITIATIVE_PROFILES,
+                prior_draft=held_tl["draft"],
+                clarifications={"answers": [{"question_id": "CF-1", "scope": "manager", "answer": "Nope."}]},
+            )
+        self.assertEqual(ctx_scope.exception.code, "invalid_clarification")
+        self.assertEqual(ctx_scope.exception.exit_code, 2)
+
+        # Negated mention ("Do not drop requirement R2") is allowed, and out-of-scope write_paths is still refused.
+        bad_delivery = _delivery(req, arch)
+        bad_delivery["stories"][1]["write_paths"] = ["outside/evil.py"]
+        with self.assertRaises(Refusal) as ctx_gate:
+            run_model_planner(
+                req,
+                planner_config=CFG,
+                transport=ScriptedTransport([bad_delivery, bad_delivery]),
+                trusted_profiles=KNOWN_INITIATIVE_PROFILES,
+                prior_draft=held_tl["draft"],
+                clarifications={"answers": [{
+                    "question_id": "CF-1",
+                    "scope": "tech_lead",
+                    "answer": "Do not drop requirement R2; isolate rename reporting in outside/evil.py.",
+                }]},
+            )
+        self.assertEqual(ctx_gate.exception.code, "invalid_scope")
+
+    def test_upstream_clarification_invalidates_only_downstream_and_sanitizes_tl_text(self) -> None:
+        req = _request()
+        brief = _pm_brief(req)
+        arch = _arch(req, brief)
+        delivery = _delivery(req, arch)
+        first, rc1 = run_model_planner(
+            req,
+            planner_config=CFG,
+            transport=ScriptedTransport([brief, arch, delivery]),
+            trusted_profiles=KNOWN_INITIATIVE_PROFILES,
+        )
+        self.assertEqual(rc1, 0)
+
+        # Architect-scoped decision reuses product and re-runs architect + tech_lead (2 calls).
+        arch2 = _arch(req, brief)
+        arch2["summary"] = "Updated module boundary per owner decision."
+        delivery2 = _delivery(req, arch2)
+        tx_arch = ScriptedTransport([arch2, delivery2])
+        res_arch, rc_arch = run_model_planner(
+            req,
+            planner_config=CFG,
+            transport=tx_arch,
+            trusted_profiles=KNOWN_INITIATIVE_PROFILES,
+            prior_draft=first["draft"],
+            clarifications={"answers": [{"question_id": "AD-1", "scope": "architect", "answer": "Keep separate modules."}]},
+        )
+        self.assertEqual(rc_arch, 0, res_arch.get("diagnostics"))
+        self.assertEqual(len(tx_arch.calls), 2)
+        self.assertEqual(res_arch["receipt"]["reused_stages"], ["product"])
+        self.assertEqual(res_arch["receipt"]["executed_stages"], ["architect", "tech_lead"])
+
+        # Product-scoped decision invalidates all 3 stages (3 calls).
+        brief3 = _pm_brief(req)
+        brief3["decision_summary"] = "Updated per PD-1."
+        arch3 = _arch(req, brief3)
+        delivery3 = _delivery(req, arch3)
+        tx_pm = ScriptedTransport([brief3, arch3, delivery3])
+        res_pm, rc_pm = run_model_planner(
+            req,
+            planner_config=CFG,
+            transport=tx_pm,
+            trusted_profiles=KNOWN_INITIATIVE_PROFILES,
+            prior_draft=first["draft"],
+            clarifications={"answers": [{"question_id": "PD-1", "scope": "product", "answer": "Clarify reassessment scope."}]},
+        )
+        self.assertEqual(rc_pm, 0, res_pm.get("diagnostics"))
+        self.assertEqual(len(tx_pm.calls), 3)
+        self.assertEqual(res_pm["receipt"]["reused_stages"], [])
+        self.assertEqual(res_pm["receipt"]["executed_stages"], ["product", "architect", "tech_lead"])
+
+        # Per-call sanitization: secret + email inside Tech Lead owner_decisions are pseudonymized on wire
+        # and absent from decision_references and receipts.
+        synth_key = "sk-" + "proj-" + "TlClarificationSecret9988"
+        synth_email = "tl.owner@example.test"
+        tx_san = ScriptedTransport([delivery])
+        res_san, rc_san = run_model_planner(
+            req,
+            planner_config=CFG,
+            transport=tx_san,
+            trusted_profiles=KNOWN_INITIATIVE_PROFILES,
+            prior_draft=first["draft"],
+            clarifications={"answers": [{
+                "question_id": "TD-SEC",
+                "scope": "tech_lead",
+                "answer": f"Coordinate with {synth_email} without using {synth_key} in stories.",
+            }]},
+        )
+        self.assertEqual(rc_san, 0, res_san.get("diagnostics"))
+        self.assertEqual(res_san["receipt"]["reused_stages"], ["product", "architect"])
+        wire = json.dumps(tx_san.calls[0]["messages"])
+        self.assertNotIn(synth_key, wire)
+        self.assertNotIn(synth_email, wire)
+        exported = json.dumps({"receipt": res_san["receipt"], "decision_references": res_san["plan"]["decision_references"]})
+        self.assertNotIn(synth_key, exported)
+        self.assertNotIn(synth_email, exported)
+
+    def test_held_draft_reruns_when_base_request_changes_and_validates_keys_and_check_roles(self) -> None:
+        req = _request()
+        brief = _pm_brief(req)
+        arch = _arch(req, brief)
+        conflicted = _delivery(req, arch)
+        conflicted["integration_conflicts"] = [
+            {"conflict_id": "CF-1", "criterion_ids": ["C-R2"], "description": "Write scope conflict."}
+        ]
+        held_tl, hrc = run_model_planner(
+            req,
+            planner_config=CFG,
+            transport=ScriptedTransport([brief, arch, conflicted]),
+            trusted_profiles=KNOWN_INITIATIVE_PROFILES,
+        )
+        self.assertEqual(hrc, 3)
+
+        # Changing write_paths without answering CF-1 invalidates the stale hold and re-runs Tech Lead.
+        req_updated = _request(write_paths=["src/evidence/", "src/rename_helpers/"])
+        resolved = _delivery(req_updated, arch)
+        tx_upd = ScriptedTransport([resolved])
+        res_upd, rrc = run_model_planner(
+            req_updated,
+            planner_config=CFG,
+            transport=tx_upd,
+            trusted_profiles=KNOWN_INITIATIVE_PROFILES,
+            prior_draft=held_tl["draft"],
+        )
+        self.assertEqual(rrc, 0, res_upd.get("diagnostics"))
+        self.assertEqual(len(tx_upd.calls), 1)
+        self.assertEqual(res_upd["receipt"]["reused_stages"], ["product", "architect"])
+        self.assertEqual(res_upd["receipt"]["executed_stages"], ["tech_lead"])
+
+        # Unknown top-level key in clarifications -> Refusal(invalid_clarification, exit 2).
+        with self.assertRaises(Refusal) as ctx_key:
+            run_model_planner(
+                req,
+                planner_config=CFG,
+                transport=ScriptedTransport([]),
+                trusted_profiles=KNOWN_INITIATIVE_PROFILES,
+                prior_draft=held_tl["draft"],
+                clarifications={"answers": {}, "unexpected": True},
+            )
+        self.assertEqual(ctx_key.exception.code, "invalid_clarification")
+        self.assertEqual(ctx_key.exception.exit_code, 2)
+
+        # Duplicate identical entry across answers and decisions is deduplicated in decision_references.
+        dup_clar = {
+            "answers": [{"question_id": "CF-1", "scope": "tech_lead", "answer": "Use src/evidence/renames.py."}],
+            "decisions": [{"question_id": "CF-1", "scope": "tech_lead", "answer": "Use src/evidence/renames.py."}],
+        }
+        res_dup, drc = run_model_planner(
+            req,
+            planner_config=CFG,
+            transport=ScriptedTransport([_delivery(req, arch)]),
+            trusted_profiles=KNOWN_INITIATIVE_PROFILES,
+            prior_draft=held_tl["draft"],
+            clarifications=dup_clar,
+        )
+        self.assertEqual(drc, 0, res_dup.get("diagnostics"))
+        self.assertEqual(len(res_dup["plan"]["decision_references"]), 1)
+
+        # integration_checks with role="manager" triggers targeted Stage 3 repair instead of post-call failure.
+        bad_ic = _delivery(req, arch)
+        bad_ic["integration_conflicts"] = []
+        bad_ic["integration_checks"] = [{
+            "check_id": "IC-MGR",
+            "criterion_ids": ["C-R1"],
+            "role": "manager",
+            "profile_id": "cli:manager-sensei",
+            "expected_observation": "Manager continuity check.",
+        }]
+        good_ic = _delivery(req, arch)
+        tx_rep = ScriptedTransport([brief, arch, bad_ic, good_ic])
+        res_rep, rep_rc = run_model_planner(
+            req,
+            planner_config=CFG,
+            transport=tx_rep,
+            trusted_profiles=KNOWN_INITIATIVE_PROFILES,
+        )
+        self.assertEqual(rep_rc, 0, res_rep.get("diagnostics"))
+        self.assertEqual(len(tx_rep.calls), 4)
+        self.assertEqual(res_rep["receipt"]["executed_stages"], ["product", "architect", "tech_lead"])
+        repair_wire = json.dumps(tx_rep.calls[3]["messages"])
+        self.assertIn("integration_checks role must be 'qa' or 'review'", repair_wire)
+
 
 if __name__ == "__main__":
     unittest.main()

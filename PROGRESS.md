@@ -556,6 +556,27 @@ replay, and `#119` installed-wheel live qualification):
   Real four-CLI multi-story execution remains separate in
   [#106](https://github.com/malsabbagh/manager-sensei/issues/106).
 
+### Tech Lead clarification partial replan & P-Stack live qualification
+
+- Reproduced and fixed the Tech Lead clarification gap from `351f891`
+  (`project_delivery_input` / `run_tech_lead_stage` / `planner_orchestrator`):
+  scoped `owner_decisions` now reach Tech Lead, stale conflicted drafts are
+  never silently dropped by ID, base input changes invalidate stale holds,
+  contradictory/override/requirement-drop answers fail closed pre-call,
+  `decision_references` records redacted provenance, and
+  `integration_checks`/`release_checks` enforce `role in ("qa", "review")`.
+- Rebuilt installed wheel `2150faff541cb8b3240db302d78adfeee12d7a24b7dc1b4b51ae52aff3a75d9a`
+  passed Qual A (`review244`, `audit_export`, `notes`: 14/14 checks each +
+  zero-call replay), Qual B (`audit_export` Tech Lead partial replan: PM/Arch
+  reused, 1 Tech Lead call, `src/audit/verifier_checks.py` added, negative
+  missing/untargeted hold controls at exit `3` / `0` calls, zero-call replay),
+  and Qual C (`review244`: `pstack.principle-prove-it-works` v`0.15.49`
+  selected & observed on `tech_lead` only, PM/Arch empty, zero-call replay).
+  See [docs/live-planner-qualification.md](docs/live-planner-qualification.md).
+- Custom-source input projection does not imply universal `#121` sanitizer
+  qualification (owned by Daybreak); `#106` remains open pending four-CLI
+  delivery acceptance.
+
 ## Recording future progress
 
 Use a milestone issue for each bounded roadmap item. Record its acceptance
