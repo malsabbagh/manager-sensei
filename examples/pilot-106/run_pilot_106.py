@@ -1045,7 +1045,11 @@ with tempfile.TemporaryDirectory() as td:
     assert s2.get_note(n2["id"])["text"] == "Beta"
 print("S1_STORAGE_DEV_CHECK_OK")
 """
-    proc = _run_cmd([sys.executable, "-c", script, str(repo)], timeout=60)
+    proc = _run_cmd(
+        [sys.executable, "-B", "-c", script, str(repo)],
+        timeout=60,
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+    )
     return proc.returncode == 0, (proc.stdout + proc.stderr).strip()
 
 
@@ -1095,7 +1099,11 @@ with tempfile.TemporaryDirectory() as td:
         ds.shutdown(); ds.server_close()
 print("S2_SERVICE_DEV_CHECK_OK")
 """
-    proc = _run_cmd([sys.executable, "-c", script, str(repo)], timeout=60)
+    proc = _run_cmd(
+        [sys.executable, "-B", "-c", script, str(repo)],
+        timeout=60,
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+    )
     return proc.returncode == 0, (proc.stdout + proc.stderr).strip()
 
 
