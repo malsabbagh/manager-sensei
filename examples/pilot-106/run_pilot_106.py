@@ -2731,7 +2731,7 @@ def run_pilot(*, live: bool, work_dir: Path | None, max_provider_calls: int, man
             app_l, app_l_sha, ds_l, ds_l_sha = _build_oci_from_commit(repo, commits["B_landed"], root / "oci-B-landed", f"p106l-{uuid.uuid4().hex[:6]}")
             br_land = _record_and_verify_build_receipt(
                 code_bin=code_bin, state_dir=code_state, work_dir=root / "builds",
-                operation_id="p106-build-landed", stage="release", repo=repo,
+                operation_id="p106-build-landed", stage="landed", repo=repo,
                 base_commit=commits["O"], commit=commits["B_landed"], archive_path=app_l, archive_sha256=app_l_sha,
                 plan_sha256=_canonical_sha256(plan), evidence_mode="actual",
             )
