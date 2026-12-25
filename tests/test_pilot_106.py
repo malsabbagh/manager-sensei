@@ -43,7 +43,7 @@ class TestPilot106(unittest.TestCase):
         self.assertEqual(rep["metrics"]["provider_calls"], 0)
         self.assertTrue(rep["metrics"]["qa_ok"])
         self.assertTrue(rep["metrics"]["all_reviews_approved"])
-        self.assertTrue(rep["metrics"]["all_stories_settled"])
+        self.assertTrue(rep["metrics"]["all_stories_verified"])
         self.assertTrue(rep["metrics"]["manager_gate_passed"])
         self.assertTrue(rep["metrics"]["all_negative_controls_blocked"])
         self.assertTrue(rep["manager_gate"]["resume_identical_ledger"])
@@ -139,6 +139,48 @@ class TestPilot106(unittest.TestCase):
             self.assertEqual(env["request_sha256"], rev["request_sha256"])
             self.assertEqual(env["result_sha256"], mod._sha256_bytes(rev["result_bytes"]))
             self.assertEqual(env["outcome_sha256"], mod._sha256_bytes(rev["outcome_bytes"]))
+
+    def test_review_missing_cli_output_fails_closed_incomplete(self) -> None:
+        import subprocess
+        from types import SimpleNamespace
+        mod = _load_pilot_module()
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "-C", str(repo), "init", "-b", "main"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.invalid"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+            (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "a.py"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "base"], check=True, capture_output=True)
+            base_sha = mod._git(repo, "rev-parse", "HEAD")
+            (repo / "a.py").write_text("x = 2\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "a.py"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "head"], check=True, capture_output=True)
+            head_sha = mod._git(repo, "rev-parse", "HEAD")
+            diff_bytes = mod._git(repo, "diff", "--no-ext-diff", "--no-textconv", "--binary", base_sha, head_sha, "--", binary=True)
+            diff_sha = mod._sha256_bytes(diff_bytes)
+
+            def fake_run(cmd, **_kw):
+                if "plan" in cmd:
+                    return SimpleNamespace(
+                        returncode=0,
+                        stdout=json.dumps({"inventory": {"diff_sha256": diff_sha, "paths": ["a.py"], "hunks": [{"path": "a.py", "index": 0}]}}),
+                        stderr="",
+                    )
+                # Simulate review CLI exiting 0 WITHOUT writing --output JSON file.
+                return SimpleNamespace(returncode=0, stdout="", stderr="missing output")
+
+            with patch.object(mod, "_run_cmd", side_effect=fake_run):
+                rev = mod._run_review(
+                    review_bin="review-sensei", repo=repo, base_sha=base_sha, head_sha=head_sha,
+                    diff_sha256=diff_sha, policy_sha256="a" * 64,
+                    work_dir=root / "reviews", review_id="R-missing", live_llm=True,
+                    model="m", budget=mod.ProviderBudget(),
+                )
+            self.assertEqual(rev["verdict"], "incomplete")
+            self.assertFalse(rev["result_envelope"]["coverage_complete"])
 
 
 if __name__ == "__main__":

@@ -419,7 +419,9 @@ jobs:
           assert rep["build_receipts"]["built_from_git_archive"] is True
           assert rep["metrics"]["qa_ok"] is True
           assert rep["metrics"]["all_reviews_approved"] is True
-          assert rep["metrics"]["all_stories_settled"] is True
+          assert rep["metrics"]["all_stories_verified"] is True
+          assert rep["stories"]["S1"]["integrity_status"] == "verified_pass"
+          assert rep["stories"]["S2"]["integrity_status"] == "verified_pass"
           assert rep["metrics"]["manager_gate_passed"] is True
           assert rep["metrics"]["all_negative_controls_blocked"] is True
           assert rep["offline_readback_ok"] is True

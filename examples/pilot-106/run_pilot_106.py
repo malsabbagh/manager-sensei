@@ -1208,37 +1208,6 @@ def _implement_story(
 # ReviewSensei Integration (inventory + closed envelopes + live CLI review)
 # ---------------------------------------------------------------------------
 
-def _retain_blobs_in_code_store(
-    state_dir: Path,
-    *,
-    receipt_bytes: bytes,
-    result_bytes: bytes,
-    outcome_bytes: bytes,
-) -> tuple[str, str, str]:
-    script = (
-        "import json, sys\n"
-        "from pathlib import Path\n"
-        "from code_sensei.store import Store\n"
-        "state_dir, rec_p, res_p, out_p = sys.argv[1:5]\n"
-        "with Store(state_dir) as st:\n"
-        "    r1 = st.put_blob(Path(rec_p).read_bytes(), media_type='application/json')['sha256']\n"
-        "    r2 = st.put_blob(Path(res_p).read_bytes(), media_type='application/json')['sha256']\n"
-        "    r3 = st.put_blob(Path(out_p).read_bytes(), media_type='application/json')['sha256']\n"
-        "print(json.dumps({'receipt': r1, 'result': r2, 'outcome': r3}))\n"
-    )
-    with tempfile.TemporaryDirectory(prefix="ms-106-blobs-") as td:
-        t = Path(td)
-        rec_p, res_p, out_p = t / "receipt.json", t / "result.json", t / "outcome.json"
-        rec_p.write_bytes(receipt_bytes)
-        res_p.write_bytes(result_bytes)
-        out_p.write_bytes(outcome_bytes)
-        proc = _run_cmd([sys.executable, "-c", script, str(state_dir), str(rec_p), str(res_p), str(out_p)], timeout=30)
-        if proc.returncode != 0:
-            raise RuntimeError(f"Failed to retain review blobs: {proc.stderr or proc.stdout}")
-        digs = json.loads(proc.stdout)
-        return digs["receipt"], digs["result"], digs["outcome"]
-
-
 def _run_review(
     *,
     review_bin: str | None,
@@ -1308,6 +1277,7 @@ def _run_review(
     summary = "deterministic offline review envelope"
     cli_coverage_complete: bool | None = None
     cli_verdict: str | None = None
+    missing_cli_output = False
     if live_llm:
         assert review_bin is not None
         mode = "actual"
@@ -1362,6 +1332,7 @@ def _run_review(
                     }
                 )
         else:
+            missing_cli_output = True
             summary = _redact((rev_proc.stderr or rev_proc.stdout)[:300])
 
     result_obj = {"commit": head_sha, "base_sha": base_sha, "diff_sha256": diff_sha256, "mode": mode, "summary": summary, "findings": findings}
@@ -1369,7 +1340,7 @@ def _run_review(
     result_bytes = _canonical_bytes(result_obj)
     outcome_bytes = _canonical_bytes(outcome_obj)
     unresolved = sum(1 for f in findings if f["blocking"] and f["status"] == "open")
-    if exit_code != 0 or cli_coverage_complete is False or cli_verdict == "incomplete":
+    if exit_code != 0 or missing_cli_output or cli_coverage_complete is False or cli_verdict == "incomplete":
         coverage_complete, covered_paths, covered_hunks = False, [], 0
         ver_status, verdict, obligations = "incomplete", "incomplete", ["complete_coverage"]
     else:
@@ -2204,7 +2175,9 @@ def run_pilot(*, live: bool, work_dir: Path | None, max_provider_calls: int, man
         ]
         for sid, allowed_paths, check_fn, criterion, check_id in story_specs:
             review_feedback: list[str] | None = None
-            settled_state = "accepted" if not live else "unsettled_review_not_approved"
+            integrity_status = "offline_dry_run" if not live else "unverified"
+            integrity_digest: str | None = None
+            frozen_sha256: str | None = None
             final_rev: dict[str, Any] | None = None
             final_commit = prev_commit
             final_tree = ""
@@ -2334,6 +2307,12 @@ def run_pilot(*, live: bool, work_dir: Path | None, max_provider_calls: int, man
                     ], timeout=60)
                     if rec_proc.returncode != 0:
                         raise RuntimeError(f"delivery-integrity reconcile failed for {sid}: {rec_proc.stderr or rec_proc.stdout}")
+                    rec_data = json.loads(rec_proc.stdout)["data"]
+                    integrity_status = str(rec_data.get("status") or "")
+                    integrity_digest = rec_data.get("digest")
+                    frozen_sha256 = frozen["frozen_sha256"]
+                    if integrity_status != "verified_pass":
+                        raise RuntimeError(f"delivery-integrity reconcile did not pass for {sid}: {rec_data}")
 
                 rev = _run_review(
                     review_bin=review_bin, repo=repo, base_sha=prev_commit, head_sha=curr_commit,
@@ -2342,36 +2321,7 @@ def run_pilot(*, live: bool, work_dir: Path | None, max_provider_calls: int, man
                     live_llm=live, model=model, budget=budget,
                 )
                 final_rev, final_commit, final_tree = rev, curr_commit, curr_tree
-                if live and rev["verdict"] == "approved":
-                    assert code_bin is not None
-                    rcpt_sha, res_sha, out_sha = _retain_blobs_in_code_store(
-                        code_state, receipt_bytes=rev["cs_receipt_bytes"], result_bytes=rev["result_bytes"], outcome_bytes=rev["outcome_bytes"],
-                    )
-                    stl = _run_cmd([code_bin, "--state-dir", str(code_state), "requirement-handoff", "settle", "--request", str(_write_json(root / f"{sid}-r{round_idx}-settle.json", {
-                        "run_id": run_id,
-                        "operation_key": op_key,
-                        "frozen_sha256": frozen["frozen_sha256"],
-                        "base_commit": prev_commit,
-                        "commit": curr_commit,
-                        "diff_sha256": diff_sha,
-                        "story_id": sid,
-                        "review": {
-                            "review_receipt_sha256": rcpt_sha,
-                            "result_sha256": res_sha,
-                            "outcome_sha256": out_sha,
-                            "settlement_target": f"journal:{sid}:review_candidate",
-                            "coverage_complete": True,
-                            "unresolved_blocking_findings": 0,
-                            "verdict": "approved",
-                            "covered_paths": rev["covered_paths"],
-                            "covered_hunks": rev["covered_hunks"],
-                        },
-                    })), "--json"], timeout=60)
-                    if stl.returncode != 0:
-                        raise RuntimeError(f"code-sensei settle failed for {sid}: {stl.stderr or stl.stdout}")
-                    settled_state = json.loads(stl.stdout)["data"]["state"]
-                    break
-                if rev["verdict"] == "approved":
+                if rev["verdict"] == "approved" and rev["exit_code"] == 0:
                     break
                 if rev["verdict"] == "changes_requested" and rev.get("blocking_feedback") and round_idx < max_rounds:
                     review_feedback = rev["blocking_feedback"]
@@ -2380,11 +2330,19 @@ def run_pilot(*, live: bool, work_dir: Path | None, max_provider_calls: int, man
 
             assert final_rev is not None
             reviews_out[f"R-{sid}"] = {k: v for k, v in final_rev.items() if not k.endswith("_bytes")}
+            story_verified = bool(
+                (integrity_status == "verified_pass" if live else True)
+                and final_rev["verdict"] == "approved"
+                and final_rev["exit_code"] == 0
+            )
             stories_out[sid] = {
                 "commit": final_commit,
                 "tree": final_tree,
+                "frozen_sha256": frozen_sha256,
+                "integrity_status": integrity_status,
+                "integrity_digest": integrity_digest,
                 "review_verdict": final_rev["verdict"],
-                "settled_state": settled_state,
+                "verified": story_verified,
                 "llm_attempts": attempts_meta,
             }
             label = "A" if sid == "S1" else "B"
@@ -2528,41 +2486,28 @@ def run_pilot(*, live: bool, work_dir: Path | None, max_provider_calls: int, man
             ], timeout=60)
             if rw_rec.returncode != 0:
                 raise RuntimeError(f"delivery-integrity reconcile failed for {rw_sid} {rw_tag}: {rw_rec.stderr or rw_rec.stdout}")
+            rw_rec_data = json.loads(rw_rec.stdout)["data"]
+            rw_int_status = str(rw_rec_data.get("status") or "")
+            rw_int_digest = rw_rec_data.get("digest")
+            if rw_int_status != "verified_pass":
+                raise RuntimeError(f"delivery-integrity reconcile did not pass for {rw_sid} {rw_tag}: {rw_rec_data}")
 
             rw_rev = _run_review(
                 review_bin=review_bin, repo=repo, base_sha=rw_base, head_sha=rw_commit,
                 diff_sha256=rw_diff_sha, policy_sha256=policy_sha, work_dir=root / "reviews",
                 review_id=f"R-{rw_sid}-{rw_tag}", live_llm=True, model=model, budget=budget,
             )
-            rw_settled = "unsettled_review_not_approved"
-            if rw_rev["verdict"] == "approved" and rw_rev["exit_code"] == 0:
-                rcpt_sha, res_sha, out_sha = _retain_blobs_in_code_store(
-                    code_state, receipt_bytes=rw_rev["cs_receipt_bytes"], result_bytes=rw_rev["result_bytes"], outcome_bytes=rw_rev["outcome_bytes"],
-                )
-                rw_stl = _run_cmd([code_bin, "--state-dir", str(code_state), "requirement-handoff", "settle", "--request", str(_write_json(root / f"{rw_sid}-{rw_tag}-settle.json", {
-                    "run_id": rw_run_id,
-                    "operation_key": rw_op_key,
-                    "frozen_sha256": rw_frozen["frozen_sha256"],
-                    "base_commit": rw_base,
-                    "commit": rw_commit,
-                    "diff_sha256": rw_diff_sha,
-                    "story_id": rw_sid,
-                    "review": {
-                        "review_receipt_sha256": rcpt_sha,
-                        "result_sha256": res_sha,
-                        "outcome_sha256": out_sha,
-                        "settlement_target": f"journal:{rw_sid}:review_candidate",
-                        "coverage_complete": True,
-                        "unresolved_blocking_findings": 0,
-                        "verdict": "approved",
-                        "covered_paths": rw_rev["covered_paths"],
-                        "covered_hunks": rw_rev["covered_hunks"],
-                    },
-                })), "--json"], timeout=60)
-                if rw_stl.returncode != 0:
-                    raise RuntimeError(f"code-sensei settle failed for {rw_sid} {rw_tag}: {rw_stl.stderr or rw_stl.stdout}")
-                rw_settled = json.loads(rw_stl.stdout)["data"]["state"]
-            return rw_commit, rw_tree, rw_rev, rw_settled, rw_llm_meta
+            rw_verified = bool(
+                rw_int_status == "verified_pass"
+                and rw_rev["verdict"] == "approved"
+                and rw_rev["exit_code"] == 0
+            )
+            return rw_commit, rw_tree, rw_rev, {
+                "frozen_sha256": rw_frozen["frozen_sha256"],
+                "integrity_status": rw_int_status,
+                "integrity_digest": rw_int_digest,
+                "verified": rw_verified,
+            }, rw_llm_meta
 
         # Bounded routed integrated rework: up to 2 rounds routing findings to S1 (src/storage/) and/or S2.
         s1_paths = ["src/storage/store.py"]
@@ -2575,7 +2520,7 @@ def run_pilot(*, live: bool, work_dir: Path | None, max_provider_calls: int, man
             cur_s1 = _read_commit_files(commits["B"], s1_paths)
             cur_s2 = _read_commit_files(commits["B"], s2_paths)
             if s1_fb:
-                a_c, a_t, a_rev, a_set, a_meta = _run_rework_story(
+                a_c, a_t, a_rev, a_info, a_meta = _run_rework_story(
                     rw_sid="S1", rw_paths=s1_paths, rw_check_fn=_run_dev_check_s1,
                     rw_criterion="C-store", rw_check_id="chk-s1-storage",
                     rw_base=commits["O"], rw_override=cur_s1, rw_feedback=s1_fb,
@@ -2583,11 +2528,11 @@ def run_pilot(*, live: bool, work_dir: Path | None, max_provider_calls: int, man
                 )
                 commits["A"], trees["A"] = a_c, a_t
                 stories_out["S1"] = {
-                    "commit": a_c, "tree": a_t, "review_verdict": a_rev["verdict"], "settled_state": a_set,
+                    "commit": a_c, "tree": a_t, **a_info, "review_verdict": a_rev["verdict"],
                     "llm_attempts": [*stories_out["S1"]["llm_attempts"], *a_meta], "integrated_rework": True,
                 }
                 reviews_out["R-S1"] = {k: v for k, v in a_rev.items() if not k.endswith("_bytes")}
-                b_c, b_t, b_rev, b_set, b_meta = _run_rework_story(
+                b_c, b_t, b_rev, b_info, b_meta = _run_rework_story(
                     rw_sid="S2", rw_paths=s2_paths, rw_check_fn=_run_dev_check_s2,
                     rw_criterion="C-edit", rw_check_id="chk-s2-service",
                     rw_base=commits["A"], rw_override=cur_s2, rw_feedback=s2_fb or None,
@@ -2595,12 +2540,12 @@ def run_pilot(*, live: bool, work_dir: Path | None, max_provider_calls: int, man
                 )
                 commits["B"], trees["B"] = b_c, b_t
                 stories_out["S2"] = {
-                    "commit": b_c, "tree": b_t, "review_verdict": b_rev["verdict"], "settled_state": b_set,
+                    "commit": b_c, "tree": b_t, **b_info, "review_verdict": b_rev["verdict"],
                     "llm_attempts": [*stories_out["S2"]["llm_attempts"], *b_meta], "integrated_rework": True,
                 }
                 reviews_out["R-S2"] = {k: v for k, v in b_rev.items() if not k.endswith("_bytes")}
             else:
-                b_c, b_t, b_rev, b_set, b_meta = _run_rework_story(
+                b_c, b_t, b_rev, b_info, b_meta = _run_rework_story(
                     rw_sid="S2", rw_paths=s2_paths, rw_check_fn=_run_dev_check_s2,
                     rw_criterion="C-edit", rw_check_id="chk-s2-service",
                     rw_base=commits["A"], rw_override=cur_s2, rw_feedback=s2_fb,
@@ -2608,7 +2553,7 @@ def run_pilot(*, live: bool, work_dir: Path | None, max_provider_calls: int, man
                 )
                 commits["B"], trees["B"] = b_c, b_t
                 stories_out["S2"] = {
-                    "commit": b_c, "tree": b_t, "review_verdict": b_rev["verdict"], "settled_state": b_set,
+                    "commit": b_c, "tree": b_t, **b_info, "review_verdict": b_rev["verdict"],
                     "llm_attempts": [*stories_out["S2"]["llm_attempts"], *b_meta], "integrated_rework": True,
                 }
                 reviews_out["R-S2"] = {k: v for k, v in b_rev.items() if not k.endswith("_bytes")}
@@ -2623,7 +2568,7 @@ def run_pilot(*, live: bool, work_dir: Path | None, max_provider_calls: int, man
         if live and (
             rev_int["exit_code"] != 0
             or rev_int["verdict"] != "approved"
-            or not all(s["settled_state"] == "accepted" for s in stories_out.values())
+            or not all(s["verified"] for s in stories_out.values())
         ):
             reviews_summary = {
                 k: {
@@ -2645,7 +2590,7 @@ def run_pilot(*, live: bool, work_dir: Path | None, max_provider_calls: int, man
                 "error": (
                     f"Refusing to build B_landed: R-int-OB verdict={rev_int['verdict']} "
                     f"exit_code={rev_int['exit_code']} "
-                    f"stories={ {k: v['settled_state'] for k, v in stories_out.items()} }"
+                    f"stories={ {k: {'verified': v['verified'], 'integrity': v['integrity_status'], 'review': v['review_verdict']} for k, v in stories_out.items()} }"
                 ),
                 "reviews_summary": reviews_summary,
                 "metrics": {
@@ -2728,10 +2673,10 @@ def run_pilot(*, live: bool, work_dir: Path | None, max_provider_calls: int, man
             and qa_land["verdict"] == "passed" and qa_land["cleanup_status"] == "clean"
         )
         all_reviews_approved = all(r["verdict"] == "approved" for r in reviews_out.values())
-        all_stories_settled = all(s["settled_state"] == "accepted" for s in stories_out.values())
+        all_stories_verified = all(s["verified"] for s in stories_out.values())
         gate_passed = (manager_gate["pre_merge_decision"] == "passed" and manager_gate["initiative_decision"] == "passed")
         passed = bool(
-            qa_ok and all_reviews_approved and all_stories_settled
+            qa_ok and all_reviews_approved and all_stories_verified
             and gate_passed and manager_gate["all_negative_controls_blocked"]
             and manager_gate["resume_identical_ledger"] and offline_readback_ok
         )
@@ -2742,6 +2687,12 @@ def run_pilot(*, live: bool, work_dir: Path | None, max_provider_calls: int, man
             "recorded_at": _now_iso(),
             "delivery_authorized": False,
             "fabricated_passes": 0,
+            "owned_settle_boundary": (
+                "code-sensei 9e7f11b4 requires pinned review-sensei==0.9.5 owned verifier for "
+                "requirement-handoff settle; pilot-106 verifies live review-sensei 0.9.11 alongside "
+                "code-sensei admit, freeze, delivery-integrity reconcile (verified_pass), and "
+                "build-receipt record/verify."
+            ),
             "oracle_sha256": oracle_sha,
             "inventory": {
                 "manager_version": _pkg_version("manager-sensei"),
@@ -2768,7 +2719,7 @@ def run_pilot(*, live: bool, work_dir: Path | None, max_provider_calls: int, man
                 "wall_seconds": round(time.monotonic() - t_wall, 3),
                 "qa_ok": qa_ok,
                 "all_reviews_approved": all_reviews_approved,
-                "all_stories_settled": all_stories_settled,
+                "all_stories_verified": all_stories_verified,
                 "manager_gate_passed": gate_passed,
                 "all_negative_controls_blocked": manager_gate["all_negative_controls_blocked"],
             },
