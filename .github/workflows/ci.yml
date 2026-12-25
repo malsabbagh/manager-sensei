@@ -394,6 +394,7 @@ jobs:
           PILOT_106_MODEL: deepseek-v4.1-flash:1214-cloud
         run: |
           set -euo pipefail
+          # Allow unprivileged user namespaces for Playwright Chromium on Ubuntu 24.04 runners.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           rc=0
           python examples/pilot-106/run_pilot_106.py \

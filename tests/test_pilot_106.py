@@ -67,6 +67,43 @@ class TestPilot106(unittest.TestCase):
         self.assertIn("missing_env:OLLAMA_API_KEY", rep["missing_prerequisites"])
         self.assertIn("missing_cli:qa-sensei", rep["missing_prerequisites"])
 
+    def test_fault_and_baseline_substitutions_differ_from_target(self) -> None:
+        mod = _load_pilot_module()
+        self.assertNotEqual(mod.FAULT_BAD_APP_PY, mod.TARGET_APP_PY)
+        self.assertNotEqual(mod.BASELINE_APP_PY, mod.TARGET_APP_PY)
+        self.assertIn("omits datastore update", mod.FAULT_BAD_APP_PY)
+        self.assertIn('NOTES_MODE", "memory"', mod.BASELINE_APP_PY)
+
+    def test_review_envelope_offline_digests_match_payload_bytes(self) -> None:
+        import subprocess
+        mod = _load_pilot_module()
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "-C", str(repo), "init", "-b", "main"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.invalid"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+            (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "a.py"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "base"], check=True, capture_output=True)
+            base_sha = mod._git(repo, "rev-parse", "HEAD")
+            (repo / "a.py").write_text("x = 2\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "a.py"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "head"], check=True, capture_output=True)
+            head_sha = mod._git(repo, "rev-parse", "HEAD")
+            diff_bytes = mod._git(repo, "diff", "--no-ext-diff", "--no-textconv", "--binary", base_sha, head_sha, "--", binary=True)
+            rev = mod._run_review(
+                review_bin=None, repo=repo, base_sha=base_sha, head_sha=head_sha,
+                diff_sha256=mod._sha256_bytes(diff_bytes), policy_sha256="a" * 64,
+                work_dir=root / "reviews", review_id="R-test", live_llm=False,
+                model="fixture-v1", budget=mod.ProviderBudget(),
+            )
+            env = rev["result_envelope"]
+            self.assertEqual(env["request_sha256"], rev["request_sha256"])
+            self.assertEqual(env["result_sha256"], mod._sha256_bytes(rev["result_bytes"]))
+            self.assertEqual(env["outcome_sha256"], mod._sha256_bytes(rev["outcome_bytes"]))
+
 
 if __name__ == "__main__":
     unittest.main()

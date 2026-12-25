@@ -978,10 +978,15 @@ FAULT_BAD_APP_PY = TARGET_APP_PY.replace(
     '            return 200, updated\n',
 )
 
+if FAULT_BAD_APP_PY == TARGET_APP_PY:
+    raise RuntimeError("FAULT_BAD_APP_PY substitution did not modify TARGET_APP_PY")
+
 BASELINE_APP_PY = TARGET_APP_PY.replace(
     'mode = os.environ.get("NOTES_MODE", "durable")',
     'mode = os.environ.get("NOTES_MODE", "memory")',
 )
+if BASELINE_APP_PY == TARGET_APP_PY:
+    raise RuntimeError("BASELINE_APP_PY substitution did not modify TARGET_APP_PY")
 
 
 def _write_repo_file(repo: Path, rel: str, content: str) -> None:
@@ -1467,19 +1472,31 @@ def _record_and_verify_build_receipt(
     rec_proc = _run_cmd([code_bin, "--state-dir", str(state_dir), "build-receipt", "--action", "record", "--request", str(req_p), "--json"], timeout=60)
     if rec_proc.returncode != 0:
         raise RuntimeError(f"build-receipt record failed for {operation_id}: {rec_proc.stderr or rec_proc.stdout}")
-    receipt = json.loads(rec_proc.stdout)["data"]
-    obs = {"output_kind": "oci-image-archive", "digest_algorithm": "sha256", "digest_scope": "archive", "output_sha256": archive_sha256, "bytes": archive_path.stat().st_size, "platform": QUALIFICATION_PLATFORM}
-    exp = {"repository": req["repository"], "base_commit": base_commit, "commit": commit, "tree": tree_sha, "diff_sha256": diff_sha256, "recipe_sha256": recipe_sha, "materials_sha256": materials_sha, "stage": stage, "scope": req["scope"], "platform": QUALIFICATION_PLATFORM, "output_sha256": archive_sha256}
+    rec_data = json.loads(rec_proc.stdout)["data"]
+    receipt = rec_data["receipt"]
+    obs = {
+        "observed_artifact_sha256": _sha256_file(archive_path),
+        "output_kind": "oci-image-archive",
+        "digest_algorithm": "sha256",
+        "digest_scope": "archive",
+    }
+    exp = {k: receipt[k] for k in (
+        "plan_sha256", "revision", "scope", "stage", "repository", "base_commit", "commit",
+        "tree", "diff_sha256", "recipe_sha256", "materials_sha256", "builder_id", "builder_profile",
+        "platform", "output_kind", "digest_algorithm", "digest_scope", "output_sha256",
+    )}
     ver_proc = _run_cmd([
-        code_bin, "--state-dir", str(state_dir), "build-receipt", "--action", "verify",
+        code_bin, "build-receipt", "--action", "verify",
         "--receipt", str(_write_json(work_dir / f"br-{operation_id}-rcpt.json", receipt)),
         "--observation", str(_write_json(work_dir / f"br-{operation_id}-obs.json", obs)),
         "--expected", str(_write_json(work_dir / f"br-{operation_id}-exp.json", exp)),
         "--attestation", str(_write_json(work_dir / f"br-{operation_id}-att.json", attestation)),
         "--json",
     ], timeout=60)
+    if ver_proc.returncode != 0:
+        raise RuntimeError(f"build-receipt verify failed for {operation_id}: {ver_proc.stderr or ver_proc.stdout}")
     ver = json.loads(ver_proc.stdout)["data"]
-    if not ver.get("source_qualified"):
+    if not (ver.get("artifact_match") is True and ver.get("lineage_status") == "verified" and ver.get("source_qualified") is True):
         raise RuntimeError(f"build-receipt verify failed for {operation_id}: {ver}")
     return {"receipt": receipt, "verification": ver}
 
@@ -1671,7 +1688,21 @@ with tempfile.TemporaryDirectory() as td:
         s = create_app("127.0.0.1", 0, datastore_url=ds_url, mode="memory" if commit_is_mem else "durable")
         threading.Thread(target=s.serve_forever, daemon=True).start()
         return s, f"http://127.0.0.1:{s.server_address[1]}"
-    commit_is_mem = "memory" in subprocess.run(["git", "-C", repo, "show", f"{commit}:src/service/app.py"], capture_output=True, text=True, check=True).stdout.split('def main')[1]
+    import ast
+    app_src = subprocess.run(["git", "-C", repo, "show", f"{commit}:src/service/app.py"], capture_output=True, text=True, check=True).stdout
+    commit_is_mem = False
+    for node in ast.walk(ast.parse(app_src)):
+        if isinstance(node, ast.FunctionDef) and node.name == "main":
+            for sub in ast.walk(node):
+                if (
+                    isinstance(sub, ast.Call)
+                    and len(sub.args) >= 2
+                    and isinstance(sub.args[0], ast.Constant)
+                    and sub.args[0].value == "NOTES_MODE"
+                    and isinstance(sub.args[1], ast.Constant)
+                    and sub.args[1].value == "memory"
+                ):
+                    commit_is_mem = True
     app1, u1 = start_app()
     def post_json(base, path, payload):
         req = urllib.request.Request(base + path, data=json.dumps(payload).encode(), headers={"Content-Type": "application/json", "Accept": "application/json"}, method="POST")
@@ -2009,16 +2040,21 @@ def _run_manager_journal_and_controls(
                 "blockers": [str(exc)[:200]],
             }
 
+    init_ledger_sha = (gate_init.get("delivery_ledger") or {}).get("ledger_sha256")
+    resume_ledger_sha = (gate_resume.get("delivery_ledger") or {}).get("ledger_sha256")
     return {
         "effective_plan_digest": eff_main,
         "pre_merge_decision": gate_pre["decision"],
         "initiative_decision": gate_init["decision"],
         "initiative_blockers": _gate_blockers(gate_init, "initiative"),
         "delivery_ledger_schema": (gate_init.get("delivery_ledger") or {}).get("schema"),
-        "ledger_sha256": (gate_init.get("delivery_ledger") or {}).get("ledger_sha256"),
-        "resume_identical_ledger": (
-            (gate_resume.get("delivery_ledger") or {}).get("ledger_sha256")
-            == (gate_init.get("delivery_ledger") or {}).get("ledger_sha256")
+        "ledger_sha256": init_ledger_sha,
+        "resume_identical_ledger": bool(
+            isinstance(init_ledger_sha, str)
+            and init_ledger_sha
+            and isinstance(resume_ledger_sha, str)
+            and resume_ledger_sha
+            and resume_ledger_sha == init_ledger_sha
         ),
         "delivery_authorized": gate_init.get("delivery_authorized", False),
         "negative_controls": neg_controls,
@@ -2138,21 +2174,29 @@ def run_pilot(*, live: bool, work_dir: Path | None, max_provider_calls: int, man
             attempts_meta: list[dict[str, Any]] = []
             max_rounds = 3 if live else 1
             for round_idx in range(1, max_rounds + 1):
+                if round_idx > 1:
+                    _git(repo, "reset", "--hard", prev_commit)
+                    _git(repo, "clean", "-fd")
                 if live:
                     assert code_bin is not None
-                    op_key = f"op-p106-{sid}-r{round_idx}"
-                    run_id = f"run-p106-{sid}-r{round_idx}"
+                    op_key = f"op-p106-{sid}-r{round_idx}-{uuid.uuid4().hex[:8]}"
+                    run_id = str(uuid.uuid4())
                     adm = _run_cmd([code_bin, "--state-dir", str(code_state), "requirement-handoff", "admit", "--request", str(_write_json(root / f"{sid}-r{round_idx}-admit.json", {
-                        "schema": "sensei.code.requirement-admit/1.0",
                         "run_id": run_id,
                         "operation_key": op_key,
+                        "workflow_id": "wf-pilot-106-notes-edit-restart",
+                        "story_id": sid,
+                        "story_revision": round_idx,
+                        "task_id": f"task-{sid}",
+                        "handoff_id": f"H-{sid}-r{round_idx}",
                         "repository": str(repo.resolve()),
                         "base_commit": prev_commit,
-                        "story_id": sid,
-                        "criterion_id": criterion,
                         "allowed_paths": allowed_paths,
+                        "criteria": [criterion],
+                        "permitted_effects": ["write_allowed_paths", "local_test"],
+                        "developer_checks": [check_id],
                         "policy_sha256": policy_sha,
-                        "plan_sha256": _canonical_sha256(plan),
+                        "authority_refs": ["auth:behavior:pilot106", "auth:impl:pilot106"],
                         "model_profile": {"provider": "cloud-ollama", "model": model, "tool_profile": "pilot-106-editor/1", "route_mode": "live_provider"},
                         "limits": {"max_submissions": 1},
                         "evidence_mode": "actual",
@@ -2240,7 +2284,7 @@ def run_pilot(*, live: bool, work_dir: Path | None, max_provider_calls: int, man
                             "evidence_digest": _sha256_bytes(chk_out.encode()),
                         }])),
                         "--claims", str(_write_json(root / f"{sid}-r{round_idx}-claims.json", {
-                            "claimed_changed_paths": allowed_paths,
+                            "claimed_changed_paths": [p for p in _git(repo, "diff", "--name-only", prev_commit, curr_commit).splitlines() if p],
                             "claimed_completed_outcomes": [criterion],
                             "claimed_checks_passed": [check_id],
                             "claimed_done": True,
@@ -2323,19 +2367,24 @@ def run_pilot(*, live: bool, work_dir: Path | None, max_provider_calls: int, man
             rw_criterion = "C-edit"
             rw_check_id = "chk-s2-service"
             rw_base = commits["A"]
-            rw_op_key = "op-p106-S2-int-rework"
-            rw_run_id = "run-p106-S2-int-rework"
+            rw_op_key = f"op-p106-{rw_sid}-int-rework-{uuid.uuid4().hex[:8]}"
+            rw_run_id = str(uuid.uuid4())
             rw_adm = _run_cmd([code_bin, "--state-dir", str(code_state), "requirement-handoff", "admit", "--request", str(_write_json(root / "S2-int-rework-admit.json", {
-                "schema": "sensei.code.requirement-admit/1.0",
                 "run_id": rw_run_id,
                 "operation_key": rw_op_key,
+                "workflow_id": "wf-pilot-106-notes-edit-restart",
+                "story_id": rw_sid,
+                "story_revision": 99,
+                "task_id": f"task-{rw_sid}",
+                "handoff_id": f"H-{rw_sid}-int-rework",
                 "repository": str(repo.resolve()),
                 "base_commit": rw_base,
-                "story_id": rw_sid,
-                "criterion_id": rw_criterion,
                 "allowed_paths": rw_paths,
+                "criteria": [rw_criterion],
+                "permitted_effects": ["write_allowed_paths", "local_test"],
+                "developer_checks": [rw_check_id],
                 "policy_sha256": policy_sha,
-                "plan_sha256": _canonical_sha256(plan),
+                "authority_refs": ["auth:behavior:pilot106", "auth:impl:pilot106"],
                 "model_profile": {"provider": "cloud-ollama", "model": model, "tool_profile": "pilot-106-editor/1", "route_mode": "live_provider"},
                 "limits": {"max_submissions": 1},
                 "evidence_mode": "actual",
@@ -2416,7 +2465,7 @@ def run_pilot(*, live: bool, work_dir: Path | None, max_provider_calls: int, man
                     "evidence_digest": _sha256_bytes(rw_chk_out.encode()),
                 }])),
                 "--claims", str(_write_json(root / "S2-int-rework-claims.json", {
-                    "claimed_changed_paths": rw_paths,
+                    "claimed_changed_paths": [p for p in _git(repo, "diff", "--name-only", rw_base, rw_commit).splitlines() if p],
                     "claimed_completed_outcomes": [rw_criterion],
                     "claimed_checks_passed": [rw_check_id],
                     "claimed_done": True,
@@ -2478,6 +2527,10 @@ def run_pilot(*, live: bool, work_dir: Path | None, max_provider_calls: int, man
                 review_id="R-int-OB-r2", live_llm=True, model=model, budget=budget,
             )
         reviews_out["R-int-OB"] = {**{k: v for k, v in rev_int.items() if not k.endswith("_bytes")}, "settlement_target": None}
+        if live and rev_int["verdict"] != "approved":
+            raise RuntimeError(f"Refusing to build B_landed with unapproved integrated review R-int-OB: {rev_int['verdict']}")
+        if live and not all(s["settled_state"] == "accepted" for s in stories_out.values()):
+            raise RuntimeError(f"Refusing to build B_landed with unsettled stories: { {k: v['settled_state'] for k, v in stories_out.items()} }")
 
         # 6. Independent landing commit B_landed (identical tree to B) + fault control B_bad.
         b_landed = _git(repo, "commit-tree", trees["B"], "-p", commits["B"], "-m", f"B_landed for {commits['B']}")
