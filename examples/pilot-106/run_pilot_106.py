@@ -464,17 +464,15 @@ if __name__ == "__main__":
     main()
 '''
 
-TARGET_STORE_PY = '''"""Durable JSON-backed note store with immutable created_at and strict validation."""
+TARGET_STORE_PY = '''"""Durable SQLite WAL note store with immutable created_at and strict validation."""
 from __future__ import annotations
 
-import json
-import os
 import re
-import tempfile
+import sqlite3
 import threading
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 MAX_TEXT_LENGTH = 8192
@@ -491,81 +489,62 @@ def _utc_now(after: str | None = None) -> str:
                 time.sleep(0.002)
                 now_dt = datetime.now(timezone.utc)
                 if now_dt <= prev_dt:
-                    from datetime import timedelta
                     now_dt = prev_dt + timedelta(microseconds=1000)
         except ValueError:
             pass
     return now_dt.isoformat()
 
 
-def _atomic_write_json(path: Path, payload: dict[str, dict[str, str]]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8") + b"\\n"
-    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".notes-")
-    try:
-        view = memoryview(raw)
-        sent = 0
-        while sent < len(view):
-            n = os.write(fd, view[sent:])
-            if n <= 0:
-                raise OSError("short write")
-            sent += n
-        os.fsync(fd)
-        os.close(fd)
-        fd = None
-        os.replace(tmp_name, path)
-    finally:
-        if fd is not None:
-            os.close(fd)
-        if os.path.exists(tmp_name):
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-
-
 def _validate_text(text: object) -> str:
-    if not isinstance(text, str):
-        raise ValueError("note text must be a string")
-    if not text.strip():
-        raise ValueError("note text must not be empty or whitespace")
-    if len(text) > MAX_TEXT_LENGTH:
-        raise ValueError("note text exceeds maximum length")
+    if not isinstance(text, str) or not text.strip() or len(text) > MAX_TEXT_LENGTH:
+        raise ValueError("note text must be a nonempty string within limit")
     return text
 
 
 def _validate_title(title: object) -> str:
-    if not isinstance(title, str):
-        raise ValueError("note title must be a string")
-    if len(title) > MAX_TITLE_LENGTH:
-        raise ValueError("note title exceeds maximum length")
+    if not isinstance(title, str) or len(title) > MAX_TITLE_LENGTH:
+        raise ValueError("note title must be a string within limit")
     return title
+
+
+def _validate_note_id(note_id: object) -> str:
+    if not isinstance(note_id, str) or not _NOTE_ID_RE.fullmatch(note_id):
+        raise ValueError("invalid note id")
+    return note_id
 
 
 class NoteStore:
     def __init__(self, data_dir: str | Path | None = None, *, volume_id: str | None = None) -> None:
         self.data_dir = Path(data_dir) if data_dir else None
-        self.notes_file = (self.data_dir / "notes.json") if self.data_dir else None
+        self.db_path = (self.data_dir / "notes.db") if self.data_dir else None
         self.instance_id = f"ds-{uuid.uuid4().hex[:12]}"
         self.start_identity = f"dsstart-{uuid.uuid4().hex[:16]}"
         self.volume_id = volume_id or (f"vol-{uuid.uuid4().hex[:10]}" if self.data_dir else "vol-memory")
         self._lock = threading.Lock()
-        self._notes: dict[str, dict[str, str]] = {}
-        if self.notes_file and self.notes_file.is_file():
-            loaded = json.loads(self.notes_file.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                self._notes = loaded
-
-    def _persist(self) -> None:
-        if self.notes_file is not None:
-            _atomic_write_json(self.notes_file, self._notes)
+        if self.db_path is not None:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA busy_timeout=5000")
+        else:
+            self._conn = sqlite3.connect(":memory:", check_same_thread=False)
+        self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS notes ("
+            "id TEXT PRIMARY KEY, "
+            "title TEXT NOT NULL, "
+            "text TEXT NOT NULL, "
+            "created_at TEXT NOT NULL, "
+            "updated_at TEXT NOT NULL)"
+        )
+        self._conn.commit()
 
     def health(self) -> dict[str, object]:
         with self._lock:
-            count = len(self._notes)
+            row = self._conn.execute("SELECT COUNT(*) FROM notes").fetchone()
+            count = int(row[0]) if row else 0
         return {
             "ok": True,
-            "mode": "durable" if self.notes_file is not None else "memory",
+            "mode": "durable" if self.data_dir is not None else "memory",
             "instance_id": self.instance_id,
             "start_identity": self.start_identity,
             "volume_id": self.volume_id,
@@ -573,52 +552,62 @@ class NoteStore:
         }
 
     def create_note(self, *, title: object = "", text: object, note_id: object = None) -> dict[str, str]:
-        clean_title = _validate_title("" if title is None else title)
         clean_text = _validate_text(text)
-        if note_id is None:
-            nid = uuid.uuid4().hex[:16]
-        else:
-            if not isinstance(note_id, str) or not _NOTE_ID_RE.fullmatch(note_id):
-                raise ValueError("invalid note id")
-            nid = note_id
+        clean_title = _validate_title("" if title is None else title)
+        nid = uuid.uuid4().hex[:16] if note_id is None else _validate_note_id(note_id)
         ts = _utc_now()
         with self._lock:
-            if nid in self._notes:
-                raise ValueError("note id already exists")
-            rec = {"id": nid, "title": clean_title, "text": clean_text, "created_at": ts, "updated_at": ts}
-            self._notes[nid] = rec
-            self._persist()
-            return dict(rec)
+            try:
+                self._conn.execute(
+                    "INSERT INTO notes (id, title, text, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                    (nid, clean_title, clean_text, ts, ts),
+                )
+                self._conn.commit()
+            except sqlite3.IntegrityError as exc:
+                self._conn.rollback()
+                raise ValueError("note id already exists") from exc
+        return {"id": nid, "title": clean_title, "text": clean_text, "created_at": ts, "updated_at": ts}
 
     def update_note(self, note_id: str, *, text: object, title: object = None) -> dict[str, str]:
-        if not isinstance(note_id, str) or not _NOTE_ID_RE.fullmatch(note_id):
-            raise ValueError("invalid note id")
+        nid = _validate_note_id(note_id)
         clean_text = _validate_text(text)
         clean_title = None if title is None else _validate_title(title)
         with self._lock:
-            existing = self._notes.get(note_id)
-            if existing is None:
-                raise KeyError(note_id)
-            new_updated = _utc_now(after=existing["updated_at"])
-            updated = {
-                "id": existing["id"],
-                "title": existing["title"] if clean_title is None else clean_title,
-                "text": clean_text,
-                "created_at": existing["created_at"],
-                "updated_at": new_updated,
-            }
-            self._notes[note_id] = updated
-            self._persist()
-            return dict(updated)
+            row = self._conn.execute(
+                "SELECT id, title, text, created_at, updated_at FROM notes WHERE id = ?",
+                (nid,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(nid)
+            new_title = row[1] if clean_title is None else clean_title
+            new_updated = _utc_now(after=row[4])
+            self._conn.execute(
+                "UPDATE notes SET title = ?, text = ?, updated_at = ? WHERE id = ?",
+                (new_title, clean_text, new_updated, nid),
+            )
+            self._conn.commit()
+        return {"id": row[0], "title": new_title, "text": clean_text, "created_at": row[3], "updated_at": new_updated}
 
     def get_note(self, note_id: str) -> dict[str, str] | None:
         with self._lock:
-            rec = self._notes.get(note_id)
-            return dict(rec) if rec else None
+            row = self._conn.execute(
+                "SELECT id, title, text, created_at, updated_at FROM notes WHERE id = ?",
+                (note_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {"id": row[0], "title": row[1], "text": row[2], "created_at": row[3], "updated_at": row[4]}
 
     def list_notes(self) -> list[dict[str, str]]:
         with self._lock:
-            return [dict(self._notes[k]) for k in sorted(self._notes)]
+            rows = self._conn.execute(
+                "SELECT id, title, text, created_at, updated_at FROM notes ORDER BY id"
+            ).fetchall()
+        return [{"id": r[0], "title": r[1], "text": r[2], "created_at": r[3], "updated_at": r[4]} for r in rows]
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
 '''
 
 TARGET_UI_PY = '''"""Escaped HTML rendering for notes list and edit pages."""
@@ -826,7 +815,7 @@ class NotesService:
             self._memory[nid] = rec
         return 201, rec
 
-    # Datastore server (src/storage/server.py) accepts POST /notes/<id> with {"text": str, "title": str|None} and returns 200/400/404.
+    # Datastore server (src/storage/server.py) accepts POST /notes/<id> with {"text": str} and optional "title" (omitting "title" preserves the existing title), returning 200 note JSON / 400 / 404.
     def update_note(self, note_id: str, *, text: object, title: object = None) -> tuple[int, dict[str, object]]:
         if title is not None and (not isinstance(title, str) or len(title) > MAX_TITLE_LENGTH):
             return 400, {"error": "note title must be a string within limit"}
@@ -840,7 +829,7 @@ class NotesService:
                 return 404, {"error": "not found"}
             updated = dict(existing)
             updated["text"] = text
-            if isinstance(title, str):
+            if title is not None:
                 updated["title"] = title
             updated["updated_at"] = datetime.now(timezone.utc).isoformat()
             self._memory[note_id] = updated
@@ -992,7 +981,7 @@ _FAULT_MEMORY_UPDATE_NOTE_BODY = (
     '            from datetime import datetime, timezone\n'
     '            updated = dict(existing)\n'
     '            updated["text"] = text\n'
-    '            if isinstance(title, str):\n'
+    '            if title is not None:\n'
     '                updated["title"] = title\n'
     '            updated["updated_at"] = datetime.now(timezone.utc).isoformat()\n'
     '            with self._lock:\n'
@@ -1010,7 +999,7 @@ _BASELINE_UPDATE_NOTE_BODY = (
     '            from datetime import datetime, timezone\n'
     '            updated = dict(existing)\n'
     '            updated["text"] = text\n'
-    '            if isinstance(title, str):\n'
+    '            if title is not None:\n'
     '                updated["title"] = title\n'
     '            updated["updated_at"] = datetime.now(timezone.utc).isoformat()\n'
     '            with self._lock:\n'
@@ -1158,15 +1147,20 @@ def _implement_story(
 
     if story_id == "S1":
         spec = (
-            "Make a minimal, clean edit to `src/storage/store.py` ONLY.\n"
+            "Implement durable SQLite persistence in `src/storage/store.py` ONLY using Python stdlib `sqlite3`.\n"
             "Requirements:\n"
-            "- Keep `create_note`, `get_note`, `list_notes`, `health`, `MAX_TEXT_LENGTH`, `MAX_TITLE_LENGTH`, and `_NOTE_ID_RE` intact (no breaking API changes).\n"
-            "- ONLY add atomic `notes.json` load/persist (`_atomic_write_json` using `tempfile.mkstemp` + `os.write` loop + `os.fsync` + `os.replace`, plus `_persist()` called from `create_note` and `update_note` under `self._lock`) and implement `update_note`.\n"
-            "- `update_note(note_id, *, text=..., title=None)` requires valid `note_id` and non-empty `text` (raising `ValueError` on invalid input "
-            "and `KeyError` if missing, leaving existing note untouched); when `title is None`, preserve the existing title; "
-            "keep `id` and `created_at` immutable; guarantee `updated_at != existing['updated_at']` (advance by 1ms if clock matches).\n"
-            "- Update `health()` `mode` to `'durable' if self.data_dir is not None else 'memory'`.\n"
-            "- Pure Python 3.11+ stdlib only; no bare except:; no unittest/pytest/tempfile test code; no unrequested sentinel APIs."
+            "- Keep exact public interface expected by read-only `src/storage/server.py` below: "
+            "`NoteStore(data_dir=None, *, volume_id=None)`, `health()`, `create_note(title='', text=..., note_id=None)`, "
+            "`update_note(note_id, *, text=..., title=None)`, `get_note(note_id)`, `list_notes()`, plus `close()`.\n"
+            "- When `data_dir` is given, create it, connect to `Path(data_dir) / 'notes.db'` with `check_same_thread=False`, "
+            "`PRAGMA journal_mode=WAL`, `PRAGMA busy_timeout=5000`; when `None`, use `':memory:'`.\n"
+            "- Table: `notes(id TEXT PRIMARY KEY, title TEXT NOT NULL, text TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`. "
+            "Use parameterized `?` SQL queries ONLY under `self._lock`; commit each write; rollback on `sqlite3.IntegrityError` (raise `ValueError('note id already exists')`).\n"
+            "- `update_note(note_id, *, text=..., title=None)` validates `note_id` (`_NOTE_ID_RE`), non-empty `text`, and optional `title`; "
+            "raises `KeyError` if missing; preserves existing `title` when `title is None`; keeps `id` and `created_at` immutable; "
+            "guarantees `updated_at != existing_updated_at` (sleep 2ms / add 1ms if clock matches).\n"
+            "- `health()` returns `{'ok': True, 'mode': 'durable' if self.data_dir is not None else 'memory', 'instance_id': ..., 'start_identity': ..., 'volume_id': ..., 'note_count': count}`.\n"
+            "- Pure Python 3.11+ stdlib only. Do NOT use `fcntl`, JSON files, custom exception classes, bare `except:`, or `unittest`/`pytest` test code."
         )
         ds_server = repo / "src/storage/server.py"
         readonly_ctx = (
@@ -1191,6 +1185,7 @@ def _implement_story(
             "          payload[\"title\"] = title\n"
             "      return _http_json(f\"{self.datastore_url}/notes/{quoted}\", method=\"POST\", payload=payload)\n"
             "  ```\n"
+            "- Return `_http_json(...)` directly without unwrapping `body.get('note')` or altering `_http_json`.\n"
             "- Do NOT change `main()`, `NOTES_MODE` handling, `MAX_TITLE_LENGTH`, `_http_json` normalization, validation order, or unrelated methods.\n"
             "- Pure Python 3.11+ stdlib only; no bare except:; no unittest/pytest test code."
         )
@@ -1816,8 +1811,8 @@ def _build_manager_plan(req_base: dict[str, Any], *, repo: Path, base_commit: st
     mapping = (iv_doc.get("data") or {}).get("interview")
     if not isinstance(mapping, dict):
         raise RuntimeError(f"manager initiative plan interview template missing: {iv_proc.stderr or iv_proc.stdout}")
-    mapping["design_rationale"] = "Separate durable JSON storage (S1) from HTTP/HTML service edit flow (S2), verified end-to-end across restart."
-    mapping["trade_off"] = "Simple atomic JSON file persistence avoids external database dependencies while keeping restart semantics real."
+    mapping["design_rationale"] = "Separate durable SQLite (stdlib sqlite3 WAL) storage (S1) from HTTP/HTML service edit flow (S2), verified end-to-end across restart."
+    mapping["trade_off"] = "Stdlib sqlite3 WAL persistence avoids external database dependencies while providing atomic durability and real restart semantics."
     mapping["integration_check"] = "Replace app container while datastore volume persists; fresh browser verifies edited note, timestamps, and unrelated note."
     mapping["release_check"] = "Independently build and verify landed artifact B_landed from git archive."
     specs = [
