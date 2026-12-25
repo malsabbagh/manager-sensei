@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import unittest
@@ -371,19 +372,21 @@ class TestPlannerProjectionsAndTransport(unittest.TestCase):
         self.assertEqual(proc1.returncode, 2)
         self.assertEqual(json.loads(proc1.stdout)["error"]["code"], "missing_planner_config")
 
-        # Valid config -> validates route and exits 3 cleanly (orchestrator arrives in #118)
+        # Valid cloud config without credentials -> refuses with missing_credentials (exit 3, zero fallback).
         with TemporaryDirectory() as tmp:
             cfg = Path(tmp) / "planner.json"
-            cfg.write_text(json.dumps({"default": {"provider": "local-ollama", "model": "gemma4:latest"}}))
+            cfg.write_text(json.dumps({"default": {"provider": "cloud-ollama", "model": "deepseek-v4.1-flash:1214-cloud"}}))
+            env = {k: v for k, v in os.environ.items() if k != "OLLAMA_API_KEY"}
             proc2 = subprocess.run(
                 [sys.executable, "-m", "manager_sensei", "initiative", "plan",
                  "--input", str(req_path), "--proposal-source", "model",
                  "--planner-config", str(cfg), "--json"],
                 cwd=str(repo_root),
+                env=env,
                 capture_output=True, text=True, timeout=20,
             )
             self.assertEqual(proc2.returncode, 3)
-            self.assertEqual(json.loads(proc2.stdout)["error"]["code"], "model_planner_not_wired")
+            self.assertEqual(json.loads(proc2.stdout)["error"]["code"], "missing_credentials")
 
 
 if __name__ == "__main__":

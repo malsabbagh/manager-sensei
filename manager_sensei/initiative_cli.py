@@ -243,16 +243,71 @@ def _cmd_plan(args) -> tuple[dict, int]:
     )
     request = load(args.input)
     trusted_profiles = _load_optional(args.trusted_profiles)
+    model_only_flags = (
+        args.planner_config,
+        args.method_pack,
+        args.persona_methods,
+        args.clarifications,
+        args.prior_draft,
+        args.plan_receipt_out,
+    )
     if args.proposal_source == "model":
         require(args.planner_config is not None, "missing_planner_config", "--proposal-source model requires --planner-config.", 2)
-        from .planner_contracts import resolve_stage_routes
+        from .core import canonical
+        from .planner_orchestrator import run_model_planner
+
         planner_cfg = load(args.planner_config)
-        resolve_stage_routes(planner_cfg)
-        raise Refusal(
-            "model_planner_not_wired",
-            "Planner routes and contracts validated; live stage orchestration is wired in #118.",
-            3,
+        persona_methods = _load_optional(args.persona_methods)
+        clarifications = _load_optional(args.clarifications)
+        prior_draft = _load_optional(args.prior_draft)
+        result, exit_code = run_model_planner(
+            request,
+            planner_config=planner_cfg,
+            trusted_profiles=trusted_profiles,
+            method_pack=args.method_pack,
+            persona_methods=persona_methods,
+            clarifications=clarifications,
+            prior_draft=prior_draft,
         )
+        model_protected = _protected_paths(
+            args.input,
+            args.trusted_profiles,
+            args.planner_config,
+            args.persona_methods,
+            args.clarifications,
+            args.prior_draft,
+        )
+        if args.plan_receipt_out:
+            write_render_exclusive(
+                args.plan_receipt_out,
+                canonical(result["receipt"]).decode("utf-8") + "\n",
+                protected_paths=model_protected,
+            )
+        if result.get("valid") and isinstance(result.get("plan"), dict):
+            summary = render_summary_markdown(result["plan"])
+            result["summary_markdown"] = summary
+            _maybe_render(
+                args.render_out,
+                summary,
+                _protected_paths(
+                    args.input,
+                    args.trusted_profiles,
+                    args.planner_config,
+                    args.persona_methods,
+                    args.clarifications,
+                    args.prior_draft,
+                    args.plan_receipt_out,
+                ),
+            )
+        else:
+            result["summary_markdown"] = ""
+        return result, exit_code
+    require(
+        all(flag is None for flag in model_only_flags),
+        "invalid_cli",
+        "Planner flags (--planner-config, --method-pack, --persona-methods, --clarifications, --prior-draft, --plan-receipt-out) require --proposal-source model.",
+        2,
+    )
     source = (
         DeterministicProposalSource()
         if args.proposal_source == "deterministic"

@@ -203,13 +203,14 @@ class PlannerBudget:
                 f"Stage response size {response_bytes} exceeds max_response_bytes ({self.max_response_bytes}).",
                 3,
             )
-        self.bytes_received += response_bytes
-        if self.total_bytes > self.max_total_bytes:
+        projected_total = self.total_bytes + response_bytes
+        if projected_total > self.max_total_bytes:
             raise Refusal(
                 "budget_exceeded",
-                f"Planner byte budget exceeded after response ({self.total_bytes}/{self.max_total_bytes}).",
+                f"Planner byte budget exceeded after response ({projected_total}/{self.max_total_bytes}).",
                 3,
             )
+        self.bytes_received += response_bytes
 
     def snapshot(self) -> dict[str, Any]:
         return {
