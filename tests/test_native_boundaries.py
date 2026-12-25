@@ -290,6 +290,12 @@ class ContractTests(CLI):
         with self.assertRaises(Refusal) as refused:
             invoke(tool, ["-c", "import time; time.sleep(1)"], self.root, timeout=0.05)
         self.assertEqual(refused.exception.code, "native_timeout")
+        # macOS killpg() can raise PermissionError after a fast child exits before reaping.
+        with patch("manager_sensei.native.MAX_BYTES", 16), patch(
+            "manager_sensei.native.os.killpg", side_effect=PermissionError(1, "Operation not permitted")
+        ):
+            with self.assertRaisesRegex(Refusal, "stdout exceeded"):
+                invoke(tool, ["-c", "print('ordinary text output')"], self.root)
 
     def test_native_file_validation_uses_the_open_descriptor(self):
         source = self.root / "check.json"

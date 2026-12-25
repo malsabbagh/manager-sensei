@@ -213,7 +213,35 @@ def _apply_optional_local_sanitizer(packet: dict[str, Any]) -> tuple[dict[str, A
         return packet, None
     try:
         sec = LocalSanitizer()
-        projected, replacements, removed = sec.project(packet)
+        projected = dict(packet)
+        replacements = 0
+        removed = 0
+        # Project dynamic/untrusted outbound fields while preserving static
+        # system_prompt and reviewed method_guidance (already sanitized by
+        # SanitizerSession) so two-capitalized-word heuristics cannot corrupt
+        # role titles or break exact method_guidance observation matching.
+        env = packet.get("envelope")
+        if not (isinstance(env, dict) and "payload" in env):
+            raise Refusal(
+                "sanitization_unavailable",
+                "Outbound packet missing expected envelope.payload; refusing to transmit.",
+                3,
+            )
+        proj_payload, p_rep, p_rem = sec.project(env["payload"], field_name="payload")
+        proj_env = dict(env)
+        proj_env["payload"] = proj_payload
+        projected["envelope"] = proj_env
+        replacements += p_rep
+        removed += p_rem
+        if packet.get("repair_diagnostics") is not None:
+            proj_diag, d_rep, d_rem = sec.project(
+                packet["repair_diagnostics"], field_name="repair_diagnostics"
+            )
+            projected["repair_diagnostics"] = proj_diag
+            replacements += d_rep
+            removed += d_rem
+    except Refusal:
+        raise
     except Exception as exc:
         raise Refusal(
             "sanitization_unavailable",

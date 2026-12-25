@@ -969,6 +969,7 @@ class ModelProposalSource:
     """``ProposalSource`` adapter backed by the deterministic 3-persona planner."""
 
     source_id = "model-persona-planner-v1"
+    manages_local_projection: bool = True
 
     def __init__(
         self,

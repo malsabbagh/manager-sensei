@@ -25,6 +25,7 @@ from .core import (
     validate_native_plan,
 )
 from .initiative_fixtures import NOTES_CRITERIA, matches_notes_intake
+from .local_sanitizer import LocalSanitizer
 from .initiative_schema import (
     DEFAULT_INITIATIVE_LIMITS,
     KNOWN_INITIATIVE_PROFILES,
@@ -991,6 +992,7 @@ class DeterministicProposalSource:
     """Local deterministic planner supporting PRD, business requirement, and feature request inputs."""
 
     source_id = "deterministic-planner-v1"
+    manages_local_projection: bool = True
 
     def propose(
         self,
@@ -1036,6 +1038,7 @@ class AlternateDraftProposalSource:
     """Zero-provider alternate planner producing a distinct valid proposal through the same interface."""
 
     source_id = "alternate-draft-planner-v1"
+    manages_local_projection: bool = True
 
     def propose(
         self,
@@ -1090,10 +1093,20 @@ def build_initiative_plan(
     *,
     source: ProposalSource | None = None,
     trusted_profiles: dict[str, dict[str, Any]] | None = None,
+    sanitizer: LocalSanitizer | None = None,
 ) -> dict[str, Any]:
     """Normalize a request, invoke the proposal source, and return the plan with computed digests."""
     planner = source if source is not None else DeterministicProposalSource()
-    plan = planner.propose(request, trusted_profiles=trusted_profiles)
+    # Only exact classes that explicitly declare manages_local_projection = True
+    # in their own body skip outer projection; untrusted subclasses do not inherit it.
+    if type(planner).__dict__.get("manages_local_projection") is True:
+        proposal_request = request
+    else:
+        # A custom source may perform inference. Project its input locally while
+        # keeping the original request with the owning caller for source identity.
+        privacy = sanitizer if sanitizer is not None else LocalSanitizer()
+        proposal_request, _, _ = privacy.project(request)
+    plan = planner.propose(proposal_request, trusted_profiles=trusted_profiles)
     return with_computed_digests(plan)
 
 
