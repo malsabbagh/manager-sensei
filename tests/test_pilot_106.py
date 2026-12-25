@@ -182,6 +182,63 @@ class TestPilot106(unittest.TestCase):
             self.assertEqual(rev["verdict"], "incomplete")
             self.assertFalse(rev["result_envelope"]["coverage_complete"])
 
+    def test_review_live_passes_symbol_context_and_instructions(self) -> None:
+        import subprocess
+        from types import SimpleNamespace
+        mod = _load_pilot_module()
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "-C", str(repo), "init", "-b", "main"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.invalid"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+            (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "a.py"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "base"], check=True, capture_output=True)
+            base_sha = mod._git(repo, "rev-parse", "HEAD")
+            (repo / "a.py").write_text("x = 2\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "a.py"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "head"], check=True, capture_output=True)
+            head_sha = mod._git(repo, "rev-parse", "HEAD")
+            diff_bytes = mod._git(repo, "diff", "--no-ext-diff", "--no-textconv", "--binary", base_sha, head_sha, "--", binary=True)
+            diff_sha = mod._sha256_bytes(diff_bytes)
+
+            captured_cmds: list[list[str]] = []
+
+            def fake_run(cmd, **_kw):
+                captured_cmds.append(list(cmd))
+                if "plan" in cmd:
+                    return SimpleNamespace(
+                        returncode=0,
+                        stdout=json.dumps({"inventory": {"diff_sha256": diff_sha, "paths": ["a.py"], "hunks": [{"path": "a.py", "index": 0}]}}),
+                        stderr="",
+                    )
+                if "envelope" in cmd:
+                    return SimpleNamespace(returncode=0, stdout="{}", stderr="")
+                out_idx = cmd.index("--output") + 1
+                Path(cmd[out_idx]).write_text(json.dumps({"summary": "ok", "comments": [], "coverage": {"complete": True}}), encoding="utf-8")
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            with patch.object(mod, "_run_cmd", side_effect=fake_run):
+                rev = mod._run_review(
+                    review_bin="review-sensei", repo=repo, base_sha=base_sha, head_sha=head_sha,
+                    diff_sha256=diff_sha, policy_sha256="a" * 64,
+                    work_dir=root / "reviews", review_id="R-ctx", live_llm=True,
+                    model="m", budget=mod.ProviderBudget(),
+                )
+            self.assertEqual(rev["verdict"], "approved")
+            live_cmd = next(c for c in captured_cmds if "--provider" in c)
+            self.assertIn("--context-root", live_cmd)
+            self.assertEqual(live_cmd[live_cmd.index("--context-root") + 1], str(repo))
+            self.assertIn("--enable-symbol-context", live_cmd)
+            self.assertIn("--symbol-context-allowed-path", live_cmd)
+            self.assertEqual(live_cmd[live_cmd.index("--symbol-context-allowed-path") + 1], "src/**")
+            self.assertIn("--instructions", live_cmd)
+            instr = live_cmd[live_cmd.index("--instructions") + 1]
+            self.assertIn("KeyError -> 404", instr)
+            self.assertIn("_http_json", instr)
+
 
 if __name__ == "__main__":
     unittest.main()

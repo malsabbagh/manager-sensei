@@ -566,6 +566,9 @@ class NoteStore:
             except sqlite3.IntegrityError as exc:
                 self._conn.rollback()
                 raise ValueError("note id already exists") from exc
+            except BaseException:
+                self._conn.rollback()
+                raise
         return {"id": nid, "title": clean_title, "text": clean_text, "created_at": ts, "updated_at": ts}
 
     def update_note(self, note_id: str, *, text: object, title: object = None) -> dict[str, str]:
@@ -573,19 +576,23 @@ class NoteStore:
         clean_text = _validate_text(text)
         clean_title = None if title is None else _validate_title(title)
         with self._lock:
-            row = self._conn.execute(
-                "SELECT id, title, text, created_at, updated_at FROM notes WHERE id = ?",
-                (nid,),
-            ).fetchone()
-            if row is None:
-                raise KeyError(nid)
-            new_title = row[1] if clean_title is None else clean_title
-            new_updated = _utc_now(after=row[4])
-            self._conn.execute(
-                "UPDATE notes SET title = ?, text = ?, updated_at = ? WHERE id = ?",
-                (new_title, clean_text, new_updated, nid),
-            )
-            self._conn.commit()
+            try:
+                row = self._conn.execute(
+                    "SELECT id, title, text, created_at, updated_at FROM notes WHERE id = ?",
+                    (nid,),
+                ).fetchone()
+                if row is None:
+                    raise KeyError(nid)
+                new_title = row[1] if clean_title is None else clean_title
+                new_updated = _utc_now(after=row[4])
+                self._conn.execute(
+                    "UPDATE notes SET title = ?, text = ?, updated_at = ? WHERE id = ?",
+                    (new_title, clean_text, new_updated, nid),
+                )
+                self._conn.commit()
+            except BaseException:
+                self._conn.rollback()
+                raise
         return {"id": row[0], "title": new_title, "text": clean_text, "created_at": row[3], "updated_at": new_updated}
 
     def get_note(self, note_id: str) -> dict[str, str] | None:
@@ -1049,17 +1056,44 @@ with tempfile.TemporaryDirectory() as td:
         except ValueError:
             pass
     assert s1.get_note(n1["id"])["text"] == "Alpha"
-    # Valid edit keeps id & created_at, advances updated_at, leaves n2 intact.
+    # Missing note raises KeyError without leaving a stuck transaction.
+    try:
+        s1.update_note("missing-id", text="x")
+        raise AssertionError("Expected KeyError for missing note")
+    except KeyError:
+        pass
+    n3 = s1.create_note(title="Third", text="Gamma")
+    assert s1.get_note(n3["id"])["text"] == "Gamma"
+    # Duplicate note id raises ValueError without corrupting existing data.
+    try:
+        s1.create_note(title="Dup", text="Dup", note_id=n1["id"])
+        raise AssertionError("Expected ValueError for duplicate note_id")
+    except ValueError:
+        pass
+    assert s1.get_note(n1["id"])["text"] == "Alpha"
+    # Valid edit omitting title preserves title, keeps id & created_at, advances updated_at, leaves n2 intact.
     u1 = s1.update_note(n1["id"], text="Alpha edited")
     assert u1["id"] == n1["id"]
+    assert u1["title"] == "First"
     assert u1["created_at"] == n1["created_at"]
     assert u1["updated_at"] != n1["updated_at"]
     assert s1.get_note(n2["id"])["text"] == "Beta"
+    # Explicit title update persists and still preserves created_at.
+    u1b = s1.update_note(n1["id"], text="Alpha edited 2", title="First renamed")
+    assert u1b["title"] == "First renamed"
+    assert u1b["text"] == "Alpha edited 2"
+    assert u1b["created_at"] == n1["created_at"]
+    assert u1b["updated_at"] != u1["updated_at"]
+    if hasattr(s1, "close"):
+        s1.close()
     # Disk reload persistence check.
     s2 = NoteStore(data_dir=td)
     reloaded = s2.get_note(n1["id"])
-    assert reloaded == u1, (reloaded, u1)
+    assert reloaded == u1b, (reloaded, u1b)
     assert s2.get_note(n2["id"])["text"] == "Beta"
+    assert s2.get_note(n3["id"])["text"] == "Gamma"
+    if hasattr(s2, "close"):
+        s2.close()
 print("S1_STORAGE_DEV_CHECK_OK")
 """
     proc = _run_cmd(
@@ -1111,6 +1145,23 @@ with tempfile.TemporaryDirectory() as td:
         assert st_ok == 200 and "Saved" in body_ok and "Hello edited" in body_ok
         _, after_ok = get_json(f"/api/notes/{nid}")
         assert after_ok["created_at"] == created_at and after_ok["updated_at"] != created_at
+        assert after_ok["title"] == "N1"
+        st_miss, _ = post_form("/notes/nonexistent-id", {"text": "Missing"})
+        assert st_miss == 404, st_miss
+        st_title, _ = post_form(f"/notes/{nid}", {"title": "N1 renamed", "text": "Hello edited 2"})
+        assert st_title == 200, st_title
+        _, after_title = get_json(f"/api/notes/{nid}")
+        assert after_title["title"] == "N1 renamed" and after_title["text"] == "Hello edited 2"
+        assert after_title["created_at"] == created_at and after_title["updated_at"] != after_ok["updated_at"]
+        # Verify NotesService.update_note directly returns (int, dict) tuple across 200/400/404.
+        from src.service.app import NotesService
+        svc = NotesService(datastore_url=f"http://127.0.0.1:{ds_port}", mode="durable")
+        r200 = svc.update_note(nid, text="Direct ok")
+        assert isinstance(r200, tuple) and len(r200) == 2 and r200[0] == 200 and isinstance(r200[1], dict), r200
+        r400 = svc.update_note(nid, text="   ")
+        assert isinstance(r400, tuple) and len(r400) == 2 and r400[0] == 400 and isinstance(r400[1], dict), r400
+        r404 = svc.update_note("nonexistent-id", text="Nope")
+        assert isinstance(r404, tuple) and len(r404) == 2 and r404[0] == 404 and isinstance(r404[1], dict), r404
     finally:
         app.shutdown(); app.server_close()
         ds.shutdown(); ds.server_close()
@@ -1155,7 +1206,9 @@ def _implement_story(
             "- When `data_dir` is given, create it, connect to `Path(data_dir) / 'notes.db'` with `check_same_thread=False`, "
             "`PRAGMA journal_mode=WAL`, `PRAGMA busy_timeout=5000`; when `None`, use `':memory:'`.\n"
             "- Table: `notes(id TEXT PRIMARY KEY, title TEXT NOT NULL, text TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`. "
-            "Use parameterized `?` SQL queries ONLY under `self._lock`; commit each write; rollback on `sqlite3.IntegrityError` (raise `ValueError('note id already exists')`).\n"
+            "Use parameterized `?` SQL queries ONLY under `self._lock`; commit each write; wrap locked SQLite read/write operations in "
+            "`try ... except BaseException: self._conn.rollback(); raise` (mapping `sqlite3.IntegrityError` to `ValueError('note id already exists')` "
+            "after rollback) so ANY exception — including `KeyError` when `row is None` — rolls back and never leaves an uncommitted transaction open.\n"
             "- `update_note(note_id, *, text=..., title=None)` validates `note_id` (`_NOTE_ID_RE`), non-empty `text`, and optional `title`; "
             "raises `KeyError` if missing; preserves existing `title` when `title is None`; keeps `id` and `created_at` immutable; "
             "guarantees `updated_at != existing_updated_at` (sleep 2ms / add 1ms if clock matches).\n"
@@ -1185,7 +1238,8 @@ def _implement_story(
             "          payload[\"title\"] = title\n"
             "      return _http_json(f\"{self.datastore_url}/notes/{quoted}\", method=\"POST\", payload=payload)\n"
             "  ```\n"
-            "- Return `_http_json(...)` directly without unwrapping `body.get('note')` or altering `_http_json`.\n"
+            "- `_http_json(...)` already handles `urllib.error.HTTPError` and returns `(status_code, dict)` (404 missing, 400 invalid, 200 updated). "
+            "`NotesService.update_note` MUST return that `(status_code, dict)` tuple directly without unpacking `body.get('note')`, rewrapping, or altering `_http_json`.\n"
             "- Do NOT change `main()`, `NOTES_MODE` handling, `MAX_TITLE_LENGTH`, `_http_json` normalization, validation order, or unrelated methods.\n"
             "- Pure Python 3.11+ stdlib only; no bare except:; no unittest/pytest test code."
         )
@@ -1311,6 +1365,17 @@ def _run_review(
         mode = "actual"
         budget.consume("review", f"review-{review_id}")
         out_json = work_dir / f"{review_id}-cli-result.json"
+        review_instructions = (
+            "Repository contract (verified by symbol context from the base snapshot): "
+            "src/storage/server.py calls store.update_note(nid, text=..., title=...) on POST /notes/<id>, "
+            "catches KeyError -> 404 and ValueError -> 400, and returns 200 with the updated note JSON "
+            "(id, title, text, created_at, updated_at). "
+            "src/service/app.py's _http_json(...) catches urllib.error.HTTPError and returns (status_code, dict); "
+            "NotesService.update_note returns (status_code, dict). "
+            "Each story (S1 = src/storage/store.py, S2 = src/service/app.py) has a single-file permitted_write_scope; "
+            "independent behavioral checks and Docker+Playwright restart QA run externally against the exact commit, "
+            "so do not raise blocking findings solely for missing test files inside the single-file production diff."
+        )
         rev_proc = _run_cmd(
             [
                 review_bin,
@@ -1320,6 +1385,10 @@ def _run_review(
                 "--api-key-env", "OLLAMA_API_KEY",
                 "--base-sha", base_sha,
                 "--head-sha", head_sha,
+                "--context-root", str(repo),
+                "--enable-symbol-context",
+                "--symbol-context-allowed-path", "src/**",
+                "--instructions", review_instructions,
                 "--format", "json",
                 "--output", str(out_json),
                 "--exit-semantics", "operational",
@@ -1334,6 +1403,8 @@ def _run_review(
             summary = _redact(str(cli_doc.get("summary") or "")[:300])
             if isinstance(cli_doc.get("coverage_complete"), bool):
                 cli_coverage_complete = cli_doc["coverage_complete"]
+            elif isinstance(cli_doc.get("coverage"), dict) and isinstance(cli_doc["coverage"].get("complete"), bool):
+                cli_coverage_complete = cli_doc["coverage"]["complete"]
             if isinstance(cli_doc.get("verdict"), str) and cli_doc["verdict"].strip():
                 cli_verdict = cli_doc["verdict"].strip().lower()
             for idx, cm in enumerate(cli_doc.get("comments") or []):
