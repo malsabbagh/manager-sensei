@@ -25,6 +25,7 @@ from .core import (
     validate_native_plan,
 )
 from .initiative_fixtures import NOTES_CRITERIA, matches_notes_intake
+from .local_sanitizer import LocalSanitizer
 from .initiative_schema import (
     DEFAULT_INITIATIVE_LIMITS,
     KNOWN_INITIATIVE_PROFILES,
@@ -1090,10 +1091,20 @@ def build_initiative_plan(
     *,
     source: ProposalSource | None = None,
     trusted_profiles: dict[str, dict[str, Any]] | None = None,
+    sanitizer: LocalSanitizer | None = None,
 ) -> dict[str, Any]:
     """Normalize a request, invoke the proposal source, and return the plan with computed digests."""
+    from .initiative_mapping import MappedProposalSource
+
     planner = source if source is not None else DeterministicProposalSource()
-    plan = planner.propose(request, trusted_profiles=trusted_profiles)
+    if type(planner) in (DeterministicProposalSource, AlternateDraftProposalSource, MappedProposalSource):
+        proposal_request = request
+    else:
+        # A custom source may perform inference. Project its input locally while
+        # keeping the original request with the owning caller for source identity.
+        privacy = sanitizer if sanitizer is not None else LocalSanitizer()
+        proposal_request, _, _ = privacy.project(request)
+    plan = planner.propose(proposal_request, trusted_profiles=trusted_profiles)
     return with_computed_digests(plan)
 
 
