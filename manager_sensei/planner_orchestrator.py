@@ -233,12 +233,13 @@ def _compile_initiative_plan(
 
     criteria: list[dict[str, Any]] = []
     for c in brief["criteria"]:
+        origin = "suggested" if c["origin"] == "inferred" else c["origin"]
         criteria.append({
             "criterion_id": c["criterion_id"],
             "description": c["observable_outcome"],
             "observable_outcome": c["observable_outcome"],
             "priority": c["priority"],
-            "origin": c["origin"],
+            "origin": origin,
             "non_waivable": c["priority"] in ("must", "p0"),
             "scope_kind": "story",
         })
@@ -421,21 +422,40 @@ def _compile_initiative_plan(
             },
         })
 
-        # Ensure every story has mandatory Review, QA, and Manager continuity obligations.
+        # Deduplicate per-story obligations: reuse role='review' / role='qa' entries
+        # from independent_checks so we do not double-charge review/qa handoffs.
         first_cid = st["criterion_ids"][0]
-        obligations.append(_make_obligation(
-            f"OB-{sid}-review", first_cid, sid, review_prof, "review_candidate", "story",
-            f"Independently assess {sid} against {', '.join(st['criterion_ids'])}.",
-            f"CHK-{sid}-review", "story_candidate", oracle_ref, oracle_sha,
-        ))
+        has_review_chk = False
+        has_qa_chk = False
+        seen_qa_cids: set[str] = set()
+        seen_review_cids: set[str] = set()
         for chk in st["independent_checks"]:
             chk_prof = profiles[chk["profile_id"]]
-            purpose = "verify_candidate" if chk["role"] == "qa" else "review_candidate"
+            role = chk["role"]
+            cid = chk["criterion_id"]
+            if role == "review":
+                if cid in seen_review_cids:
+                    continue
+                seen_review_cids.add(cid)
+                has_review_chk = True
+                purpose = "review_candidate"
+            else:
+                if cid in seen_qa_cids:
+                    continue
+                seen_qa_cids.add(cid)
+                has_qa_chk = True
+                purpose = "verify_candidate"
             obligations.append(_make_obligation(
-                f"OB-{sid}-{chk['check_id']}", chk["criterion_id"], sid, chk_prof, purpose, "story",
+                f"OB-{sid}-{chk['check_id']}", cid, sid, chk_prof, purpose, "story",
                 chk["expected_observation"], chk["check_id"], "story_candidate", oracle_ref, oracle_sha,
             ))
-        if not any(c["role"] == "qa" for c in st["independent_checks"]):
+        if not has_review_chk:
+            obligations.append(_make_obligation(
+                f"OB-{sid}-review", first_cid, sid, review_prof, "review_candidate", "story",
+                f"Independently assess {sid} against {', '.join(st['criterion_ids'])}.",
+                f"CHK-{sid}-review", "story_candidate", oracle_ref, oracle_sha,
+            ))
+        if not has_qa_chk:
             obligations.append(_make_obligation(
                 f"OB-{sid}-qa", first_cid, sid, qa_prof, "verify_candidate", "story",
                 f"Independently verify {sid} outcomes.", f"CHK-{sid}-qa", "story_candidate", oracle_ref, oracle_sha,
@@ -445,23 +465,66 @@ def _compile_initiative_plan(
             f"Verify input/output identity continuity for {sid}.",
             f"CHK-{sid}-continuity", "story_candidate", oracle_ref, oracle_sha,
         ))
-        for cid in st["criterion_ids"]:
-            obligations.append(_make_obligation(
-                f"OB-{sid}-int-{cid}", cid, st["feature_ids"][0] if st["feature_ids"] else all_feature_ids[0],
-                qa_prof, "verify_candidate", "integration",
-                f"Verify {cid} on the integrated candidate.",
-                f"CHK-{sid}-int-{cid}", "integrated_candidate", oracle_ref, oracle_sha,
-            ))
 
+    # Emit minimal exact integration obligations: key dedup on (feature_id, criterion_id)
+    # so multi-criterion checks never double-charge the same feature/criterion pair.
+    integrated_features: set[str] = set()
+    integrated_pairs: set[tuple[str, str]] = set()
+    integrated_cids: set[str] = set()
+    feat_cids_map = {f["feature_id"]: list(f.get("criterion_ids") or ()) for f in delivery["features"]}
     for ichk in delivery["integration_checks"]:
         ip = profiles[ichk["profile_id"]]
-        cid = ichk["criterion_ids"][0] if ichk["criterion_ids"] else criteria[0]["criterion_id"]
+        chk_cids = list(ichk["criterion_ids"])
+        cid = chk_cids[0] if chk_cids else criteria[0]["criterion_id"]
+        target_fid = next(
+            (fid for fid in all_feature_ids if fid not in integrated_features and set(chk_cids) & set(feat_cids_map.get(fid, ()))),
+            next((fid for fid in all_feature_ids if set(chk_cids) & set(feat_cids_map.get(fid, ()))), all_feature_ids[0]),
+        )
+        if (target_fid, cid) in integrated_pairs:
+            continue
         obligations.append(_make_obligation(
-            f"OB-{ichk['check_id']}", cid, all_feature_ids[0], ip,
+            f"OB-{ichk['check_id']}", cid, target_fid, ip,
             "verify_candidate" if ichk["role"] == "qa" else "review_candidate",
             "integration", ichk["expected_observation"], ichk["check_id"],
             "integrated_candidate", oracle_ref, oracle_sha,
         ))
+        integrated_features.add(target_fid)
+        integrated_pairs.add((target_fid, cid))
+        integrated_cids.add(cid)
+
+    for fid in all_feature_ids:
+        if fid in integrated_features:
+            continue
+        f_cids = feat_cids_map.get(fid) or [criteria[0]["criterion_id"]]
+        obligations.append(_make_obligation(
+            f"OB-int-{fid}", f_cids[0], fid, qa_prof, "verify_candidate", "integration",
+            f"Verify feature {fid} on the integrated candidate.",
+            f"CHK-int-{fid}", "integrated_candidate", oracle_ref, oracle_sha,
+        ))
+        integrated_features.add(fid)
+        integrated_pairs.add((fid, f_cids[0]))
+        integrated_cids.add(f_cids[0])
+
+    # Ensure every cross-story criterion has an integration obligation.
+    stories_per_feature: dict[str, int] = {
+        fid: sum(1 for st in delivery["stories"] if fid in st["feature_ids"])
+        for fid in all_feature_ids
+    }
+    for c in criteria:
+        cid = c["criterion_id"]
+        if cid in integrated_cids:
+            continue
+        owning_features = [fid for fid in all_feature_ids if cid in feat_cids_map.get(fid, ())]
+        story_refs = sum(1 for st in delivery["stories"] if cid in st["criterion_ids"])
+        is_cross_story = any(stories_per_feature.get(fid, 0) >= 2 for fid in owning_features) or story_refs >= 2
+        if is_cross_story:
+            target_fid = owning_features[0] if owning_features else all_feature_ids[0]
+            obligations.append(_make_obligation(
+                f"OB-int-{target_fid}-{cid}", cid, target_fid, qa_prof, "verify_candidate", "integration",
+                f"Verify cross-story criterion {cid} on the integrated candidate.",
+                f"CHK-int-{target_fid}-{cid}", "integrated_candidate", oracle_ref, oracle_sha,
+            ))
+            integrated_cids.add(cid)
 
     if policy["release_check_required"]:
         rel_cid = "C-release"
@@ -882,7 +945,7 @@ def run_model_planner(
     }
     receipt = {
         "schema": PLANNER_RUN_RECEIPT_SCHEMA,
-        "status": "replayed" if len(reused_stages) == 3 else ("ok" if valid else "invalid"),
+        "status": ("replayed" if len(reused_stages) == 3 else "ok") if valid else "invalid",
         "reused_stages": reused_stages,
         "executed_stages": executed_stages,
         "calls_made": budget.calls_used,

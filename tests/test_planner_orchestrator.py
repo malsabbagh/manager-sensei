@@ -504,6 +504,50 @@ class TestPlannerOrchestrator(unittest.TestCase):
             self.assertNotEqual(proc.returncode, 0)
             self.assertEqual(draft_path.read_text(), original_draft)
 
+    def test_inferred_origin_multi_feature_integration_and_invalid_replay_status(self) -> None:
+        req = _request()
+        brief = _pm_brief(req)
+        brief["criteria"][1]["origin"] = "inferred"
+        arch = _arch(req, brief)
+        delivery = _delivery(req, arch)
+        # Multi-feature story: F2 is secondary on S2 and must still get an integration obligation.
+        delivery["features"].append({
+            "feature_id": "F2",
+            "name": "Rename report",
+            "outcome": "Exact rename and deletion reporting.",
+            "criterion_ids": ["C-R2"],
+        })
+        delivery["stories"][1]["feature_ids"] = ["F1", "F2"]
+        delivery["integration_checks"] = []
+        tx = ScriptedTransport([brief, arch, delivery])
+        res, rc = run_model_planner(req, planner_config=CFG, transport=tx, trusted_profiles=KNOWN_INITIATIVE_PROFILES)
+        self.assertEqual(rc, 0, res.get("diagnostics"))
+        origins = {c["criterion_id"]: c["origin"] for c in res["plan"]["original_criteria"]}
+        self.assertEqual(origins["C-R2"], "suggested")
+        int_scopes = {ob["owning_scope"] for ob in res["plan"]["obligations"] if ob["gate_stage"] == "integration"}
+        self.assertTrue({"F1", "F2"} <= int_scopes)
+
+        # Invalid compiled plan (e.g. tight max_handoffs) must NOT report status="replayed".
+        tight = copy.deepcopy(req)
+        tight["max_handoffs"] = 1
+        res_bad, rc_bad = run_model_planner(
+            tight,
+            planner_config=CFG,
+            transport=ScriptedTransport([_pm_brief(tight), _arch(tight, _pm_brief(tight)), _delivery(tight, _arch(tight, _pm_brief(tight)))]),
+            trusted_profiles=KNOWN_INITIATIVE_PROFILES,
+        )
+        self.assertEqual(rc_bad, 3)
+        self.assertEqual(res_bad["receipt"]["status"], "invalid")
+        replay_bad, rrc_bad = run_model_planner(
+            tight,
+            planner_config=CFG,
+            transport=ScriptedTransport([]),
+            trusted_profiles=KNOWN_INITIATIVE_PROFILES,
+            prior_draft=res_bad["draft"],
+        )
+        self.assertEqual(rrc_bad, 3)
+        self.assertEqual(replay_bad["receipt"]["status"], "invalid")
+
 
 if __name__ == "__main__":
     unittest.main()
