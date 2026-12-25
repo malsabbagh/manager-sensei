@@ -103,7 +103,8 @@ _DEFAULT_ROLES = ("code", "review", "qa", "manager")
 _VALID_CLARIFICATION_SCOPES = frozenset({"product", "architect", "tech_lead", "all"})
 _REQUIREMENT_DROP_RE = re.compile(
     r"(?i)\b(?:drop|remove|delete|omit|ignore|abandon|waive|skip|cancel)\s+"
-    r"(?:the\s+|all\s+|any\s+)?(?:supplied\s+)?(?:requirements?|criteria|criterion|R\d+|C-R\d+)\b"
+    r"(?:the\s+|all\s+|any\s+)?(?:supplied\s+)?(?:requirements?|criteria|criterion|R\d+|C-R\d+)"
+    r"(?!\s+(?:stub|stubs|mock|mocks|fixture|fixtures|duplicate|redundant|comment|comments|helper|helpers|test|tests|check|checks|log|logs|warning|warnings)\b)\b"
 )
 _OPEN_ITEM_SPECS: dict[str, tuple[str, str]] = {
     "product": ("unresolved_questions", "question_id"),
@@ -327,11 +328,16 @@ def _verify_prior_held_stage_without_matching_answer(
     stage: str,
     *,
     stage_decisions: list[dict[str, str]],
-    expected_base_input_digest: str,
+    base_env_fn,
     expected_route: dict[str, str],
     expected_method_sha: str,
-) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
-    """If prior stage is verified and held on open items with unchanged base input and no matching answer, reuse & hold."""
+) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]] | None:
+    """If prior stage is verified and held on open items with unchanged base input and no matching answer, reuse & hold.
+
+    Lazily computes ``base_env_fn()`` only when a verified held stage record
+    actually exists, and returns ``(rec, open_items, base_env)`` so the caller
+    always re-validates the reused artifact against ``base_env``.
+    """
     if not isinstance(prior_draft, dict) or prior_draft.get("schema") != PLANNER_DRAFT_SCHEMA:
         return None
     stages = prior_draft.get("stages")
@@ -345,8 +351,6 @@ def _verify_prior_held_stage_without_matching_answer(
         return None
     if rec.get("artifact_sha256") != sha(artifact):
         return None
-    if rec.get("input_digest") != expected_base_input_digest:
-        return None
     if rec.get("route") != expected_route:
         return None
     if rec.get("method_selection_sha256") != expected_method_sha:
@@ -358,7 +362,10 @@ def _verify_prior_held_stage_without_matching_answer(
     open_ids = {str(it[id_key]) for it in open_items if isinstance(it, dict) and it.get(id_key)}
     stage_qids = {str(d["question_id"]) for d in stage_decisions if d.get("question_id")}
     if open_ids and stage_qids.isdisjoint(open_ids):
-        return rec, list(open_items)
+        base_env = base_env_fn()
+        if rec.get("input_digest") != base_env["request_digest"]:
+            return None
+        return rec, list(open_items), base_env
     return None
 
 
@@ -1001,15 +1008,40 @@ def run_model_planner(
             "diagnostics": diagnostics,
         }, 3
 
-    def _untargeted_hold_diagnostics(stage: str) -> list[dict[str, Any]]:
+    def _untargeted_hold_diagnostics(
+        stage: str,
+        open_items: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
         if not has_clarifications and not untargeted_clarifications:
             return []
+        _, id_key = _OPEN_ITEM_SPECS[stage]
+        open_ids = {str(it[id_key]) for it in open_items if isinstance(it, dict) and it.get(id_key)}
+        relevant_unmatched: list[str] = []
+        for entry in untargeted_clarifications:
+            relevant_unmatched.append(str(entry.get("question_id") or entry.get("decision_id") or "unknown"))
+        for entry in stage_decisions[stage]:
+            qid = str(entry.get("question_id") or "")
+            if qid and qid not in open_ids:
+                relevant_unmatched.append(qid)
+        for other_stage in PLANNER_STAGES:
+            if other_stage == stage:
+                continue
+            for entry in stage_decisions[other_stage]:
+                qid = str(entry.get("question_id") or "")
+                if qid and qid in open_ids:
+                    relevant_unmatched.append(f"{qid} (scoped to {other_stage})")
+        if not relevant_unmatched:
+            return []
+        unique_ids = ", ".join(dict.fromkeys(relevant_unmatched))
         return [{
             "code": "untargeted_clarification",
             "category": "policy_refusal",
             "rule": stage,
             "field_or_id": stage,
-            "reason": f"Supplied clarification(s) did not target any open question or conflict at stage {stage!r}.",
+            "reason": (
+                f"Supplied clarification(s) [{unique_ids}] did not target any open question or "
+                f"conflict at stage {stage!r}."
+            ),
             "affected_work": [stage],
         }]
 
@@ -1019,24 +1051,19 @@ def run_model_planner(
     pm_env, _pm_fields, _pm_pd = project_product_input(norm, owner_decisions=pm_owner_decisions)
     pm_route_summary = routes["product"].public_summary()
     pm_method_sha = _method_selection_digest(pm_sel)
-    pm_base_digest = (
-        pm_env["request_digest"]
-        if not pm_owner_decisions
-        else project_product_input(norm, owner_decisions=())[0]["request_digest"]
-    ) if (not invalidated and prior_draft is not None) else ""
     pm_held = None if invalidated else _verify_prior_held_stage_without_matching_answer(
         prior_draft, "product",
         stage_decisions=pm_owner_decisions,
-        expected_base_input_digest=pm_base_digest,
+        base_env_fn=(lambda: pm_env if not pm_owner_decisions else project_product_input(norm, owner_decisions=())[0]),
         expected_route=pm_route_summary,
         expected_method_sha=pm_method_sha,
     )
     if pm_held is not None:
-        pm_rec, open_pm_qs = pm_held
-        validate_product_brief(copy.deepcopy(pm_rec["artifact"]), pm_env, expected_source_sha=src_sha) if pm_rec.get("input_digest") == pm_env["request_digest"] else None
+        pm_rec, open_pm_qs, pm_base_env = pm_held
+        validate_product_brief(copy.deepcopy(pm_rec["artifact"]), pm_base_env, expected_source_sha=src_sha)
         stage_records["product"] = pm_rec
         reused_stages.append("product")
-        return _hold_for_clarification("product", open_pm_qs, extra_diagnostics=_untargeted_hold_diagnostics("product"))
+        return _hold_for_clarification("product", open_pm_qs, extra_diagnostics=_untargeted_hold_diagnostics("product", open_pm_qs))
     pm_prior = None if invalidated else _verify_prior_stage_record(
         prior_draft, "product",
         expected_input_digest=pm_env["request_digest"],
@@ -1088,24 +1115,23 @@ def run_model_planner(
     )
     arch_route_summary = routes["architect"].public_summary()
     arch_method_sha = _method_selection_digest(arch_sel)
-    arch_base_digest = (
-        arch_env["request_digest"]
-        if not arch_owner_decisions
-        else project_architecture_input(norm, brief, pinned_evidence=pinned_evidence, owner_decisions=())[0]["request_digest"]
-    ) if (not invalidated and prior_draft is not None) else ""
     arch_held = None if invalidated else _verify_prior_held_stage_without_matching_answer(
         prior_draft, "architect",
         stage_decisions=arch_owner_decisions,
-        expected_base_input_digest=arch_base_digest,
+        base_env_fn=(
+            lambda: arch_env
+            if not arch_owner_decisions
+            else project_architecture_input(norm, brief, pinned_evidence=pinned_evidence, owner_decisions=())[0]
+        ),
         expected_route=arch_route_summary,
         expected_method_sha=arch_method_sha,
     )
     if arch_held is not None:
-        arch_rec, open_arch_qs = arch_held
-        validate_architecture_proposal(copy.deepcopy(arch_rec["artifact"]), arch_env, expected_source_sha=src_sha, expected_pm_digest=sha(brief)) if arch_rec.get("input_digest") == arch_env["request_digest"] else None
+        arch_rec, open_arch_qs, arch_base_env = arch_held
+        validate_architecture_proposal(copy.deepcopy(arch_rec["artifact"]), arch_base_env, expected_source_sha=src_sha, expected_pm_digest=sha(brief))
         stage_records["architect"] = arch_rec
         reused_stages.append("architect")
-        return _hold_for_clarification("architect", open_arch_qs, extra_diagnostics=_untargeted_hold_diagnostics("architect"))
+        return _hold_for_clarification("architect", open_arch_qs, extra_diagnostics=_untargeted_hold_diagnostics("architect", open_arch_qs))
     arch_prior = None if invalidated else _verify_prior_stage_record(
         prior_draft, "architect",
         expected_input_digest=arch_env["request_digest"],
@@ -1162,29 +1188,28 @@ def run_model_planner(
     )
     tl_route_summary = routes["tech_lead"].public_summary()
     tl_method_sha = _method_selection_digest(tl_sel)
-    tl_base_digest = (
-        tl_env["request_digest"]
-        if not tl_owner_decisions
-        else project_delivery_input(
-            norm, brief, arch,
-            available_profiles=available_profiles,
-            policy_snapshot=policy_snap,
-            owner_decisions=(),
-        )[0]["request_digest"]
-    ) if (not invalidated and prior_draft is not None) else ""
     tl_held = None if invalidated else _verify_prior_held_stage_without_matching_answer(
         prior_draft, "tech_lead",
         stage_decisions=tl_owner_decisions,
-        expected_base_input_digest=tl_base_digest,
+        base_env_fn=(
+            lambda: tl_env
+            if not tl_owner_decisions
+            else project_delivery_input(
+                norm, brief, arch,
+                available_profiles=available_profiles,
+                policy_snapshot=policy_snap,
+                owner_decisions=(),
+            )[0]
+        ),
         expected_route=tl_route_summary,
         expected_method_sha=tl_method_sha,
     )
     if tl_held is not None:
-        tl_rec, open_tl_conflicts = tl_held
-        validate_delivery_plan(copy.deepcopy(tl_rec["artifact"]), tl_env, expected_source_sha=src_sha, expected_arch_digest=sha(arch)) if tl_rec.get("input_digest") == tl_env["request_digest"] else None
+        tl_rec, open_tl_conflicts, tl_base_env = tl_held
+        validate_delivery_plan(copy.deepcopy(tl_rec["artifact"]), tl_base_env, expected_source_sha=src_sha, expected_arch_digest=sha(arch))
         stage_records["tech_lead"] = tl_rec
         reused_stages.append("tech_lead")
-        return _hold_for_clarification("tech_lead", open_tl_conflicts, extra_diagnostics=_untargeted_hold_diagnostics("tech_lead"))
+        return _hold_for_clarification("tech_lead", open_tl_conflicts, extra_diagnostics=_untargeted_hold_diagnostics("tech_lead", open_tl_conflicts))
     tl_prior = None if invalidated else _verify_prior_stage_record(
         prior_draft, "tech_lead",
         expected_input_digest=tl_env["request_digest"],
