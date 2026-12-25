@@ -351,7 +351,7 @@ def validate_product_brief(
         closed(out, ("outcome_id", "requirement_ids", "statement"), f"outcomes[{i}]")
         require(isinstance(out["outcome_id"], str) and bool(out["outcome_id"].strip()), "malformed_stage_output", "Invalid outcome_id.", 3)
         require(isinstance(out["statement"], str) and bool(out["statement"].strip()), "malformed_stage_output", "Empty outcome statement.", 3)
-        require(isinstance(out["requirement_ids"], list) and bool(out["requirement_ids"]), "malformed_stage_output", "outcome must link requirement_ids.", 3)
+        require(isinstance(out["requirement_ids"], list) and bool(out["requirement_ids"]) and all(isinstance(rid, str) for rid in out["requirement_ids"]), "malformed_stage_output", "outcome must link requirement_ids.", 3)
         for rid in out["requirement_ids"]:
             require(rid in req_text_by_id, "unknown_requirement_reference", f"Outcome references unknown requirement {rid!r}.", 3)
 
@@ -407,7 +407,7 @@ def validate_product_brief(
         closed(q, ("question_id", "requirement_ids", "kind", "question", "decision_owner"), f"unresolved_questions[{i}]")
         require(isinstance(q["question_id"], str) and bool(q["question_id"].strip()), "malformed_stage_output", "Invalid question_id.", 3)
         require(isinstance(q["question"], str) and bool(q["question"].strip()), "malformed_stage_output", "Empty question.", 3)
-        require(isinstance(q["requirement_ids"], list), "malformed_stage_output", "question requirement_ids must be a list.", 3)
+        require(isinstance(q["requirement_ids"], list) and all(isinstance(rid, str) for rid in q["requirement_ids"]), "malformed_stage_output", "question requirement_ids must be a list of strings.", 3)
         for rid in q["requirement_ids"]:
             require(rid in req_text_by_id, "unknown_requirement_reference", f"Question references unknown requirement {rid!r}.", 3)
             questioned_reqs.add(rid)
@@ -615,9 +615,9 @@ def validate_delivery_plan(
         fid = ft["feature_id"]
         require(isinstance(fid, str) and bool(fid.strip()) and fid not in feature_ids, "malformed_stage_output", f"Invalid feature_id: {fid!r}.", 3)
         feature_ids.add(fid)
-        require(isinstance(ft["criterion_ids"], list), "malformed_stage_output", f"Feature {fid!r} criterion_ids must be a list.", 3)
+        require(isinstance(ft["criterion_ids"], list) and all(isinstance(cid, str) for cid in ft["criterion_ids"]), "malformed_stage_output", f"Feature {fid!r} criterion_ids must be a list of strings.", 3)
         for cid in ft["criterion_ids"]:
-            require(isinstance(cid, str) and cid in selected_cids, "unknown_criterion_reference", f"Feature {fid!r} references unknown criterion {cid!r}.", 3)
+            require(cid in selected_cids, "unknown_criterion_reference", f"Feature {fid!r} references unknown criterion {cid!r}.", 3)
 
     stories = delivery["stories"]
     require(isinstance(stories, list) and len(stories) >= 1, "malformed_stage_output", "stories must be nonempty.", 3)
@@ -662,24 +662,27 @@ def validate_delivery_plan(
             wps.append(parsed_wp)
         story_write_paths[sid] = wps
 
-        require(isinstance(st["criterion_ids"], list) and len(st["criterion_ids"]) >= 1, "malformed_stage_output", f"Story {sid!r} must cover at least one criterion.", 3)
+        require(isinstance(st["criterion_ids"], list) and len(st["criterion_ids"]) >= 1 and all(isinstance(cid, str) for cid in st["criterion_ids"]), "malformed_stage_output", f"Story {sid!r} must cover at least one string criterion_id.", 3)
         for cid in st["criterion_ids"]:
-            require(isinstance(cid, str) and cid in selected_cids, "unknown_criterion_reference", f"Story {sid!r} references unknown criterion {cid!r}.", 3)
+            require(cid in selected_cids, "unknown_criterion_reference", f"Story {sid!r} references unknown criterion {cid!r}.", 3)
             covered_cids.add(cid)
 
-        require(isinstance(st["named_outputs"], list) and all(isinstance(x, str) for x in st["named_outputs"]), "malformed_stage_output", f"Story {sid!r} named_outputs must be a list of strings.", 3)
+        require(isinstance(st["named_outputs"], list) and all(isinstance(x, str) and bool(x.strip()) for x in st["named_outputs"]), "malformed_stage_output", f"Story {sid!r} named_outputs must be a list of nonempty strings.", 3)
         require(isinstance(st["predecessor_story_ids"], list) and all(isinstance(x, str) for x in st["predecessor_story_ids"]), "malformed_stage_output", f"Story {sid!r} predecessor_story_ids must be a list of strings.", 3)
         require(isinstance(st["predecessor_outputs"], list) and all(isinstance(x, str) for x in st["predecessor_outputs"]), "malformed_stage_output", f"Story {sid!r} predecessor_outputs must be a list of strings.", 3)
-        story_outputs[sid] = {x for x in st["named_outputs"] if x.strip()}
-        story_graph[sid] = list(st["predecessor_story_ids"])
+        story_outputs[sid] = set(st["named_outputs"])
+        story_graph[sid] = list(dict.fromkeys(st["predecessor_story_ids"]))
 
         checks = st["independent_checks"]
         require(isinstance(checks, list) and len(checks) >= 1, "missing_independent_check", f"Story {sid!r} must include independent_checks.", 3)
+        story_cids = set(st["criterion_ids"])
         for chk in checks:
             closed(chk, ("check_id", "criterion_id", "role", "profile_id", "expected_observation"), f"stories[{i}].independent_checks")
             require(chk["role"] in ("qa", "review"), "unavailable_route", f"Independent check role must be 'qa' or 'review', got {chk['role']!r}.", 3)
             _require_profile(chk["profile_id"], chk["role"])
-            require(isinstance(chk["criterion_id"], str) and chk["criterion_id"] in selected_cids, "unknown_criterion_reference", f"Check references unknown criterion {chk['criterion_id']!r}.", 3)
+            require(isinstance(chk["criterion_id"], str), "malformed_stage_output", f"Check criterion_id must be a string, got {chk['criterion_id']!r}.", 3)
+            require(chk["criterion_id"] in selected_cids, "unknown_criterion_reference", f"Check references unknown criterion {chk['criterion_id']!r}.", 3)
+            require(chk["criterion_id"] in story_cids, "unknown_criterion_reference", f"Check on story {sid!r} references criterion {chk['criterion_id']!r} not owned by that story.", 3)
             checked_cids.add(chk["criterion_id"])
 
     # Predecessor existence, acyclicity, and named_outputs contract.
@@ -692,8 +695,8 @@ def validate_delivery_plan(
     ancestors = _ancestors_map(story_graph)
     for sid, st in story_by_id.items():
         available_pred_outputs: set[str] = set()
-        for pred in st["predecessor_story_ids"]:
-            available_pred_outputs.update(story_outputs.get(pred, set()))
+        for pred in story_graph[sid]:
+            available_pred_outputs.update(story_outputs[pred])
         for needed in st["predecessor_outputs"]:
             require(
                 needed in available_pred_outputs,
@@ -729,17 +732,17 @@ def validate_delivery_plan(
         for chk in chk_list:
             closed(chk, ("check_id", "criterion_ids", "role", "profile_id", "expected_observation"), chk_list_key)
             _require_profile(chk["profile_id"], chk["role"])
-            require(isinstance(chk["criterion_ids"], list), "malformed_stage_output", f"{chk_list_key}.criterion_ids must be a list.", 3)
+            require(isinstance(chk["criterion_ids"], list) and all(isinstance(cid, str) for cid in chk["criterion_ids"]), "malformed_stage_output", f"{chk_list_key}.criterion_ids must be a list of strings.", 3)
             for cid in chk["criterion_ids"]:
-                require(isinstance(cid, str) and cid in selected_cids, "unknown_criterion_reference", f"{chk_list_key} references unknown criterion {cid!r}.", 3)
+                require(cid in selected_cids, "unknown_criterion_reference", f"{chk_list_key} references unknown criterion {cid!r}.", 3)
 
     conflicts = delivery["integration_conflicts"]
     require(isinstance(conflicts, list), "malformed_stage_output", "integration_conflicts must be a list.", 3)
     for i, c in enumerate(conflicts):
         closed(c, ("conflict_id", "criterion_ids", "description"), f"integration_conflicts[{i}]")
-        require(isinstance(c["criterion_ids"], list), "malformed_stage_output", f"integration_conflicts[{i}].criterion_ids must be a list.", 3)
+        require(isinstance(c["criterion_ids"], list) and all(isinstance(cid, str) for cid in c["criterion_ids"]), "malformed_stage_output", f"integration_conflicts[{i}].criterion_ids must be a list of strings.", 3)
         for cid in c["criterion_ids"]:
-            require(isinstance(cid, str) and cid in selected_cids, "unknown_criterion_reference", f"Conflict references unknown criterion {cid!r}.", 3)
+            require(cid in selected_cids, "unknown_criterion_reference", f"Conflict references unknown criterion {cid!r}.", 3)
 
     return delivery
 

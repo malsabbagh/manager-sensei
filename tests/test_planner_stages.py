@@ -535,6 +535,39 @@ class TestPlannerStages(unittest.TestCase):
             run_tech_lead_stage(req, brief, arch, available_profiles=KNOWN_INITIATIVE_PROFILES, route=self.routes["tech_lead"], budget=PlannerBudget(), sanitizer=SanitizerSession(), transport=FakeTransport(bad_int), operation_id="op")
         self.assertEqual(ctx_int.exception.code, "malformed_stage_output")
 
+        # Dict and non-string list elements in criterion_ids raise malformed_stage_output (RS-C478A7 / RS-B438D4)
+        bad_ft_dict = _valid_delivery(req, arch)
+        bad_ft_dict["features"][0]["criterion_ids"] = {"C-R1": True}
+        with self.assertRaises(Refusal) as ctx_ft_dict:
+            run_tech_lead_stage(req, brief, arch, available_profiles=KNOWN_INITIATIVE_PROFILES, route=self.routes["tech_lead"], budget=PlannerBudget(), sanitizer=SanitizerSession(), transport=FakeTransport(bad_ft_dict), operation_id="op")
+        self.assertEqual(ctx_ft_dict.exception.code, "malformed_stage_output")
+
+        bad_ft_elem = _valid_delivery(req, arch)
+        bad_ft_elem["features"][0]["criterion_ids"] = [1]
+        with self.assertRaises(Refusal) as ctx_ft_elem:
+            run_tech_lead_stage(req, brief, arch, available_profiles=KNOWN_INITIATIVE_PROFILES, route=self.routes["tech_lead"], budget=PlannerBudget(), sanitizer=SanitizerSession(), transport=FakeTransport(bad_ft_elem), operation_id="op")
+        self.assertEqual(ctx_ft_elem.exception.code, "malformed_stage_output")
+
+        bad_ic_elem = _valid_delivery(req, arch)
+        bad_ic_elem["integration_conflicts"] = [{"conflict_id": "IC-1", "criterion_ids": [123], "description": "bad elem"}]
+        with self.assertRaises(Refusal) as ctx_ic_elem:
+            run_tech_lead_stage(req, brief, arch, available_profiles=KNOWN_INITIATIVE_PROFILES, route=self.routes["tech_lead"], budget=PlannerBudget(), sanitizer=SanitizerSession(), transport=FakeTransport(bad_ic_elem), operation_id="op")
+        self.assertEqual(ctx_ic_elem.exception.code, "malformed_stage_output")
+
+        # Empty/whitespace entry in named_outputs is refused, not dropped (RS-35647F)
+        bad_empty_no = _valid_delivery(req, arch)
+        bad_empty_no["stories"][0]["named_outputs"] = ["anchors.json", "   "]
+        with self.assertRaises(Refusal) as ctx_eno:
+            run_tech_lead_stage(req, brief, arch, available_profiles=KNOWN_INITIATIVE_PROFILES, route=self.routes["tech_lead"], budget=PlannerBudget(), sanitizer=SanitizerSession(), transport=FakeTransport(bad_empty_no), operation_id="op")
+        self.assertEqual(ctx_eno.exception.code, "malformed_stage_output")
+
+        # Story independent_checks must reference a criterion owned by that story (RS-A15332)
+        bad_cross_chk = _valid_delivery(req, arch)
+        bad_cross_chk["stories"][0]["independent_checks"][0]["criterion_id"] = "C-R2"
+        with self.assertRaises(Refusal) as ctx_xchk:
+            run_tech_lead_stage(req, brief, arch, available_profiles=KNOWN_INITIATIVE_PROFILES, route=self.routes["tech_lead"], budget=PlannerBudget(), sanitizer=SanitizerSession(), transport=FakeTransport(bad_cross_chk), operation_id="op")
+        self.assertEqual(ctx_xchk.exception.code, "unknown_criterion_reference")
+
         # Deep acyclic chain does not hit RecursionError (RS-5685F0)
         from manager_sensei.planner_stages import _ancestors_map, _detect_cycle
         deep = {f"N{i}": [f"N{i - 1}"] for i in range(1, 1500)}
