@@ -1,0 +1,40 @@
+{
+  "initiative_id": "audit-export-qual",
+  "input_kind": "prd",
+  "slice_mode": "multi_story",
+  "title": "Deterministic signed audit bundle export and verification",
+  "goal": "Export a canonical, SHA-256-indexed audit archive of ledger records and independently verify its integrity offline without network access.",
+  "requirement_ref": "docs/requirements/audit-bundle-export.md",
+  "repository": "synthetic/audit-ledger",
+  "base_commit": "3333333333333333333333333333333333333333",
+  "decision_owner": "compliance-owner",
+  "requirements": [
+    "Serialize audit ledger records into a deterministic tar-free manifest bundle with per-file SHA-256 digests sorted lexicographically by relative path.",
+    "Provide an offline verifier that rejects tampered record bytes, missing manifest entries, and extra unindexed files with non-zero exit status."
+  ],
+  "examples": [
+    "Exporting the same ledger snapshot twice produces byte-identical bundle manifests and identical root digest.",
+    "Appending one byte to a ledger record causes offline verification to fail citing the mismatched relative path."
+  ],
+  "constraints": [
+    "Pure offline verification using standard SHA-256 digests.",
+    "Never include secrets, tokens, or raw host absolute paths in exported manifests."
+  ],
+  "non_goals": [
+    "No remote upload, cloud KMS signing, or external telemetry.",
+    "No automatic deletion of source ledger entries."
+  ],
+  "write_paths": [
+    "src/audit/"
+  ],
+  "baseline_required": true,
+  "release_check_required": false,
+  "hosted_review_required": false,
+  "code_profile": "cli:code-sensei",
+  "review_profile": "cli:review-sensei:fixture",
+  "qa_profile": "cli:qa-sensei",
+  "manager_profile": "cli:manager-sensei",
+  "oracle_ref": "tests/oracles/audit-bundle-export.json",
+  "max_handoffs": 32,
+  "per_task_attempts": 1
+}

@@ -1,0 +1,40 @@
+{
+  "initiative_id": "review244-evidence-qual",
+  "input_kind": "prd",
+  "slice_mode": "multi_story",
+  "title": "Exact changed-line, rename, and deletion evidence",
+  "goal": "Materialize exact changed-line anchors, rename mappings, and deletion fragments across reassessment views without guessing missing content.",
+  "requirement_ref": "docs/requirements/review-244-evidence.md",
+  "repository": "malsabbagh/review-sensei",
+  "base_commit": "2222222222222222222222222222222222222222",
+  "decision_owner": "product-owner",
+  "requirements": [
+    "Preserve exact changed-line anchors when repeated identical lines appear in a diff across reassessment views.",
+    "Report explicit old-path to new-path rename mappings and deletion fragments without fabricating missing source lines."
+  ],
+  "examples": [
+    "Two identical lines in separate hunks retain distinct hunk offsets and line numbers on reassessment.",
+    "A pure rename reports both paths and emits no fabricated hunk lines; a deletion reports the removed fragment verbatim."
+  ],
+  "constraints": [
+    "Read-only evidence extraction; never modify repository files.",
+    "Deterministic canonical JSON output ordering."
+  ],
+  "non_goals": [
+    "No automatic pull request approval or merge authorization.",
+    "No rewriting of provider prompts or review policies."
+  ],
+  "write_paths": [
+    "src/evidence/"
+  ],
+  "baseline_required": true,
+  "release_check_required": false,
+  "hosted_review_required": false,
+  "code_profile": "cli:code-sensei",
+  "review_profile": "cli:review-sensei:fixture",
+  "qa_profile": "cli:qa-sensei",
+  "manager_profile": "cli:manager-sensei",
+  "oracle_ref": "tests/oracles/review-244-evidence.json",
+  "max_handoffs": 32,
+  "per_task_attempts": 1
+}

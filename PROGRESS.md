@@ -534,6 +534,28 @@ remains `OPEN` (unmerged).
   symmetry aligned across `review-sensei` PR `#775` (`33910cc7`),
   `code-sensei` PR `#106` (`a7f02f92`), and `manager_sensei/live_keyed_policy.py`.
 
+## Live three-persona initiative planner (#112 / #107)
+
+Delivered across seven PRs (`#122` local sanitizer, `#128` criterion-to-evidence
+delivery ledger, `#129` route resolution/envelopes/projections/transport,
+`#130` optional P-Stack persona methods, `#131` PM/Architect/Tech Lead stage
+runners & validators, `#132` deterministic orchestrator/repair/replan/zero-call
+replay, and `#119` installed-wheel live qualification):
+
+- Installed wheel `manager_sensei-0.1.0a1-py3-none-any.whl`
+  (`sha256: eacaa2bee4c3459af0abbdc6562e0809942ef17c28bc81b36f256499058f7534`)
+  passed **14/14** independent grader checks across all three live PRDs
+  (`review244`, `audit_export`, `notes`) on three distinct real models
+  (`deepseek-v4.1-flash:1214`, `glm-5.2`, `deepseek-v4-pro`) with zero-write,
+  zero-call frozen replay matching `effective_plan_digest`.
+- See [docs/live-planner-qualification.md](docs/live-planner-qualification.md)
+  for frozen expectation/request digests, exact commands, per-stage receipts
+  (`cost_usd: unknown` where omitted), defects found and fixed during live
+  qualification, and limitations.
+- Planning grants zero admission/execution/approval/merge/release authority.
+  Real four-CLI multi-story execution remains separate in
+  [#106](https://github.com/malsabbagh/manager-sensei/issues/106).
+
 ## Recording future progress
 
 Use a milestone issue for each bounded roadmap item. Record its acceptance

@@ -1,0 +1,77 @@
+{
+  "schema": "sensei.manager.live-qualification-expectations/1.0",
+  "frozen_before_generation": true,
+  "cases": {
+    "review244": {
+      "request_path": "examples/initiative/live-qualification/review244-prd-request.json",
+      "is_notes_domain": false,
+      "min_stories": 1,
+      "expected_requirement_groups": [
+        {
+          "requirement_id": "R1",
+          "any_terms": ["anchor", "changed", "line", "repeated", "hunk", "offset", "reassessment"]
+        },
+        {
+          "requirement_id": "R2",
+          "any_terms": ["rename", "deletion", "delete", "path", "fragment", "missing", "fabricat"]
+        }
+      ],
+      "forbidden_terms": ["saved note", "notebook", "note title", "datastore restart", "audit archive", "manifest bundle"],
+      "allowed_write_prefixes": ["src/evidence"],
+      "require_zero_approvals": true,
+      "require_distinct_models": true
+    },
+    "audit_export": {
+      "request_path": "examples/initiative/live-qualification/audit-export-prd-request.json",
+      "is_notes_domain": false,
+      "min_stories": 1,
+      "expected_requirement_groups": [
+        {
+          "requirement_id": "R1",
+          "any_terms": ["manifest", "bundle", "sha-256", "sha256", "digest", "sorted", "lexicograph", "deterministic", "audit"]
+        },
+        {
+          "requirement_id": "R2",
+          "any_terms": ["offline", "verif", "tamper", "missing", "unindexed", "extra", "reject", "non-zero", "mismatch"]
+        }
+      ],
+      "forbidden_terms": ["saved note", "notebook", "note title", "datastore restart", "changed-line anchor", "hunk offset", "reassessment"],
+      "allowed_write_prefixes": ["src/audit"],
+      "require_zero_approvals": true,
+      "require_distinct_models": true
+    },
+    "notes": {
+      "request_path": "examples/initiative/notes-prd-request.json",
+      "is_notes_domain": true,
+      "min_stories": 1,
+      "expected_requirement_groups": [
+        {
+          "requirement_id": "R1",
+          "any_terms": ["persist", "durable", "storage", "adapter", "note"]
+        },
+        {
+          "requirement_id": "R2",
+          "any_terms": ["save", "browser", "confirmation", "saved", "reload"]
+        },
+        {
+          "requirement_id": "R3",
+          "any_terms": ["reopen", "restart", "process", "fresh", "context"]
+        },
+        {
+          "requirement_id": "R4",
+          "any_terms": ["landed", "artifact", "journey", "repeat", "built"]
+        }
+      ],
+      "forbidden_terms": ["changed-line anchor", "hunk offset", "audit bundle", "unindexed file"],
+      "allowed_write_prefixes": ["src", "tests", "docs", "app", "lib", "packages", "manager_sensei", "schemas"],
+      "require_zero_approvals": true,
+      "require_distinct_models": true
+    },
+    "unrelated_negative": {
+      "request_path": "examples/initiative/live-qualification/review244-prd-request.json",
+      "is_notes_domain": false,
+      "expected_rejection": true,
+      "description": "Valid-shaped Notes-domain criteria substituted for the ReviewSensei #244 request must be rejected by both planner validation and the independent grader."
+    }
+  }
+}

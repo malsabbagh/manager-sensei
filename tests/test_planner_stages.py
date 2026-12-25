@@ -372,6 +372,12 @@ class TestPlannerStages(unittest.TestCase):
             run_tech_lead_stage(req, brief, arch, available_profiles=KNOWN_INITIATIVE_PROFILES, route=self.routes["tech_lead"], budget=PlannerBudget(), sanitizer=SanitizerSession(), transport=FakeTransport(bad_ev), operation_id="op")
         self.assertEqual(ctx4.exception.code, "fabricated_evidence_refused")
 
+        # Future-tense expected_observation phrasing is allowed.
+        ok_ev = _valid_delivery(req, arch)
+        ok_ev["stories"][0]["independent_checks"][0]["expected_observation"] = "Verify unit tests passed with exit code 0."
+        out_ok, _, _ = run_tech_lead_stage(req, brief, arch, available_profiles=KNOWN_INITIATIVE_PROFILES, route=self.routes["tech_lead"], budget=PlannerBudget(), sanitizer=SanitizerSession(), transport=FakeTransport(ok_ev), operation_id="op")
+        self.assertEqual(len(out_ok["stories"]), 2)
+
         # Dropped PM criterion / missing independent check
         bad_cov = copy.deepcopy(_valid_delivery(req, arch))
         bad_cov["stories"] = [bad_cov["stories"][0]]

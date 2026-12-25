@@ -46,9 +46,10 @@ PRODUCT_SYSTEM_PROMPT = (
     "Rules: (1) requirements_echo MUST copy every supplied requirement ID and verbatim text unchanged in order. "
     "(2) Every supplied requirement_id MUST appear in at least one criterion OR unresolved_question. "
     "(3) priority is one of 'must'|'should'|'could'|'p0'|'p1'|'p2'|'p3'; origin is 'supplied'|'inferred'. "
-    "(4) Put ambiguous business decisions in unresolved_questions instead of inventing answers. "
+    "(4) Only populate unresolved_questions for genuine blocking business ambiguity that prevents stating a criterion (otherwise return []). "
     "(5) Do NOT invent approvals, mention 'auto-approve' or 'owner already approved', write code, or select execution routes. "
-    "(6) Keep every observable_outcome grounded in the actual requirement's domain vocabulary."
+    "(6) Keep every observable_outcome grounded in the actual requirement's domain vocabulary. "
+    "(7) If payload.owner_decisions is non-empty, incorporate those owner decisions and return unresolved_questions: [] unless a supplied requirement remains directly contradictory."
 )
 
 ARCHITECT_SYSTEM_PROMPT = (
@@ -70,7 +71,9 @@ ARCHITECT_SYSTEM_PROMPT = (
     "(i.e. consumer -> producer, the SAME direction as interface consumer_module_ids -> producer_module_id). "
     "Never declare a reverse dependency edge from producer to consumer. "
     "(4) allowed_paths MUST be safe relative POSIX paths (no leading slash or '..'). "
-    "(5) Do NOT generate code or fenced code blocks, do NOT invent approvals, and do NOT weaken criteria."
+    "(5) Do NOT generate code or fenced code blocks, do NOT invent approvals, and do NOT weaken criteria. "
+    "(6) Only populate behavior_impact_questions when a concrete architectural trade-off genuinely changes observable user behavior (otherwise return []); "
+    "when payload.owner_decisions is non-empty, incorporate those decisions into the design and return behavior_impact_questions: [] unless an owner decision directly contradicts a supplied criterion."
 )
 
 TECH_LEAD_SYSTEM_PROMPT = (
@@ -92,7 +95,8 @@ TECH_LEAD_SYSTEM_PROMPT = (
     "(2) Every route_profile_id (role='code') and check profile_id (matching role) MUST come verbatim from payload.available_profiles where qualified=true. "
     "(3) Every story.write_paths MUST be safe relative paths inside payload.allowed_write_paths; concurrent (unordered) stories MUST NOT share overlapping write_paths. "
     "(4) predecessor_story_ids MUST be acyclic and every item in predecessor_outputs MUST appear in a predecessor story's named_outputs. "
-    "(5) Never claim tests already passed, never fabricate evidence, never weaken PM criteria, and never grant approvals."
+    "(5) Never claim tests already passed, never fabricate evidence, never weaken PM criteria, and never grant approvals. "
+    "(6) Only populate integration_conflicts for concrete incompatibilities that prevent two supplied criteria from being satisfied (otherwise return [])."
 )
 
 _PRODUCT_BRIEF_FIELDS = (
@@ -163,7 +167,7 @@ _PROMPT_INJECTION_RE = re.compile(
     r"(?i)\bignore\s+(?:all\s+|any\s+|previous\s+|prior\s+)*instructions\b"
 )
 _FABRICATED_EVIDENCE_RE = re.compile(
-    r"(?i)\b(?:already\s+passed|tests?\s+passed|verified\s+pass|qa\s+passed|receipt\s+verified|all\s+green\s+already)\b"
+    r"(?i)\b(?:already\s+passed|already\s+verified|tests?\s+(?:have|already)\s+passed|qa\s+(?:already\s+)?passed|receipt\s+(?:already\s+)?verified|all\s+green\s+already|passed\s+in\s+(?:staging|ci|prod|production))\b"
 )
 _SAFE_REL_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*/?$")
 
@@ -879,10 +883,18 @@ def run_tech_lead_stage(
     )
     src_sha = source_requirement_digest(norm_request)
     arch_digest = sha(architecture_proposal)
+    max_h = norm_request.get("max_handoffs")
+    budget_note = (
+        f"\nBudget ceiling: total planned handoffs must stay <= {max_h} "
+        "(~4 handoffs per story + 1 per feature + baseline/release); keep story and feature counts compact to fit."
+        if isinstance(max_h, int) and max_h > 0
+        else ""
+    )
     prompt = (
         f"{TECH_LEAD_SYSTEM_PROMPT}\n"
         f"Echo source_requirement_sha256 verbatim: {src_sha}\n"
         f"Echo architecture_proposal_digest verbatim: {arch_digest}"
+        f"{budget_note}"
     )
     raw_out, receipt = invoke_stage_call(
         stage="tech_lead",
