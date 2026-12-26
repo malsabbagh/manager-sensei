@@ -122,8 +122,10 @@ def discover(db, m, vector, file):
             if file:
                 require(rid in feed, "merge_export_missing_repository", "Missing enrolled repository.")
                 pages = feed[rid]
-            else:
+            elif "github" in c:
                 pages = github_pages(c["github"][rid])
+            else:
+                raise Refusal("merge_export_required", "Offline enrollment requires --events FILE.")
             rows = events(pages, branch(repo["default_ref"]), c["since"])
             for number, (oid, merged) in rows.items():
                 db.execute("INSERT OR IGNORE INTO merge_event VALUES(?,?,?,?,NULL)", (rid, number, oid, merged))

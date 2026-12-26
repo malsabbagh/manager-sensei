@@ -186,6 +186,23 @@ class Project(unittest.TestCase):
         self.assertIn("import_error", self.admit("gap", sign(native), code=3))
         self.assertIsNone(self.cli("ledger")["last_qualified"])
 
+    def test_cache_outside_audited_roots_and_unsupported_git_format(self):
+        self.enroll()
+        self.freeze("ready")
+        self.cli("resume", "--run-id", "ready", "--cache", self.app / "cache",
+                 "--review", "missing", code=2)
+        self.assertEqual(self.status("ready", code=3)["repositories"][0]["state"], "ready")
+        self.assertFalse((self.app / "cache").exists())
+        self.app.rename(self.root / "old")
+        subprocess.run(["git", "init", "--quiet", "--object-format=sha256", "-b", "main", self.app],
+                       check=True)
+        subprocess.run(["git", "-C", self.app, "-c", "user.name=Fixture", "-c",
+                        "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "-c",
+                        "core.hooksPath=/dev/null", "commit", "--quiet", "--allow-empty", "-m", "empty"],
+                       check=True)
+        self.assertEqual(self.freeze("unsupported", AT, code=3)["gaps"][0]["reason"],
+                         "unsupported_object_format")
+
     def test_unmatched_scope_requires_an_explicit_gap(self):
         b = fixture("clean.request")["baseline"]
         b["rules"][0]["scope"] = ["absent/*.py"]
@@ -246,6 +263,8 @@ class Project(unittest.TestCase):
 
     def test_offline_discovery_diagnostics(self):
         self.two()
+        omitted = self.cli("due", "--at", AT, code=3)
+        self.assertEqual([r["reason"] for r in omitted["discovery_gaps"]], ["merge_export_required"] * 2)
         def gaps():
             data = self.cli("due", "--events", self.feed, "--at", AT, code=3)
             return {r["repo_id"]: r["reason"] for r in data["discovery_gaps"]}
@@ -297,6 +316,7 @@ settle(db, 'race', 'app', raw, None, reservation=b'{"receipt":"old"}')
         result = self.cli("resume", "--run-id", "fault", "--review", "absent", code=3)
         self.assertEqual(result["repositories"][0]["state"], "reserved")
         self.assertIsNone(self.cli("ledger")["last_qualified"])
+        self.assertEqual(result["settlement_errors"], {"app": "settlement_failed"})
         with closing(sqlite3.connect(self.db)) as db, db:
             self.assertEqual(db.execute("SELECT state,reason FROM attempt").fetchall(),
                              [("invalid", "settlement_failed")])
@@ -337,13 +357,27 @@ settle(db, 'race', 'app', raw, None, reservation=b'{"receipt":"old"}')
         commit(self.app, {"core/service.py": b"import sdk\n"}, "drift")
         self.freeze("expiry")
         first = self.admit("expiry", "expiry")
+        self.assert_epoch_refusal(first, "2025-12-31T23:59:59Z")
+
+    def test_approval_at_exact_expiry_requires_fresh_audit(self):
+        b = fixture("before.request")["baseline"]
+        b["exceptions"][0]["path"] = "core/other.py"
+        self.enroll(policy=b)
+        commit(self.app, {"core/service.py": b"import sdk\n"}, "drift")
+        at = "2025-12-31T23:59:59Z"
+        self.freeze("expiry", at)
+        report = fixture("drift.report")
+        report.update(evaluated_at=at, baseline_revision=b["revision"], baseline_digest=sha(b),
+                      request_digest=sha(json.loads(self.export("expiry").read_bytes())))
+        self.assert_epoch_refusal(self.admit("expiry", sign(report)), AT)
+
+    def assert_epoch_refusal(self, first, now):
         args = ["--run-id", "expiry", "--repo-id", "app", "--role", "qa", "--finding",
                 first["findings"][0]["finding_id"], "--path", "core/service.py", "--objective", "Verify"]
         proposal = self.cli("follow-up", *args, "--output", self.root / "proposal")
-        # Simulate an evaluation from a future epoch relative to the owner.
-        script = """
+        script = f"""
 from manager_sensei import architecture_cli, cli
-architecture_cli.instant = lambda: '2025-12-31T23:59:59Z'
+architecture_cli.instant = lambda: {now!r}
 raise SystemExit(cli.main())
 """
         python = Path(MANAGER).with_name("python") if MANAGER else sys.executable

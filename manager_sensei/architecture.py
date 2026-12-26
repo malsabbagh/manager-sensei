@@ -62,7 +62,8 @@ def git(path, *args):
 def pin(path, ref):
     check(git(path, "rev-parse", "--show-prefix").strip() == b"", "Expected Git repository root.")
     commit, tree = git(path, "log", "-1", "--no-show-signature", "--format=%H %T", ref, "--").decode().split()
-    check(OID.fullmatch(commit) and OID.fullmatch(tree), "Review v1 requires SHA-1 Git IDs.")
+    require(OID.fullmatch(commit) and OID.fullmatch(tree), "unsupported_object_format",
+            "Review v1 requires SHA-1 Git IDs.")
     return commit, tree
 
 
@@ -179,7 +180,10 @@ def snapshot(m):
         try:
             commit, tree = pin(m["locations"][rid], "refs/heads/" + branch(repo["default_ref"]))
             vector.append(dict(repo_id=rid, commit=commit, tree=tree))
-        except (Refusal, ValueError):
+        except Refusal as exc:
+            reason = "unsupported_object_format" if exc.code == "unsupported_object_format" else "unresolved_repository"
+            gaps.append(dict(repo_id=rid, reason=reason))
+        except ValueError:
             gaps.append(dict(repo_id=rid, reason="unresolved_repository"))
     for rule in b["rules"]:
         doc = rule["document"]

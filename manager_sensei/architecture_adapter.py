@@ -91,7 +91,7 @@ def settle(path, name, rid, raw, expected, *, reservation=None):
                 for other in subjects(db, run).values():
                     retained(other)
                 qualify(db, run)
-        except (sqlite3.Error, Refusal, KeyError, TypeError, ValueError, AttributeError):
+        except (sqlite3.Error, Refusal, KeyError, TypeError, ValueError, AttributeError, RecursionError):
             db.execute("ROLLBACK TO settlement")
             reason = "settlement_failed"
             db.execute("INSERT INTO attempt VALUES(?,?,?,?,?,?)",
@@ -115,6 +115,22 @@ def dispatch(path, name, executable, *, retry=False, cache=None):
     with journal(path, readonly=True) as db:
         run = read_run(db, name)
     m = run["manifest"]
+    errors = {}
+
+    def reconcile(rid, raw, reservation):
+        problem = settle(path, name, rid, raw, None, reservation=reservation)
+        if problem:
+            errors[rid] = problem
+
+    caches = {}
+    if cache:
+        for repo in m["locations"]:
+            target = Path(cache).resolve()
+            if len(m["locations"]) > 1:
+                target = Path(str(target) + "." + repo).resolve()
+            check(not any(target.is_relative_to(Path(root)) for root in m["locations"].values()),
+                  "Review caches must stay outside audited repositories.")
+            caches[repo] = str(target)
     allowed = {"ready", "unsupported"} | ({"partial", "invalid"} if retry else set())
     for rid in sorted(m["locations"]):
         with journal(path, readonly=True) as db:
@@ -129,7 +145,7 @@ def dispatch(path, name, executable, *, retry=False, cache=None):
                     validate(raw, request(run, rid), m["locations"], parse(raw)["report_digest"])
                 except (OSError, Refusal, KeyError, TypeError, ValueError, AttributeError, RecursionError):
                     continue
-                settle(path, name, rid, raw, None, reservation=saved["tool"])
+                reconcile(rid, raw, saved["tool"])
             continue
         if saved["state"] not in allowed:
             continue
@@ -140,7 +156,7 @@ def dispatch(path, name, executable, *, retry=False, cache=None):
                     continue
                 try:
                     tool = capability(executable, cwd)
-                except (OSError, Refusal):
+                except (OSError, Refusal, ValueError):
                     record(db, run, rid, "unsupported", None, reason="architecture_audit_unavailable")
                     continue
                 source = Path(cwd) / "request.json"
@@ -162,10 +178,7 @@ def dispatch(path, name, executable, *, retry=False, cache=None):
                 if cache:
                     # A Review cache belongs to one subject. Never evict a
                     # sibling's history by reusing the same file across repos.
-                    target = str(Path(cache).resolve())
-                    if len(m["locations"]) > 1:
-                        target += "." + rid
-                    args.extend(["--cache", target])
+                    args.extend(["--cache", caches[rid]])
                 tool.update(profile=m["profile"], request_sha256=raw_hash(row["request"]), argv=args)
                 record(db, run, rid, "reserved", tool, reason="reconcile_with_original_receipt")
             # Commit every reservation before the first possible producer effect.
@@ -178,9 +191,10 @@ def dispatch(path, name, executable, *, retry=False, cache=None):
                 tmp = directory / "stdout.tmp"
                 tmp.write_bytes(raw)
                 os.replace(tmp, tool["receipt"])
-                settle(path, name, rid, raw, None, reservation=canonical(tool))
+                reconcile(rid, raw, canonical(tool))
             else:
                 with journal(path) as db:
                     if owns_reservation(subjects(db, run)[rid], canonical(tool)):
                         state = "invalid" if code == 2 else "reserved"
                         record(db, run, rid, state, tool, raw, f"review_exit_{code}")
+    return errors

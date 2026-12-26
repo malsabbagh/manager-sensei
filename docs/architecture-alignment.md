@@ -85,8 +85,11 @@ envelope. The optional Markdown output and exports require new file names.
   scale. Manager preserves observations and exceptions without inventing a
   severity. Review emits an `_inventory` row only for a gap such as an
   incomplete snapshot. A partial report can retain every assessed rule while
-  that gap keeps the run unqualified. The comparison's `incompatible_fields`
-  lists the project, policy or profile fields that changed. Without file coverage, the denominator counts each required pattern
+  that gap keeps the run unqualified. The denominator includes these
+  unknown inventory rows so an incomplete inventory never looks fully counted.
+  The comparison's `incompatible_fields`
+  lists the project, policy or profile fields that changed.
+  Without file coverage, the denominator counts each required pattern
   once. Comparisons require the same baseline digest, profile, analyzer and
   assessed rule/path on both sides. Renames and gaps are excluded. A changed
   exception disposition does not count as a fix. At exact UTC expiry a fresh
@@ -119,7 +122,9 @@ For multiple repositories Manager appends each repo ID to the cache filename.
 A native launch first reserves the request and executable identity. Review's
 stdout is the R1 report. Its optional `--receipt` is additional execution
 metadata, bound separately. Resume reconciles an original captured output or
-holds an ambiguous launch for trusted import. Never start competing work to
+holds an ambiguous launch for trusted import. Native settlement errors
+appear in the command's settlement_errors map by repository. Unexpected
+exits stay reserved. Never start competing work to
 clear a lost response. Use `--retry-incomplete` only for a settled partial or
 invalid result. Completed subjects are never relaunched. A new run is needed
 for changed pins or a missing source at freeze.
@@ -143,7 +148,10 @@ Each schedule is optional. `every` needs a positive integer and an inclusive
 UTC enrollment instant. With a GitHub mapping the tick uses read-only
 `gh api` pages of closed PRs and rescans for delayed events. Use a trusted
 external read-only credential. Alternatively pass `--events FILE` for an
-offline per-repository export of all pages. An example for one repository is
+offline per-repository export of all pages. Without a GitHub mapping,
+every threshold tick requires this export. Omitting it returns exit 3
+with a merge_export_required gap. Set more to false on the final page
+even when full, or supply a final empty page. An example for one repository is
 
 ```json
 {"schema":"sensei.manager.merges/1.0","repositories":{"app":[

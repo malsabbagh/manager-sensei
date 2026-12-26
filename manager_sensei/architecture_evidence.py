@@ -59,7 +59,7 @@ def validate(raw, req, locations, expected_digest):
         check(repo in pins, "Unpinned repository.")
         return inventory(locations[repo], pins[repo])
 
-    @lru_cache(512)
+    @lru_cache(maxsize=512)
     def lines(repo, blob):
         return max(1, len(git(locations[repo], "cat-file", "blob", blob).splitlines()))
 

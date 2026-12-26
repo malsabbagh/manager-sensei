@@ -144,20 +144,21 @@ def execute(args):
             envelope = followup(db, run, row, args)
             # A failed exclusive export rolls back the journal insertion.
             return write_new(args.output, canonical(envelope)) | envelope, 0
-    problem = None
+    diagnostics = {}
     if action == "import":
         problem = settle(args.db, args.run_id, args.repo_id, load_bytes(args.receipt), args.report_digest)
+        if problem:
+            diagnostics["import_error"] = problem
     if action in ("run-if-due", "resume"):
-        dispatch(args.db, args.run_id, args.review, retry=getattr(args, "retry_incomplete", False),
-                 cache=args.cache)
+        errors = dispatch(args.db, args.run_id, args.review, retry=getattr(args, "retry_incomplete", False),
+                          cache=args.cache)
+        if errors:
+            diagnostics["settlement_errors"] = errors
     with journal(args.db, readonly=True) as db:
         data = report(db, args.run_id, getattr(args, "previous", None))
     if action == "report" and args.markdown:
         write_new(args.markdown, markdown(data).encode())
-    diagnostics = {}
-    if problem:
-        diagnostics["import_error"] = problem
     if action == "run-if-due":
         diagnostics["discovery_gaps"] = decision.get("discovery_gaps", [])
-    ok = data["complete"] and not problem and not diagnostics.get("discovery_gaps")
+    ok = data["complete"] and not any(diagnostics.values())
     return data | diagnostics, 0 if ok else 3
