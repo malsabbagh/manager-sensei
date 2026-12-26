@@ -84,6 +84,11 @@ def matches(path, pattern):
     return len(parts) in offsets
 
 
+def literal(path):
+    check(str(path_scope(path)) == path and not any(c in path for c in "*?["),
+          "A concrete repository-relative path is required.")
+
+
 def validate_policy(b):
     closed(b, ("schema", "project_id", "revision", "approved_by", "repositories", "modules",
                "rules", "exceptions"), "approved baseline")
@@ -119,7 +124,7 @@ def validate_policy(b):
         string(rule["expected"], "expected")
         if kind == "contract":
             check(rule["peer"] in repos and rule["peer"] != rule["repo_id"], "Unknown boundary peer.")
-            path_scope(rule["target"])
+            literal(rule["target"])
         else:
             check(rule["peer"] == "", "Unexpected boundary.")
             if kind in ("no_cycles", "semantic"):
@@ -128,7 +133,7 @@ def validate_policy(b):
                 string(rule["target"], "rule target")
         doc = rule["document"]
         closed(doc, ("repo_id", "commit", "path", "sha256"), "ADR")
-        path_scope(doc["path"])
+        literal(doc["path"])
         check(doc["repo_id"] in repos and OID.fullmatch(doc["commit"]) and HEX.fullmatch(doc["sha256"]),
               "Invalid pinned ADR.")
     scopes = set()
@@ -136,7 +141,7 @@ def validate_policy(b):
         closed(ex, ("exception_id", "rule_id", "repo_id", "path", "owner", "rationale", "expires_at"),
                "exception")
         rule = rules.get(ex["rule_id"])
-        path_scope(ex["path"])
+        literal(ex["path"])
         key = (ex["rule_id"], ex["path"])
         check(rule and rule["repo_id"] == ex["repo_id"] and key not in scopes
               and any(matches(ex["path"], p) for p in rule["scope"]), "Invalid exception scope.")

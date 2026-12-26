@@ -2,6 +2,16 @@
 
 December 16, 2026. The native pilot and the original operator workflow are alpha source capabilities.
 
+## Project architecture alignment (#141–146)
+
+The [advisory architecture flow](docs/architecture-alignment.md) has local
+source and installed two-repository coverage. A standalone Manager imports
+R1 reports. Installed Manager and Review exercised native drift, incomplete
+coverage, recovery, exact-vector accounting and UTC expiry. A separate
+synthetic four-CLI replay checked the native candidate, Review and both
+mandatory QA observations under an unchanged oracle. No scheduler
+was enabled. Provider, hosted and release qualification are separate.
+
 ## Implemented
 
 - Fixed five-stage plan construction and validation with explicit unresolved decisions.

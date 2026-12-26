@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 FIX = ROOT / "examples/architecture"
@@ -322,6 +323,124 @@ class Project(unittest.TestCase):
         self.assertEqual(later["last_full"], "calendar")
         self.assertEqual(later["last_qualified"], "bc")
 
+
+    def test_invalid_exception_and_time_binding(self):
+        policy = fixture("before.request")["baseline"]
+        m = self.enroll(policy=policy)
+        for k, bad in (("expires_at", None), ("path", "elsewhere.py"), ("path", "core/*.py"), ("owner", ""),
+                       ("expires_at", "2026-01-01T00:00:00+04:00"), ("rule_id", "retired")):
+            ex = policy["exceptions"][0]
+            original = ex[k]
+            ex[k] = bad
+            self.cli("validate", "--manifest", write(self.file, m), code=2)
+            ex[k] = original
+        commit(self.app, {"core/service.py": b"import sdk\n"}, "drift")
+        self.freeze("expiry")
+        wrong = fixture("before.report")
+        right = fixture("expiry.report")
+        for k in ("evaluated_at", "request_digest"):
+            wrong[k] = right[k]
+        self.assertIn("import_error", self.admit("expiry", sign(wrong), code=3))
+        self.admit("expiry", right)
+
+
+    def test_gh_pagination_wake_and_unavailable_api(self):
+        b = fixture("clean.request")["baseline"]
+        self.enroll(policy=b, cadence=dict(every=2, since="2025-01-01T00:00:00Z", github={"app":"team/demo"}))
+        event = self.event(42, self.clean)
+        other = dict(event, number=43)
+        # Exercise the real adapter across process boundaries, with a local
+        # read-only gh stand-in returning already projected GitHub pages.
+        tool = self.root / "gh"
+        tool.write_text("#!/bin/sh\n" +
+            "test \"$1\" = api && test \"$3\" = --jq || exit 1\n" +
+            "case \"$2\" in\n" +
+            "  repos/team/demo/pulls*page=1) echo '" + json.dumps([event]*100) + "';;\n" +
+            "  repos/team/demo/pulls*page=2) echo '" + json.dumps([other]) + "';;\n" +
+            "  *) exit 1;;\nesac\n")
+        tool.chmod(0o700)
+        with patch.dict(os.environ, {"PATH": str(self.root) + os.pathsep + os.environ["PATH"]}):
+            self.assertEqual(self.cli("due", "--at", AT)["reasons"], ["threshold"])
+            tool.write_text("#!/bin/sh\nexit 1\n")
+            held = self.cli("due", "--at", AT, code=3)
+            self.assertEqual(held["discovery_gaps"][0]["reason"], "merge_discovery_incomplete")
+            self.assertEqual(len(held["merges"]), 2)
+
+    def test_threshold_plus_one_and_history_rewrite(self):
+        self.two()
+        a = self.event(1, self.clean)
+        b = self.event(2, commit(self.app, {"doc": b"b"}, "second"))
+        c = self.event(3, commit(self.app, {"doc": b"c"}, "third"))
+        self.pages([a, b, c], [])
+        args = ["--at", AT, "--events", self.feed]
+        tick = self.cli("due", *args)
+        self.assertEqual(tick["reasons"].count("threshold"), 1)
+        self.assertEqual(len(tick["eligible"]), 3)
+        # A disposable enrolled branch is rewound to an earlier known commit.
+        git(self.app, "update-ref", "refs/heads/main", self.clean["commit"])
+        tick = self.cli("due", *args, code=3)
+        self.assertIn("history_reconciliation", tick["reasons"])
+        self.assertEqual(tick["mode"], "full")
+        self.assertEqual(len(tick["eligible"]), 1)
+        self.assertFalse(any(row["covered_by"] for row in tick["merges"]))
+
+    def test_no_policy_no_start_and_canonical_manifest_order(self):
+        self.cli("freeze", "--run-id", "empty", code=2)
+        b = fixture("boundary.request")["baseline"]
+        b["repositories"].reverse()
+        self.enroll(policy=b)
+        pins = self.freeze("order")["snapshot"]
+        self.assertEqual([p["repo_id"] for p in pins], ["app", "peer"])
+        self.assertEqual(json.loads(self.export("order").read_bytes())["baseline_digest"], sha(b))
+
+    @unittest.skipUnless(MANAGER and REVIEW, "requires installed architecture pair")
+    def test_native_full_clean_drift_recovery_and_resolution(self):
+        self.two()
+        self.pages([], [])
+        commit(self.app, {"api.txt": b"v2\n"}, "match")
+        def audit(name, day, *flags):
+            return self.cli("run-if-due", "--run-id", name, "--at", day, "--events", self.feed,
+                            "--review", REVIEW, "--cache", self.root / "cache", *flags)
+        initial = audit("first", AT)
+        self.assertEqual(initial["conclusion"], "aligned")
+        self.assertEqual(initial["assessed"], 3)
+        self.assertTrue(all(r["producer"]["execution_sha256"] for r in initial["repositories"]))
+        commit(self.peer, {"public/api.txt": b"v3\n"}, "change contract")
+        second = audit("broken", "2026-01-02T00:00:00Z", "--manual")
+        self.assertEqual(second["counts"], {"confirmed_drift": 2})
+        self.assertEqual(len(self.status("broken", "--previous", "first")["comparison"]["new"]), 2)
+        self.freeze("missing", "2026-01-03T00:00:00Z", "--events", self.feed)
+        moved = self.root / "unavailable"
+        self.peer.rename(moved)
+        partial = self.cli("resume", "--run-id", "missing", "--review", REVIEW, code=3)
+        self.assertFalse(partial["complete"])
+        self.assertFalse(self.status("missing", "--previous", "broken", code=3)["comparison"]["resolved"])
+        moved.rename(self.peer)
+        self.cli("resume", "--run-id", "missing", "--review", REVIEW, "--retry-incomplete")
+        self.assertEqual(len(self.status("missing", "--previous", "broken")["comparison"]["persistent"]), 2)
+        commit(self.app, {"api.txt": b"v3\n"}, "restore match")
+        self.assertEqual(audit("fixed", "2026-01-04T00:00:00Z", "--manual")["conclusion"], "aligned")
+        self.assertEqual(len(self.status("fixed", "--previous", "broken")["comparison"]["resolved"]), 2)
+        self.assertEqual(audit("sweep", "2026-02-02T00:00:00Z")["mode"], "full")
+        self.assertEqual(self.cli("ledger")["last_full"], "sweep")
+
+    @unittest.skipUnless(MANAGER and REVIEW, "requires installed architecture pair")
+    def test_native_same_tree_exception_reuse_and_replay(self):
+        self.enroll("before", cadence={"calendar": "weekly"})
+        commit(self.app, {"core/service.py": b"import sdk\n"}, "drift")
+        def audit(name, t):
+            return self.cli("run-if-due", "--run-id", name, "--at", t,
+                            "--review", REVIEW, "--cache", self.root/"r4")
+        before = audit("before", "2025-12-31T23:59:59Z")
+        expiry = audit("expiry", AT)
+        self.assertEqual(before["counts"], {"approved_exception": 1})
+        self.assertEqual(expiry["counts"], {"confirmed_drift": 1})
+        self.assertEqual(audit("before", AT), before)
+        executions = [json.loads(p.read_bytes()) for p in self.root.glob("*.runs/*/execution.json")]
+        self.assertEqual(len(executions), 2)
+        at_expiry = next(e for e in executions if e["evaluated_at"] == AT)
+        self.assertTrue(at_expiry["work"][0]["reused"])
+        self.assertEqual(at_expiry["provider_calls"], 0)
 
 if __name__ == "__main__":
     unittest.main()

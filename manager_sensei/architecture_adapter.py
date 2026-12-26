@@ -139,7 +139,12 @@ def dispatch(path, name, executable, *, retry=False, cache=None):
                 if run["mode"] == "full":
                     args.append("--full")
                 if cache:
-                    args.extend(["--cache", str(Path(cache).resolve())])
+                    # A Review cache belongs to one subject. Never evict a
+                    # sibling's history by reusing the same file across repos.
+                    target = str(Path(cache).resolve())
+                    if len(m["locations"]) > 1:
+                        target += "." + rid
+                    args.extend(["--cache", target])
                 tool.update(profile=m["profile"], request_sha256=raw_hash(row["request"]), argv=args)
                 record(db, run, rid, "reserved", tool, reason="reconcile_with_original_receipt")
             # Commit every reservation before the first possible producer effect.

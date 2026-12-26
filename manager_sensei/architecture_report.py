@@ -13,8 +13,9 @@ def scope(row):
 
 def compare(old, new):
     result = dict(previous=old["run_id"], comparable=[], excluded=[], new=[], persistent=[],
-                  resolved=[], changed_disposition=[])
+                  resolved=[], changed_disposition=[], changed_evidence=[])
     compatible = all(old[k] == new[k] for k in ("project_id", "baseline_digest", "profile"))
+
     def index(data):
         versions = {r["repo_id"]: r["analyzer_version"] for r in data["repositories"]}
         return ({scope(r): versions[r["repo_id"]] if r["status"] == "assessed" else None
@@ -31,6 +32,9 @@ def compare(old, new):
         if previous and current:
             if (previous["finding_id"], previous["disposition"]) == (current["finding_id"], current["disposition"]):
                 result["persistent"].append(current["finding_id"])
+            elif previous["disposition"] == current["disposition"]:
+                result["changed_evidence"].append(dict(scope=key, prior_id=previous["finding_id"],
+                                                       finding_id=current["finding_id"]))
             else:
                 result["changed_disposition"].append(dict(scope=key, before=previous["disposition"],
                     after=current["disposition"], prior_id=previous["finding_id"], finding_id=current["finding_id"]))
