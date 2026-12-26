@@ -42,6 +42,7 @@ from .planner_contracts import (
 from .planner_methods import (
     PLANNER_PERSONA_DECISIONS,
     STAGE_TO_PERSONA,
+    method_omission_references,
     select_planner_persona_methods,
 )
 from .planner_stages import (
@@ -154,12 +155,12 @@ class ResolvedPersonaStage:
     dependencies: tuple[str, ...]
     optional: bool
     profile_sha256: str
-    # Verified method text is for transport only. Public metadata contains references.
+    # Dataclass copies include private fields, so freeze references only.
     _selection_bytes: bytes | None = field(default=None, repr=False, compare=False)
 
     @property
     def method_selection(self) -> dict[str, Any] | None:
-        """Give each consumer its own view of the frozen, verified selection."""
+        """Return an independent snapshot of method references without transport text."""
         return json.loads(self._selection_bytes) if self._selection_bytes is not None else None
 
     def public_summary(self) -> dict[str, Any]:
@@ -191,7 +192,7 @@ class ResolvedPersonaStage:
                     for method in selection["selected"]
                 ],
                 "observed": [],
-                "omitted": [dict(item) for item in selection["omitted"]],
+                "omitted": method_omission_references(selection["omitted"]),
             }
         return summary
 
@@ -328,7 +329,8 @@ def _resolve_builtin_methods(
     override: dict[str, Any],
     persona_methods: dict[str, list[dict[str, Any]]] | None,
     method_pack: Path | str | None,
-) -> tuple[tuple[str, ...], dict[str, Any] | None]:
+    guidance_by_stage: dict[str, list[dict[str, Any]]],
+) -> tuple[tuple[str, ...], bytes | None]:
     """Resolve once before any call. A stage override may replace optional requests only."""
     persona = STAGE_TO_PERSONA[stage_id]
     named = persona_methods or {}
@@ -354,7 +356,24 @@ def _resolve_builtin_methods(
     selection = select_planner_persona_methods(
         persona=persona, requested_methods=requested, pack_dir=method_pack,
     )
-    return tuple(m["skill_id"] for m in selection["selected"]), selection
+    # Keep the exact verified input for this call separate from the stage.
+    # Reopening the pack later would separate authorization from delivery.
+    selected = selection["selected"]
+    if selected:
+        guidance_by_stage[stage_id] = selected
+    reference_keys = ("skill_id", "version", "persona", "content_sha256",
+                      "effective_text_sha256", "qualification_sha256", "context_bytes")
+    references = {
+        "schema": selection["schema"],
+        "persona": selection["persona"],
+        "status": selection["status"],
+        "pack_loaded": selection["pack_loaded"],
+        "grants_authority": False,
+        "selected": [{key: item[key] for key in reference_keys} for item in selected],
+        "omitted": method_omission_references(selection["omitted"]),
+        "observed": [],
+    }
+    return tuple(item["skill_id"] for item in selected), canonical(references)
 
 
 def load_persona_overlay(
@@ -444,6 +463,26 @@ def resolve_effective_planning_workflow(
     require_credentials: bool = True,
 ) -> EffectivePlanningWorkflow:
     """Build and strictly validate the ordered effective planning workflow before any model call."""
+    workflow, _ = _resolve_workflow_for_transport(
+        planner_config, persona_overlay=persona_overlay, inline_prompts=inline_prompts,
+        method_pack=method_pack, persona_methods=persona_methods, env=env,
+        require_credentials=require_credentials,
+    )
+    return workflow
+
+
+def _resolve_workflow_for_transport(
+    planner_config: dict[str, Any],
+    *,
+    persona_overlay: dict[str, Any] | Path | str | None,
+    inline_prompts: dict[str, str] | None,
+    method_pack: Path | str | None,
+    persona_methods: dict[str, list[dict[str, Any]]] | None,
+    env: dict[str, str] | None,
+    require_credentials: bool,
+) -> tuple[EffectivePlanningWorkflow, dict[str, list[dict[str, Any]]]]:
+    """Resolve once and keep method bodies local to the planner invocation."""
+    guidance_by_stage: dict[str, list[dict[str, Any]]] = {}
     if persona_methods is not None:
         allowed = set(STAGE_TO_PERSONA) | set(STAGE_TO_PERSONA.values())
         require(isinstance(persona_methods, dict) and set(persona_methods) <= allowed,
@@ -464,7 +503,7 @@ def resolve_effective_planning_workflow(
                     else tuple(sorted(PRODUCED_PORTS["product"] | PRODUCED_PORTS["architect"]))
                 )
             )
-            skills, selection = _resolve_builtin_methods(sid, {}, persona_methods, method_pack)
+            skills, references = _resolve_builtin_methods(sid, {}, persona_methods, method_pack, guidance_by_stage)
             prof_sha = sha({
                 "stage_id": sid,
                 "kind": "builtin",
@@ -491,7 +530,7 @@ def resolve_effective_planning_workflow(
                 prompt_sha256=psha,
                 route=routes[sid],
                 qualified_skills=skills,
-                _selection_bytes=canonical(selection) if selection is not None else None,
+                _selection_bytes=references,
                 reads=reads,
                 deliver_to=None,
                 dependencies=deps,
@@ -503,7 +542,7 @@ def resolve_effective_planning_workflow(
             overlay_sha256=None,
             overlay_used=False,
             stages=tuple(stages_out),
-        )
+        ), guidance_by_stage
 
     if inline_prompts is not None:
         require(isinstance(inline_prompts, dict), "invalid_persona_overlay", "inline_prompts must be a mapping of relative paths to text.", 2)
@@ -591,7 +630,7 @@ def resolve_effective_planning_workflow(
             else:
                 psrc, ptxt, psha = "builtin", default_ptxt, _sha256_text(default_ptxt)
                 pver = str(ov.get("prompt_version") or default_pver)
-            skills, selection = _resolve_builtin_methods(sid, ov, persona_methods, method_pack)
+            skills, references = _resolve_builtin_methods(sid, ov, persona_methods, method_pack, guidance_by_stage)
             if sid == "product":
                 reads = tuple(sorted(PRODUCED_PORTS["request"]))
                 deps = ()
@@ -629,7 +668,7 @@ def resolve_effective_planning_workflow(
                 prompt_sha256=psha,
                 route=routes[sid],
                 qualified_skills=skills,
-                _selection_bytes=canonical(selection) if selection is not None else None,
+                _selection_bytes=references,
                 reads=reads,
                 deliver_to=None,
                 dependencies=deps,
@@ -694,7 +733,7 @@ def resolve_effective_planning_workflow(
         overlay_sha256=overlay_sha,
         overlay_used=True,
         stages=tuple(stages_out),
-    )
+    ), guidance_by_stage
 
 
 def explain_planner_workflow(

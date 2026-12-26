@@ -58,9 +58,8 @@ from .planner_projections import (
 )
 from .planner_personas import (
     ADVICE_KIND,
-    EffectivePlanningWorkflow,
     ResolvedPersonaStage,
-    resolve_effective_planning_workflow,
+    _resolve_workflow_for_transport,
 )
 from .planner_stages import (
     _check_no_prompt_override_or_approval,
@@ -960,7 +959,7 @@ def run_model_planner(
 ) -> tuple[dict[str, Any], int]:
     """Run the validated persona planning workflow with repair, clarification holds, selective replan, and zero-call replay."""
     available_profiles = trusted_profiles if trusted_profiles is not None else KNOWN_INITIATIVE_PROFILES
-    workflow: EffectivePlanningWorkflow = resolve_effective_planning_workflow(
+    workflow, guidance_by_stage = _resolve_workflow_for_transport(
         planner_config,
         persona_overlay=persona_overlay,
         inline_prompts=inline_prompts,
@@ -1220,7 +1219,7 @@ def run_model_planner(
 
         selection = st.method_selection
         method_shas = _method_selection_digests(sid, selection)
-        methods = (selection or {}).get("selected") or None
+        methods = guidance_by_stage.get(sid)
         omitted = (selection or {}).get("omitted", [])
 
         if sid == "product":

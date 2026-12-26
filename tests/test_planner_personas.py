@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import unittest
+from dataclasses import asdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -25,6 +26,7 @@ from manager_sensei.planner_personas import (
 )
 from manager_sensei.planner_projections import project_advice_input
 from manager_sensei.planner_stages import source_requirement_digest, validate_advice_output
+from manager_sensei.planner_transport import _extract_method_receipt
 try:
     from test_planner_orchestrator import (
         CFG,
@@ -258,6 +260,57 @@ class TestPlannerPersonas(unittest.TestCase):
                 self.assertEqual(stage.public_summary(), before)
                 self.assertEqual(_method_selection_digests(stage_id, stage.method_selection), identity)
 
+    def test_stage_copies_keep_references_and_only_the_receiving_call_gets_text(self) -> None:
+        skill = "pstack.principle-prove-it-works"
+        pack = Path(__file__).resolve().parents[1] / "examples/skill-methods/pack"
+        text = (pack / "methods/prove-it-works/METHOD.md").read_text(encoding="utf-8")
+        for overlay in (None, _specialist_overlay(tl_override={"qualified_skills": [skill]})):
+            with self.subTest(overlay=bool(overlay)):
+                kwargs = dict(planner_config=CFG, method_pack=pack, persona_overlay=overlay,
+                              persona_methods={"tech_lead": [{"skill_id": skill}]})
+                workflow = resolve_effective_planning_workflow(**kwargs)
+                stage = workflow.stage_map()["tech_lead"]
+                selected, = stage.method_selection["selected"]
+                self.assertNotIn("text", selected)
+                self.assertEqual(selected["skill_id"], skill)
+                self.assertEqual(selected["content_sha256"], hashlib.sha256(text.encode()).hexdigest())
+                self.assertNotIn("text", json.loads(asdict(stage)["_selection_bytes"])["selected"][0])
+                req = _request()
+                brief = _pm_brief(req)
+                arch = _arch(req, brief)
+                replies = [brief, arch]
+                if overlay:
+                    replies.append(_advice(req, "integration_specialist"))
+                tx = ScriptedTransport([*replies, _delivery(req, arch)])
+                result, code = run_model_planner(req, transport=tx, **kwargs)
+                self.assertEqual(code, 0, result.get("diagnostics"))
+                for call in tx.calls:
+                    user = next(m for m in call["messages"] if m["role"] == "user")
+                    guidance = json.loads(user["content"]).get("method_guidance", [])
+                    expected = [text] if call["route"].stage == "tech_lead" else []
+                    self.assertEqual([g["text"] for g in guidance], expected)
+                self.assertNotIn(json.dumps(text), json.dumps([result, explain_planner_workflow(**kwargs)]))
+
+    def test_named_wrong_receiver_is_omitted_or_refused_before_transport(self) -> None:
+        pack = Path(__file__).resolve().parents[1] / "examples/skill-methods/pack"
+        skill = "pstack.principle-prove-it-works"
+        for alias in ("product", "planner_product", "architect", "planner_architect"):
+            with self.subTest(alias=alias):
+                kwargs = dict(planner_config=CFG, method_pack=pack, persona_methods={alias: [{"skill_id": skill}]})
+                stage = resolve_effective_planning_workflow(**kwargs).stage_map()[alias.removeprefix("planner_")]
+                self.assertEqual(stage.qualified_skills, ())
+                self.assertEqual(stage.method_selection["selected"], [])
+                tx = ScriptedTransport([])
+                kwargs["persona_methods"][alias][0]["required"] = True
+                with self.assertRaises(Refusal) as err:
+                    run_model_planner(_request(), transport=tx, **kwargs)
+                self.assertEqual((err.exception.code, tx.calls), ("blocked_by_policy", []))
+
+    def test_omission_receipt_drops_detail_and_future_fields(self) -> None:
+        ref = {"skill_id": "optional", "reason": "pack_not_provided"}
+        omitted = [{**ref, "detail": "internal diagnostic", "text": "unpublished", "required": False}]
+        self.assertEqual(_extract_method_receipt(None, omitted, "{}")["omitted"], [ref])
+
     def test_equal_omissions_are_bound_to_each_receiving_persona(self) -> None:
         req = _request()
         brief = _pm_brief(req)
@@ -272,7 +325,9 @@ class TestPlannerPersonas(unittest.TestCase):
         self.assertEqual(rc, 0)
         pm, architect, specialist, lead = (r["method_guidance"] for r in out["receipt"]["stage_receipts"])
         self.assertEqual(pm["omitted"], architect["omitted"])
-        self.assertEqual(pm["omitted"][0]["reason"], "blocked_by_policy")
+        omitted = [{"skill_id": skill, "reason": "blocked_by_policy"}]
+        self.assertEqual(pm["omitted"], omitted)
+        self.assertEqual(explain_planner_workflow(**kwargs)["stages"][0]["method_guidance"]["omitted"], omitted)
         self.assertEqual([pm["selected"], architect["observed"], specialist["omitted"], lead["omitted"]], [[], [], [], []])
         self.assertEqual(lead["observed"][0]["skill_id"], skill)
         records = out["draft"]["stages"]

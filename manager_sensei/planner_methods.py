@@ -451,6 +451,11 @@ def select_planner_persona_methods(
     }
 
 
+def method_omission_references(omitted: list[dict[str, Any]] | None) -> list[dict[str, str]]:
+    """Expose only stable omission identifiers, never selector diagnostics."""
+    return [{"skill_id": item["skill_id"], "reason": item["reason"]} for item in omitted or ()]
+
+
 def mark_observed_methods(
     selection_record: dict[str, Any],
     transmitted_request_bytes: bytes | str,
@@ -522,5 +527,6 @@ __all__ = [
     "default_planner_persona_policy",
     "evaluate_planner_persona_matrix",
     "mark_observed_methods",
+    "method_omission_references",
     "select_planner_persona_methods",
 ]
