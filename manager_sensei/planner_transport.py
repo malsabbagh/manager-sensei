@@ -369,8 +369,12 @@ def invoke_stage_call(
 
     # Step 4: budget check + record attempt before transmission.
     call_index = budget.record_attempt(request_bytes=request_bytes)
+    if budget.before_dispatch is not None:
+        budget.before_dispatch(call_index, request_bytes)
     started = time.monotonic()
     resp = transport.call(route, messages, max_response_bytes=budget.max_response_bytes)
+    if budget.response_returned is not None:
+        budget.response_returned()
     elapsed = max(0.0, time.monotonic() - started)
     budget.record_response(response_bytes=resp.response_bytes)
 

@@ -15,6 +15,7 @@ import shutil
 import sqlite3
 import stat
 import urllib.parse
+from functools import wraps
 from pathlib import Path
 from typing import Any, Callable
 
@@ -31,6 +32,9 @@ from .journal_evolution import (
 from .planner_orchestrator import PLANNER_DRAFT_SCHEMA, run_model_planner
 from .planner_personas import load_persona_overlay, resolve_effective_planning_workflow
 from .review_exchange import journal_identity
+from .workspace_planner_journal import (
+    JOURNAL as PLANNER_JOURNAL, PlannerAttemptJournal, load_attempts, planner_writer,
+)
 from .workspace_contract import (
     CONTRACT_VERSION,
     DERIVED_STATUS_FILENAME,
@@ -86,6 +90,73 @@ _MANAGER_STAGES = (
 )
 
 
+def _serialize_planner_writer(func):
+    @wraps(func)
+    def locked(sensei_root, run_namespace, *args, **kwargs):
+        rdir = run_directory(Path(sensei_root), MANAGER_PRODUCT, run_namespace)
+        locator = rdir / "checkpoints" / LOCATOR_FILENAME
+        if locator.exists() and _read_json(locator).get("store_kind") == "planner_draft":
+            # Projection refresh re-enters on the current writer's thread;
+            # an independent refresh must refuse while that writer is active.
+            with planner_writer(rdir):
+                return func(sensei_root, run_namespace, *args, **kwargs)
+        return func(sensei_root, run_namespace, *args, **kwargs)
+    return locked
+
+
+def _serialize_planner_bind(func):
+    @wraps(func)
+    def locked(sensei_root, *, repository_id, native_run_id, **kwargs):
+        rdir = run_directory(Path(sensei_root), MANAGER_PRODUCT, derive_run_namespace(native_run_id, repository_id))
+        locator = rdir / "checkpoints" / LOCATOR_FILENAME
+        if (kwargs.get("planner_draft") is not None or
+                (locator.exists() and _read_json(locator).get("store_kind") == "planner_draft")):
+            init_workspace_root(sensei_root)
+            rdir.mkdir(parents=True, exist_ok=True)
+            with planner_writer(rdir):
+                ckpt = rdir / "checkpoints"
+                require(not (ckpt / PLANNER_JOURNAL).exists(),
+                        "planner_attempt_unsettled", "Cannot rebind an unfinished planner operation.", 3)
+                if (rdir / RUN_MANIFEST_FILENAME).exists():
+                    manifest = validate_run_manifest(_read_json(rdir / RUN_MANIFEST_FILENAME))
+                    require(
+                        manifest["native_store"]["kind"] == "planner_draft"
+                        and manifest["authority_mode"] == "native_authoritative"
+                        and manifest["repository_id"] == repository_id
+                        and manifest["native_run_id"] == native_run_id
+                        and kwargs.get("planner_draft") == _read_json(ckpt / PLANNER_DRAFT_FILENAME)
+                        and not any(kwargs.get(arg) for arg in (
+                            "journal_path", "adopt", "design_snapshot", "story_snapshots", "ticket_snapshots"
+                        )),
+                        "planner_already_bound", "Use resume for a different draft or inputs on an existing planner run.", 3,
+                    )
+                    receipt = kwargs.get("planner_receipt")
+                    require(
+                        receipt is None or (
+                            (ckpt / PLANNER_RECEIPT_FILENAME).exists()
+                            and receipt == _read_json(ckpt / PLANNER_RECEIPT_FILENAME)
+                        ),
+                        "planner_already_bound", "Cannot replace the retained receipt on an existing planner run.", 3,
+                    )
+                    rev_meta = _read_json(ckpt / PLANNER_REVISION_FILENAME)
+                    request = kwargs.get("planner_source_request")
+                    inline = kwargs.get("inline_prompts")
+                    require(
+                        (request is None or request == _load_stored_planner_request(rdir, rev_meta))
+                        and (inline is None or _inline_prompts_digest(inline) == rev_meta.get("inline_prompts_sha256")),
+                        "planner_already_bound", "Cannot replace retained planner inputs by rebinding.", 3,
+                    )
+                    synced = sync_manager_exports(sensei_root, manifest["run_namespace"])
+                    return {
+                        "workspace_id": manifest["workspace_id"], "run_namespace": manifest["run_namespace"],
+                        "run_dir": str(rdir), "manifest": synced["manifest"],
+                        "effect_counts": synced["effect_counts"],
+                    }
+                return func(sensei_root, repository_id=repository_id, native_run_id=native_run_id, **kwargs)
+        return func(sensei_root, repository_id=repository_id, native_run_id=native_run_id, **kwargs)
+    return locked
+
+
 def manager_workspace_capabilities() -> dict[str, Any]:
     """Return ManagerSensei's normative v1 workspace capability matrix."""
     doc = {
@@ -93,7 +164,7 @@ def manager_workspace_capabilities() -> dict[str, Any]:
         "contract_version": CONTRACT_VERSION,
         "product": MANAGER_PRODUCT,
         "product_version": __version__,
-        "authoritative_store": "initiative.sqlite(v2) + bound child *.sqlite(v1) / standalone workflow v1",
+        "authoritative_store": "initiative.sqlite(v2) + bound child *.sqlite(v1) / standalone workflow v1; bound planner native attempt journal",
         "supports_standalone_without_peers": True,
         "stages": [
             {
@@ -577,6 +648,11 @@ def _resolve_planner_stage_order(
                 _add_unique(_register_entry(sid))
         for sid in sorted(stages.keys()):
             if isinstance(sid, str):
+                row = stages[sid]
+                # A skip has no artifact and cannot revive a persona removed
+                # from the explicit effective recipe/receipt.
+                if sid not in ordered and isinstance(row, dict) and row.get("status") == "optional_skipped":
+                    continue
                 _add_unique(_register_entry(sid))
 
     for sid in stage_receipts_by_id:
@@ -908,12 +984,15 @@ def _write_planner_draft_artifacts(
             summary = f"Planner stage {st_name} held (rev {revision})."
         elif is_skipped_receipt:
             skip_reason = str(sr.get("reason") or (rec.get("reason") if isinstance(rec, dict) else None) or "optional_skipped")
-            exec_st = "not_started"
-            eff_cert = "not_sent"
-            ack_st = "not_sent"
+            rejected = (rec or {}).get("received_rejections", 0)
+            attempted = type(rejected) is int and rejected > 0
+            exec_st = "failed" if attempted else "not_started"
+            eff_cert = "confirmed" if attempted else "not_sent"
+            ack_st = "acknowledged" if attempted else "not_sent"
             nxt_act = "inspect"
             ev_kind = f"planner.{safe_stage}.skipped.v1"
-            reason = f"Optional planner stage {st_name} skipped ({skip_reason}); zero approvals granted."
+            reason = (f"Optional planner stage {st_name} skipped ({skip_reason}); "
+                      f"{rejected if attempted else 0} received rejections; zero approvals granted.")
             summary = f"Optional planner stage {st_name} skipped ({skip_reason}, rev {revision})."
         elif is_optional and has_compiled:
             exec_st = "not_started"
@@ -1130,6 +1209,7 @@ def _persist_planner_resume(
     clarifications: dict[str, Any] | None,
     configured_stages: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None,
     inline_prompts_sha256: str | None = None,
+    original_events: bytes | None = None,
 ) -> dict[str, Any]:
     """Failure-safe single persistence helper for planner resume revisions (completed or held)."""
     ckpt_dir = rdir / "checkpoints"
@@ -1167,8 +1247,8 @@ def _persist_planner_resume(
             inline_prompts_sha256=inline_prompts_sha256,
             prior_revision=prior_rev,
         )
-        if p_out["events"]:
-            existing_bytes = snapshots[events_path] if snapshots[events_path] is not None else b""
+        if p_out["events"] or original_events is not None:
+            existing_bytes = (original_events if original_events is not None else snapshots[events_path]) or b""
             _atomic_write_bytes(events_path, existing_bytes + b"".join(canonical(e) + b"\n" for e in p_out["events"]))
         manifest["subject_ref"] = p_out["subject_ref"]
         manifest["admitted_revision"] = new_rev
@@ -1193,6 +1273,126 @@ def _persist_planner_resume(
         raise
 
 
+def _flush_planner_projection(rdir: Path, revision: int) -> None:
+    """Retire the native receipt only after its published representation is durable."""
+    ckpt = rdir / "checkpoints"
+    files = {
+        rdir / RUN_MANIFEST_FILENAME, rdir / "events" / "events.jsonl",
+        *(ckpt / name for name in (PLANNER_DRAFT_FILENAME, PLANNER_RECEIPT_FILENAME, PLANNER_REVISION_FILENAME)),
+    }
+    for path in ckpt.glob(f"planner_*.rev{revision}.checkpoint.json"):
+        files.add(path)
+        checkpoint = validate_checkpoint(_read_json(path), run_dir=rdir, verify_bytes=True)
+        for ref in (*checkpoint["input_refs"], *checkpoint["output_refs"]):
+            files.add(rdir / ref["relative_path"])
+    revision_doc = _read_json(ckpt / PLANNER_REVISION_FILENAME)
+    for key in ("source_request_ref", "clarifications_ref"):
+        digest = revision_doc.get(key)
+        if digest is not None:
+            require(isinstance(digest, str) and bool(HEX.fullmatch(digest)),
+                    "invalid_workspace_contract", "Bad planner revision artifact digest.", 3)
+            files.add(rdir / "artifacts" / "sha256" / digest)
+    dirs = {rdir, rdir / "artifacts", *(p.parent for p in files)}
+    for path in sorted(files) + sorted(dirs, key=lambda p: (-len(p.parts), str(p))):
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def _planner_projection_kind(result: dict, draft: dict, receipt: dict, exit_code: int) -> str:
+    """Differentiate a verified pipeline plan from an intermediate checkpoint."""
+    require(draft.get("schema") == PLANNER_DRAFT_SCHEMA, "invalid_workspace_contract",
+            "Planner recovery needs a versioned draft.", 3)
+    plan = draft.get("compiled_plan")
+    if exit_code != 0:
+        require(plan is None and not result.get("valid"), "invalid_workspace_contract",
+                "A held planner revision cannot publish a compiled plan.", 3)
+        return "held_draft"
+    if result.get("valid") is True:
+        require(isinstance(plan, dict) and plan == result.get("plan"), "invalid_workspace_contract",
+                "A successful full planner revision must bind its compiled plan.", 3)
+        return "compiled_plan"
+    require(
+        plan is None and result.get("plan") is None
+        and receipt.get("status") in ("stage_completed", "stage_skipped", "replayed"),
+        "invalid_workspace_contract", "A successful intermediate revision needs a scoped stage receipt.", 3,
+    )
+    return "stage_draft"
+
+
+def _recover_planner_projection(
+    root: Path, rdir: Path, manifest: dict, publication: dict, *,
+    planner_request: dict, clarifications: dict | None,
+    configured_stages: list[dict] | None, inline_prompts_sha256: str | None,
+) -> dict:
+    """Rebuild a sealed projection only while the original planner writer holds the fence."""
+    require(
+        publication["kind"] == _planner_projection_kind(
+            publication["result"], publication["draft"], publication["receipt"], publication["exit_code"],
+        ),
+        "planner_revision_unsettled", "Sealed planner result and checkpoint kind disagree.", 3,
+    )
+    before_rev = publication["previous_revision"]
+    next_rev = publication["revision"]
+    current = manifest["admitted_revision"]
+    require(current in (before_rev, next_rev), "planner_revision_unsettled",
+            "Cannot project a saved planner result over a different revision.", 3)
+    existing = (rdir / "events" / "events.jsonl").read_bytes()
+    prefix = existing[:publication["event_bytes"]]
+    require(hashlib.sha256(prefix).hexdigest() == publication["event_sha256"],
+            "planner_revision_unsettled", "Original planner event history changed during interrupted projection.", 3)
+    # A projection writes this single revision's events atomically after its
+    # checkpoints. Never erase or duplicate unrelated events during replay.
+    tail = existing[len(prefix):]
+    require(not tail or tail.endswith(b"\n"), "planner_revision_unsettled",
+            "A partial event follows the sealed planner history.", 3)
+    try:
+        suffix = [validate_event(parse(line)) for line in tail.splitlines()]
+        for event in suffix:
+            stage = event["stage_id"].removeprefix("planner:")
+            seq = event["native_sequence"]
+            expected_id = f"ev-planner-{_safe_filename_token(stage)}-r{next_rev}-s{seq}"[:128]
+            require(
+                event["revision"] == next_rev
+                and event["workspace_id"] == manifest["workspace_id"]
+                and event["run_namespace"] == manifest["run_namespace"]
+                and event["run_id"] == manifest["native_run_id"]
+                and event["product"] == MANAGER_PRODUCT
+                and event["stage_id"].startswith("planner:")
+                and event["event_kind"].startswith("planner.")
+                and event["event_id"] == expected_id,
+                "planner_revision_unsettled", "Unrelated events follow the sealed planner history.", 3,
+            )
+        seqs = [event["native_sequence"] for event in suffix]
+        require(seqs == sorted(set(seqs)), "planner_revision_unsettled",
+                "The interrupted projection has out-of-order or duplicate events.", 3)
+    except Refusal as exc:
+        raise Refusal("planner_revision_unsettled",
+                      "The interrupted projection has invalid or unrelated events; holding.", 3) from exc
+    if current == next_rev:
+        ckpt = rdir / "checkpoints"
+        revision = _read_json(ckpt / PLANNER_REVISION_FILENAME)
+        require(
+            _read_json(ckpt / PLANNER_DRAFT_FILENAME) == publication["draft"]
+            and _read_json(ckpt / PLANNER_RECEIPT_FILENAME) == publication["receipt"]
+            and revision.get("revision") == next_rev
+            and revision.get("subject_ref") == manifest["subject_ref"],
+            "planner_revision_unsettled", "Completed planner revision does not match its sealed result.", 3,
+        )
+        return sync_manager_exports(root, manifest["run_namespace"])
+    return _persist_planner_resume(
+        root, rdir, workspace_id=manifest["workspace_id"], run_namespace=manifest["run_namespace"],
+        manifest=manifest, new_rev=next_rev, prior_rev=before_rev,
+        draft=publication["draft"], receipt=publication["receipt"],
+        planner_request=planner_request, clarifications=clarifications,
+        configured_stages=configured_stages, inline_prompts_sha256=inline_prompts_sha256,
+        original_events=prefix,
+    )
+
+
+@_serialize_planner_bind
 def bind_manager_run(
     sensei_root: str | Path,
     *,
@@ -1834,6 +2034,7 @@ def _collect_v1_exports(
     return checkpoints, events, effect_counts, []
 
 
+@_serialize_planner_writer
 def sync_manager_exports(
     sensei_root: str | Path,
     run_namespace: str,
@@ -2025,10 +2226,33 @@ def inspect_manager_run(
         finally:
             conn.close()
 
+    active_planner_hold = False
+    active_planner_resume = False
+    if locator.get("store_kind") == "planner_draft":
+        try:
+            native_attempts = load_attempts(ckpt_dir / PLANNER_JOURNAL)
+        except Refusal as exc:
+            active_planner_hold = True
+            effect_counts["planner_attempt_journal_error"] = exc.code
+        else:
+            if native_attempts is not None:
+                states = [attempt["state"] for attempt in native_attempts["attempts"].values()]
+                effect_counts.update(
+                    planner_attempts_prepared=states.count("prepared"),
+                    planner_attempts_uncertain=states.count("possibly_sent"),
+                    planner_attempts_completed=states.count("completed"),
+                    planner_attempts_rejected=states.count("rejected"),
+                    planner_projection_pending=bool(native_attempts.get("publication")),
+                    approvals_granted=0,
+                )
+                active_planner_hold = "possibly_sent" in states
+                active_planner_resume = not active_planner_hold
     next_action = "inspect"
-    held = not ok or bool(artifact_errors) or subject_stale is True
+    held = not ok or bool(artifact_errors) or subject_stale is True or active_planner_hold
     if held:
         next_action = "hold"
+    elif active_planner_resume and manifest["authority_mode"] != "read_only_replica":
+        next_action = "resume"
     elif matched_ckpts:
         matched_ckpts.sort(key=lambda c: c["native_sequence"])
         next_action = matched_ckpts[-1]["next_safe_action"]
@@ -2055,6 +2279,7 @@ def inspect_manager_run(
     }
 
 
+@_serialize_planner_writer
 def resume_manager_run(
     sensei_root: str | Path,
     run_namespace: str,
@@ -2102,7 +2327,7 @@ def resume_manager_run(
         3,
     )
 
-    if expected_subject_ref is not None:
+    if expected_subject_ref is not None and locator.get("store_kind") != "planner_draft":
         require(
             manifest["subject_ref"] == expected_subject_ref,
             "stale_subject_ref",
@@ -2137,6 +2362,27 @@ def resume_manager_run(
 
     # Planner draft recovery / partial replan lane (#118 / #140 / #149).
     if store_kind == "planner_draft":
+        attempt_path = ckpt_dir / PLANNER_JOURNAL
+        existing_attempts = load_attempts(attempt_path)
+        publication = (existing_attempts or {}).get("publication")
+        require(
+            manifest["workspace_id"] == ws_id and manifest["storage_backend"] == ws_manifest["storage_backend"]
+            and manifest["storage_backend"].get("single_writer_fenced", False),
+            "planner_writer_unsupported",
+            "Resume needs the original workspace storage_backend with single_writer_fenced=true.", 3,
+        )
+        require(
+            expected_subject_ref is None or expected_subject_ref == (
+                existing_attempts["binding"]["subject_ref"] if publication else manifest["subject_ref"]
+            ),
+            "stale_subject_ref", "The selected subject does not match this planner operation.", 3,
+        )
+        require(story_id is None, "stage_mismatch", "A planner draft has no admitted story.", 3)
+        require(stage_id is None or stage_id.startswith("planner:"),
+                "stage_mismatch", "A planner draft needs a planner stage.", 3)
+        bound_revision = publication["previous_revision"] if publication else manifest["admitted_revision"]
+        require(revision is None or revision == bound_revision,
+                "stale_revision", "The selected revision does not match the current planner revision.", 3)
         rev_meta = _read_json(ckpt_dir / PLANNER_REVISION_FILENAME) if (ckpt_dir / PLANNER_REVISION_FILENAME).exists() else {"revision": 1}
         stored_req_sha = rev_meta.get("source_request_ref")
         if planner_request is None:
@@ -2195,7 +2441,12 @@ def resume_manager_run(
                     "Bound planner draft uses a persona overlay; pass --persona-overlay to resume.",
                     2,
                 )
-        old_rev = int(rev_meta.get("revision") or 1)
+        old_rev = bound_revision
+        require(publication is not None or (
+                int(rev_meta.get("revision") or 1) == old_rev and
+                rev_meta.get("subject_ref", manifest["subject_ref"]) == manifest["subject_ref"]
+                ),
+                "planner_revision_unsettled", "Planner revision and run manifest disagree; inspect before resuming.", 3)
         stored_inline_sha = rev_meta.get("inline_prompts_sha256")
         if stored_inline_sha is not None:
             require(
@@ -2245,65 +2496,114 @@ def resume_manager_run(
                 f"Cannot supply persona_overlay ({actual_overlay_sha}) when bound planner draft has no overlay_sha256.",
                 3,
             )
-        res, code = run_model_planner(
-            planner_request,
-            planner_config=planner_config,
-            trusted_profiles=trusted_profiles,
-            transport=transport,
-            env=env,
-            persona_overlay=persona_overlay,
-            inline_prompts=inline_prompts,
-            clarifications=clarifications,
-            prior_draft=prior_draft,
+        binding = {
+            "workspace_id": ws_id,
+            "run_namespace": run_namespace,
+            "revision": old_rev,
+            "subject_ref": manifest["subject_ref"],
+        }
+        if publication:
+            saved_binding = existing_attempts["binding"]
+            require(
+                saved_binding.get("workspace_id") == ws_id and saved_binding.get("run_namespace") == run_namespace
+                and saved_binding.get("revision") == old_rev and
+                (manifest["admitted_revision"] == publication["revision"]
+                 or saved_binding.get("subject_ref") == manifest["subject_ref"]),
+                "planner_attempt_context_mismatch", "Sealed planner result belongs to a different run.", 3,
+            )
+            binding = saved_binding
+        journal = PlannerAttemptJournal(
+            attempt_path, binding=binding,
+            context_sha=sha({
+                "request": planner_request, "config": planner_config, "clarifications": clarifications,
+                "overlay": actual_overlay_sha, "inline_prompts": incoming_inline_sha,
+                "trusted_profiles": trusted_profiles, "selected_stage": stage_id,
+            }),
         )
-        rcpt = res.get("receipt") if isinstance(res.get("receipt"), dict) else {}
+        synced: dict[str, Any] | None = None
+        if publication:
+            res, code = publication["result"], publication["exit_code"]
+            draft_out = publication["draft"]
+            rcpt = publication["receipt"]
+            new_rev = publication["revision"]
+            synced = _recover_planner_projection(
+                root, rdir, manifest, publication, planner_request=planner_request, clarifications=clarifications,
+                configured_stages=configured_stages, inline_prompts_sha256=incoming_inline_sha,
+            )
+            journal.recovered = [
+                {"stage": saved["receipt"]["stage"], "attempt": saved["receipt"]["attempt"], "state": "completed"}
+                for saved in existing_attempts["attempts"].values() if saved["state"] == "completed"
+            ]
+        else:
+            res, code = run_model_planner(
+                planner_request,
+                planner_config=planner_config,
+                trusted_profiles=trusted_profiles,
+                transport=transport,
+                env=env,
+                persona_overlay=persona_overlay,
+                inline_prompts=inline_prompts,
+                clarifications=clarifications,
+                prior_draft=prior_draft,
+                resume_stage=stage_id.removeprefix("planner:") if stage_id is not None else None,
+                attempt_journal=journal,
+            )
+            journal.assert_recovered()
+            rcpt = res.get("receipt") if isinstance(res.get("receipt"), dict) else {}
+            accounted = journal.receipts()
+            if accounted:
+                rcpt["attempt_records"] = accounted
+            draft_out = res.get("draft")
+            changed = bool(rcpt.get("executed_stages")) or (
+                journal.path.exists()
+                and any(sr.get("status") == "optional_skipped" for sr in rcpt.get("stage_receipts", ()))
+            )
+            if changed and not isinstance(draft_out, dict):
+                raise Refusal(
+                    "invalid_workspace_contract",
+                    "Planner executed stage(s) without returning a persistable draft.",
+                    3,
+                )
+            if code != 0 or not isinstance(draft_out, dict):
+                # Repeating a hold with no changed evidence never invents a revision.
+                prior_receipt_path = ckpt_dir / PLANNER_RECEIPT_FILENAME
+                prior_receipt = _read_json(prior_receipt_path) if prior_receipt_path.exists() else None
+                should_persist = (
+                    changed and isinstance(draft_out, dict)
+                    and _planner_draft_progressed(prior_draft, draft_out, prior_receipt=prior_receipt, next_receipt=rcpt)
+                )
+            else:
+                should_persist = changed or (
+                    isinstance(draft_out.get("compiled_plan"), dict) and prior_draft.get("compiled_plan") is None
+                )
+            # Settled sent evidence may advance the revision of a held draft
+            # without making it a compiled plan. A definitely-unsent refusal
+            # clears its preparation and cannot advance a revision on that basis.
+            should_persist = should_persist or (journal.path.exists() and isinstance(draft_out, dict))
+            new_rev = old_rev + 1 if should_persist else old_rev
+            if should_persist:
+                assert isinstance(draft_out, dict)
+                event_bytes = (rdir / "events" / "events.jsonl").read_bytes()
+                publication = {
+                    "previous_revision": old_rev, "revision": new_rev, "draft": draft_out,
+                    "kind": _planner_projection_kind(res, draft_out, rcpt, code),
+                    "receipt": rcpt, "result": {k: v for k, v in res.items() if k not in ("draft", "receipt")},
+                    "exit_code": code, "event_bytes": len(event_bytes),
+                    "event_sha256": hashlib.sha256(event_bytes).hexdigest(),
+                }
+                journal.seal_projection(publication)
+                synced = _recover_planner_projection(
+                    root, rdir, manifest, publication, planner_request=planner_request, clarifications=clarifications,
+                    configured_stages=configured_stages, inline_prompts_sha256=incoming_inline_sha,
+                )
         executed_stages = list(rcpt.get("executed_stages") or ())
         reused_stages = list(rcpt.get("reused_stages") or ())
-        changed = bool(executed_stages)
-        draft_out = res.get("draft")
-        if changed and not isinstance(draft_out, dict):
-            raise Refusal(
-                "invalid_workspace_contract",
-                "Planner executed stage(s) without returning a persistable draft.",
-                3,
-            )
-        if code != 0 or not isinstance(draft_out, dict):
-            # Do NOT bump revision or rewrite manifest/events/exports on a repeated,
-            # non-progressing hold (RS-3E26EA); persist only when a stage artifact,
-            # effective_plan_digest, or receipt hold/status state progressed (RS-BB976E).
-            prior_receipt_path = ckpt_dir / PLANNER_RECEIPT_FILENAME
-            prior_receipt = _read_json(prior_receipt_path) if prior_receipt_path.exists() else None
-            should_persist = (
-                changed
-                and isinstance(draft_out, dict)
-                and _planner_draft_progressed(
-                    prior_draft,
-                    draft_out,
-                    prior_receipt=prior_receipt,
-                    next_receipt=rcpt,
-                )
-            )
-        else:
-            should_persist = changed
-        new_rev = old_rev + 1 if should_persist else old_rev
-        synced: dict[str, Any] | None = None
-        if should_persist:
-            assert isinstance(draft_out, dict)
-            synced = _persist_planner_resume(
-                root,
-                rdir,
-                workspace_id=ws_id,
-                run_namespace=run_namespace,
-                manifest=manifest,
-                new_rev=new_rev,
-                prior_rev=old_rev,
-                draft=draft_out,
-                receipt=rcpt,
-                planner_request=planner_request,
-                clarifications=clarifications,
-                configured_stages=configured_stages,
-                inline_prompts_sha256=incoming_inline_sha,
-            )
+        total_attempt_calls = int(rcpt.get("calls_made") or 0)
+        new_sends = journal.new_sends if journal.path.exists() else total_attempt_calls
+        recovered_attempts = journal.recovered
+        if publication is not None:
+            _flush_planner_projection(rdir, new_rev)
+        journal.finish()
         if code != 0 or not isinstance(draft_out, dict):
             held_resp = {
                 "mode": "planner_stage",
@@ -2313,8 +2613,10 @@ def resume_manager_run(
                 "previous_revision": old_rev,
                 "reused_stages": reused_stages,
                 "executed_stages": executed_stages,
-                "calls_made": int(rcpt.get("calls_made") or 0),
-                "result": res,
+                "calls_made": new_sends,
+                "total_attempt_calls": total_attempt_calls,
+                "recovered_attempts": recovered_attempts,
+                "result": {**res, "draft": draft_out, "receipt": rcpt},
                 "exit_code": code,
                 "approvals_granted": 0,
             }
@@ -2330,7 +2632,9 @@ def resume_manager_run(
             "previous_revision": old_rev,
             "reused_stages": reused_stages,
             "executed_stages": executed_stages,
-            "calls_made": rcpt["calls_made"],
+            "calls_made": new_sends,
+            "total_attempt_calls": total_attempt_calls,
+            "recovered_attempts": recovered_attempts,
             "effective_plan_digest": res.get("effective_plan_digest"),
             "approvals_granted": 0,
             "delivery_authorized": False,
@@ -2390,6 +2694,7 @@ def resume_manager_run(
     }
 
 
+@_serialize_planner_writer
 def backup_manager_workspace_run(
     sensei_root: str | Path,
     run_namespace: str,
@@ -2450,7 +2755,8 @@ def backup_manager_workspace_run(
     exp_root = adir / "run_exports"
     for item in sorted(rdir.rglob("*")):
         rel = item.relative_to(rdir)
-        if rel.parts[0] == "status" or item.name.endswith(".sqlite") or "-wal" in item.name or "-shm" in item.name or "-journal" in item.name:
+        if (rel.parts[0] == "status" or item.name.startswith(".planner-attempt-")
+                or item.name.endswith(".sqlite") or "-wal" in item.name or "-shm" in item.name or "-journal" in item.name):
             continue
         if item.is_file() and not item.is_symlink():
             dest = exp_root / rel
@@ -2554,6 +2860,10 @@ def restore_manager_workspace_run(
 
         # Pre-validate manifest schema inside tmp_dir before renaming into place.
         tmp_manifest = _read_json(tmp_dir / RUN_MANIFEST_FILENAME)
+        require(
+            mode != "writer_qualified" or not (tmp_dir / "checkpoints" / PLANNER_JOURNAL).exists(),
+            "planner_attempt_unsettled", "An unfinished planner archive is only eligible for read-only restore.", 3,
+        )
         tmp_manifest["authority_mode"] = auth_mode
         tmp_manifest["writer_eligibility"] = writer_elig
         tmp_manifest["freshness"] = {"mode": fresh_mode, "observed_at": now()}
