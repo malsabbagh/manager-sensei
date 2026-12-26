@@ -219,6 +219,21 @@ class TestPlannerPersonas(unittest.TestCase):
             )
             self.assertEqual(resolved["stages"][-1]["qualified_skills"], [skill])
 
+    def test_required_flag_survives_an_optional_duplicate_in_either_order(self) -> None:
+        skill = "pstack.principle-prove-it-works"
+        overlay = _specialist_overlay(tl_override={"qualified_skills": [skill, skill]})
+        required = {"skill_id": skill, "required": True}
+        optional = {"skill_id": skill, "required": False}
+        for requests in ([required, optional], [optional, required]):
+            with self.subTest(first_required=requests[0]["required"]):
+                transport = ScriptedTransport([])
+                with self.assertRaises(Refusal) as error:
+                    run_model_planner(_request(), planner_config=CFG, persona_overlay=overlay,
+                                      persona_methods={"tech_lead": requests}, transport=transport)
+                self.assertEqual((error.exception.code, transport.calls), ("missing_required_method", []))
+        result = explain_planner_workflow(CFG, persona_overlay=overlay, persona_methods={"tech_lead": [optional]})
+        self.assertEqual(result["stages"][-1]["method_guidance"]["omitted"][0]["reason"], "pack_not_provided")
+
     def test_equal_omissions_are_bound_to_each_receiving_persona(self) -> None:
         req = _request()
         brief = _pm_brief(req)
@@ -277,11 +292,13 @@ class TestPlannerPersonas(unittest.TestCase):
                     del stage["elapsed_seconds"]
                 self.assertEqual(sha(receipt), golden["receipt_without_elapsed_sha256"])
                 self.assertEqual(sha([c["messages"] for c in tx.calls]), golden["messages_sha256"])
-                prior = copy.deepcopy(created["draft"])
-                if case == "named":
-                    # Restore just the historical method references, then verify every byte.
-                    for sid, digest in golden["method_selection_sha256"].items():
-                        prior["stages"][sid]["method_selection_sha256"] = digest
+                # The named draft was serialized by the pinned pre-change build.
+                # Its old digest values are inputs, never computed by this code.
+                prior = created["draft"] if case == "shipped" else json.loads(
+                    (root / "fixtures/planner/named-v1.json").read_text(encoding="utf-8")
+                )
+                self.assertEqual({sid: rec["method_selection_sha256"] for sid, rec in prior["stages"].items()},
+                                 golden["method_selection_sha256"])
                 self.assertEqual(sha(prior), golden["draft_sha256"])
                 replayed, rc = run_model_planner(
                     req, planner_config=CFG, transport=ScriptedTransport([]), prior_draft=prior, **args,

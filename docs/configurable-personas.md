@@ -86,6 +86,9 @@ Architect and advice specialists cannot inherit it. The optional
 `--persona-methods` JSON object accepts a built-in stage or its persona name
 (for example `tech_lead` or `planner_tech_lead`) once per role. Each value
 is a list of objects with `skill_id` and an optional boolean `required`.
+Unknown keys, including specialist names and debug fields, are rejected
+before transport. If an overlay retains a skill named as both required and
+optional, the required request takes precedence in either order.
 
 An overlay's `qualified_skills` replaces the role's optional list, including
 `[]` to clear it. Omitting the field keeps the named list. A required request
@@ -104,6 +107,10 @@ and no current omissions. A missing qualification digest or a newly omitted
 request requires fresh evidence. The [compatibility fixture](../fixtures/planner/default-v1.json)
 pins the default and named-method draft, messages and receipt from the
 previous implementation, excluding elapsed time from receipt comparison.
+The [complete named draft](../fixtures/planner/named-v1.json) is scripted
+test data captured from that pinned commit. Its canonical digest is checked
+before and after replay. The historical selector included a qualification
+digest even though the public stage receipt omits it.
 
 ## Zero-Call Inspection
 
