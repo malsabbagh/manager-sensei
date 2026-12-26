@@ -744,6 +744,31 @@ def handoff_action(journal: InitiativeJournal, *, command_id: str, expected_seq:
 _PENDING_STATES = ("intent_committed", "child_reserved", "launch_claimed", "unknown", "child_receipt_recorded")
 
 
+def event_plan_bindings(db: sqlite3.Connection) -> dict[int, tuple[int, str]]:
+    """Resolve plan identity at each native sequence, including approval-only revisions."""
+    history = {}
+    active = None
+    plans = {r["plan_revision"]: r["effective_plan_digest"] for r in
+             db.execute("SELECT plan_revision, effective_plan_digest FROM plan_revision")}
+    for row in db.execute("SELECT seq, kind, payload_json FROM event ORDER BY seq"):
+        if row["kind"] in {"initiative.admit.v1", "initiative.approve.v1", "initiative.supersede.v1"}:
+            payload = json.loads(row["payload_json"])
+            revision = payload.get("plan_revision")
+            require(type(revision) is int and revision in plans
+                    and payload.get("effective_plan_digest") == plans[revision],
+                    "stale_subject_ref", "Initiative history does not match its recorded plan.", 3)
+            active = (revision, plans[revision])
+        require(active is not None, "stale_subject_ref", "No admitted plan for initiative event.", 3)
+        history[row["seq"]] = active
+    return history
+
+
+def handoff_plan(row, history: dict[int, tuple[int, str]]) -> tuple[int, str]:
+    require(row["created_seq"] in history, "stale_subject_ref",
+            "The original handoff has no recorded plan revision.", 3)
+    return history[row["created_seq"]]
+
+
 def handoff_step(row: dict[str, Any] | sqlite3.Row) -> str:
     """A review or QA obligation can belong to a story without being its Code step."""
     try:
@@ -776,11 +801,12 @@ def resume_initiative(
             require(expected_subject_ref is None or meta["active_effective_digest"] == expected_subject_ref,
                     "stale_subject_ref", "Native plan changed since workspace inspection.", 3)
         if scoped:
+            origins = event_plan_bindings(journal.db)
             rows = [
                 dict(row) for row in journal.db.execute("SELECT * FROM handoff ORDER BY created_seq")
                 if (handoff_id is None or row["handoff_id"] == handoff_id)
                 and (story_id is None or row["story_id"] == story_id)
-                and (revision is None or (row["story_revision"] or meta["active_revision"]) == revision)
+                and (revision is None or (row["story_revision"] or handoff_plan(row, origins)[0]) == revision)
                 and (step is None or handoff_step(row) == step)
             ]
             require(rows, "stale_subject_ref", "No native handoff matches all supplied selectors.", 3)

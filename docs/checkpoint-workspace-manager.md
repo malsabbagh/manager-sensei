@@ -41,6 +41,12 @@ manager-sensei workspace resume --sensei-dir "$ROOT" --run-namespace "$RUN" \
   --handoff-id "$HANDOFF" --expected-subject-ref "$SUBJECT" --json
 ```
 
+A story uses its story revision. A handoff without one uses the plan
+revision at the time of its original request. Later approvals cannot
+move a baseline to a new revision. The checkpoint retains the original
+plan input and subject. Supply the current run manifest's subject to
+guard against changes since inspection.
+
 Each supplied selector narrows recovery in the original journal. Select
 one pending operation with `--handoff-id` if several match. An unknown or
 mismatched selector stops before a probe. A settled handoff is a no-op.

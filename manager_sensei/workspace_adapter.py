@@ -20,7 +20,7 @@ from typing import Any, Callable
 
 from . import __version__
 from .core import Refusal, canonical, ident, now, parse, require, sha
-from .initiative_exec import handoff_step, resume_initiative, verify_child_journal
+from .initiative_exec import event_plan_bindings, handoff_plan, handoff_step, resume_initiative, verify_child_journal
 from .initiative_store import InitiativeJournal, check_journal_path, journal_user_version
 from .journal_evolution import (
     export_journal_archive,
@@ -862,19 +862,23 @@ def _collect_v2_exports(
     subject_ref, active_rev, init_id, active_plan = _subject_ref_from_v2(conn)
     issues: list[dict[str, Any]] = []
 
-    # Export active plan artifact.
-    plan_ref = None
+    origins = event_plan_bindings(conn)
+    plan_refs: dict[int, dict] = {}
+
+    def export_plan(revision: int, subject: str) -> dict:
+        if revision not in plan_refs:
+            row = conn.execute("SELECT plan_json FROM plan_revision WHERE plan_revision=?", (revision,)).fetchone()
+            require(row is not None, "stale_subject_ref", "Original admitted revision is missing.", 3)
+            plan = json.loads(row["plan_json"])
+            plan_refs[revision] = _artifact_ref(
+                rdir, canonical(plan) + b"\n", kind="initiative_plan", producer_run_id=run_id,
+                schema_version=str(plan.get("schema") or "sensei.manager.initiative.plan/1.0"),
+                subject_ref=subject, classification="redacted_export", provenance="native_owner",
+            )
+        return plan_refs[revision]
+
     if active_plan is not None:
-        plan_ref = _artifact_ref(
-            rdir,
-            canonical(active_plan) + b"\n",
-            kind="initiative_plan",
-            producer_run_id=run_id,
-            schema_version=str(active_plan.get("schema") or "sensei.manager.initiative.plan/1.0"),
-            subject_ref=subject_ref,
-            classification="redacted_export",
-            provenance="native_owner",
-        )
+        export_plan(active_rev, subject_ref)
 
     # Verify all bound child journals strictly against original dev/ino/pinned_identity.
     child_rows = [dict(r) for r in conn.execute("SELECT * FROM child_binding ORDER BY story_id, story_revision").fetchall()]
@@ -904,7 +908,8 @@ def _collect_v2_exports(
     for hr in handoff_rows:
         hid = hr["handoff_id"]
         st_id = hr["story_id"]
-        st_rev = int(hr["story_revision"]) if hr["story_revision"] is not None else active_rev
+        plan_rev, original_subject = handoff_plan(hr, origins)
+        st_rev = int(hr["story_revision"]) if hr["story_revision"] is not None else plan_rev
         step_kind = handoff_step(hr)
         stage_id = f"initiative:{step_kind}"
         ds = hr["dispatch_state"]
@@ -959,7 +964,7 @@ def _collect_v2_exports(
             if nxt == "resume":
                 nxt = "inspect"
 
-        in_refs = [plan_ref] if plan_ref is not None else []
+        in_refs = [export_plan(plan_rev, original_subject)]
         out_refs: list[dict[str, Any]] = []
         ev_row = ev_by_handoff.get(hid)
         if ev_row is not None:
@@ -971,7 +976,7 @@ def _collect_v2_exports(
                     kind="native_receipt",
                     producer_run_id=run_id,
                     schema_version=str(rcpt_obj.get("schema") or "sensei.manager.initiative.receipt/1.0"),
-                    subject_ref=subject_ref,
+                    subject_ref=original_subject,
                     classification="native_receipt_export",
                     provenance="native_owner",
                 )
@@ -986,7 +991,7 @@ def _collect_v2_exports(
                         kind="staged_receipt",
                         producer_run_id=run_id,
                         schema_version="sensei.manager.initiative.receipt/1.0",
-                        subject_ref=subject_ref,
+                        subject_ref=original_subject,
                         classification="native_receipt_export",
                         provenance="native_owner",
                     )
@@ -1003,7 +1008,7 @@ def _collect_v2_exports(
             "stage_id": stage_id,
             "story_id": st_id,
             "revision": st_rev,
-            "subject_ref": subject_ref,
+            "subject_ref": original_subject,
             "input_refs": in_refs,
             "output_refs": out_refs,
             "native_operation_id": hid,

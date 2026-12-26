@@ -348,6 +348,15 @@ class WorkspaceManagerBindingTests(unittest.TestCase):
                     owner.close()
 
             prior = native_states()
+            # Approvals after baseline raised the active plan revision. They
+            # cannot give that settled handoff a new checkpoint identity.
+            baseline = {"stage_id": "initiative:baseline", "revision": 1}
+            exported = inspect_manager_run(root, ns, **baseline)
+            self.assertEqual([r["native_operation_id"] for r in exported["checkpoints"]], ["H-base"])
+            self.assertEqual(resume(**baseline)["native_resume"]["held_unknown"], [])
+            with self.assertRaisesRegex(Refusal, "No native handoff"):
+                resume(stage_id="initiative:baseline", revision=4, handoff_id="H-base")
+            self.assertEqual((observed, native_states()), ([], prior))
             for stage in ("initiative:baseline", "initiative:story"):
                 selected = resume(stage_id=stage)
                 self.assertEqual(selected["native_resume"]["held_unknown"], [])
