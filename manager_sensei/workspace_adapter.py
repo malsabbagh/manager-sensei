@@ -1299,11 +1299,39 @@ def _flush_planner_projection(rdir: Path, revision: int) -> None:
             os.close(fd)
 
 
+def _planner_projection_kind(result: dict, draft: dict, receipt: dict, exit_code: int) -> str:
+    """Differentiate a verified pipeline plan from an intermediate checkpoint."""
+    require(draft.get("schema") == PLANNER_DRAFT_SCHEMA, "invalid_workspace_contract",
+            "Planner recovery needs a versioned draft.", 3)
+    plan = draft.get("compiled_plan")
+    if exit_code != 0:
+        require(plan is None and not result.get("valid"), "invalid_workspace_contract",
+                "A held planner revision cannot publish a compiled plan.", 3)
+        return "held_draft"
+    if result.get("valid") is True:
+        require(isinstance(plan, dict) and plan == result.get("plan"), "invalid_workspace_contract",
+                "A successful full planner revision must bind its compiled plan.", 3)
+        return "compiled_plan"
+    require(
+        plan is None and result.get("plan") is None
+        and receipt.get("status") in ("stage_completed", "stage_skipped", "replayed"),
+        "invalid_workspace_contract", "A successful intermediate revision needs a scoped stage receipt.", 3,
+    )
+    return "stage_draft"
+
+
 def _recover_planner_projection(
     root: Path, rdir: Path, manifest: dict, publication: dict, *,
     planner_request: dict, clarifications: dict | None,
     configured_stages: list[dict] | None, inline_prompts_sha256: str | None,
 ) -> dict:
+    """Rebuild a sealed projection only while the original planner writer holds the fence."""
+    require(
+        publication["kind"] == _planner_projection_kind(
+            publication["result"], publication["draft"], publication["receipt"], publication["exit_code"],
+        ),
+        "planner_revision_unsettled", "Sealed planner result and checkpoint kind disagree.", 3,
+    )
     before_rev = publication["previous_revision"]
     next_rev = publication["revision"]
     current = manifest["admitted_revision"]
@@ -2338,7 +2366,8 @@ def resume_manager_run(
         require(
             manifest["workspace_id"] == ws_id and manifest["storage_backend"] == ws_manifest["storage_backend"]
             and manifest["storage_backend"].get("single_writer_fenced", False),
-            "planner_writer_unsupported", "This planner resume needs the original single-writer workspace.", 3,
+            "planner_writer_unsupported",
+            "Resume needs the original workspace storage_backend with single_writer_fenced=true.", 3,
         )
         require(
             expected_subject_ref is None or expected_subject_ref == (
@@ -2554,6 +2583,7 @@ def resume_manager_run(
                 event_bytes = (rdir / "events" / "events.jsonl").read_bytes()
                 publication = {
                     "previous_revision": old_rev, "revision": new_rev, "draft": draft_out,
+                    "kind": _planner_projection_kind(res, draft_out, rcpt, code),
                     "receipt": rcpt, "result": {k: v for k, v in res.items() if k not in ("draft", "receipt")},
                     "exit_code": code, "event_bytes": len(event_bytes),
                     "event_sha256": hashlib.sha256(event_bytes).hexdigest(),

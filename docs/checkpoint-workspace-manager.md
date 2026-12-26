@@ -112,6 +112,9 @@ subject, selectors, configuration, overlay and answers. Keep the attempt
 journal intact; do not delete it, rebind over it, or turn a read-only backup
 into a writer. A projection interrupted after terminal commit can be
 reconstructed from the retained result without any provider calls.
+A held draft remains held after projection recovery. A successful selected
+stage updates a draft checkpoint (not a compiled or admitted initiative);
+only a scope that compiles all mandatory artifacts can return a plan.
 `calls_made` counts new local transport calls in this resume;
 `total_attempt_calls` and `recovered_attempts` distinguish the retained
 operation's evidence from new work. These are local adapter counters, not

@@ -27,7 +27,9 @@ _DRIVER = r"""
 import os
 import sys
 from pathlib import Path
-mode, source, stage = sys.argv[1:4]
+mode, source, target = sys.argv[1:4]
+stage, _, attempt = target.partition(":")
+attempt = attempt or "1"
 if source != "-":
     sys.path.insert(0, source)
 sys.argv = ["manager-sensei", *sys.argv[4:]]
@@ -36,7 +38,7 @@ from manager_sensei import workspace_adapter, workspace_planner_journal as nativ
 from manager_sensei.planner_transport import HttpStageTransport
 write = native._write
 def write_and_crash(path, doc):
-    latest = doc["attempts"].get(stage + ":1", {})
+    latest = doc["attempts"].get(stage + ":" + attempt, {})
     if mode == "response_not_committed" and latest.get("state") == "completed":
         os._exit(73)
     write(path, doc)
@@ -248,6 +250,53 @@ class PlannerAttemptCrashTest(unittest.TestCase):
                 self.assertEqual(retry.returncode, 3, retry.stdout + retry.stderr)
                 self.assertEqual(json.loads(retry.stdout)["error"]["code"], "budget_exceeded")
                 self.assertEqual(server.counts, {"product": 1, "architect": 1})
+
+    def test_repaired_attempt_commits_once_across_three_processes(self):
+        responses = _responses()
+        responses["product"] = [{}, responses["product"]]
+        with TemporaryDirectory() as tmp, _LoopbackPlannerServer(responses) as server:
+            base = Path(tmp)
+            _, _, args = _fixture(base, server.endpoint, max_calls=4)
+            first = _cli(*args, base=base, mode="after_durable_rejection")
+            self.assertEqual(first.returncode, 73, first.stdout + first.stderr)
+            self.assertEqual(server.counts, {"product": 1})
+            second = _cli(*args, base=base, mode="after_durable_result", stage="product:2")
+            self.assertEqual(second.returncode, 73, second.stdout + second.stderr)
+            self.assertEqual(server.counts, {"product": 2})
+            third = _cli(*args, base=base)
+            self.assertEqual(third.returncode, 0, third.stdout + third.stderr)
+            result = json.loads(third.stdout)["data"]
+            self.assertEqual(result["calls_made"], 2)
+            self.assertEqual(result["total_attempt_calls"], 4)
+            self.assertEqual(
+                result["recovered_attempts"],
+                [{"stage": "product", "attempt": 1, "state": "rejected"},
+                 {"stage": "product", "attempt": 2, "state": "completed"}],
+            )
+            self.assertEqual(server.counts, {"product": 2, "architect": 1, "tech_lead": 1})
+
+    def test_recovered_held_projection_is_not_a_compiled_plan(self):
+        responses = _responses()
+        responses["product"]["unresolved_questions"] = [{
+            "question_id": "Q2", "requirement_ids": ["R1"], "kind": "business",
+            "question": "Which records remain visible?", "decision_owner": "owner",
+        }]
+        with TemporaryDirectory() as tmp, _LoopbackPlannerServer(responses) as server:
+            base = Path(tmp)
+            _, _, args = _fixture(base, server.endpoint)
+            first = _cli(*args, base=base, mode="after_manifest_commit")
+            self.assertEqual(first.returncode, 73, first.stdout + first.stderr)
+            second = _cli(*args, base=base)
+            self.assertEqual(second.returncode, 3, second.stdout + second.stderr)
+            held = json.loads(second.stdout)["data"]
+            self.assertEqual(held["status"], "held")
+            self.assertEqual(held["next_safe_action"], "hold")
+            self.assertEqual(held["calls_made"], 0)
+            self.assertEqual(held["revision"], 2)
+            self.assertFalse(held["result"]["valid"])
+            self.assertIsNone(held["result"]["plan"])
+            self.assertEqual(held["result"]["interview"]["questions"][0]["question_id"], "Q2")
+            self.assertEqual(server.counts, {"product": 1})
 
     def test_terminal_acknowledged_rejection_does_not_retry(self):
         responses = _responses()

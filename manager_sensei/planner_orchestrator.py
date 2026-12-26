@@ -1218,7 +1218,8 @@ def run_model_planner(
             if (
                 st.optional and not upstream_changed and isinstance(prev_advice, dict)
                 and prev_advice.get("status") == "optional_skipped"
-                and prev_advice.get("input_digest") == adv_env["request_digest"]
+                and isinstance(prev_advice.get("input_digest"), str)
+                and prev_advice["input_digest"] == adv_env["request_digest"]
                 and prev_advice.get("route") == route_summary
                 and prev_advice.get("profile_sha256") == expected_prof_sha
             ):
@@ -1542,6 +1543,15 @@ def run_model_planner(
                 invalidated.add(st.stage_id)
                 continue
             retained[st.stage_id] = prior
+            if prior.get("status") == "optional_skipped":
+                stage_receipts.append({
+                    "stage": st.stage_id, "status": "optional_skipped", "reason": prior["reason"],
+                    "profile_sha256": st.profile_sha256, "route": st.route.public_summary(),
+                    "received_rejections": prior.get("received_rejections", 0),
+                    "carried_forward": True,
+                })
+        # Carried receipts describe durable past effects, not calls in this resume.
+        stage_receipts.sort(key=lambda row: workflow.stage_ids.index(row["stage"]))
         draft = {
             "schema": PLANNER_DRAFT_SCHEMA,
             "source_requirement_sha256": src_sha,

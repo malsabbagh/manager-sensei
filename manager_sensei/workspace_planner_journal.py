@@ -112,8 +112,8 @@ class PlannerAttemptJournal:
         )
         self.new_sends = 0
         self.recovered = []
-        self._retained_order = []
-        self._replayed_count = 0
+        self._resume_prefix: tuple[str, ...] = ()
+        self._prefix_position = 0
 
     def bind_workflow(self, workflow_sha: str, budget) -> None:
         prior = self.doc.get("workflow_sha")
@@ -148,7 +148,9 @@ class PlannerAttemptJournal:
             and len(prepared) <= 1,
             "planner_attempt_journal_invalid", "Retained planner accounting has an invalid order.", 3,
         )
-        self._retained_order = [key for _, key, _ in sent] + prepared
+        # Freeze precisely the occurrences loaded at this process start.
+        # Fresh repairs appended later never extend this replay prefix.
+        self._resume_prefix = tuple([key for _, key, _ in sent] + prepared)
         budget.calls_used = len(sent)
         budget.bytes_sent = sum(row["request_bytes"] for _, _, row in sent)
         budget.bytes_received = sum(row.get("response_bytes", 0) for _, _, row in sent)
@@ -159,14 +161,14 @@ class PlannerAttemptJournal:
     def invoke(self, stage, number, budget, call):
         key = f"{stage}:{number}"
         entries = self.doc["attempts"]
-        if self._replayed_count < len(self._retained_order):
+        if self._prefix_position < len(self._resume_prefix):
             require(
-                self._retained_order[self._replayed_count] == key,
+                self._resume_prefix[self._prefix_position] == key,
                 "planner_attempt_context_mismatch",
                 "A retained attempt no longer matches the next planner stage; no new request sent.",
                 3,
             )
-            self._replayed_count += 1
+            self._prefix_position += 1
         else:
             require(key not in entries, "planner_attempt_context_mismatch",
                     "The planner tried to use a settled attempt twice.", 3)
@@ -267,15 +269,16 @@ class PlannerAttemptJournal:
 
     def assert_terminal_stage(self, stage: str) -> None:
         require(
-            not any(key.rsplit(":", 1)[0] == stage for key in self._retained_order[self._replayed_count:]),
+            not any(key.rsplit(":", 1)[0] == stage for key in self._resume_prefix[self._prefix_position:]),
             "planner_attempt_context_mismatch",
             "A terminal stage refusal conflicts with a later retained attempt for that stage; holding.",
             3,
         )
 
     def assert_recovered(self) -> None:
+        """Check only the frozen restart prefix, not the newly executed suffix."""
         require(
-            self._replayed_count == len(self._retained_order),
+            self._prefix_position == len(self._resume_prefix),
             "planner_attempt_context_mismatch", "Some retained attempts no longer match the effective execution path.", 3,
         )
 

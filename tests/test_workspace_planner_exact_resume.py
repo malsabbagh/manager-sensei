@@ -132,6 +132,57 @@ class PlannerExactResumeTest(unittest.TestCase):
             self.assertEqual(set(saved["stages"]), {"product", "architect", "first_advisor"})
             self.assertIsNone(saved["compiled_plan"])
 
+    def test_unchanged_optional_skip_and_receipt_survive_sibling_selection(self):
+        req = _request()
+        brief = _pm_brief(req)
+        arch = _arch(req, brief)
+        overlay = _specialist_overlay(stage_id="first_advisor", optional=False)
+        overlay["add"].extend(_specialist_overlay(
+            stage_id="second_advisor", optional=True, route={"model": "fixed-optional-model"},
+        )["add"])
+        first_advice = _advice_artifact(req, "first_advisor")
+        held_brief = copy.deepcopy(brief)
+        held_brief["unresolved_questions"] = [{
+            "question_id": "Q1", "requirement_ids": ["R1"], "kind": "business",
+            "question": "Preserve blank lines?", "decision_owner": "owner",
+        }]
+        cfg = copy.deepcopy(CFG)
+        cfg["stages"]["product"] = {"model": "pm-model"}
+        cfg["limits"]["max_calls"] = 8
+        answers = {"answers": [{"question_id": "Q1", "scope": "product", "owner": "owner", "answer": "Yes"}]}
+        prior, code = run_model_planner(
+            req, planner_config=cfg, persona_overlay=overlay, transport=ScriptedTransport([held_brief]),
+        )
+        self.assertEqual(code, 3)
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp) / "ws"
+            bound = bind_manager_run(
+                root, repository_id=req["repository"], native_run_id="selected-sibling-skip",
+                planner_draft=prior["draft"], planner_receipt=prior["receipt"], planner_source_request=req,
+            )
+            common = dict(persona_overlay=overlay, clarifications=answers)
+            original = ScriptedTransport([brief, arch, first_advice, {}, {}, _delivery(req, arch)])
+            resume_manager_run(root, bound["run_namespace"], planner_config=cfg, transport=original, **common)
+            changed = copy.deepcopy(cfg)
+            changed["default"]["model"] = "changed-first-only"
+            selected = ScriptedTransport([first_advice])
+            resume_manager_run(root, bound["run_namespace"], planner_config=changed, transport=selected,
+                               stage_id="planner:first_advisor", **common)
+            self.assertEqual([c["route"].stage for c in selected.calls], ["first_advisor"])
+            ckpt = Path(bound["run_dir"]) / "checkpoints"
+            draft = json.loads((ckpt / "planner-draft.json").read_text())
+            receipt = json.loads((ckpt / "planner-receipt.json").read_text())
+            saved = draft["stages"]["second_advisor"]
+            self.assertEqual((saved["status"], saved["received_rejections"]), ("optional_skipped", 2))
+            carried, = [r for r in receipt["stage_receipts"] if r["stage"] == "second_advisor"]
+            self.assertTrue(carried["carried_forward"])
+            self.assertEqual(carried["received_rejections"], 2)
+            final = ScriptedTransport([_delivery(req, arch)])
+            result = resume_manager_run(root, bound["run_namespace"], planner_config=changed,
+                                        transport=final, **common)
+            self.assertEqual([c["route"].stage for c in final.calls], ["tech_lead"])
+            self.assertEqual(result["status"], "ok")
+
     def test_selected_persona_does_not_run_siblings_or_compile(self):
         req = _request()
         brief = _pm_brief(req)
