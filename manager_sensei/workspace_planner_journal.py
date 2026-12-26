@@ -268,6 +268,7 @@ class PlannerAttemptJournal:
         )
 
     def assert_terminal_stage(self, stage: str) -> None:
+        """Hold if a terminal refusal would silently discard a retained later attempt."""
         require(
             not any(key.rsplit(":", 1)[0] == stage for key in self._resume_prefix[self._prefix_position:]),
             "planner_attempt_context_mismatch",

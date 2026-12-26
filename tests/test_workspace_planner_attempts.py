@@ -27,14 +27,21 @@ _DRIVER = r"""
 import os
 import sys
 from pathlib import Path
-mode, source, target = sys.argv[1:4]
+mode, source, target, repair_limit = sys.argv[1:5]
 stage, _, attempt = target.partition(":")
 attempt = attempt or "1"
 if source != "-":
     sys.path.insert(0, source)
-sys.argv = ["manager-sensei", *sys.argv[4:]]
+sys.argv = ["manager-sensei", *sys.argv[5:]]
 from manager_sensei.cli import main
 from manager_sensei import workspace_adapter, workspace_planner_journal as native
+# Exercise the library's configurable repair limit without changing the public CLI's
+# default or adding a test-only production flag.
+if repair_limit:
+    planner = workspace_adapter.run_model_planner
+    def with_repair_limit(*args, **kwargs):
+        return planner(*args, max_repairs_per_stage=int(repair_limit), **kwargs)
+    workspace_adapter.run_model_planner = with_repair_limit
 from manager_sensei.planner_transport import HttpStageTransport
 write = native._write
 def write_and_crash(path, doc):
@@ -84,19 +91,22 @@ raise SystemExit(main())
 """
 
 
-def _cli(*args: str, base: Path, mode="normal", stage="product", async_=False):
+def _cli(*args: str, base: Path, mode="normal", stage="product", async_=False, repair_limit=None):
     installed = os.environ.get("MANAGER_SENSEI_CLI")
-    if installed and mode == "normal":
+    if installed and mode == "normal" and repair_limit is None:
         command = [installed, *args, "--json"]
     else:
         python = str(Path(installed).with_name("python")) if installed else sys.executable
-        command = [python, "-I", "-c", _DRIVER, mode, "-" if installed else str(ROOT), stage, *args, "--json"]
+        command = [
+            python, "-I", "-c", _DRIVER, mode, "-" if installed else str(ROOT), stage,
+            "" if repair_limit is None else str(repair_limit), *args, "--json",
+        ]
     if async_:
         return subprocess.Popen(command, cwd=base, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     return subprocess.run(command, cwd=base, text=True, capture_output=True, timeout=25, check=False)
 
 
-def _fixture(base: Path, endpoint: str, *, overlay=None, max_calls=None):
+def _fixture(base: Path, endpoint: str, *, overlay=None, max_calls=None, max_request_bytes=None):
     req = _request()
     held_pm = copy.deepcopy(_pm_brief(req))
     held_pm["unresolved_questions"] = [{
@@ -115,6 +125,8 @@ def _fixture(base: Path, endpoint: str, *, overlay=None, max_calls=None):
     cfg = _loopback_config(endpoint)
     if max_calls is not None:
         cfg["planner"]["limits"]["max_calls"] = max_calls
+    if max_request_bytes is not None:
+        cfg["planner"]["limits"]["max_request_bytes"] = max_request_bytes
     config.write_text(json.dumps(cfg))
     answers = base / "answers.json"
     answers.write_text(json.dumps({"answers": [{
@@ -275,6 +287,64 @@ class PlannerAttemptCrashTest(unittest.TestCase):
             )
             self.assertEqual(server.counts, {"product": 2, "architect": 1, "tech_lead": 1})
 
+    def test_two_repair_prefix_survives_successive_process_exits(self):
+        responses = _responses()
+        responses["product"] = [{}, {}, responses["product"]]
+        with TemporaryDirectory() as tmp, _LoopbackPlannerServer(responses) as server:
+            base = Path(tmp)
+            _, _, args = _fixture(base, server.endpoint, max_calls=5)
+            for attempt, mode in ((1, "after_durable_rejection"), (2, "after_durable_rejection"),
+                                  (3, "after_durable_result")):
+                exited = _cli(*args, base=base, mode=mode, stage=f"product:{attempt}", repair_limit=2)
+                self.assertEqual(exited.returncode, 73, exited.stdout + exited.stderr)
+                self.assertEqual(server.counts, {"product": attempt})
+            result = _cli(*args, base=base, repair_limit=2)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            data = json.loads(result.stdout)["data"]
+            self.assertEqual(data["recovered_attempts"], [
+                {"stage": "product", "attempt": 1, "state": "rejected"},
+                {"stage": "product", "attempt": 2, "state": "rejected"},
+                {"stage": "product", "attempt": 3, "state": "completed"},
+            ])
+            self.assertEqual(data["calls_made"], 2)
+            self.assertEqual(data["total_attempt_calls"], 5)
+            self.assertEqual(server.counts, {"product": 3, "architect": 1, "tech_lead": 1})
+
+    def test_accepted_repair_losing_response_holds_without_new_send(self):
+        responses = _responses()
+        responses["product"] = [{}, responses["product"]]
+        with TemporaryDirectory() as tmp, _LoopbackPlannerServer(responses) as server:
+            base = Path(tmp)
+            _, _, args = _fixture(base, server.endpoint)
+            first = _cli(*args, base=base, mode="after_durable_rejection")
+            self.assertEqual(first.returncode, 73, first.stdout + first.stderr)
+            self.assertEqual(server.counts, {"product": 1})
+            second = _cli(*args, base=base, mode="response_lost")
+            self.assertEqual(second.returncode, 73, second.stdout + second.stderr)
+            self.assertEqual(server.counts, {"product": 2})
+            for _ in range(2):
+                held = _cli(*args, base=base)
+                self.assertEqual(held.returncode, 3, held.stdout + held.stderr)
+                self.assertEqual(json.loads(held.stdout)["error"]["code"], "planner_attempt_uncertain")
+                self.assertEqual(server.counts, {"product": 2})
+
+    def test_definitively_unsent_budget_refusal_does_not_advance_revision(self):
+        with TemporaryDirectory() as tmp, _LoopbackPlannerServer(_responses()) as server:
+            base = Path(tmp)
+            _, bound, args = _fixture(base, server.endpoint, max_request_bytes=1)
+            first = _cli(*args, base=base, mode="prepared")
+            self.assertEqual(first.returncode, 73, first.stdout + first.stderr)
+            run = Path(bound["run_dir"])
+            journal = run / "checkpoints" / "planner-attempts.json"
+            self.assertTrue(journal.is_file())
+            for _ in range(2):
+                refused = _cli(*args, base=base)
+                self.assertEqual(refused.returncode, 3, refused.stdout + refused.stderr)
+                self.assertEqual(json.loads(refused.stdout)["error"]["code"], "budget_exceeded")
+                self.assertEqual(server.counts, {})
+                self.assertFalse(journal.exists())
+                self.assertEqual(json.loads((run / "manifest.json").read_text())["admitted_revision"], 1)
+
     def test_recovered_held_projection_is_not_a_compiled_plan(self):
         responses = _responses()
         responses["product"]["unresolved_questions"] = [{
@@ -342,7 +412,7 @@ class PlannerAttemptCrashTest(unittest.TestCase):
             self.assertEqual(events.read_bytes(), original)
             self.assertEqual(server.counts, {"product": 1, "architect": 1, "tech_lead": 1})
 
-    def test_competing_resume_cannot_dispatch(self):
+    def test_competing_resume_and_sync_refuse_while_the_writer_is_active(self):
         accepted, release = Event(), Event()
         responses = _responses()
         pm = responses["product"]
@@ -354,16 +424,22 @@ class PlannerAttemptCrashTest(unittest.TestCase):
         responses["product"] = pause_first
         with TemporaryDirectory() as tmp, _LoopbackPlannerServer(responses) as server:
             base = Path(tmp)
-            _, _, args = _fixture(base, server.endpoint)
+            root, bound, args = _fixture(base, server.endpoint)
             writer = _cli(*args, base=base, async_=True)
             try:
                 self.assertTrue(accepted.wait(timeout=8))
                 competing = _cli(*args, base=base)
                 self.assertEqual(competing.returncode, 3, competing.stdout + competing.stderr)
                 self.assertEqual(json.loads(competing.stdout)["error"]["code"], "planner_writer_busy")
+                sync_args = ("workspace", "sync", "--sensei-dir", str(root), "--run-namespace", bound["run_namespace"])
+                sync = _cli(*sync_args, base=base)
+                self.assertEqual(sync.returncode, 3, sync.stdout + sync.stderr)
+                self.assertEqual(json.loads(sync.stdout)["error"]["code"], "planner_writer_busy")
                 self.assertEqual(server.counts, {"product": 1})
             finally:
                 release.set()
                 out, err = writer.communicate(timeout=20)
             self.assertEqual(writer.returncode, 0, out + err)
+            sync = _cli(*sync_args, base=base)
+            self.assertEqual(sync.returncode, 0, sync.stdout + sync.stderr)
             self.assertEqual(server.counts, {"product": 1, "architect": 1, "tech_lead": 1})

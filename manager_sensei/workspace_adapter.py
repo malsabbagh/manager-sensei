@@ -96,6 +96,8 @@ def _serialize_planner_writer(func):
         rdir = run_directory(Path(sensei_root), MANAGER_PRODUCT, run_namespace)
         locator = rdir / "checkpoints" / LOCATOR_FILENAME
         if locator.exists() and _read_json(locator).get("store_kind") == "planner_draft":
+            # Projection refresh re-enters on the current writer's thread;
+            # an independent refresh must refuse while that writer is active.
             with planner_writer(rdir):
                 return func(sensei_root, run_namespace, *args, **kwargs)
         return func(sensei_root, run_namespace, *args, **kwargs)
@@ -2574,8 +2576,9 @@ def resume_manager_run(
                 should_persist = changed or (
                     isinstance(draft_out.get("compiled_plan"), dict) and prior_draft.get("compiled_plan") is None
                 )
-            # An actually sent result must retain a durable receipt even if
-            # reclassification made the final view look unchanged.
+            # Settled sent evidence may advance the revision of a held draft
+            # without making it a compiled plan. A definitely-unsent refusal
+            # clears its preparation and cannot advance a revision on that basis.
             should_persist = should_persist or (journal.path.exists() and isinstance(draft_out, dict))
             new_rev = old_rev + 1 if should_persist else old_rev
             if should_persist:

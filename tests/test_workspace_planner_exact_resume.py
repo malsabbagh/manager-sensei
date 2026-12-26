@@ -132,6 +132,42 @@ class PlannerExactResumeTest(unittest.TestCase):
             self.assertEqual(set(saved["stages"]), {"product", "architect", "first_advisor"})
             self.assertIsNone(saved["compiled_plan"])
 
+    def test_selected_architect_discards_prior_tech_lead_until_full_resume(self):
+        req = _request()
+        brief = _pm_brief(req)
+        arch = _arch(req, brief)
+        tech_lead = _delivery(req, arch)
+        with TemporaryDirectory() as tmp, _LoopbackPlannerServer({
+            "architect": arch, "tech_lead": tech_lead,
+        }) as server:
+            base = Path(tmp)
+            root = base / "ws"
+            cfg = _loopback_config(server.endpoint)
+            prior, code = run_model_planner(req, planner_config=cfg, transport=ScriptedTransport([brief, arch, tech_lead]))
+            self.assertEqual(code, 0)
+            bound = bind_manager_run(
+                root, repository_id=req["repository"], native_run_id="selected-arch-exact",
+                planner_draft=prior["draft"], planner_receipt=prior["receipt"], planner_source_request=req,
+            )
+            cfg["planner"]["stages"]["architect"]["model"] = "new-architect-model"
+            cfg_path = base / "planner.json"
+            cfg_path.write_text(json.dumps(cfg))
+            args = ("workspace", "resume", "--sensei-dir", str(root), "--run-namespace", bound["run_namespace"],
+                    "--planner-config", str(cfg_path))
+            cwd = base if os.environ.get("MANAGER_SENSEI_CLI") else None
+            selected = _run_cli(*args, "--stage-id", "planner:architect", cwd=cwd)
+            self.assertEqual(selected.returncode, 0, selected.stdout + selected.stderr)
+            self.assertEqual(json.loads(selected.stdout)["data"]["status"], "stage_completed")
+            self.assertEqual(server.counts, {"architect": 1})
+            path = Path(bound["run_dir"]) / "checkpoints" / "planner-draft.json"
+            saved = json.loads(path.read_text())
+            self.assertEqual(set(saved["stages"]), {"product", "architect"})
+            self.assertIsNone(saved["compiled_plan"])
+            full = _run_cli(*args, cwd=cwd)
+            self.assertEqual(full.returncode, 0, full.stdout + full.stderr)
+            self.assertEqual(json.loads(full.stdout)["data"]["calls_made"], 1)
+            self.assertEqual(server.counts, {"architect": 1, "tech_lead": 1})
+
     def test_unchanged_optional_skip_and_receipt_survive_sibling_selection(self):
         req = _request()
         brief = _pm_brief(req)
