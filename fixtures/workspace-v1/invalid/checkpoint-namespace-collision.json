@@ -61,7 +61,7 @@
   "schema": "sensei.workspace.checkpoint/1.0",
   "stage_id": "initiative:story",
   "story_id": "S1",
-  "subject_ref": "2d97c0aa24d3b838e1f7ea29916e423efd8d0640c16a57ff7430dd3d189a0e80",
+  "subject_ref": "5c90b1c66efb6dbf9f3b0074a17dab336b5c0aef0213a1eb95cc1d420741f213",
   "workspace_id": "ws-sensei-golden-001",
   "writer_eligibility": "eligible_native_owner"
 }

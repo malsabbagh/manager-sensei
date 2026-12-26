@@ -13,7 +13,7 @@ import os
 import re
 import stat
 from collections import defaultdict
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Mapping, Sequence
 
 from .core import HEX, Refusal, canonical, parse, require
@@ -270,17 +270,37 @@ def _require_regular_non_symlink_path(
     return st
 
 
-def _load_json_no_symlink(path: Path, *, max_bytes: int = 16 * 1024 * 1024, anchor: Path | None = None) -> Any:
+def _read_bytes_no_symlink(
+    path: Path,
+    *,
+    max_bytes: int = 16 * 1024 * 1024,
+    anchor: Path | None = None,
+    size_error_code: str = "invalid_workspace_contract",
+) -> bytes:
     st = _require_regular_non_symlink_path(path, allow_missing=False, expect_dir=False, anchor=anchor)
     assert st is not None
-    require(st.st_size <= max_bytes, "invalid_workspace_contract", f"File exceeds byte limit: {path.name}.", 2)
+    size_exit = 3 if size_error_code == "corrupt_event_log" else 2
+    require(st.st_size <= max_bytes, size_error_code, f"File exceeds byte limit: {path.name}.", size_exit)
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     try:
         with os.fdopen(fd, "rb") as fh:
-            raw = fh.read()
+            raw = fh.read(max_bytes + 1)
     except OSError as exc:
         raise Refusal("unsafe_workspace_path", f"Cannot safely read {path.name}.", 3) from exc
-    return parse(raw)
+    require(len(raw) <= max_bytes, size_error_code, f"File exceeds byte limit: {path.name}.", size_exit)
+    return raw
+
+
+def _load_json_no_symlink(path: Path, *, max_bytes: int = 16 * 1024 * 1024, anchor: Path | None = None) -> Any:
+    return parse(_read_bytes_no_symlink(path, max_bytes=max_bytes, anchor=anchor))
+
+
+def _resolve_anchored_relpath(base: Path, rel: Any, *, where: str) -> Path:
+    require(type(rel) is str and bool(rel), "invalid_workspace_contract", f"{where} must be a non-empty relative path.")
+    require("\x00" not in rel and "\\" not in rel, "unsafe_workspace_path", f"{where} contains forbidden path characters.", 3)
+    p = PurePosixPath(rel)
+    require(not p.is_absolute() and ".." not in p.parts, "unsafe_workspace_path", f"{where} escapes anchor directory: {rel!r}.", 3)
+    return base / rel
 
 
 def _check_schema_version(doc: Any, expected: str, where: str) -> None:
@@ -1110,7 +1130,12 @@ def _read_jsonl_events(events_dir: Path) -> list[dict[str, Any]]:
         _require_regular_non_symlink_path(entry, allow_missing=False, expect_dir=False)
         if entry.suffix == ".jsonl":
             try:
-                raw_text = entry.read_text(encoding="utf-8")
+                raw_text = _read_bytes_no_symlink(
+                    entry,
+                    max_bytes=16 * 1024 * 1024,
+                    anchor=events_dir,
+                    size_error_code="corrupt_event_log",
+                ).decode("utf-8")
             except UnicodeDecodeError as exc:
                 raise Refusal("corrupt_event_log", f"Event file {entry.name} contains invalid UTF-8.", 3) from exc
             for lineno, line in enumerate(raw_text.splitlines(), 1):
@@ -1395,17 +1420,25 @@ def render_timeline_markdown(derived_status: dict[str, Any]) -> str:
 def _validate_fixture_entry(entry: dict[str, Any], base_dir: Path) -> None:
     kind = entry["kind"]
     rel_path = entry["path"]
-    target = base_dir / rel_path
+    target = _resolve_anchored_relpath(base_dir, rel_path, where="fixture.path")
     expect = entry["expected"]
     expected_code = entry.get("expected_error_code")
 
     def run_check() -> None:
-        artifact_root = (base_dir / entry["run_dir"]) if entry.get("run_dir") else base_dir
+        if entry.get("run_dir"):
+            artifact_root = _resolve_anchored_relpath(base_dir, entry["run_dir"], where="fixture.run_dir")
+            _require_regular_non_symlink_path(artifact_root, allow_missing=False, expect_dir=True, anchor=base_dir)
+        else:
+            artifact_root = base_dir
         if kind == "root_resolution_cases":
-            cases = _load_json_no_symlink(target)
+            cases = _load_json_no_symlink(target, anchor=base_dir)
             require(type(cases) is list, "invalid_workspace_contract", "root_resolution_cases must be a list.")
             for case in cases:
-                if case["expected"] == "valid":
+                require(type(case) is dict, "invalid_workspace_contract", "root_resolution_cases entry must be an object.")
+                case_name = case.get("name", "<unnamed>")
+                case_expected = case.get("expected")
+                require(case_expected in {"valid", "invalid"}, "invalid_workspace_contract", f"Case {case_name} has invalid expected value {case_expected!r}.")
+                if case_expected == "valid":
                     res = resolve_sensei_root(
                         cli_sensei_dir=case.get("cli_sensei_dir"),
                         env=case.get("env", {}),
@@ -1414,11 +1447,17 @@ def _validate_fixture_entry(entry: dict[str, Any], base_dir: Path) -> None:
                         explicit_roots=case.get("explicit_roots"),
                         check_filesystem=False,
                     )
-                    require(res["configured"] == case["expect_configured"], "invalid_workspace_contract", f"Case {case['name']} configured mismatch.")
-                    require(res["source"] == case["expect_source"], "invalid_workspace_contract", f"Case {case['name']} source mismatch.")
+                    require(res["configured"] == case["expect_configured"], "invalid_workspace_contract", f"Case {case_name} configured mismatch.")
+                    require(res["source"] == case["expect_source"], "invalid_workspace_contract", f"Case {case_name} source mismatch.")
                     if case.get("expect_root") is not None:
-                        require(res["root"] == case["expect_root"], "invalid_workspace_contract", f"Case {case['name']} root mismatch: {res['root']} != {case['expect_root']}.")
+                        require(res["root"] == case["expect_root"], "invalid_workspace_contract", f"Case {case_name} root mismatch: {res['root']} != {case['expect_root']}.")
                 else:
+                    case_err_code = case.get("expected_error_code")
+                    require(
+                        isinstance(case_err_code, str) and bool(case_err_code),
+                        "invalid_workspace_contract",
+                        f"Case {case_name} with expected='invalid' must declare expected_error_code.",
+                    )
                     try:
                         resolve_sensei_root(
                             cli_sensei_dir=case.get("cli_sensei_dir"),
@@ -1429,13 +1468,13 @@ def _validate_fixture_entry(entry: dict[str, Any], base_dir: Path) -> None:
                             check_filesystem=False,
                         )
                     except Refusal as exc:
-                        require(exc.code == case["expected_error_code"], "invalid_workspace_contract", f"Case {case['name']} expected {case['expected_error_code']}, got {exc.code}.")
+                        require(exc.code == case_err_code, "invalid_workspace_contract", f"Case {case_name} expected {case_err_code}, got {exc.code}.")
                     else:
-                        raise Refusal("invalid_workspace_contract", f"Case {case['name']} unexpectedly succeeded.")
+                        raise Refusal("invalid_workspace_contract", f"Case {case_name} unexpectedly succeeded.")
         elif kind == "workspace_root":
-            validate_workspace_root_manifest(_load_json_no_symlink(target))
+            validate_workspace_root_manifest(_load_json_no_symlink(target, anchor=base_dir))
         elif kind == "run_namespaces":
-            doc = _load_json_no_symlink(target)
+            doc = _load_json_no_symlink(target, anchor=base_dir)
             if isinstance(doc, list):
                 for item in doc:
                     ns = derive_run_namespace(item["native_run_id"], item["repository_id"], explicit_namespace=item.get("explicit_namespace"))
@@ -1444,18 +1483,18 @@ def _validate_fixture_entry(entry: dict[str, Any], base_dir: Path) -> None:
             else:
                 validate_run_namespace(doc["run_namespace"])
         elif kind == "run_manifest":
-            validate_run_manifest(_load_json_no_symlink(target))
+            validate_run_manifest(_load_json_no_symlink(target, anchor=base_dir))
         elif kind == "snapshot":
-            validate_snapshot_record(_load_json_no_symlink(target), run_dir=artifact_root, verify_bytes=True)
+            validate_snapshot_record(_load_json_no_symlink(target, anchor=base_dir), run_dir=artifact_root, verify_bytes=True)
         elif kind == "artifact_ref":
-            doc = _load_json_no_symlink(target)
+            doc = _load_json_no_symlink(target, anchor=base_dir)
             if isinstance(doc, list):
                 for item in doc:
                     validate_artifact_ref(item, run_dir=artifact_root, verify_bytes=True)
             else:
                 validate_artifact_ref(doc, run_dir=artifact_root, verify_bytes=True)
         elif kind == "checkpoint":
-            doc = _load_json_no_symlink(target)
+            doc = _load_json_no_symlink(target, anchor=base_dir)
             if isinstance(doc, list):
                 for item in doc:
                     validate_checkpoint(item, run_dir=artifact_root, verify_bytes=True)
@@ -1463,20 +1502,25 @@ def _validate_fixture_entry(entry: dict[str, Any], base_dir: Path) -> None:
                 validate_checkpoint(doc, run_dir=artifact_root, verify_bytes=True)
         elif kind == "events_jsonl":
             try:
-                raw_text = target.read_text(encoding="utf-8")
+                raw_text = _read_bytes_no_symlink(
+                    target,
+                    max_bytes=16 * 1024 * 1024,
+                    anchor=base_dir,
+                    size_error_code="corrupt_event_log",
+                ).decode("utf-8")
             except UnicodeDecodeError as exc:
                 raise Refusal("corrupt_event_log", f"Event fixture {rel_path} contains invalid UTF-8.", 3) from exc
             evs = [parse(line.encode("utf-8")) for line in raw_text.splitlines() if line.strip()]
             order_events_causally(evs)
         elif kind == "capability_matrix":
-            doc = _load_json_no_symlink(target)
+            doc = _load_json_no_symlink(target, anchor=base_dir)
             if isinstance(doc, list):
                 for item in doc:
                     validate_capability_matrix(item)
             else:
                 validate_capability_matrix(doc)
         elif kind == "derived_status":
-            validate_derived_status(_load_json_no_symlink(target))
+            validate_derived_status(_load_json_no_symlink(target, anchor=base_dir))
         elif kind in {"schema", "blob", "document"}:
             return
         else:
@@ -1485,15 +1529,19 @@ def _validate_fixture_entry(entry: dict[str, Any], base_dir: Path) -> None:
     if expect == "valid":
         run_check()
     elif expect == "invalid":
+        require(
+            isinstance(expected_code, str) and bool(expected_code),
+            "invalid_workspace_contract",
+            f"Invalid fixture {rel_path} must declare expected_error_code.",
+        )
         try:
             run_check()
         except Refusal as exc:
-            if expected_code is not None:
-                require(
-                    exc.code == expected_code,
-                    "invalid_workspace_contract",
-                    f"Fixture {rel_path}: expected error {expected_code!r}, got {exc.code!r} ({exc.message}).",
-                )
+            require(
+                exc.code == expected_code,
+                "invalid_workspace_contract",
+                f"Fixture {rel_path}: expected error {expected_code!r}, got {exc.code!r} ({exc.message}).",
+            )
         else:
             raise Refusal("invalid_workspace_contract", f"Invalid fixture {rel_path} unexpectedly passed validation.")
     else:
@@ -1503,7 +1551,8 @@ def _validate_fixture_entry(entry: dict[str, Any], base_dir: Path) -> None:
 def verify_fixture_manifest(manifest_path: str | Path) -> dict[str, Any]:
     """Verify SHA-256 checksums, byte lengths, and validation outcomes for golden fixtures."""
     mpath = Path(manifest_path).resolve()
-    manifest = _load_json_no_symlink(mpath)
+    manifest_raw = _read_bytes_no_symlink(mpath)
+    manifest = parse(manifest_raw)
     _check_schema_version(manifest, SCHEMA_FIXTURE_MANIFEST, "fixture_manifest")
     require(manifest.get("contract_version") == CONTRACT_VERSION, "unsupported_schema_version", "Fixture manifest contract_version mismatch.", 3)
     base_dir = mpath.parent
@@ -1513,8 +1562,9 @@ def verify_fixture_manifest(manifest_path: str | Path) -> dict[str, Any]:
     invalid_count = 0
     for entry in manifest["entries"]:
         rel = entry["path"]
-        target = (repo_root / rel) if entry.get("root_relative") else (base_dir / rel)
-        raw = target.read_bytes()
+        anchor = repo_root if entry.get("root_relative") else base_dir
+        target = _resolve_anchored_relpath(anchor, rel, where="fixture.path")
+        raw = _read_bytes_no_symlink(target, anchor=anchor)
         actual_sha = hashlib.sha256(raw).hexdigest()
         require(len(raw) == entry["bytes"], "artifact_size_mismatch", f"Fixture {rel} byte count mismatch: expected {entry['bytes']}, got {len(raw)}.", 3)
         require(actual_sha == entry["sha256"], "artifact_digest_mismatch", f"Fixture {rel} SHA-256 mismatch: expected {entry['sha256']}, got {actual_sha}.", 3)
@@ -1525,7 +1575,7 @@ def verify_fixture_manifest(manifest_path: str | Path) -> dict[str, Any]:
             valid_count += 1
         else:
             invalid_count += 1
-    manifest_sha = hashlib.sha256(mpath.read_bytes()).hexdigest()
+    manifest_sha = hashlib.sha256(manifest_raw).hexdigest()
     return {
         "schema": SCHEMA_FIXTURE_MANIFEST,
         "contract_version": CONTRACT_VERSION,

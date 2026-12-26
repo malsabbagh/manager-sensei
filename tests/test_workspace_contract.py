@@ -363,6 +363,80 @@ class WorkspaceContractTests(unittest.TestCase):
             rebuilt = rebuild_derived_status(root, verify_artifacts=True)
             self.assertEqual(canonical(derived), canonical(rebuilt))
 
+    def test_fixture_verification_hardening_and_event_size_bound(self):
+        import shutil
+        from manager_sensei.workspace_contract import _validate_fixture_entry
+
+        # RS-14434C / RS-F04C1C / RS-E85D7B / RS-F41D31: invalid fixture without expected_error_code,
+        # bad root_resolution_cases expected/error_code, run_dir traversal, and symlinked fixture target.
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            valid_root = FIXTURES_DIR / "valid" / "workspace-root-v1.json"
+            shutil.copy2(valid_root, base / "bad.json")
+            with self.assertRaises(Refusal) as ctx:
+                _validate_fixture_entry({"kind": "workspace_root", "path": "bad.json", "expected": "invalid"}, base)
+            self.assertEqual(ctx.exception.code, "invalid_workspace_contract")
+
+            _write_json(base / "cases-bad-expected.json", [{"name": "c1", "expected": "maybe"}])
+            with self.assertRaises(Refusal) as ctx:
+                _validate_fixture_entry({"kind": "root_resolution_cases", "path": "cases-bad-expected.json", "expected": "valid"}, base)
+            self.assertEqual(ctx.exception.code, "invalid_workspace_contract")
+
+            _write_json(base / "cases-missing-code.json", [{"name": "c2", "expected": "invalid", "env": {"SENSEI_DIR": ""}}])
+            with self.assertRaises(Refusal) as ctx:
+                _validate_fixture_entry({"kind": "root_resolution_cases", "path": "cases-missing-code.json", "expected": "valid"}, base)
+            self.assertEqual(ctx.exception.code, "invalid_workspace_contract")
+
+            with self.assertRaises(Refusal) as ctx:
+                _validate_fixture_entry(
+                    {"kind": "artifact_ref", "path": "bad.json", "run_dir": "../escape", "expected": "valid"},
+                    base,
+                )
+            self.assertEqual(ctx.exception.code, "unsafe_workspace_path")
+
+            real_dir = base / "real"
+            real_dir.mkdir()
+            raw = b"{}"
+            (real_dir / "item.json").write_bytes(raw)
+            sym = base / "sym.json"
+            sym.symlink_to(real_dir / "item.json")
+            mpath = base / "MANIFEST.json"
+            _write_json(
+                mpath,
+                {
+                    "schema": "sensei.workspace.fixture-manifest/1.0",
+                    "contract_version": CONTRACT_VERSION,
+                    "entries": [
+                        {
+                            "path": "sym.json",
+                            "kind": "document",
+                            "expected": "valid",
+                            "bytes": len(raw),
+                            "sha256": hashlib.sha256(raw).hexdigest(),
+                        }
+                    ],
+                },
+            )
+            with self.assertRaises(Refusal) as ctx:
+                verify_fixture_manifest(mpath)
+            self.assertEqual(ctx.exception.code, "unsafe_workspace_path")
+
+        # RS-3C1658: oversized .jsonl event file fails closed with corrupt_event_log without full read.
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws_root = json.loads((FIXTURES_DIR / "valid" / "workspace-root-v1.json").read_text(encoding="utf-8"))
+            _write_json(root / WORKSPACE_ROOT_FILENAME, ws_root)
+            manifest = json.loads((FIXTURES_DIR / "valid" / "manager-run-manifest.json").read_text(encoding="utf-8"))
+            rdir = run_directory(root, "manager-sensei", manifest["run_namespace"])
+            _write_json(rdir / RUN_MANIFEST_FILENAME, manifest)
+            huge_ev = rdir / "events" / "huge.jsonl"
+            huge_ev.parent.mkdir(parents=True, exist_ok=True)
+            with open(huge_ev, "wb") as fh:
+                fh.truncate(16 * 1024 * 1024 + 1)
+            derived = rebuild_derived_status(root, verify_artifacts=True)
+            self.assertEqual(derived["products"]["manager-sensei"]["presence"], "corrupt")
+            self.assertTrue(any(i["code"] == "corrupt_event_log" for i in derived["issues"]))
+
 
 if __name__ == "__main__":
     unittest.main()

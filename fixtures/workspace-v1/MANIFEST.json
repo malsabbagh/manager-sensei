@@ -305,7 +305,7 @@
       "expected_error_code": "run_namespace_collision",
       "kind": "checkpoint",
       "path": "invalid/checkpoint-namespace-collision.json",
-      "sha256": "c02402ede770062b21fdb50961fd6ce28997ceba009623b799e58ad14c1df83e"
+      "sha256": "08e91e6ecfd5583b022a5103751c61fb5f56ffc7b66b350cfdcb82d57a08881c"
     },
     {
       "bytes": 2544,
