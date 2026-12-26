@@ -870,6 +870,234 @@ class WorkspacePlannerResumeTests(unittest.TestCase):
             self.assertEqual(json.loads(corrupt_req.stdout)["error"]["code"], "artifact_digest_mismatch")
             req_blob.write_bytes(orig_req_bytes)
 
+    def test_reviewsensei_pr155_regression_findings(self) -> None:
+        from unittest.mock import patch
+        from manager_sensei import workspace_adapter
+
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            ws_root = base / "ws"
+            req = _request()
+            brief = _pm_brief(req)
+            arch = _arch(req, brief)
+            deliv = _delivery(req, arch)
+
+            # RS-68FF8F: _resolve_planner_stage_order merges all sources instead of breaking on first non-empty list.
+            draft_partial_recipe = {
+                "effective_recipe": {
+                    "stages": [
+                        {"stage_id": "product", "optional": False},
+                        {"stage_id": "architect", "optional": False},
+                        {"stage_id": "tech_lead", "optional": False},
+                    ]
+                },
+                "stages": {},
+            }
+            configured = [
+                {"stage_id": "product", "optional": False},
+                {"stage_id": "architect", "optional": False},
+                {"stage_id": "added_optional_advisor", "optional": True},
+                {"stage_id": "tech_lead", "optional": False},
+            ]
+            merged_order, merged_meta, _ = workspace_adapter._resolve_planner_stage_order(
+                draft_partial_recipe,
+                configured_stages=configured,
+            )
+            self.assertEqual(
+                merged_order,
+                ["product", "architect", "added_optional_advisor", "tech_lead"],
+            )
+            self.assertIs(merged_meta["added_optional_advisor"]["optional"], True)
+
+            # RS-E6798F: removed held_at_stage in an older receipt must not create a phantom checkpoint.
+            old_receipt = {
+                "status": "needs_owner_clarification",
+                "held_at_stage": "removed_advisor",
+                "stage_receipts": [],
+            }
+            gated_order, _, _ = workspace_adapter._resolve_planner_stage_order(
+                draft_partial_recipe,
+                receipt=old_receipt,
+                configured_stages=[
+                    {"stage_id": "product", "optional": False},
+                    {"stage_id": "architect", "optional": False},
+                    {"stage_id": "tech_lead", "optional": False},
+                ],
+            )
+            self.assertNotIn("removed_advisor", gated_order)
+            self.assertEqual(gated_order, ["product", "architect", "tech_lead"])
+
+            # RS-5B13B5: executed_stages non-empty with draft=None fails closed without bumping revision or syncing.
+            res_ok, code_ok = run_model_planner(
+                req,
+                planner_config=CFG,
+                trusted_profiles=KNOWN_INITIATIVE_PROFILES,
+                transport=ScriptedTransport([brief, arch, deliv]),
+            )
+            self.assertEqual(code_ok, 0)
+            bound = bind_manager_run(
+                ws_root,
+                repository_id=req["repository"],
+                native_run_id="rs-5b13b5-run",
+                planner_draft=res_ok["draft"],
+                planner_receipt=res_ok["receipt"],
+                planner_source_request=req,
+            )
+            ns = bound["run_namespace"]
+            rdir = Path(bound["run_dir"])
+            rev_before = json.loads((rdir / "checkpoints" / PLANNER_REVISION_FILENAME).read_text(encoding="utf-8"))["revision"]
+            with (
+                patch.object(
+                    workspace_adapter,
+                    "run_model_planner",
+                    return_value=({"draft": None, "receipt": {"executed_stages": ["architect"], "reused_stages": ["product"], "calls_made": 1}}, 3),
+                ),
+                patch.object(workspace_adapter, "sync_manager_exports", side_effect=AssertionError("sync must not run")) as sync_mock,
+            ):
+                with self.assertRaises(Refusal) as ctx_5b:
+                    resume_manager_run(ws_root, ns, planner_config=CFG)
+            self.assertEqual(ctx_5b.exception.code, "invalid_workspace_contract")
+            sync_mock.assert_not_called()
+            rev_after = json.loads((rdir / "checkpoints" / PLANNER_REVISION_FILENAME).read_text(encoding="utf-8"))["revision"]
+            self.assertEqual(rev_after, rev_before)
+
+            # RS-64F53A: valid-digest source_request_ref blob containing malformed JSON raises invalid_workspace_contract.
+            bad_json_bytes = b"{not valid json"
+            bad_sha = hashlib.sha256(bad_json_bytes).hexdigest()
+            (rdir / "artifacts" / "sha256" / bad_sha).write_bytes(bad_json_bytes)
+            with self.assertRaises(Refusal) as ctx_64:
+                workspace_adapter._load_stored_planner_request(rdir, {"source_request_ref": bad_sha})
+            self.assertEqual(ctx_64.exception.code, "invalid_workspace_contract")
+            self.assertEqual(ctx_64.exception.exit_code, 3)
+
+            # RS-8A4506: unchanged pending/skipped events are NOT re-emitted on a changed resume revision.
+            arch_held = _arch(req, brief)
+            arch_held["behavior_impact_questions"] = [
+                {
+                    "question_id": "Q-RS8A",
+                    "criterion_ids": ["C-R1"],
+                    "question": "Pin version?",
+                    "trade_off": "Strictness vs flexibility.",
+                }
+            ]
+            res_p, _ = run_model_planner(
+                req,
+                planner_config=CFG,
+                trusted_profiles=KNOWN_INITIATIVE_PROFILES,
+                transport=ScriptedTransport([brief, arch_held]),
+            )
+            partial_only_product = {
+                "schema": PLANNER_DRAFT_SCHEMA,
+                "source_requirement_sha256": source_requirement_digest(req),
+                "stage_order": ["product", "architect", "tech_lead"],
+                "stages": {"product": res_p["draft"]["stages"]["product"]},
+                "compiled_plan": None,
+                "effective_plan_digest": None,
+            }
+            bound_dedup = bind_manager_run(
+                ws_root,
+                repository_id=req["repository"],
+                native_run_id="rs-8a4506-run",
+                planner_draft=partial_only_product,
+                planner_source_request=req,
+            )
+            dedup_ns = bound_dedup["run_namespace"]
+            dedup_rdir = Path(bound_dedup["run_dir"])
+            res_hold = resume_manager_run(
+                ws_root,
+                dedup_ns,
+                planner_config=CFG,
+                trusted_profiles=KNOWN_INITIATIVE_PROFILES,
+                transport=ScriptedTransport([arch_held]),
+            )
+            self.assertEqual(res_hold["status"], "held")
+            self.assertEqual(res_hold["revision"], 2)
+            # rev2 checkpoint for pending tech_lead MUST still exist, while duplicate pending event MUST NOT be re-emitted.
+            self.assertTrue((dedup_rdir / "checkpoints" / "planner_tech_lead.rev2.checkpoint.json").exists())
+            all_evs = [
+                json.loads(line)
+                for line in (dedup_rdir / "events" / "events.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            tl_pending_evs = [e for e in all_evs if e["event_kind"] == "planner.tech_lead.pending.v1"]
+            self.assertEqual(len(tl_pending_evs), 1, f"Duplicate pending events emitted: {tl_pending_evs}")
+
+            # RS-1EDAC0 (Security): inline_prompts digest bound on revision; missing/mismatched/unrecorded refused.
+            ov = _specialist_overlay(stage_id="sec_advisor", optional=False, prompt_rel="prompts/sec.md")
+            inline_v1 = {"prompts/sec.md": "SECRET_INLINE_PROMPT_V1 verify boundary."}
+            inline_v2 = {"prompts/sec.md": "SECRET_INLINE_PROMPT_V2 weakened."}
+            cfg_inline = copy.deepcopy(CFG)
+            cfg_inline["limits"] = {"max_calls": 10}
+            adv = _advice_artifact(req, "sec_advisor", summary="Checked boundary.")
+            res_inl, code_inl = run_model_planner(
+                req,
+                planner_config=cfg_inline,
+                trusted_profiles=KNOWN_INITIATIVE_PROFILES,
+                persona_overlay=ov,
+                inline_prompts=inline_v1,
+                transport=ScriptedTransport([brief, arch, adv, deliv]),
+            )
+            self.assertEqual(code_inl, 0)
+            bound_inl = bind_manager_run(
+                ws_root,
+                repository_id=req["repository"],
+                native_run_id="rs-1edac0-run",
+                planner_draft=res_inl["draft"],
+                planner_receipt=res_inl["receipt"],
+                planner_source_request=req,
+                inline_prompts=inline_v1,
+            )
+            inl_ns = bound_inl["run_namespace"]
+            inl_rev_raw = (Path(bound_inl["run_dir"]) / "checkpoints" / PLANNER_REVISION_FILENAME).read_text(encoding="utf-8")
+            self.assertNotIn("SECRET_INLINE_PROMPT_V1", inl_rev_raw)
+            self.assertIn("inline_prompts_sha256", json.loads(inl_rev_raw))
+
+            # Missing inline_prompts -> refused (invalid_cli).
+            with self.assertRaises(Refusal) as ctx_miss_inl:
+                resume_manager_run(
+                    ws_root,
+                    inl_ns,
+                    planner_config=cfg_inline,
+                    persona_overlay=ov,
+                    transport=ScriptedTransport([]),
+                )
+            self.assertEqual(ctx_miss_inl.exception.code, "invalid_cli")
+
+            # Swapped inline_prompts -> refused (stale_subject_ref).
+            with self.assertRaises(Refusal) as ctx_swap_inl:
+                resume_manager_run(
+                    ws_root,
+                    inl_ns,
+                    planner_config=cfg_inline,
+                    persona_overlay=ov,
+                    inline_prompts=inline_v2,
+                    transport=ScriptedTransport([]),
+                )
+            self.assertEqual(ctx_swap_inl.exception.code, "stale_subject_ref")
+
+            # Matching inline_prompts -> zero-call replay succeeds.
+            rep_inl = resume_manager_run(
+                ws_root,
+                inl_ns,
+                planner_config=cfg_inline,
+                persona_overlay=ov,
+                inline_prompts=inline_v1,
+                trusted_profiles=KNOWN_INITIATIVE_PROFILES,
+                transport=ScriptedTransport([]),
+            )
+            self.assertEqual(rep_inl["calls_made"], 0)
+
+            # Introducing inline_prompts onto a draft without inline_prompts_sha256 -> refused.
+            with self.assertRaises(Refusal) as ctx_intro_inl:
+                resume_manager_run(
+                    ws_root,
+                    ns,
+                    planner_config=CFG,
+                    inline_prompts=inline_v1,
+                    transport=ScriptedTransport([]),
+                )
+            self.assertEqual(ctx_intro_inl.exception.code, "stale_subject_ref")
+
 
 if __name__ == "__main__":
     unittest.main()

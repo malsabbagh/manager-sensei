@@ -421,6 +421,27 @@ def _extract_overlay_stage_metadata(persona_overlay: dict[str, Any] | Path | str
     return meta
 
 
+def _inline_prompts_digest(inline_prompts: dict[str, str] | None) -> str | None:
+    if inline_prompts is None:
+        return None
+    require(
+        isinstance(inline_prompts, dict),
+        "invalid_persona_overlay",
+        "inline_prompts must be a mapping of relative paths to text.",
+        2,
+    )
+    hashed: dict[str, str] = {}
+    for k, v in sorted(inline_prompts.items()):
+        require(
+            isinstance(k, str) and bool(k.strip()) and isinstance(v, str) and bool(v.strip()),
+            "invalid_persona_overlay",
+            "inline_prompts entries must have non-empty string keys and values.",
+            2,
+        )
+        hashed[k] = hashlib.sha256(v.strip().encode("utf-8")).hexdigest()
+    return sha(hashed)
+
+
 def _resolve_planner_stage_order(
     draft: dict[str, Any],
     *,
@@ -457,6 +478,21 @@ def _resolve_planner_stage_order(
         if sid and sid != "compile" and sid not in ordered:
             ordered.append(sid)
 
+    def _merge_ordered(seq: list[str]) -> None:
+        """Union seq into ordered while preserving relative position before known successors."""
+        for idx, sid in enumerate(seq):
+            if not sid or sid == "compile" or sid in ordered:
+                continue
+            insert_at: int | None = None
+            for nxt in seq[idx + 1:]:
+                if nxt in ordered:
+                    insert_at = ordered.index(nxt)
+                    break
+            if insert_at is not None:
+                ordered.insert(insert_at, sid)
+            else:
+                ordered.append(sid)
+
     eff_recipe = draft.get("effective_recipe")
     eff_stages = eff_recipe.get("stages") if isinstance(eff_recipe, dict) else None
     sources: list[Any] = [
@@ -474,12 +510,15 @@ def _resolve_planner_stage_order(
         for item in configured_stages:
             _register_entry(item)
 
+    # Union/merge all authoritative order sources rather than breaking on the first non-empty one (RS-68FF8F).
     for src in sources:
         if isinstance(src, (list, tuple)) and src:
+            ids: list[str] = []
             for item in src:
-                _add_unique(_register_entry(item))
-            if ordered:
-                break
+                sid = _register_entry(item)
+                if sid and sid != "compile":
+                    ids.append(sid)
+            _merge_ordered(ids)
 
     if not ordered:
         for builtin in _BUILTIN_PLANNER_STAGES:
@@ -498,8 +537,18 @@ def _resolve_planner_stage_order(
     for sid in stage_receipts_by_id:
         _add_unique(_register_entry(sid))
 
-    if isinstance(receipt, dict) and isinstance(receipt.get("held_at_stage"), str):
-        _add_unique(_register_entry(receipt["held_at_stage"]))
+    # Gate held_at_stage fallback so an older receipt naming a removed persona cannot emit a phantom checkpoint (RS-E6798F).
+    held_stage = receipt.get("held_at_stage") if isinstance(receipt, dict) else None
+    if isinstance(held_stage, str) and held_stage.strip():
+        hs = held_stage.strip()
+        known_draft_stages = set(stages.keys()) if isinstance(stages, dict) else set()
+        if (
+            hs in stage_meta
+            or hs in stage_receipts_by_id
+            or hs in known_draft_stages
+            or (not configured_stages and hs in _BUILTIN_PLANNER_STAGES)
+        ):
+            _add_unique(_register_entry(hs))
 
     return ordered, stage_meta, stage_receipts_by_id
 
@@ -508,6 +557,22 @@ def _has_open_clarifications(stage_name: str, artifact: dict[str, Any]) -> bool:
     key = _PLANNER_OPEN_ITEM_KEYS.get(stage_name, "questions")
     items = artifact.get(key)
     return isinstance(items, list) and len(items) > 0
+
+
+def _planner_checkpoint_state_key(ckpt: dict[str, Any]) -> tuple[Any, ...]:
+    out_shas = tuple(
+        str(ref.get("sha256") or "")
+        for ref in (ckpt.get("output_refs") or ())
+        if isinstance(ref, dict)
+    )
+    return (
+        ckpt.get("execution_state"),
+        ckpt.get("effect_certainty"),
+        ckpt.get("acknowledgment_state"),
+        ckpt.get("next_safe_action"),
+        ckpt.get("redacted_reason"),
+        out_shas,
+    )
 
 
 def _load_stored_planner_request(rdir: Path, rev_meta: dict[str, Any]) -> dict[str, Any] | None:
@@ -535,7 +600,20 @@ def _load_stored_planner_request(rdir: Path, rev_meta: dict[str, Any]) -> dict[s
         f"Stored planner source_request digest mismatch: expected {req_sha}, got {actual_sha}.",
         3,
     )
-    parsed = parse(raw)
+    try:
+        parsed = parse(raw)
+    except Refusal as exc:
+        raise Refusal(
+            "invalid_workspace_contract",
+            f"Stored planner source_request artifact is not valid JSON: {exc.message}",
+            3,
+        ) from exc
+    except Exception as exc:
+        raise Refusal(
+            "invalid_workspace_contract",
+            f"Stored planner source_request artifact could not be parsed ({type(exc).__name__}).",
+            3,
+        ) from exc
     require(
         isinstance(parsed, dict),
         "invalid_workspace_contract",
@@ -558,6 +636,8 @@ def _write_planner_draft_artifacts(
     clarifications: dict[str, Any] | None = None,
     configured_stages: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
     repository_id: str | None = None,
+    inline_prompts_sha256: str | None = None,
+    prior_revision: int | None = None,
     authority_mode: str = "native_authoritative",
     writer_eligibility: str = "eligible_native_owner",
 ) -> dict[str, Any]:
@@ -587,6 +667,8 @@ def _write_planner_draft_artifacts(
         "ordered_stages": list(stage_order),
         "recorded_at": now(),
     }
+    if inline_prompts_sha256 is not None:
+        rev_meta["inline_prompts_sha256"] = inline_prompts_sha256
     if source_request is not None:
         req_ref = _artifact_ref(
             rdir,
@@ -744,35 +826,43 @@ def _write_planner_draft_artifacts(
         }
         validate_checkpoint(ckpt, run_dir=rdir, verify_bytes=True)
         _atomic_write_json(ckpt_dir / f"planner_{safe_stage}.rev{revision}.checkpoint.json", ckpt)
-        ev_id = f"ev-planner-{safe_stage}-r{revision}-s{seq}"[:128]
-        ev = {
-            "schema": SCHEMA_EVENT,
-            "contract_version": CONTRACT_VERSION,
-            "workspace_id": workspace_id,
-            "product": MANAGER_PRODUCT,
-            "run_id": native_run_id,
-            "run_namespace": run_namespace,
-            "event_id": ev_id,
-            "native_sequence": seq,
-            "event_kind": ev_kind[:128],
-            "stage_id": stage_id,
-            "revision": revision,
-            "subject_ref": subject_ref,
-            "correlation_id": f"corr:{native_run_id}",
-            "causal_parent_event_ids": [prev_ev_id] if prev_ev_id else [],
-            "native_operation_id": op_id,
-            "artifact_refs": ev_art_refs,
-            "acknowledgment_state": ack_st,
-            "next_safe_action": nxt_act,
-            "summary": summary[:512],
-            "emitted_at": now(),
-            "record_authority": "immutable_export",
-            "contains_secrets": False,
-            "contains_raw_prompt": False,
-        }
-        validate_event(ev)
-        events.append(ev)
-        prev_ev_id = ev_id
+        skip_duplicate_event = False
+        if prior_revision is not None and ev_kind.endswith((".skipped.v1", ".pending.v1")):
+            prior_ckpt_path = ckpt_dir / f"planner_{safe_stage}.rev{prior_revision}.checkpoint.json"
+            if prior_ckpt_path.exists() and not prior_ckpt_path.is_symlink():
+                prior_ckpt = parse(prior_ckpt_path.read_bytes())
+                if isinstance(prior_ckpt, dict) and _planner_checkpoint_state_key(prior_ckpt) == _planner_checkpoint_state_key(ckpt):
+                    skip_duplicate_event = True
+        if not skip_duplicate_event:
+            ev_id = f"ev-planner-{safe_stage}-r{revision}-s{seq}"[:128]
+            ev = {
+                "schema": SCHEMA_EVENT,
+                "contract_version": CONTRACT_VERSION,
+                "workspace_id": workspace_id,
+                "product": MANAGER_PRODUCT,
+                "run_id": native_run_id,
+                "run_namespace": run_namespace,
+                "event_id": ev_id,
+                "native_sequence": seq,
+                "event_kind": ev_kind[:128],
+                "stage_id": stage_id,
+                "revision": revision,
+                "subject_ref": subject_ref,
+                "correlation_id": f"corr:{native_run_id}",
+                "causal_parent_event_ids": [prev_ev_id] if prev_ev_id else [],
+                "native_operation_id": op_id,
+                "artifact_refs": ev_art_refs,
+                "acknowledgment_state": ack_st,
+                "next_safe_action": nxt_act,
+                "summary": summary[:512],
+                "emitted_at": now(),
+                "record_authority": "immutable_export",
+                "contains_secrets": False,
+                "contains_raw_prompt": False,
+            }
+            validate_event(ev)
+            events.append(ev)
+            prev_ev_id = ev_id
         if out_refs:
             prev_out_ref = out_refs[0]
 
@@ -883,6 +973,50 @@ def _write_planner_draft_artifacts(
     return {"subject_ref": subject_ref, "events": events, "revision": revision, "stage_order": stage_order}
 
 
+def _persist_planner_resume(
+    root: Path,
+    rdir: Path,
+    *,
+    workspace_id: str,
+    run_namespace: str,
+    manifest: dict[str, Any],
+    new_rev: int,
+    prior_rev: int,
+    draft: dict[str, Any],
+    receipt: dict[str, Any] | None,
+    planner_request: dict[str, Any],
+    clarifications: dict[str, Any] | None,
+    configured_stages: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None,
+    inline_prompts_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Single persistence helper for planner resume revisions (completed or held)."""
+    p_out = _write_planner_draft_artifacts(
+        rdir,
+        workspace_id=workspace_id,
+        run_namespace=run_namespace,
+        native_run_id=manifest["native_run_id"],
+        revision=new_rev,
+        draft=draft,
+        receipt=receipt,
+        source_request=planner_request,
+        clarifications=clarifications,
+        configured_stages=configured_stages,
+        repository_id=manifest["repository_id"],
+        inline_prompts_sha256=inline_prompts_sha256,
+        prior_revision=prior_rev,
+    )
+    if p_out["events"]:
+        events_path = rdir / "events" / "events.jsonl"
+        existing_bytes = events_path.read_bytes() if events_path.exists() else b""
+        _atomic_write_bytes(events_path, existing_bytes + b"".join(canonical(e) + b"\n" for e in p_out["events"]))
+    manifest["subject_ref"] = p_out["subject_ref"]
+    manifest["admitted_revision"] = new_rev
+    manifest["updated_at"] = now()
+    validate_run_manifest(manifest)
+    _atomic_write_json(rdir / RUN_MANIFEST_FILENAME, manifest)
+    return sync_manager_exports(root, run_namespace)
+
+
 def bind_manager_run(
     sensei_root: str | Path,
     *,
@@ -893,6 +1027,7 @@ def bind_manager_run(
     planner_draft: dict[str, Any] | None = None,
     planner_receipt: dict[str, Any] | None = None,
     planner_source_request: dict[str, Any] | None = None,
+    inline_prompts: dict[str, str] | None = None,
     design_snapshot: dict[str, Any] | None = None,
     story_snapshots: list[dict[str, Any]] | None = None,
     ticket_snapshots: list[dict[str, Any]] | None = None,
@@ -1097,6 +1232,7 @@ def bind_manager_run(
             receipt=planner_receipt,
             source_request=planner_source_request,
             repository_id=repository_id,
+            inline_prompts_sha256=_inline_prompts_digest(inline_prompts),
         )
         events_path = rdir / "events" / "events.jsonl"
         _atomic_write_bytes(events_path, b"".join(canonical(e) + b"\n" for e in p_out["events"]))
@@ -1817,6 +1953,33 @@ def resume_manager_run(
                 2,
             )
         old_rev = int(rev_meta.get("revision") or 1)
+        stored_inline_sha = rev_meta.get("inline_prompts_sha256")
+        if stored_inline_sha is not None:
+            require(
+                type(stored_inline_sha) is str and bool(HEX.fullmatch(stored_inline_sha)),
+                "invalid_workspace_contract",
+                "Stored inline_prompts_sha256 in planner-revision.json is not a valid SHA-256 digest.",
+                3,
+            )
+        incoming_inline_sha = _inline_prompts_digest(inline_prompts)
+        if stored_inline_sha is not None and incoming_inline_sha is None:
+            raise Refusal(
+                "invalid_cli",
+                "Bound planner draft requires matching inline_prompts to resume.",
+                2,
+            )
+        if incoming_inline_sha is not None and stored_inline_sha is None:
+            raise Refusal(
+                "stale_subject_ref",
+                "Cannot supply inline_prompts when the bound planner draft did not record inline_prompts_sha256.",
+                3,
+            )
+        if stored_inline_sha is not None and incoming_inline_sha != stored_inline_sha:
+            raise Refusal(
+                "stale_subject_ref",
+                "Supplied inline_prompts digest does not match bound inline_prompts_sha256.",
+                3,
+            )
         configured_stages = _extract_overlay_stage_metadata(persona_overlay)
         res, code = run_model_planner(
             planner_request,
@@ -1833,31 +1996,33 @@ def resume_manager_run(
         executed_stages = list(rcpt.get("executed_stages") or ())
         reused_stages = list(rcpt.get("reused_stages") or ())
         changed = bool(executed_stages)
-        if code != 0 or not isinstance(res.get("draft"), dict):
-            new_rev = old_rev
-            if changed and isinstance(res.get("draft"), dict):
-                new_rev = old_rev + 1
-                p_out = _write_planner_draft_artifacts(
-                    rdir,
-                    workspace_id=ws_id,
-                    run_namespace=run_namespace,
-                    native_run_id=manifest["native_run_id"],
-                    revision=new_rev,
-                    draft=res["draft"],
-                    receipt=rcpt,
-                    source_request=planner_request,
-                    clarifications=clarifications,
-                    configured_stages=configured_stages,
-                    repository_id=manifest["repository_id"],
-                )
-                events_path = rdir / "events" / "events.jsonl"
-                existing_bytes = events_path.read_bytes() if events_path.exists() else b""
-                _atomic_write_bytes(events_path, existing_bytes + b"".join(canonical(e) + b"\n" for e in p_out["events"]))
-                manifest["subject_ref"] = p_out["subject_ref"]
-                manifest["admitted_revision"] = new_rev
-                manifest["updated_at"] = now()
-                _atomic_write_json(rdir / RUN_MANIFEST_FILENAME, manifest)
-                sync_manager_exports(root, run_namespace)
+        draft_out = res.get("draft")
+        if changed and not isinstance(draft_out, dict):
+            raise Refusal(
+                "invalid_workspace_contract",
+                "Planner executed stage(s) without returning a persistable draft.",
+                3,
+            )
+        new_rev = old_rev + 1 if changed else old_rev
+        synced: dict[str, Any] | None = None
+        if changed:
+            assert isinstance(draft_out, dict)
+            synced = _persist_planner_resume(
+                root,
+                rdir,
+                workspace_id=ws_id,
+                run_namespace=run_namespace,
+                manifest=manifest,
+                new_rev=new_rev,
+                prior_rev=old_rev,
+                draft=draft_out,
+                receipt=rcpt,
+                planner_request=planner_request,
+                clarifications=clarifications,
+                configured_stages=configured_stages,
+                inline_prompts_sha256=incoming_inline_sha,
+            )
+        if code != 0 or not isinstance(draft_out, dict):
             return {
                 "mode": "planner_stage",
                 "status": "held",
@@ -1871,29 +2036,8 @@ def resume_manager_run(
                 "exit_code": code,
                 "approvals_granted": 0,
             }
-        new_rev = old_rev + 1 if changed else old_rev
-        if changed:
-            p_out = _write_planner_draft_artifacts(
-                rdir,
-                workspace_id=ws_id,
-                run_namespace=run_namespace,
-                native_run_id=manifest["native_run_id"],
-                revision=new_rev,
-                draft=res["draft"],
-                receipt=rcpt,
-                source_request=planner_request,
-                clarifications=clarifications,
-                configured_stages=configured_stages,
-                repository_id=manifest["repository_id"],
-            )
-            events_path = rdir / "events" / "events.jsonl"
-            existing_bytes = events_path.read_bytes() if events_path.exists() else b""
-            _atomic_write_bytes(events_path, existing_bytes + b"".join(canonical(e) + b"\n" for e in p_out["events"]))
-            manifest["subject_ref"] = p_out["subject_ref"]
-            manifest["admitted_revision"] = new_rev
-            manifest["updated_at"] = now()
-            _atomic_write_json(rdir / RUN_MANIFEST_FILENAME, manifest)
-        synced = sync_manager_exports(root, run_namespace)
+        if synced is None:
+            synced = sync_manager_exports(root, run_namespace)
         return {
             "mode": "planner_stage",
             "status": rcpt["status"],
