@@ -433,6 +433,22 @@ class RetryCliWorkflow(unittest.TestCase):
         bad_fid["findings"][0]["finding_id"] = "a" * 64
         self.assertIn("import_error", self.import_report("s9", "gateway", sign(bad_fid), code=3))
 
+        # 5) Omitted ordered_factors step (RS-DF8B0A)
+        bad_factors = copy.deepcopy(r9)
+        bad_factors["retry_assessments"][0]["ordered_factors"].pop()
+        self.assertIn("import_error", self.import_report("s9", "gateway", sign(bad_factors), code=3))
+
+        # 6) Forged extra anchor outside frozen retry_policy.path (RS-E3C1DE)
+        bad_anchor = copy.deepcopy(r9)
+        bad_anchor["findings"][0]["evidence"].append(dict(
+            repo_id="gateway",
+            path="docs/resilience.md",
+            blob=blob_of(self.gateway, self.gw_pin["commit"], "docs/resilience.md"),
+            line=1,
+            end_line=1,
+        ))
+        self.assertIn("import_error", self.import_report("s9", "gateway", sign(bad_anchor), code=3))
+
         out9 = self.import_report("s9", "gateway", r9, code=3)
         self.assertEqual(out9["counts"], {"confirmed_drift": 3})
 

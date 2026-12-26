@@ -114,6 +114,10 @@ def _validate_retry_fields(obj, rule):
           "Invalid ordered_factors.")
     for factor in obj["ordered_factors"]:
         _validate_retry_factor(factor)
+    expected_path = [(step["repo_id"], step["layer"]) for step in rp["path"]]
+    actual_path = [(f["repo"], f["layer"]) for f in obj["ordered_factors"]]
+    check(actual_path == expected_path,
+          "ordered_factors must match frozen retry_policy.path order.")
     _validate_retry_obligations(obj["obligations"])
     reasons = obj["unknown_reasons"]
     check(type(reasons) is list and len(reasons) <= 1000, "Invalid unknown_reasons.")
@@ -242,6 +246,9 @@ def validate(raw, req, locations, expected_digest):
         if is_retry:
             anchors(f["evidence"], key[1], rule)
             check(f["evidence"][0] == row["evidence"][0], "Retry finding lacks matching anchor.")
+            allowed_path = {(step["repo_id"], step["module"]) for step in rule["retry_policy"]["path"]}
+            check(all((a["repo_id"], a["path"]) in allowed_path for a in f["evidence"]),
+                  "Retry finding anchor outside frozen retry_policy.path.")
             check(f["finding_id"] == digest([f["rule_id"], f["operation"], f["dependency"], f["obligation"]]),
                   "Wrong finding ID.")
         else:

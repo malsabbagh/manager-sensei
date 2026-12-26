@@ -70,13 +70,18 @@ def _rule_coverage_complete(data, assessment):
     states = {r["repo_id"]: r["state"] for r in data["repositories"]}
     if states.get(rid) != "complete":
         return False, "incomplete_subject"
-    missing_peers = [repo for repo in _path_repos(data, rule_id) if states.get(repo) != "complete"]
+    path_repos = _path_repos(data, rule_id)
+    missing_peers = [repo for repo in path_repos if states.get(repo) != "complete"]
     if missing_peers:
         return False, "missing_peer:" + ",".join(missing_peers)
+    scope_repos = {rid, *path_repos}
     rows = [c for c in data["coverage"] if c["repo_id"] == rid and c["rule_id"] == rule_id]
     if not rows or any(c["status"] != "assessed" for c in rows):
         return False, "incomplete_coverage"
-    inv_gaps = [g for g in data["gaps"] if g.get("repo_id") == rid and g.get("rule_id") in (None, "_inventory")]
+    peer_cov_gaps = [c for c in data["coverage"] if c["repo_id"] in path_repos and c["status"] != "assessed"]
+    if peer_cov_gaps:
+        return False, "incomplete_peer_coverage"
+    inv_gaps = [g for g in data["gaps"] if g.get("repo_id") in scope_repos and g.get("rule_id") in (None, "_inventory")]
     if inv_gaps:
         return False, "incomplete_inventory"
     return True, None
