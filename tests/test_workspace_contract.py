@@ -52,12 +52,23 @@ def _write_json(path: Path, obj: dict) -> None:
 
 class WorkspaceContractTests(unittest.TestCase):
     def test_all_schemas_are_closed_draft_2020_12(self):
+        def check_closed_objects(node, where):
+            if isinstance(node, dict):
+                if node.get("type") == "object" and "properties" in node:
+                    self.assertIs(node.get("additionalProperties"), False, f"{where} must set additionalProperties: false")
+                for k, v in node.items():
+                    if k in ("properties", "$defs"):
+                        for pk, pv in v.items():
+                            check_closed_objects(pv, f"{where}.{k}.{pk}")
+                    elif k == "items":
+                        check_closed_objects(v, f"{where}.items")
+
         schema_files = sorted(SCHEMAS_DIR.glob("*.json"))
         self.assertEqual(len(schema_files), 8)
         for sf in schema_files:
             doc = json.loads(sf.read_text(encoding="utf-8"))
             self.assertEqual(doc["$schema"], "https://json-schema.org/draft/2020-12/schema")
-            self.assertIs(doc["additionalProperties"], False, sf.name)
+            check_closed_objects(doc, sf.name)
 
     def test_golden_fixture_manifest_and_all_entries_verify(self):
         res = verify_fixture_manifest(MANIFEST_PATH)
@@ -133,6 +144,38 @@ class WorkspaceContractTests(unittest.TestCase):
             with self.assertRaises(Refusal) as ctx:
                 resolve_sensei_root(env={"SENSEI_DIR": "   "})
             self.assertEqual(ctx.exception.code, "invalid_workspace_root")
+
+            # Empty-string SENSEI_DIR refused.
+            with self.assertRaises(Refusal) as ctx:
+                resolve_sensei_root(env={"SENSEI_DIR": ""})
+            self.assertEqual(ctx.exception.code, "invalid_workspace_root")
+
+            # Non-string config workspace.root refused.
+            with self.assertRaises(Refusal) as ctx:
+                resolve_sensei_root(env={}, config_path=cfg_file, config_data={"workspace": {"root": 123}})
+            self.assertEqual(ctx.exception.code, "invalid_workspace_root")
+
+            # Relative config workspace.root without config_path anchor refused.
+            with self.assertRaises(Refusal) as ctx:
+                resolve_sensei_root(env={}, config_data={"workspace": {"root": "./rel-ws"}})
+            self.assertEqual(ctx.exception.code, "invalid_workspace_root")
+
+            # Repeated identical explicit CLI roots succeed.
+            r_dup = resolve_sensei_root(explicit_roots=[str(ws_cli), str(ws_cli)], env={})
+            self.assertEqual(r_dup["source"], "cli")
+            self.assertEqual(Path(r_dup["root"]).resolve(), ws_cli.resolve())
+
+            # Intermediate symlink directory and 'link/../target' traversal refused (RS-F0633B).
+            real_target = base / "real-target"
+            real_target.mkdir()
+            linked_parent = base / "linked-parent"
+            linked_parent.symlink_to(real_target)
+            with self.assertRaises(Refusal) as ctx:
+                resolve_sensei_root(cli_sensei_dir=str(linked_parent / "sub"), env={})
+            self.assertEqual(ctx.exception.code, "unsafe_workspace_path")
+            with self.assertRaises(Refusal) as ctx:
+                resolve_sensei_root(cli_sensei_dir=str(linked_parent / ".." / "rel-ws"), env={})
+            self.assertEqual(ctx.exception.code, "unsafe_workspace_path")
 
     def test_run_namespaces_prevent_collision_and_traversal(self):
         ns_a = derive_run_namespace("run-001", "github:org/repo-a")
@@ -216,6 +259,62 @@ class WorkspaceContractTests(unittest.TestCase):
         with self.assertRaises(Refusal) as ctx:
             order_events_causally([events[0], tampered])
         self.assertEqual(ctx.exception.code, "corrupt_event_log")
+
+        # Empty event list reports causal_order_status == "empty".
+        empty_res = order_events_causally([])
+        self.assertEqual(empty_res["causal_order_status"], "empty")
+        self.assertEqual(empty_res["events"], [])
+
+        # Self-referential causal parent cycle fails closed.
+        self_cycle = dict(events[0], causal_parent_event_ids=[events[0]["event_id"]])
+        with self.assertRaises(Refusal) as ctx:
+            order_events_causally([self_cycle])
+        self.assertEqual(ctx.exception.code, "corrupt_event_log")
+
+        # Duplicate native_sequence with distinct event_id per producer fails closed.
+        dup_seq = dict(events[1], native_sequence=events[0]["native_sequence"])
+        with self.assertRaises(Refusal) as ctx:
+            order_events_causally([events[0], dup_seq])
+        self.assertEqual(ctx.exception.code, "corrupt_event_log")
+
+    def test_snapshot_authority_refusal_fixture_tamper_and_spliced_event(self):
+        # validate_snapshot_record rejects mutates_native_authority=True.
+        snap = json.loads((FIXTURES_DIR / "valid" / "design-snapshot.json").read_text(encoding="utf-8"))
+        with self.assertRaises(Refusal) as ctx:
+            validate_snapshot_record(dict(snap, mutates_native_authority=True))
+        self.assertEqual(ctx.exception.code, "authority_escalation_refused")
+
+        # verify_fixture_manifest rejects tampered byte count / digest on copied fixture tree.
+        import shutil
+        with TemporaryDirectory() as tmp:
+            fake_repo = Path(tmp)
+            copy_dir = fake_repo / "fixtures" / "workspace-v1"
+            shutil.copytree(FIXTURES_DIR, copy_dir)
+            shutil.copytree(SCHEMAS_DIR, fake_repo / "schemas" / "workspace-v1")
+            (fake_repo / "docs").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(REPO_ROOT / "docs" / "checkpoint-workspace-v1.md", fake_repo / "docs" / "checkpoint-workspace-v1.md")
+            target = copy_dir / "valid" / "workspace-root-v1.json"
+            target.write_text(target.read_text(encoding="utf-8") + " ", encoding="utf-8")
+            with self.assertRaises(Refusal) as ctx:
+                verify_fixture_manifest(copy_dir / "MANIFEST.json")
+            self.assertEqual(ctx.exception.code, "artifact_size_mismatch")
+
+        # Spliced event with mismatched run_id inside a run's events/ is flagged corrupt (RS-304D2E).
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws_root = json.loads((FIXTURES_DIR / "valid" / "workspace-root-v1.json").read_text())
+            _write_json(root / WORKSPACE_ROOT_FILENAME, ws_root)
+            manifest = json.loads((FIXTURES_DIR / "valid" / "manager-run-manifest.json").read_text())
+            rdir = run_directory(root, "manager-sensei", manifest["run_namespace"])
+            _write_json(rdir / RUN_MANIFEST_FILENAME, manifest)
+            ev = json.loads((FIXTURES_DIR / "valid" / "events-causal-and-concurrent.jsonl").read_text().splitlines()[0])
+            ev["run_id"] = "other-run-spliced"
+            ev_path = rdir / "events" / "events.jsonl"
+            ev_path.parent.mkdir(parents=True, exist_ok=True)
+            ev_path.write_text(json.dumps(ev) + "\n", encoding="utf-8")
+            derived = rebuild_derived_status(root, verify_artifacts=True)
+            self.assertEqual(derived["products"]["manager-sensei"]["presence"], "corrupt")
+            self.assertTrue(any(i["code"] == "corrupt_event_log" for i in derived["issues"]))
 
     def test_rebuild_derived_status_absent_peers_and_incompatible_version(self):
         with TemporaryDirectory() as tmp:

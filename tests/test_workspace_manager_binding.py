@@ -128,6 +128,11 @@ class WorkspaceManagerBindingTests(unittest.TestCase):
         for st in caps["stages"]:
             self.assertEqual(st["hold"], "supported")
             self.assertIs(st["read_only_copy_resumable"], False)
+        tampered = json.loads(json.dumps(caps))
+        tampered["stages"][0]["read_only_copy_resumable"] = True
+        with self.assertRaises(Refusal) as ctx:
+            validate_capability_matrix(tampered)
+        self.assertEqual(ctx.exception.code, "readonly_copy_cannot_write")
 
     def test_non_destructive_adoption_and_rollback_preserves_original_db(self):
         with TemporaryDirectory() as tmp:

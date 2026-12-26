@@ -185,8 +185,77 @@ def _scan_no_secrets(value: Any, where: str) -> None:
             _scan_no_secrets(item, f"{where}[{idx}]")
 
 
-def _require_regular_non_symlink_path(path: Path, *, allow_missing: bool = False, expect_dir: bool = False) -> os.stat_result | None:
-    """Reject symlink components on the target itself."""
+_OS_SYMLINK_ALIASES = frozenset({
+    ("/var", "/private/var"),
+    ("/tmp", "/private/tmp"),
+    ("/etc", "/private/etc"),
+})
+MAX_UNRELATED_PAIRS = 256
+
+
+def _is_os_symlink_alias(component_path: Path) -> bool:
+    """Allow only canonical Darwin root aliases (/var, /tmp, /etc -> /private/*)."""
+    try:
+        target = os.readlink(component_path)
+    except OSError:
+        return False
+    cur = os.path.normpath(str(component_path))
+    resolved = os.path.normpath(os.path.join(os.path.dirname(cur), target))
+    return (cur, resolved) in _OS_SYMLINK_ALIASES
+
+
+def _reject_intermediate_symlinks(path: Path, *, anchor: Path | None = None) -> None:
+    """Reject symlink components along path (walking every component from anchor or root)."""
+    raw_str = str(path)
+    require("\x00" not in raw_str, "unsafe_workspace_path", "Path must not contain NUL bytes.", 3)
+    if anchor is not None:
+        raw_anchor = Path(anchor)
+        # Check relative components beneath anchor without crossing '..' or symlinks.
+        cur = raw_anchor
+        try:
+            rel_parts = path.relative_to(raw_anchor).parts
+        except ValueError as exc:
+            raise Refusal("unsafe_workspace_path", f"Path escapes anchor directory: {path}.", 3) from exc
+        for part in rel_parts:
+            if part == ".":
+                continue
+            if part == "..":
+                raise Refusal("unsafe_workspace_path", f"Path traversal component '..' refused: {path}.", 3)
+            cur = cur / part
+            try:
+                st = os.lstat(cur)
+            except FileNotFoundError:
+                break
+            require(not stat.S_ISLNK(st.st_mode), "unsafe_workspace_path", f"Symlink path component is refused: {cur}.", 3)
+        return
+
+    # Walk raw unresolved components in order so 'base/link/../file' is caught before normpath.
+    abs_raw = path if path.is_absolute() else (Path.cwd() / path)
+    cur = Path(abs_raw.anchor) if abs_raw.anchor else Path(".")
+    for part in abs_raw.parts[1:] if abs_raw.anchor else abs_raw.parts:
+        if part == ".":
+            continue
+        if part == "..":
+            cur = cur.parent
+            continue
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            break
+        if stat.S_ISLNK(st.st_mode) and not _is_os_symlink_alias(cur):
+            raise Refusal("unsafe_workspace_path", f"Symlink path component is refused: {cur}.", 3)
+
+
+def _require_regular_non_symlink_path(
+    path: Path,
+    *,
+    allow_missing: bool = False,
+    expect_dir: bool = False,
+    anchor: Path | None = None,
+) -> os.stat_result | None:
+    """Reject symlink components on intermediates and on the target path itself."""
+    _reject_intermediate_symlinks(path, anchor=anchor)
     try:
         st = os.lstat(path)
     except FileNotFoundError:
@@ -201,8 +270,8 @@ def _require_regular_non_symlink_path(path: Path, *, allow_missing: bool = False
     return st
 
 
-def _load_json_no_symlink(path: Path, *, max_bytes: int = 16 * 1024 * 1024) -> Any:
-    st = _require_regular_non_symlink_path(path, allow_missing=False, expect_dir=False)
+def _load_json_no_symlink(path: Path, *, max_bytes: int = 16 * 1024 * 1024, anchor: Path | None = None) -> Any:
+    st = _require_regular_non_symlink_path(path, allow_missing=False, expect_dir=False, anchor=anchor)
     assert st is not None
     require(st.st_size <= max_bytes, "invalid_workspace_contract", f"File exceeds byte limit: {path.name}.", 2)
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
@@ -274,9 +343,9 @@ def _check_root_value(raw: Any, source: str) -> str:
 
 
 def _validate_resolved_root_path(path: Path) -> Path:
+    _reject_intermediate_symlinks(path)
     if path.exists() or path.is_symlink():
         _require_regular_non_symlink_path(path, allow_missing=False, expect_dir=True)
-    # Also ensure no parent symlink trick on target name itself.
     return path.resolve(strict=False)
 
 
@@ -495,12 +564,19 @@ def validate_artifact_ref(doc: Any, *, run_dir: str | Path | None = None, verify
     if verify_bytes:
         require(run_dir is not None, "artifact_missing", "run_dir is required when verify_bytes=True.", 3)
         assert run_dir is not None
-        blob_path = Path(run_dir) / rel
+        anchor_dir = Path(run_dir)
+        blob_path = anchor_dir / rel
+        _reject_intermediate_symlinks(blob_path, anchor=anchor_dir)
         if not blob_path.exists() and not blob_path.is_symlink():
             raise Refusal("artifact_missing", f"Artifact blob missing: {rel}.", 3)
-        st = _require_regular_non_symlink_path(blob_path, allow_missing=False, expect_dir=False)
+        st = _require_regular_non_symlink_path(blob_path, allow_missing=False, expect_dir=False, anchor=anchor_dir)
         assert st is not None
-        raw = blob_path.read_bytes()
+        fd = os.open(blob_path, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            with os.fdopen(fd, "rb") as fh:
+                raw = fh.read()
+        except OSError as exc:
+            raise Refusal("unsafe_workspace_path", f"Cannot safely read artifact blob: {digest}.", 3) from exc
         require(len(raw) == size, "artifact_size_mismatch", f"Artifact size mismatch for {digest}: expected {size}, got {len(raw)}.", 3)
         actual_sha = hashlib.sha256(raw).hexdigest()
         require(actual_sha == digest, "artifact_digest_mismatch", f"Artifact SHA-256 mismatch: expected {digest}, got {actual_sha}.", 3)
@@ -986,10 +1062,14 @@ def order_events_causally(raw_events: Sequence[dict[str, Any]]) -> dict[str, Any
     unrelated_pairs: list[list[str]] = []
     sorted_keys = sorted(deduped.keys())
     for i in range(len(sorted_keys)):
+        if len(unrelated_pairs) >= MAX_UNRELATED_PAIRS:
+            break
         for j in range(i + 1, len(sorted_keys)):
             a, b = sorted_keys[i], sorted_keys[j]
             if b not in reachable[a] and a not in reachable[b]:
                 unrelated_pairs.append([a, b])
+                if len(unrelated_pairs) >= MAX_UNRELATED_PAIRS:
+                    break
 
     timeline = [
         {
@@ -1194,7 +1274,15 @@ def rebuild_derived_status(
             try:
                 run_events = _read_jsonl_events(rdir / "events")
                 for ev in run_events:
-                    require(ev["workspace_id"] == ws_id and ev["product"] == product and ev["run_namespace"] == rdir.name, "corrupt_event_log", "Event identity does not match run manifest.", 3)
+                    require(
+                        ev["workspace_id"] == ws_id
+                        and ev["product"] == product
+                        and ev["run_namespace"] == rdir.name
+                        and ev["run_id"] == manifest["native_run_id"],
+                        "corrupt_event_log",
+                        "Event identity does not match run manifest.",
+                        3,
+                    )
                     all_events.append(ev)
             except Refusal as exc:
                 run_presence = "corrupt"
