@@ -448,6 +448,89 @@ class TestNativeCodeAdapter(unittest.TestCase):
         )
         self.assertIn("build_lineage_not_verified:mismatch", unver_br["reasons"])
 
+    def test_real_code_sensei_integrity_and_handoff_shape(self) -> None:
+        real_rec = {
+            "schema": "sensei.code.integrity-receipt/1.0",
+            "status": "verified_pass",
+            "subject": {
+                "repository_id": REPO_ID,
+                "base_commit": BASE,
+                "commit": CAND,
+                "tree": TREE,
+                "diff_sha256": DIFF_SHA,
+            },
+            "git_inventory": {
+                "touched_paths": ["manager_sensei/initiative_cli.py"],
+                "entries": [
+                    {
+                        "old_path": "manager_sensei/initiative_cli.py",
+                        "new_path": "manager_sensei/initiative_cli.py",
+                        "status": "M",
+                    }
+                ],
+            },
+            "working_inventory": {
+                "untracked_product_files": [],
+            },
+        }
+        real_handoff = {
+            "schema": "sensei.code.candidate-handoff/1.0",
+            "integrity_status": "verified_pass",
+            "subject": {
+                "repo": REPO_ID,
+                "base": BASE,
+                "head": CAND,
+                "tree": TREE,
+                "diff_sha256": DIFF_SHA,
+            },
+        }
+        res = import_native_code_receipt(
+            integrity_receipt_doc=real_rec,
+            handoff_doc=real_handoff,
+            expected_subject={
+                "repository": REPO_ID,
+                "base_commit": BASE,
+                "candidate_commit": CAND,
+                "tree": TREE,
+                "diff_sha256": DIFF_SHA,
+            },
+            allowed_paths=["manager_sensei/initiative_cli.py"],
+            producer_version="0.1.0a1",
+        )
+        self.assertEqual(res["outcome"], "passed", res["reasons"])
+        self.assertEqual(res["changed_paths"], ["manager_sensei/initiative_cli.py"])
+        self.assertEqual(res["subject"]["candidate_commit"], CAND)
+
+        # Handoff-only subject binding (repo/base/head) also works cleanly.
+        rec_no_subj = dict(real_rec)
+        del rec_no_subj["subject"]
+        res_ho = import_native_code_receipt(
+            integrity_receipt_doc=rec_no_subj,
+            handoff_doc=real_handoff,
+            expected_subject={
+                "repository": REPO_ID,
+                "base_commit": BASE,
+                "candidate_commit": CAND,
+                "tree": TREE,
+                "diff_sha256": DIFF_SHA,
+            },
+            allowed_paths=["manager_sensei/initiative_cli.py"],
+        )
+        self.assertEqual(res_ho["outcome"], "passed", res_ho["reasons"])
+
+        # Out-of-scope rename old_path and untracked_product_files must fail closed.
+        rec_bad = copy.deepcopy(real_rec)
+        rec_bad["git_inventory"]["entries"][0]["old_path"] = "secret/other.py"
+        rec_bad["working_inventory"]["untracked_product_files"] = ["evil.py"]
+        res_bad = import_native_code_receipt(
+            integrity_receipt_doc=rec_bad,
+            handoff_doc=real_handoff,
+            allowed_paths=["manager_sensei/initiative_cli.py"],
+        )
+        self.assertEqual(res_bad["outcome"], "incomplete")
+        self.assertIn("out_of_scope_path:secret/other.py", res_bad["reasons"])
+        self.assertIn("out_of_scope_path:evil.py", res_bad["reasons"])
+
 
 class TestStrictNativeDeliveryLedger(unittest.TestCase):
     def _build_native_initiative(self, tmp: Path, mutate: str | None = None) -> tuple[InitiativeJournal, Path]:

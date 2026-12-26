@@ -714,10 +714,37 @@ def import_native_code_receipt(
     untracked_paths: list[str] = []
     if isinstance(rec, dict):
         inv = rec.get("inventory") if isinstance(rec.get("inventory"), dict) else {}
-        raw_changed = rec.get("changed_paths") if isinstance(rec.get("changed_paths"), list) else inv.get("changed_paths")
-        raw_untracked = rec.get("untracked_paths") if isinstance(rec.get("untracked_paths"), list) else inv.get("untracked_paths")
+        git_inv = rec.get("git_inventory") if isinstance(rec.get("git_inventory"), dict) else {}
+        work_inv = rec.get("working_inventory") if isinstance(rec.get("working_inventory"), dict) else {}
+        raw_changed = (
+            rec.get("changed_paths")
+            if isinstance(rec.get("changed_paths"), list)
+            else (
+                inv.get("changed_paths")
+                if isinstance(inv.get("changed_paths"), list)
+                else git_inv.get("touched_paths")
+            )
+        )
+        raw_untracked = (
+            rec.get("untracked_paths")
+            if isinstance(rec.get("untracked_paths"), list)
+            else (
+                inv.get("untracked_paths")
+                if isinstance(inv.get("untracked_paths"), list)
+                else work_inv.get("untracked_product_files")
+            )
+        )
         if isinstance(raw_changed, list):
             changed_paths = [p for p in raw_changed if isinstance(p, str) and p]
+        if isinstance(git_inv.get("entries"), list):
+            entry_paths: list[str] = []
+            for entry in git_inv["entries"]:
+                if isinstance(entry, dict):
+                    for key in ("old_path", "new_path"):
+                        val = entry.get(key)
+                        if isinstance(val, str) and val:
+                            entry_paths.append(val)
+            changed_paths = _dedupe(changed_paths + entry_paths)
         if isinstance(raw_untracked, list):
             untracked_paths = [p for p in raw_untracked if isinstance(p, str) and p]
         all_paths = _dedupe(changed_paths + untracked_paths)
@@ -739,10 +766,25 @@ def import_native_code_receipt(
     for doc in (rec, handoff_doc):
         if not isinstance(doc, dict):
             continue
-        cand = doc.get("candidate") if isinstance(doc.get("candidate"), dict) else doc
-        observed_subject["repository"] = observed_subject["repository"] or cand.get("repository_id") or cand.get("repository")
-        observed_subject["base_commit"] = observed_subject["base_commit"] or cand.get("base_commit")
-        observed_subject["candidate_commit"] = observed_subject["candidate_commit"] or cand.get("commit") or cand.get("candidate_commit")
+        if isinstance(doc.get("candidate"), dict):
+            cand = doc["candidate"]
+        elif isinstance(doc.get("subject"), dict):
+            cand = doc["subject"]
+        else:
+            cand = doc
+        observed_subject["repository"] = (
+            observed_subject["repository"]
+            or cand.get("repository_id")
+            or cand.get("repository")
+            or cand.get("repo")
+        )
+        observed_subject["base_commit"] = observed_subject["base_commit"] or cand.get("base_commit") or cand.get("base")
+        observed_subject["candidate_commit"] = (
+            observed_subject["candidate_commit"]
+            or cand.get("commit")
+            or cand.get("candidate_commit")
+            or cand.get("head")
+        )
         observed_subject["tree"] = observed_subject["tree"] or cand.get("tree")
         observed_subject["diff_sha256"] = observed_subject["diff_sha256"] or cand.get("diff_sha256")
     if isinstance(expected_subject, dict):
