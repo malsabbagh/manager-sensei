@@ -1076,6 +1076,13 @@ def run_model_planner(
             "stage_receipts": stage_receipts,
             "delivery_authorized": False,
         }
+        if workflow.overlay_used:
+            draft["recipe_id"] = workflow.recipe_id
+            draft["overlay_sha256"] = workflow.overlay_sha256
+            draft["ordered_stages"] = list(workflow.stage_ids)
+            receipt["recipe_id"] = workflow.recipe_id
+            receipt["overlay_sha256"] = workflow.overlay_sha256
+            receipt["ordered_stages"] = list(workflow.stage_ids)
         return {
             "valid": False,
             "plan": None,

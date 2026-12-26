@@ -99,6 +99,10 @@ def register_workspace_parser(sub) -> None:
     p.add_argument("--revision", type=int, default=None)
     p.add_argument("--expected-subject-ref", help="Current run subject_ref from workspace inspect.")
     p.add_argument("--handoff-id", help="Exact native_operation_id from workspace inspect for initiative:* stages only.")
+    p.add_argument("--planner-request", default=None, help="JSON file containing the initiative planner request (optional when source_request_ref is stored).")
+    p.add_argument("--planner-config", default=None, help="JSON file defining planner routes and budgets for planner_draft resume.")
+    p.add_argument("--clarifications", default=None, help="Optional JSON file containing owner answers/decisions for planner_draft resume.")
+    p.add_argument("--persona-overlay", default=None, help="Optional JSON file path for a sensei.manager.persona-overlay/1 configuration.")
 
     p = ws_sub.add_parser("timeline", help="Rebuild and render read-only causal timeline across all products.")
     _add_root_flags(p)
@@ -166,6 +170,20 @@ def execute_workspace(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         ), 0
     if sub == "resume":
         root = _resolve_required_root(args)
+        planner_flags_set = any(
+            getattr(args, name, None) is not None
+            for name in ("planner_request", "planner_config", "clarifications", "persona_overlay")
+        )
+        if planner_flags_set and args.handoff_id is not None:
+            raise Refusal(
+                "stage_mismatch",
+                "Planner flags (--planner-request, --planner-config, --clarifications, --persona-overlay) cannot be combined with --handoff-id.",
+                3,
+            )
+        planner_request = load(args.planner_request) if args.planner_request else None
+        planner_config = load(args.planner_config) if args.planner_config else None
+        clarifications = load(args.clarifications) if args.clarifications else None
+        persona_overlay = args.persona_overlay
         res = resume_manager_run(
             root,
             args.run_namespace,
@@ -174,6 +192,10 @@ def execute_workspace(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             revision=args.revision,
             expected_subject_ref=args.expected_subject_ref,
             handoff_id=args.handoff_id,
+            planner_request=planner_request,
+            planner_config=planner_config,
+            clarifications=clarifications,
+            persona_overlay=persona_overlay,
         )
         code = 3 if res.get("next_safe_action") == "hold" else 0
         return res, code
