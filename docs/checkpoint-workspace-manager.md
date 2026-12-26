@@ -46,11 +46,13 @@ A story uses its story revision. A handoff without one uses the plan
 revision at the time of its original request. Later approvals cannot
 move a baseline to a new revision. The checkpoint retains the original
 plan input and subject. The top-level subject describes the last sync.
-A scoped resume always requires agreement between the last synced
-manifest and the active native plan. This check also applies when
-`--expected-subject-ref` is omitted. Supplying the option additionally
-checks the caller's value against both. After a plan change, sync and
-inspect again before choosing a handoff.
+Omitting `--expected-subject-ref` on a scoped resume means trusting the
+last successful sync. Manager checks its subject against the native
+plan and rechecks the digest and revision before each write. Another
+operator may have synced a newer subject since your inspection. Supply
+the top-level subject you inspected to require that exact value in both
+the manifest and the journal. After a plan change, sync and inspect
+again before choosing a handoff.
 
 Each supplied selector narrows recovery in the original journal. Select
 one pending operation with `--handoff-id` if several match. An unknown or
@@ -76,6 +78,14 @@ needs no historical plan lookup. For a handoff, the original creation
 event and its admitted plan revision must be available. Superseded
 plans remain usable for historical inspection. A later approval cannot
 supply an earlier missing binding.
+
+Planning-only v2 journals predate handoffs. The first native handoff
+writer (commit `ab6a8e9`) recorded an `initiative.advance.intent.v1`
+event in the same transaction as the handoff. A row without that intent
+has no verifiable origin. Sync refuses to publish an unverified
+checkpoint and leaves the last successful projection inspectable.
+The refusal distinguishes a missing or invalid sequence, duplicate
+sequences, a missing event and an event for a different operation.
 
 Malformed history, a missing original request, or a mismatched plan
 digest stops the affected sync or recovery with exit 3. The last synced

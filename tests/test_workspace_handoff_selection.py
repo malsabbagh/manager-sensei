@@ -14,7 +14,7 @@ from manager_sensei import workspace_adapter
 from manager_sensei.cli import main
 from manager_sensei.core import Refusal
 from manager_sensei.initiative_exec import (
-    advance_initiative, commit_supersede, handoff_step, record_initiative_receipt, resume_initiative,
+    advance_initiative, commit_supersede, event_plan_bindings, handoff_step, record_initiative_receipt, resume_initiative,
 )
 from manager_sensei.initiative_plan import derive_story_native_plan
 from manager_sensei.initiative_store import InitiativeJournal
@@ -68,11 +68,56 @@ class HandoffSelectionTests(unittest.TestCase):
         for field in ("revision", "subject_ref", "input_refs"):
             self.assertEqual(after[field], before[field], field)
 
+    def test_digest_only_change_between_selection_and_recovery_stops_before_probe(self):
+        journal, seq = self.story()
+        pending = advance_initiative(
+            journal, command_id="review", expected_seq=seq, handoff_id="H-review",
+            step="obligation", obligation_id="OB-S1-review", resolved_base_commit=COMMIT_O,
+        )
+        query = "SELECT dispatch_state, updated_seq FROM handoff WHERE handoff_id='H-review'"
+        prior = tuple(journal.db.execute(query).fetchone())
+        self.assertEqual(prior[1], pending["seq"])
+        plan, current = journal.active_plan()
+        original = current["active_effective_digest"]
+        changed = dict(current, active_effective_digest="0" * 64)
+        self.assertNotEqual(original, changed["active_effective_digest"])
+        self.assertEqual(current["active_revision"], changed["active_revision"])
+        missing = {key: value for key, value in current.items() if key != "active_effective_digest"}
+        for before, after in ((current, changed), (current, missing), (missing, current)):
+            with self.subTest(before=before.get("active_effective_digest"), after=after.get("active_effective_digest")):
+                with patch.object(journal, "_active_plan_locked", side_effect=[(plan, before), (plan, after)]):
+                    with self.assertRaises(Refusal) as refused:
+                        resume_initiative(journal, handoff_id="H-review", expected_subject_ref=original, probe_fn=self.fail)
+                self.assertEqual((refused.exception.code, refused.exception.exit_code), ("stale_subject_ref", 3))
+                self.assertEqual(tuple(journal.db.execute(query).fetchone()), prior)
+
+    def test_unusable_origin_is_distinct_from_duplicate_and_misdirected_events(self):
+        journal, _ = self.story()
+        rows = [dict(r) for r in journal.db.execute("SELECT * FROM handoff ORDER BY created_seq")]
+        self.assertEqual(len(rows), 2)
+        base, story = rows
+        for selected, reason in (
+            ([dict(base, created_seq=None)], "Missing or invalid handoff creation sequence"),
+            ([dict(r, created_seq=None) for r in rows], "Missing or invalid handoff creation sequence"),
+            ([dict(base, created_seq="unrecorded")], "Missing or invalid handoff creation sequence"),
+            ([base, dict(story, created_seq=base["created_seq"])], "Duplicate handoff creation sequence"),
+            ([dict(base, created_seq=story["created_seq"])], "Creation event does not match"),
+            ([dict(base, command_id="other")], "Creation event does not match"),
+            ([dict(base, created_seq=9999)], "no recorded creation event"),
+        ):
+            with self.subTest(reason=reason):
+                with self.assertRaisesRegex(Refusal, reason) as refused:
+                    event_plan_bindings(journal.db, selected)
+                self.assertEqual((refused.exception.code, refused.exception.exit_code), ("stale_subject_ref", 3))
+
     def test_original_checkpoint_is_distinct_from_current_run_subject(self):
         journal, seq = self.story()
         self.bind()
         select = dict(stage_id="initiative:story", handoff_id="H-story")
         old = inspect_manager_run(self.root, self.ns, stage_id=select["stage_id"])["checkpoints"][0]
+        first = resume_manager_run(self.root, self.ns, **select, expected_subject_ref=old["subject_ref"], probe_fn=self.fail)
+        self.assertEqual(first["native_resume"]["already_settled"], ["H-story"])
+        self.assertFalse(first["native_resume"]["held_unknown"])
         change = commit_supersede(journal, command_id="change", expected_seq=seq,
                                   change_request={"story_ids": ["S1"]}, decision_digest="2" * 64,
                                   reason="Fixture change after completion")
@@ -88,8 +133,11 @@ class HandoffSelectionTests(unittest.TestCase):
         with self.assertRaises(Refusal) as stale:
             resume_manager_run(self.root, self.ns, **select, expected_subject_ref=old["subject_ref"])
         self.assertEqual(stale.exception.code, "stale_subject_ref")
-        ack = resume_manager_run(self.root, self.ns, **select, expected_subject_ref=view["subject_ref"])
-        self.assertEqual(ack["native_resume"]["held_unknown"], [])
+        for guard in ({}, {"expected_subject_ref": view["subject_ref"]}):
+            ack = resume_manager_run(self.root, self.ns, **select, **guard, probe_fn=self.fail)
+            self.assertEqual(ack["native_resume"]["already_settled"], ["H-story"])
+            self.assertEqual(ack["native_resume"]["held_unknown"], [])
+            self.assertEqual(ack["native_resume"]["promoted"], [])
 
     def test_malformed_history_refuses_sync_and_recovery_but_keeps_saved_export(self):
         journal, _, _ = _ready_journal(self.db)
@@ -98,9 +146,8 @@ class HandoffSelectionTests(unittest.TestCase):
         original = inspect_manager_run(self.root, self.ns)["checkpoints"]
         with closing(sqlite3.connect(self.db)) as conn:
             data = json.loads(conn.execute("SELECT payload_json FROM event WHERE seq=1").fetchone()[0])
-        invalid = ("{", "[]", "null", "{}", b"{", b"\x80\xfe", b"null",
-                   json.dumps(dict(data, plan_revision=True)),
-                   json.dumps(dict(data, plan_revision=False)),
+        bad_revisions = tuple(json.dumps(dict(data, plan_revision=r)) for r in (True, False, 1.0))
+        invalid = ("{", "[]", "null", "{}", b"{", b"\x80\xfe", b"null", *bad_revisions,
                    json.dumps(dict(data, effective_plan_digest="other")))
         for raw in invalid:
             with self.subTest(payload=raw):
@@ -124,6 +171,9 @@ class HandoffSelectionTests(unittest.TestCase):
                         sync_manager_exports(self.root, self.ns)
                     self.assertEqual((refused.exception.code, refused.exception.exit_code),
                                      ("stale_subject_ref", 3))
+                invalid_revision = raw in bad_revisions
+                if invalid_revision:
+                    self.assertIn("Invalid plan revision", refused.exception.message)
                 owner = InitiativeJournal(self.db, create=False)
                 try:
                     owner.db.row_factory = broken_row
@@ -131,6 +181,8 @@ class HandoffSelectionTests(unittest.TestCase):
                         resume_initiative(owner, handoff_id="H-base", probe_fn=self.fail)
                     self.assertEqual((refused.exception.code, refused.exception.exit_code),
                                      ("stale_subject_ref", 3))
+                    if invalid_revision:
+                        self.assertIn("Invalid plan revision", refused.exception.message)
                 finally:
                     owner.close()
                 self.assertEqual(inspect_manager_run(self.root, self.ns)["checkpoints"], original)
@@ -155,7 +207,10 @@ class HandoffSelectionTests(unittest.TestCase):
                         code = main(["workspace", method, "--sensei-dir", str(self.root),
                                      "--run-namespace", self.ns, *flags, "--json"])
                     self.assertEqual(code, 3)
-                    self.assertEqual(json.loads(out.getvalue())["error"]["code"], "stale_subject_ref")
+                    error = json.loads(out.getvalue())["error"]
+                    self.assertEqual(error["code"], "stale_subject_ref")
+                    detail = "Creation event does not match" if sequence == 1 else "no recorded creation event"
+                    self.assertIn(detail, error["message"])
 
     def test_no_handoff_needs_no_plan_history_lookup(self):
         j = InitiativeJournal(self.db, create=True)

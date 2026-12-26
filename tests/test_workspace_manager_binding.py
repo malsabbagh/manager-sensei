@@ -361,10 +361,12 @@ class WorkspaceManagerBindingTests(unittest.TestCase):
                 resume(stage_id="initiative:baseline", revision=4, handoff_id="H-base")
             self.assertEqual((mismatch.exception.code, mismatch.exception.exit_code), ("stale_subject_ref", 3))
             self.assertEqual((observed, native_states()), ([], prior))
-            for stage in ("initiative:baseline", "initiative:story"):
+            for stage, settled in (("initiative:baseline", "H-base"), ("initiative:story", "H-story")):
                 selected = resume(stage_id=stage)
+                self.assertEqual(selected["native_resume"]["already_settled"], [settled])
                 self.assertEqual(selected["native_resume"]["held_unknown"], [])
                 self.assertEqual((observed, native_states()), ([], prior))
+            self.assertEqual(native_states(), prior)
             selector = {"stage_id": "initiative:obligation", "story_id": "S1", "revision": 1}
             projection = inspect_manager_run(root, ns, **selector)
             self.assertEqual({c["native_operation_id"] for c in projection["checkpoints"]}, {"H-review", "H-qa"})

@@ -760,8 +760,12 @@ def event_plan_bindings(
     """Match each selected handoff to its own intent and the last plan preceding it."""
     if not handoffs:
         return {}
-    selected = {h["created_seq"]: h for h in handoffs}
-    require(len(selected) == len(handoffs), "stale_subject_ref", "Duplicate handoff creation sequence.", 3)
+    selected = {}
+    for handoff in handoffs:
+        seq = handoff.get("created_seq")
+        require(type(seq) is int and seq > 0, "stale_subject_ref", "Missing or invalid handoff creation sequence.", 3)
+        require(seq not in selected, "stale_subject_ref", "Duplicate handoff creation sequence.", 3)
+        selected[seq] = handoff
     history = {}
     latest_plan = None
     plans = {r["plan_revision"]: r["effective_plan_digest"] for r in
@@ -784,8 +788,9 @@ def event_plan_bindings(
         require(latest_plan is not None, "stale_subject_ref", "No plan preceded the selected handoff.", 3)
         plan = initiative_event_payload(latest_plan)
         revision = plan.get("plan_revision")
-        require(type(revision) is int and revision in plans
-                and plan.get("effective_plan_digest") == plans[revision],
+        require(type(revision) is int and revision > 0, "stale_subject_ref",
+                "Invalid plan revision in the original initiative event.", 3)
+        require(revision in plans and plan.get("effective_plan_digest") == plans[revision],
                 "stale_subject_ref", "Cannot prove the selected handoff's original plan revision.", 3)
         history[row["seq"]] = (revision, plans[revision])
     require(history.keys() == selected.keys(), "stale_subject_ref",
@@ -802,6 +807,14 @@ def handoff_step(row: dict[str, Any] | sqlite3.Row) -> str:
     step = request.get("step") if isinstance(request, dict) else None
     require(isinstance(step, str) and step in _VALID_STEPS, "invalid_handoff", "Missing native step.", 3)
     return step
+
+
+def _recovery_plan_key(meta: dict[str, Any]) -> tuple[str, int]:
+    """Capture the same subject and revision at selection and at each write."""
+    digest, revision = meta.get("active_effective_digest"), meta.get("active_revision")
+    require(isinstance(digest, str) and digest and type(revision) is int and revision > 0,
+            "stale_subject_ref", "Active initiative plan metadata is incomplete.", 3)
+    return digest, revision
 
 
 def resume_initiative(
@@ -822,7 +835,8 @@ def resume_initiative(
     with journal._read_transaction():
         if scoped or expected_subject_ref is not None:
             _, meta = journal._active_plan_locked()
-            require(expected_subject_ref is None or meta["active_effective_digest"] == expected_subject_ref,
+            selected_plan = _recovery_plan_key(meta)
+            require(expected_subject_ref is None or selected_plan[0] == expected_subject_ref,
                     "stale_subject_ref", "Native plan changed since workspace inspection.", 3)
         if scoped:
             rows = [
@@ -852,8 +866,7 @@ def resume_initiative(
         with journal._write_transaction():
             if scoped or expected_subject_ref is not None:
                 _, current = journal._active_plan_locked()
-                require(current["active_effective_digest"] == meta["active_effective_digest"]
-                        and current["active_revision"] == meta["active_revision"],
+                require(_recovery_plan_key(current) == selected_plan,
                         "stale_subject_ref", "Native plan changed before handoff reconciliation.", 3)
             hrow = journal.db.execute("SELECT * FROM handoff WHERE handoff_id=?", (hid,)).fetchone()
             if hrow is None or hrow["dispatch_state"] in ("confirmed", "not_sent"):
