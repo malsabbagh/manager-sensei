@@ -1117,24 +1117,27 @@ _S2_RELAY_FILES = (
 def _run_s2_upstream_status_check(repo: Path) -> dict[str, Any]:
     """Force actual wire responses using otherwise valid edits, not local validation."""
     script = r"""
-import json, sys, threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json, sys, threading, time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from socketserver import TCPServer
 
 sys.path.insert(0, sys.argv[1])
 from src.service.app import NotesService
 
 cases = json.loads(sys.argv[2])
+note_ids = {"upstream_200": "0011223344556677", "upstream_400": "8899aabbccddeeff", "upstream_404": "0123456789abcdef"}
+case_by_path = {f"/notes/{note_id}": case for case, note_id in note_ids.items()}
 requests = []
 payload = {"text": "valid edit", "title": "valid title"}
 
 def response_body(case):
     return {"response_from_test_datastore": case}
 
-class Datastore(BaseHTTPRequestHandler):
+class DatastoreHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         received = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         requests.append({"path": self.path, "payload": received})
-        case = self.path.removeprefix("/notes/")
+        case = case_by_path.get(self.path)
         raw = json.dumps(response_body(case)).encode()
         self.send_response(cases.get(case, 412))
         self.send_header("Content-Type", "application/json")
@@ -1145,36 +1148,79 @@ class Datastore(BaseHTTPRequestHandler):
     def log_message(self, *_args):
         pass
 
-with ThreadingHTTPServer(("127.0.0.1", 0), Datastore) as datastore:
-    server = threading.Thread(target=datastore.serve_forever, daemon=True)
-    server.start()
-    try:
-        service = NotesService(datastore_url=f"http://127.0.0.1:{datastore.server_address[1]}", mode="durable")
-        observed = {}
-        for case in cases:
-            start = len(requests)
-            result = service.update_note(case, **payload)
-            is_pair = isinstance(result, tuple) and len(result) == 2 and type(result[0]) is int
-            observed[case] = {
-                "observed_http_status": result[0] if is_pair else None,
-                "response_body_forwarded": is_pair and result[1] == response_body(case),
-                "one_expected_post": requests[start:] == [{"path": f"/notes/{case}", "payload": payload}],
-            }
-    finally:
-        datastore.shutdown()
-        server.join()
-print(json.dumps(observed, sort_keys=True))
+class Datastore(HTTPServer):
+    def server_bind(self):
+        # HTTPServer resolves the local hostname on bind. This disposable
+        # numeric loopback server doesn't need DNS or the runner resolver.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address
+
+    def get_request(self):
+        client, address = super().get_request()
+        client.settimeout(5)
+        return client, address
+
+observed = {}
+driver_error = None
+with Datastore(("127.0.0.1", 0), DatastoreHandler) as datastore:
+    finished = threading.Event()
+    datastore.timeout = 0.1
+
+    def exercise_candidate():
+        global driver_error
+        try:
+            service = NotesService(datastore_url=f"http://127.0.0.1:{datastore.server_port}", mode="durable")
+            for case in cases:
+                start = len(requests)
+                note_id = note_ids[case]
+                result = service.update_note(note_id, **payload)
+                is_pair = isinstance(result, tuple) and len(result) == 2 and type(result[0]) is int
+                observed[case] = {
+                    "observed_http_status": result[0] if is_pair else None,
+                    "response_body_forwarded": is_pair and result[1] == response_body(case),
+                    "one_expected_post": requests[start:] == [{"path": f"/notes/{note_id}", "payload": payload}],
+                }
+        except Exception:
+            driver_error = "candidate_execution_error"
+        finally:
+            finished.set()
+
+    # The main thread owns listen/accept. Poll finite requests instead of
+    # calling shutdown() and joining an independently serving HTTP thread.
+    threading.Thread(target=exercise_candidate, daemon=True).start()
+    deadline = time.monotonic() + 18
+    while not finished.is_set() and time.monotonic() < deadline:
+        datastore.handle_request()
+    if not finished.is_set():
+        driver_error = "driver_request_timeout"
+print(json.dumps({"cases": observed, "driver_error": driver_error}, sort_keys=True))
 """
-    proc = _run_cmd(
-        [sys.executable, "-I", "-B", "-c", script, str(repo.resolve()), json.dumps(_S2_RELAY_EXPECTED)],
-        timeout=30,
-    )
+    observed: dict[str, Any] = {}
+    driver_error = None
     try:
-        observed = json.loads(proc.stdout) if proc.returncode == 0 else {}
-    except ValueError:
-        observed = {}
-    if not isinstance(observed, dict):
-        observed = {}
+        proc = _run_cmd(
+            [sys.executable, "-I", "-B", "-c", script, str(repo.resolve()), json.dumps(_S2_RELAY_EXPECTED)],
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired:
+        driver_error = "driver_timeout"
+    except OSError:
+        driver_error = "driver_spawn"
+    else:
+        if proc.returncode != 0:
+            driver_error = "driver_exit"
+        else:
+            try:
+                result = json.loads(proc.stdout)
+            except ValueError:
+                result = None
+            cases = result.get("cases") if isinstance(result, dict) else None
+            error = result.get("driver_error") if isinstance(result, dict) else None
+            if isinstance(cases, dict) and error in (None, "driver_request_timeout", "candidate_execution_error"):
+                observed = cases
+                driver_error = error if error is not None or set(cases) == set(_S2_RELAY_EXPECTED) else "invalid_driver_output"
+            else:
+                driver_error = "invalid_driver_output"
     rows = {}
     for case, expected in _S2_RELAY_EXPECTED.items():
         row = observed.get(case)
@@ -1189,12 +1235,13 @@ print(json.dumps(observed, sort_keys=True))
     return {
         "schema": "sensei.manager.pilot-106.s2-upstream-status/1.0",
         "driver": "independent_loopback_datastore",
-        "passed": proc.returncode == 0 and all(
+        "passed": driver_error is None and all(
             row["observed_http_status"] == row["expected_http_status"]
             and row["response_body_forwarded"] and row["one_expected_post"]
             for row in rows.values()
         ),
         "cases": rows,
+        **({"driver_error": driver_error} if driver_error is not None else {}),
     }
 
 
@@ -1447,7 +1494,10 @@ def _run_review(
         if not relay_observation["passed"]:
             raise RuntimeError(
                 f"Candidate S2 datastore relay check failed for {review_id}: "
-                + json.dumps(relay_observation["cases"], sort_keys=True)
+                + json.dumps(
+                    {k: relay_observation[k] for k in ("driver_error", "cases") if k in relay_observation},
+                    sort_keys=True,
+                )
             )
 
     req_env = {

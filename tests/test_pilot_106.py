@@ -60,6 +60,57 @@ class TestPilot106(unittest.TestCase):
             self.assertFalse(masked, evidence)
             self.assertIn('upstream_400', evidence)
 
+    def test_loopback_relay_does_not_need_reverse_hostname_resolution(self) -> None:
+        mod = _load_pilot_module()
+        with TemporaryDirectory() as td:
+            repo = Path(td)
+            no_reverse_lookup = (
+                "\nimport socket\n"
+                "def no_reverse_lookup(*args):\n"
+                "    raise RuntimeError('test resolver unavailable')\n"
+                "socket.getfqdn = no_reverse_lookup\n"
+            )
+            _write_service_fixture(mod, repo, mod.TARGET_APP_PY + no_reverse_lookup)
+            observation = mod._run_s2_upstream_status_check(repo)
+            self.assertTrue(observation["passed"], observation)
+
+    def test_relay_rejects_replacing_the_datastore_body_without_changing_status(self) -> None:
+        mod = _load_pilot_module()
+        real = 'return _http_json(f"{self.datastore_url}/notes/{quoted}", method="POST", payload=payload)'
+        discard = ('status, _body = _http_json(f"{self.datastore_url}/notes/{quoted}", method="POST", payload=payload)\n'
+                   '            return status, {}')
+        self.assertEqual(mod.TARGET_APP_PY.count(real), 1)
+        with TemporaryDirectory() as td:
+            repo = Path(td)
+            _write_service_fixture(mod, repo, mod.TARGET_APP_PY.replace(real, discard))
+            observed = mod._run_s2_upstream_status_check(repo)
+            self.assertFalse(observed["passed"])
+            row = observed["cases"]["upstream_400"]
+            self.assertEqual(row["expected_http_status"], row["observed_http_status"])
+            self.assertTrue(row["one_expected_post"])
+            self.assertFalse(row["response_body_forwarded"])
+
+    def test_relay_driver_timeouts_and_bad_results_fail_closed_with_a_reason(self) -> None:
+        import subprocess
+        from types import SimpleNamespace
+        mod = _load_pilot_module()
+        with TemporaryDirectory() as td:
+            repo = Path(td)
+            with patch.object(mod, "_run_cmd", side_effect=subprocess.TimeoutExpired(["fixture"], 30)):
+                timeout = mod._run_s2_upstream_status_check(repo)
+            with patch.object(mod, "_run_cmd", return_value=SimpleNamespace(
+                returncode=1, stdout="", stderr="candidate-controlled diagnostic",
+            )):
+                failed = mod._run_s2_upstream_status_check(repo)
+            with patch.object(mod, "_run_cmd", return_value=SimpleNamespace(
+                returncode=0, stdout='{}', stderr="",
+            )):
+                malformed = mod._run_s2_upstream_status_check(repo)
+            for outcome, reason in ((timeout, "driver_timeout"), (failed, "driver_exit"), (malformed, "invalid_driver_output")):
+                self.assertFalse(outcome["passed"])
+                self.assertEqual(outcome["driver_error"], reason)
+                self.assertNotIn("candidate-controlled diagnostic", json.dumps(outcome))
+
     def test_live_service_review_gets_exact_candidate_evidence_but_can_still_block(self) -> None:
         from types import SimpleNamespace
         mod = _load_pilot_module()
