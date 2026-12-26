@@ -37,13 +37,45 @@ def _any_obligation_unknown(assessment):
     return any(v == "unknown" for v in assessment["obligations"].values())
 
 
+def _is_assessment_consistent(assessment):
+    """Verify internal consistency of a Review-provided proven retry assessment."""
+    if assessment["bound_status"] != "proven":
+        return True
+    proven_bound = assessment["proven_bound"]
+    if type(proven_bound) is not int:
+        return False
+    obligations = assessment["obligations"]
+    if obligations["budget"] != ("fail" if proven_bound > assessment["limit"] else "pass"):
+        return False
+    non_owner = [f for f in assessment["ordered_factors"] if not f["is_owner"]]
+    if any(type(f["normalized_attempts"]) is int and f["normalized_attempts"] > 1 for f in non_owner):
+        if obligations["owner"] != "fail":
+            return False
+    elif all(type(f["normalized_attempts"]) is int for f in non_owner):
+        if obligations["owner"] != "pass":
+            return False
+    active_layers = assessment["active_retry_layers"]
+    if type(active_layers) is int and active_layers > assessment["max_retry_layers"]:
+        if obligations["retry_layers"] != "fail":
+            return False
+    return True
+
+
 def _introducing_layers(prev, curr):
+    before = {f["layer"]: f["normalized_attempts"] for f in prev["ordered_factors"]}
+    after = {f["layer"]: f["normalized_attempts"] for f in curr["ordered_factors"]}
+
+    def increased(layer):
+        a = after.get(layer)
+        b = before.get(layer)
+        return type(a) is int and a > 1 and (b is None or (type(b) is int and a > b))
+
     review_cmp = curr.get("comparison")
     if (isinstance(review_cmp, dict)
             and review_cmp.get("previous_bound") == prev["proven_bound"]
-            and review_cmp.get("current_bound") == curr["proven_bound"]):
+            and review_cmp.get("current_bound") == curr["proven_bound"]
+            and all(increased(layer) for layer in review_cmp["introducing_layers"])):
         return list(review_cmp["introducing_layers"])
-    before = {f["layer"]: f["normalized_attempts"] for f in prev["ordered_factors"]}
     introduced = []
     for factor in curr["ordered_factors"]:
         layer = factor["layer"]
@@ -139,6 +171,10 @@ def compare_retry_assessments(old, new, compatible, incompatible_fields):
                 or _any_obligation_unknown(prev) or _any_obligation_unknown(curr)):
             entry.update(status="unknown_delta", trend="coverage_gap", reason="unknown_bound",
                          introducing_layers=_introducing_layers(prev, curr))
+            trends.append(entry)
+            continue
+        if not _is_assessment_consistent(prev) or not _is_assessment_consistent(curr):
+            entry.update(status="unknown_delta", trend="coverage_gap", reason="inconsistent_assessment")
             trends.append(entry)
             continue
         if not prev_ok or not curr_ok:

@@ -289,6 +289,31 @@ class RetryBaselineAndTrends(unittest.TestCase):
         self.assertEqual(c_unit["resolved"], [])
         self.assertEqual(c_unit["retry_trends"][0]["reason"], "incompatible_unit")
 
+        # RS-737585: inconsistent proven assessment (proven_bound > limit with budget="pass")
+        r9_bad_budget = copy.deepcopy(r9)
+        r9_bad_budget["retry_assessments"][0]["obligations"]["budget"] = "pass"
+        c_incons = compare(r3, r9_bad_budget)
+        self.assertEqual(c_incons["status"], "partial")
+        self.assertEqual(c_incons["retry_trends"][0]["status"], "unknown_delta")
+        self.assertEqual(c_incons["retry_trends"][0]["trend"], "coverage_gap")
+        self.assertEqual(c_incons["retry_trends"][0]["reason"], "inconsistent_assessment")
+
+        # RS-737585: non-owner retrying with owner="pass"
+        r9_bad_owner = copy.deepcopy(r9)
+        r9_bad_owner["retry_assessments"][0]["obligations"]["owner"] = "pass"
+        self.assertEqual(compare(r3, r9_bad_owner)["retry_trends"][0]["reason"], "inconsistent_assessment")
+
+        # RS-737585: active_retry_layers > max_retry_layers with retry_layers="pass"
+        r9_bad_layers = copy.deepcopy(r9)
+        r9_bad_layers["retry_assessments"][0]["obligations"]["retry_layers"] = "pass"
+        self.assertEqual(compare(r3, r9_bad_layers)["retry_trends"][0]["reason"], "inconsistent_assessment")
+
+        # RS-88A9B1: bogus introducing_layers overridden by recomputation from ordered_factors
+        r9_bogus_layers = copy.deepcopy(r9)
+        r9_bogus_layers["retry_assessments"][0]["comparison"]["introducing_layers"] = ["gateway", "client"]
+        c_bogus = compare(r3, r9_bogus_layers)
+        self.assertEqual(c_bogus["retry_trends"][0]["introducing_layers"], ["service"])
+
 
 class RetryCliWorkflow(unittest.TestCase):
     def setUp(self):
@@ -448,6 +473,27 @@ class RetryCliWorkflow(unittest.TestCase):
             end_line=1,
         ))
         self.assertIn("import_error", self.import_report("s9", "gateway", sign(bad_anchor), code=3))
+
+        # 7) Mismatched factor["file"] vs retry_policy.path module (RS-E70068)
+        bad_file = copy.deepcopy(r9)
+        bad_file["retry_assessments"][0]["ordered_factors"][0]["file"] = "gateway/other.py"
+        self.assertIn("import_error", self.import_report("s9", "gateway", sign(bad_file), code=3))
+
+        # 8) Inconsistent is_owner vs retry_policy.retry_owner (RS-E70068)
+        bad_owner_flag = copy.deepcopy(r9)
+        bad_owner_flag["retry_assessments"][0]["ordered_factors"][1]["is_owner"] = True
+        self.assertIn("import_error", self.import_report("s9", "gateway", sign(bad_owner_flag), code=3))
+
+        # 9) Non-empty retry_assessments on a repo without any retry_amplification rule (RS-DAE4EA)
+        svc_req = self.export_req("s9", "service")
+        svc_bad_ra = self.clean_peer(svc_req)
+        svc_bad_ra["retry_assessments"] = copy.deepcopy(r9["retry_assessments"])
+        self.assertIn("import_error", self.import_report("s9", "service", sign(svc_bad_ra), code=3))
+
+        # 10) retry_assessments entry with wrong repo_id vs rule["repo_id"] (RS-DAE4EA)
+        bad_ra_repo = copy.deepcopy(r9)
+        bad_ra_repo["retry_assessments"][0]["repo_id"] = "service"
+        self.assertIn("import_error", self.import_report("s9", "gateway", sign(bad_ra_repo), code=3))
 
         out9 = self.import_report("s9", "gateway", r9, code=3)
         self.assertEqual(out9["counts"], {"confirmed_drift": 3})

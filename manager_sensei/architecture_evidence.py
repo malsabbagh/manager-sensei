@@ -114,10 +114,13 @@ def _validate_retry_fields(obj, rule):
           "Invalid ordered_factors.")
     for factor in obj["ordered_factors"]:
         _validate_retry_factor(factor)
-    expected_path = [(step["repo_id"], step["layer"]) for step in rp["path"]]
-    actual_path = [(f["repo"], f["layer"]) for f in obj["ordered_factors"]]
+    expected_path = [(step["repo_id"], step["layer"], step["module"]) for step in rp["path"]]
+    actual_path = [(f["repo"], f["layer"], f["file"]) for f in obj["ordered_factors"]]
     check(actual_path == expected_path,
           "ordered_factors must match frozen retry_policy.path order.")
+    for factor in obj["ordered_factors"]:
+        check(factor["is_owner"] == (factor["layer"] == rp["retry_owner"]),
+              "ordered_factors is_owner must match frozen retry_owner.")
     _validate_retry_obligations(obj["obligations"])
     reasons = obj["unknown_reasons"]
     check(type(reasons) is list and len(reasons) <= 1000, "Invalid unknown_reasons.")
@@ -268,6 +271,9 @@ def validate(raw, req, locations, expected_digest):
     if "retry_assessments" in report:
         assessments = report["retry_assessments"]
         check(type(assessments) is list and len(assessments) <= 100_000, "Invalid retry_assessments.")
+        has_retry_rule = any(r["kind"] == "retry_amplification" for r in rules.values())
+        check(has_retry_rule or not assessments,
+              "Unexpected retry_assessments without a retry_amplification rule.")
         seen_ra = set()
         ra_req = ("rule_id", "repo_id", "operation", "dependency", "unit", "proven_bound", "limit",
                   "max_retry_layers", "active_retry_layers", "retry_owner", "ordered_factors",
@@ -275,7 +281,8 @@ def validate(raw, req, locations, expected_digest):
         for ra in assessments:
             closed(ra, ra_req, "retry assessment")
             rule = rules.get(ra["rule_id"])
-            check(rule and rule["kind"] == "retry_amplification" and ra["repo_id"] == rid,
+            check(rule and rule["kind"] == "retry_amplification"
+                  and ra["repo_id"] == rid and ra["repo_id"] == rule["repo_id"],
                   "Invalid retry assessment rule scope.")
             rp = rule["retry_policy"]
             ra_key = (ra["rule_id"], ra["operation"], ra["dependency"])

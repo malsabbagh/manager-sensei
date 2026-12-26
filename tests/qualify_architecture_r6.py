@@ -144,15 +144,37 @@ def make_gateway_report(template_name, request, locations):
     for row in report["coverage"]:
         for anchor in row["evidence"]:
             anchor["blob"] = blob_of(locations[anchor["repo_id"]], pins[anchor["repo_id"]]["commit"], anchor["path"])
+    def _two_repo_factors(factors):
+        # Map the 3-repo golden template (gateway -> service -> client) cleanly
+        # onto the 2-repo topology (gateway -> client): when template "9" drops
+        # the middle service retry layer, carry its retry configuration onto
+        # client so the 2-repo fixture stays internally consistent (3 * 3 = 9).
+        kept = [f for f in factors if f["repo"] in ("gateway", "client")]
+        if template_name == "9":
+            for factor in kept:
+                if factor["layer"] == "client":
+                    factor.update(
+                        raw_value=2,
+                        normalized_attempts=3,
+                        backoff="enabled",
+                        jitter="enabled",
+                        budget_scope="local",
+                    )
+        return kept
+
     expected = next(r["expected"] for r in request["baseline"]["rules"] if r["rule_id"] == "RESILIENCE-001")
     for finding in report["findings"]:
         finding["expected"] = expected
         finding["evidence"] = [a for a in finding["evidence"] if a["repo_id"] in ("gateway", "client")]
         for anchor in finding["evidence"]:
             anchor["blob"] = blob_of(locations[anchor["repo_id"]], pins[anchor["repo_id"]]["commit"], anchor["path"])
-        finding["ordered_factors"] = [f for f in finding["ordered_factors"] if f["repo"] in ("gateway", "client")]
+        finding["ordered_factors"] = _two_repo_factors(finding["ordered_factors"])
+        if template_name == "9" and isinstance(finding.get("comparison"), dict):
+            finding["comparison"]["introducing_layers"] = ["client"]
     for ra in report["retry_assessments"]:
-        ra["ordered_factors"] = [f for f in ra["ordered_factors"] if f["repo"] in ("gateway", "client")]
+        ra["ordered_factors"] = _two_repo_factors(ra["ordered_factors"])
+        if template_name == "9" and isinstance(ra.get("comparison"), dict):
+            ra["comparison"]["introducing_layers"] = ["client"]
     return sign(report)
 
 
