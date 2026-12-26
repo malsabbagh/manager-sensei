@@ -623,6 +623,36 @@ replay, and `#119` installed-wheel live qualification):
   override replan (`3` stages reused). See
   [docs/configurable-personas.md](docs/configurable-personas.md).
 
+## Round-2 native four-CLI delivery acceptance
+
+- Real-schema adapter updates in `manager_sensei/native_receipt_adapters.py`:
+  `import_native_qa_export` supports real `qa-sensei` v2 `report["criteria"]`,
+  external `expected_export_sha256` pins, `observed_artifact_sha256`, and
+  `lineage_verified`-gated build-receipt subject binding;
+  `import_native_code_receipt` supports `code-sensei` `f4319e7e`
+  `subject` (`repo`/`base`/`head`) and `git_inventory.touched_paths` (plus
+  rename `entries` and `working_inventory.untracked_product_files`).
+- **Case 1 (`manager-sensei initiative adapters --json`):** passed across
+  pinned `manager-sensei 0.1.0a1`, `code-sensei 0.1.0a1` (`f4319e7e`),
+  `qa-sensei 0.1.0a2` (`60b5f0c2`), and `review-sensei 0.9.11` (`b4022cce`):
+  Manager `3`-call plan + `1`-call `tech_lead` replan + `0`-call replay,
+  pre-candidate QA v2 oracle freeze, Code `claude-sonnet-5` `3`-call
+  `verified_pass` (`$0.79644675`) + `0`-call replay, ReviewSensei
+  `cloud-ollama` `approved` (`coverage_complete: true`, `4` hunks) plus
+  `local-ollama` `qwen2.5-coder:14b` `changes_requested` retained as negative
+  control, QA v2 `installed-package/1` matrix `O=failed`, `B=passed`,
+  `B_bad=failed`, `B_landed=passed` (all `lineage_status: "verified"`,
+  `cleanup_status: "clean"`, `verify_ok: true`, distinct `pre_merge` and
+  `landed` build receipts), and `#120` ledger `passed` (`replay_identical: true`,
+  `8/8` negative controls blocked with specific reasons,
+  `delivery_authorized: false`).
+- **Case 2 (`capabilities --native-adapters`):** honestly held by Code
+  `SelfReviewer` (`repair_exhausted`, `5` calls), exposing `code-sensei`
+  `f4319e7e` `src/code_sensei/process.py:282` unanchored `sk-` redaction of
+  `--task-revision`. See
+  [docs/native-four-cli-acceptance.md](docs/native-four-cli-acceptance.md) for
+  exact digests, wheel SHA-256s, and scope limits.
+
 ## Recording future progress
 
 Use a milestone issue for each bounded roadmap item. Record its acceptance

@@ -402,9 +402,21 @@ def import_native_review_receipt(
 def _extract_qa_criteria(
     export_doc: dict[str, Any] | None,
     report_doc: dict[str, Any] | None,
+    reasons: list[str] | None = None,
 ) -> tuple[dict[str, str], list[dict[str, Any]]]:
     obs: dict[str, str] = {}
     checks_out: list[dict[str, Any]] = []
+
+    def _record(cid: str, raw_st: str) -> None:
+        norm_st = raw_st.strip().lower()
+        if cid in obs and obs[cid] != norm_st:
+            if reasons is not None:
+                reasons.append(f"criteria_status_conflict:{cid}")
+            if norm_st in ("failed", "fail"):
+                obs[cid] = norm_st
+            return
+        obs[cid] = norm_st
+
     for doc in (export_doc, report_doc):
         if not isinstance(doc, dict):
             continue
@@ -414,11 +426,20 @@ def _extract_qa_criteria(
                 if not isinstance(cid, str):
                     continue
                 if isinstance(val, str):
-                    obs[cid] = val.strip().lower()
+                    _record(cid, val)
                 elif isinstance(val, dict):
                     st = val.get("status") or val.get("outcome") or val.get("verdict")
                     if isinstance(st, str):
-                        obs[cid] = st.strip().lower()
+                        _record(cid, st)
+        crit_list = doc.get("criteria")
+        if isinstance(crit_list, list):
+            for entry in crit_list:
+                if not isinstance(entry, dict):
+                    continue
+                cid = entry.get("criterion_id")
+                st = entry.get("result") or entry.get("status") or entry.get("outcome") or entry.get("verdict")
+                if isinstance(cid, str) and isinstance(st, str):
+                    _record(cid, st)
         checks = doc.get("checks")
         if isinstance(checks, list):
             for chk in checks:
@@ -427,15 +448,14 @@ def _extract_qa_criteria(
                 st = chk.get("status") or chk.get("outcome") or chk.get("verdict")
                 if not isinstance(st, str):
                     continue
-                norm_st = st.strip().lower()
                 cid = chk.get("criterion_id")
                 cids = chk.get("criterion_ids")
                 if isinstance(cid, str):
-                    obs[cid] = norm_st
+                    _record(cid, st)
                 if isinstance(cids, list):
                     for item in cids:
                         if isinstance(item, str):
-                            obs[item] = norm_st
+                            _record(item, st)
                 checks_out.append(dict(chk))
     return obs, checks_out
 
@@ -446,6 +466,8 @@ def import_native_qa_export(
     verify_export_result: dict[str, Any] | None,
     gate_doc: dict[str, Any] | None = None,
     report_doc: dict[str, Any] | None = None,
+    build_receipt_doc: dict[str, Any] | None = None,
+    expected_export_sha256: str | None = None,
     expected_subject: dict[str, Any] | None = None,
     expected_criterion_ids: tuple[str, ...] | list[str] = (),
     require_integration: bool = False,
@@ -477,7 +499,10 @@ def import_native_qa_export(
             reasons.append(f"unclean_qa_cleanup:{cleanup_status or 'missing'}")
         plan_sha = export_doc.get("plan_sha256")
         oracle_sha = export_doc.get("oracle_sha256")
-        export_sha = export_doc.get("export_sha256")
+        raw_export_sha = export_doc.get("export_sha256")
+        if raw_export_sha is not None and expected_export_sha256 is not None and raw_export_sha != expected_export_sha256:
+            reasons.append("qa_export_sha256_mismatch")
+        export_sha = raw_export_sha if raw_export_sha is not None else expected_export_sha256
         if not _is_hex64(plan_sha):
             reasons.append("missing_or_invalid_plan_sha256")
         if not _is_hex64(oracle_sha):
@@ -493,7 +518,15 @@ def import_native_qa_export(
     else:
         verify_ok = True
         v_sha = verify_export_result.get("export_sha256")
-        if v_sha is not None and export_sha is not None and v_sha != export_sha:
+        if (
+            isinstance(export_doc, dict)
+            and export_doc.get("export_sha256") is None
+            and expected_export_sha256 is not None
+        ):
+            if not _is_hex64(v_sha) or v_sha != expected_export_sha256:
+                reasons.append("qa_export_sha256_mismatch")
+                verify_ok = False
+        elif v_sha is not None and export_sha is not None and v_sha != export_sha:
             reasons.append("qa_export_sha256_mismatch")
             verify_ok = False
 
@@ -534,11 +567,31 @@ def import_native_qa_export(
             or cand.get("commit")
         )
         observed_subject["tree"] = observed_subject["tree"] or subj.get("tree") or cand.get("tree")
+        art_doc = doc.get("artifact") if isinstance(doc.get("artifact"), dict) else {}
         observed_subject["artifact_sha256"] = (
             observed_subject["artifact_sha256"]
+            or doc.get("observed_artifact_sha256")
+            or art_doc.get("observed_artifact_sha256")
             or art.get("expected_sha256")
             or doc.get("subject_digest")
         )
+    # Only bind source identity from a build receipt when QA's export verified lineage.
+    if (
+        isinstance(build_receipt_doc, dict)
+        and isinstance(export_doc, dict)
+        and export_doc.get("lineage_verified") is True
+    ):
+        br_art = build_receipt_doc.get("output_sha256")
+        obs_art = observed_subject["artifact_sha256"]
+        if build_receipt_doc.get("schema") != "sensei.code.build-receipt/1.0":
+            reasons.append("qa_build_receipt_artifact_mismatch")
+        elif not _is_hex64(br_art) or not _is_hex64(obs_art) or br_art != obs_art:
+            reasons.append("qa_build_receipt_artifact_mismatch")
+        else:
+            observed_subject["repository"] = observed_subject["repository"] or build_receipt_doc.get("repository")
+            observed_subject["base_commit"] = observed_subject["base_commit"] or build_receipt_doc.get("base_commit")
+            observed_subject["candidate_commit"] = observed_subject["candidate_commit"] or build_receipt_doc.get("commit")
+            observed_subject["tree"] = observed_subject["tree"] or build_receipt_doc.get("tree")
     if isinstance(expected_subject, dict):
         _check_expected_subject(
             observed_subject,
@@ -548,7 +601,7 @@ def import_native_qa_export(
         )
 
     # Criterion-level check observations.
-    crit_obs, checks_out = _extract_qa_criteria(export_doc, report_doc)
+    crit_obs, checks_out = _extract_qa_criteria(export_doc, report_doc, reasons)
     for cid in expected_criterion_ids:
         st = crit_obs.get(cid)
         if st is None:
@@ -680,12 +733,42 @@ def import_native_code_receipt(
     untracked_paths: list[str] = []
     if isinstance(rec, dict):
         inv = rec.get("inventory") if isinstance(rec.get("inventory"), dict) else {}
-        raw_changed = rec.get("changed_paths") if isinstance(rec.get("changed_paths"), list) else inv.get("changed_paths")
-        raw_untracked = rec.get("untracked_paths") if isinstance(rec.get("untracked_paths"), list) else inv.get("untracked_paths")
+        git_inv = rec.get("git_inventory") if isinstance(rec.get("git_inventory"), dict) else {}
+        work_inv = rec.get("working_inventory") if isinstance(rec.get("working_inventory"), dict) else {}
+        raw_changed = (
+            rec.get("changed_paths")
+            if isinstance(rec.get("changed_paths"), list)
+            else (
+                inv.get("changed_paths")
+                if isinstance(inv.get("changed_paths"), list)
+                else git_inv.get("touched_paths")
+            )
+        )
+        raw_untracked = (
+            rec.get("untracked_paths")
+            if isinstance(rec.get("untracked_paths"), list)
+            else (
+                inv.get("untracked_paths")
+                if isinstance(inv.get("untracked_paths"), list)
+                else work_inv.get("untracked_product_files")
+            )
+        )
         if isinstance(raw_changed, list):
             changed_paths = [p for p in raw_changed if isinstance(p, str) and p]
+        if isinstance(git_inv.get("entries"), list):
+            entry_paths: list[str] = []
+            for entry in git_inv["entries"]:
+                if isinstance(entry, dict):
+                    for key in ("old_path", "new_path"):
+                        val = entry.get(key)
+                        if isinstance(val, str) and val:
+                            entry_paths.append(val)
+            changed_paths = _dedupe(changed_paths + entry_paths)
         if isinstance(raw_untracked, list):
             untracked_paths = [p for p in raw_untracked if isinstance(p, str) and p]
+        if isinstance(work_inv.get("uncommitted_tracked_changes"), list):
+            uncommitted_paths = [p for p in work_inv["uncommitted_tracked_changes"] if isinstance(p, str) and p]
+            changed_paths = _dedupe(changed_paths + uncommitted_paths)
         all_paths = _dedupe(changed_paths + untracked_paths)
         if allowed_paths or excluded_paths:
             for p in all_paths:
@@ -705,12 +788,26 @@ def import_native_code_receipt(
     for doc in (rec, handoff_doc):
         if not isinstance(doc, dict):
             continue
-        cand = doc.get("candidate") if isinstance(doc.get("candidate"), dict) else doc
-        observed_subject["repository"] = observed_subject["repository"] or cand.get("repository_id") or cand.get("repository")
-        observed_subject["base_commit"] = observed_subject["base_commit"] or cand.get("base_commit")
-        observed_subject["candidate_commit"] = observed_subject["candidate_commit"] or cand.get("commit") or cand.get("candidate_commit")
-        observed_subject["tree"] = observed_subject["tree"] or cand.get("tree")
-        observed_subject["diff_sha256"] = observed_subject["diff_sha256"] or cand.get("diff_sha256")
+        if isinstance(doc.get("candidate"), dict):
+            cand = doc["candidate"]
+        elif isinstance(doc.get("subject"), dict):
+            cand = doc["subject"]
+        else:
+            cand = doc
+        doc_fields = {
+            "repository": cand.get("repository_id") or cand.get("repository") or cand.get("repo"),
+            "base_commit": cand.get("base_commit") or cand.get("base"),
+            "candidate_commit": cand.get("commit") or cand.get("candidate_commit") or cand.get("head"),
+            "tree": cand.get("tree"),
+            "diff_sha256": cand.get("diff_sha256"),
+        }
+        for key, val in doc_fields.items():
+            if not val:
+                continue
+            if observed_subject[key] and observed_subject[key] != val:
+                reasons.append(f"subject_mismatch_{key}")
+            elif not observed_subject[key]:
+                observed_subject[key] = val
     if isinstance(expected_subject, dict):
         _check_expected_subject(
             observed_subject,
