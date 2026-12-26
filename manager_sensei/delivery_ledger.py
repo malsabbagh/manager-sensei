@@ -345,6 +345,8 @@ def _evaluate_obligation_join(
                 failed_joins.append(f"ledger_unclean_qa_cleanup:{oid}")
             if ne is None or not (_is_hex64(ne.get("export_sha256")) and _is_hex64(ne.get("plan_sha256")) and _is_hex64(ne.get("oracle_sha256"))):
                 failed_joins.append(f"ledger_missing_native_qa_export:{oid}")
+            if isinstance(verify_export, dict) and verify_export.get("export_sha256") is not None and ne is not None and verify_export.get("export_sha256") != ne.get("export_sha256"):
+                failed_joins.append(f"ledger_qa_export_digest_mismatch:{oid}")
             if require_native_evidence and isinstance(cid, str) and not crit_obs:
                 failed_joins.append(f"ledger_missing_criterion_observation:{oid}:{cid}")
             if (ob.get("require_integration") is True or (ne is not None and ne.get("require_integration") is True)) and (
@@ -358,6 +360,10 @@ def _evaluate_obligation_join(
         if role == "code" and check_native:
             if ne is None or ne.get("integrity_status") != "verified_pass":
                 failed_joins.append(f"ledger_missing_native_code_integrity:{oid}")
+            if ne is not None and ne.get("outcome") is not None and ne.get("outcome") != "passed":
+                failed_joins.append(f"ledger_missing_native_code_integrity:{oid}")
+            if ne is None or not _valid_digests_map(ne.get("receipt_digests")):
+                failed_joins.append(f"ledger_missing_receipt_digest:{oid}")
             if rcpt.get("producer_claim_only") is True:
                 failed_joins.append(f"ledger_producer_self_claim_rejected:{oid}")
 

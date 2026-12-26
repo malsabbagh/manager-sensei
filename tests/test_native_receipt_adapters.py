@@ -323,6 +323,16 @@ class TestNativeQAAdapter(unittest.TestCase):
         )
         self.assertIn("missing_integration_evidence", miss_int2["reasons"])
 
+        miss_sha_doc = _qa_export()
+        del miss_sha_doc["export_sha256"]
+        miss_sha = import_native_qa_export(
+            export_doc=miss_sha_doc,
+            verify_export_result={"verified": True},
+        )
+        self.assertEqual(miss_sha["outcome"], "incomplete")
+        self.assertIn("missing_or_invalid_export_sha256", miss_sha["reasons"])
+        self.assertIsNone(miss_sha["native_evidence"]["export_sha256"])
+
         swap = import_native_qa_export(
             export_doc=_qa_export(commit="9" * 40),
             verify_export_result={"verified": True, "export_sha256": EXPORT_SHA},
@@ -622,9 +632,147 @@ class TestStrictNativeDeliveryLedger(unittest.TestCase):
                 )
 
     def test_duplicate_build_receipt_identity_blocked(self) -> None:
+        from manager_sensei.delivery_ledger import build_delivery_ledger
         with TemporaryDirectory() as td:
-            j, _ = self._build_native_initiative(Path(td), mutate="duplicate_build_receipt_identity")
-            j.close()
+            j, _ = self._build_native_initiative(Path(td))
+            try:
+                with j._read_transaction():
+                    ap, am = j._active_plan_locked()
+                    evs = [dict(r) for r in j.db.execute("SELECT * FROM evidence ORDER BY recorded_seq ASC").fetchall()]
+            finally:
+                j.close()
+            cid = ap["stories"][0]["criterion_ids"][0]
+            repo_id = ap["source"]["repository"]
+            active_rev = int(am["active_revision"])
+            eff = str(am["active_effective_digest"])
+            br_rel, _ = _build_receipt_and_ver(
+                stage="release", op_id="op-pre", receipt_id="br-pre", commit=CAND_LAND, tree=TREE_LAND,
+            )
+            qa_land_imp = import_native_qa_export(
+                export_doc=_qa_export(commit=CAND_LAND, tree=TREE_LAND, criteria_results={cid: "passed"}),
+                verify_export_result={"verified": True, "export_sha256": EXPORT_SHA},
+            )
+            rel_ob = {
+                "obligation_id": "OB-rel-dup",
+                "role": "qa",
+                "owning_scope": "initiative",
+                "gate_stage": "release",
+                "criterion_id": cid,
+                "purpose": "verify_release",
+            }
+            ap_dup = copy.deepcopy(ap)
+            ap_dup["obligations"] = list(ap_dup["obligations"]) + [rel_ob]
+            evs_dup = list(evs) + [{
+                "obligation_id": "OB-rel-dup",
+                "outcome": "passed",
+                "receipt_sha256": sha({"dup": 1}),
+                "receipt_json": json.dumps({
+                    "subject": {"repository": repo_id, "base_commit": BASE, "tree": TREE_LAND},
+                    "candidate_commit": CAND_LAND,
+                    "plan_revision": active_rev,
+                    "effective_plan_digest": eff,
+                    "verify_export": {"verified": True, "export_sha256": EXPORT_SHA},
+                    "checks": [{"criterion_id": cid, "status": "passed"}],
+                    "native_evidence": copy.deepcopy(qa_land_imp["native_evidence"]),
+                    "build_receipt": br_rel,
+                }),
+            }]
+            ledger = build_delivery_ledger(
+                ap_dup, am, [], evs_dup, {}, {},
+                scope="initiative",
+                selected_obligations=[o["obligation_id"] for o in ap_dup["obligations"]],
+                ob_eval={o["obligation_id"]: ([], [], [], []) for o in ap_dup["obligations"]},
+                require_native_evidence=True,
+            )
+            self.assertIn("ledger_duplicate_build_receipt_identity", ledger["ledger_blockers"])
+
+    def test_code_role_missing_subject_and_digest_blocked(self) -> None:
+        from manager_sensei.delivery_ledger import build_delivery_ledger
+        with TemporaryDirectory() as td:
+            j, _ = self._build_native_initiative(Path(td))
+            try:
+                with j._read_transaction():
+                    ap, am = j._active_plan_locked()
+            finally:
+                j.close()
+            cid = ap["stories"][0]["criterion_ids"][0]
+            sid = ap["stories"][0]["story_id"]
+            active_rev = int(am["active_revision"])
+            eff = str(am["active_effective_digest"])
+            code_ob = {"obligation_id": "OB-code-nosubj", "role": "code", "owning_scope": sid, "gate_stage": "story", "criterion_id": cid, "purpose": "implement"}
+            ap_c = copy.deepcopy(ap)
+            ap_c["obligations"] = [code_ob]
+            evs_c = [{
+                "obligation_id": "OB-code-nosubj",
+                "outcome": "passed",
+                "receipt_sha256": sha({"c": 1}),
+                "receipt_json": json.dumps({
+                    "plan_revision": active_rev,
+                    "effective_plan_digest": eff,
+                    "subject": {"repository": ap["source"]["repository"]},
+                    "native_evidence": {
+                        "producer": "code-sensei",
+                        "adapter_schema": NATIVE_CODE_IMPORT_SCHEMA,
+                        "integrity_status": "verified_pass",
+                        "outcome": "passed",
+                        "receipt_digests": {},
+                    },
+                }),
+            }]
+            ledger = build_delivery_ledger(
+                ap_c, am, [], evs_c, {}, {},
+                scope="initiative",
+                selected_obligations=["OB-code-nosubj"],
+                ob_eval={"OB-code-nosubj": ([], [], [], [])},
+                require_native_evidence=True,
+            )
+            self.assertIn("ledger_missing_subject:OB-code-nosubj", ledger["ledger_blockers"])
+            self.assertIn("ledger_missing_receipt_digest:OB-code-nosubj", ledger["ledger_blockers"])
+
+    def test_qa_export_digest_mismatch_blocked(self) -> None:
+        from manager_sensei.delivery_ledger import build_delivery_ledger
+        with TemporaryDirectory() as td:
+            j, _ = self._build_native_initiative(Path(td))
+            try:
+                with j._read_transaction():
+                    ap, am = j._active_plan_locked()
+            finally:
+                j.close()
+            cid = ap["stories"][0]["criterion_ids"][0]
+            sid = ap["stories"][0]["story_id"]
+            qa_ob = {"obligation_id": "OB-qa-swap", "role": "qa", "owning_scope": sid, "gate_stage": "integration", "criterion_id": cid, "purpose": "verify_behavior"}
+            ap_q = copy.deepcopy(ap)
+            ap_q["obligations"] = [qa_ob]
+            evs_q = [{
+                "obligation_id": "OB-qa-swap",
+                "outcome": "passed",
+                "receipt_sha256": sha({"q": 1}),
+                "receipt_json": json.dumps({
+                    "plan_revision": int(am["active_revision"]),
+                    "effective_plan_digest": str(am["active_effective_digest"]),
+                    "subject": {"repository": ap["source"]["repository"], "base_commit": BASE, "tree": TREE},
+                    "candidate_commit": CAND,
+                    "verify_export": {"verified": True, "export_sha256": "f" * 64},
+                    "checks": [{"criterion_id": cid, "status": "passed"}],
+                    "native_evidence": {
+                        "producer": "qa-sensei",
+                        "adapter_schema": NATIVE_QA_IMPORT_SCHEMA,
+                        "native_verdict": "passed",
+                        "cleanup_status": "clean",
+                        "export_sha256": EXPORT_SHA,
+                        "plan_sha256": PLAN_SHA,
+                        "oracle_sha256": ORACLE_SHA,
+                    },
+                }),
+            }]
+            ledger = build_delivery_ledger(
+                ap_q, am, [], evs_q, {}, {},
+                scope="initiative",
+                selected_obligations=["OB-qa-swap"],
+                ob_eval={"OB-qa-swap": ([], [], [], [])},
+                require_native_evidence=True,
+            )
+            self.assertIn("ledger_qa_export_digest_mismatch:OB-qa-swap", ledger["ledger_blockers"])
 
 
 if __name__ == "__main__":

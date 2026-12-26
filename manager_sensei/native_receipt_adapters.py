@@ -477,13 +477,14 @@ def import_native_qa_export(
             reasons.append(f"unclean_qa_cleanup:{cleanup_status or 'missing'}")
         plan_sha = export_doc.get("plan_sha256")
         oracle_sha = export_doc.get("oracle_sha256")
-        export_sha = export_doc.get("export_sha256") or sha(export_doc)
+        export_sha = export_doc.get("export_sha256")
         if not _is_hex64(plan_sha):
             reasons.append("missing_or_invalid_plan_sha256")
         if not _is_hex64(oracle_sha):
             reasons.append("missing_or_invalid_oracle_sha256")
         if not _is_hex64(export_sha):
             reasons.append("missing_or_invalid_export_sha256")
+            export_sha = None
 
     # Independent verify-export proof is mandatory.
     verify_ok = False
@@ -779,6 +780,7 @@ def import_native_code_receipt(
             "adapter_schema": NATIVE_CODE_IMPORT_SCHEMA,
             "producer_version": producer_version,
             "integrity_status": integrity_status or "missing",
+            "outcome": outcome,
             "receipt_digests": receipt_digests,
             "reasons": reasons,
         },
