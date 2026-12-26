@@ -406,6 +406,35 @@ class TestNativeQAAdapter(unittest.TestCase):
         self.assertEqual(res_bad["outcome"], "incomplete")
         self.assertIn("qa_build_receipt_artifact_mismatch", res_bad["reasons"])
 
+        # Missing build_receipt output_sha256 must fail closed rather than binding identity.
+        br_missing_sha = dict(br)
+        del br_missing_sha["output_sha256"]
+        res_miss_sha = import_native_qa_export(
+            export_doc=exp_v2,
+            report_doc=rep_v2,
+            build_receipt_doc=br_missing_sha,
+            expected_export_sha256=EXPORT_SHA,
+            verify_export_result={"verified": True, "export_sha256": EXPORT_SHA},
+            expected_subject={"repository": REPO_ID, "base_commit": BASE, "candidate_commit": CAND, "tree": TREE, "artifact_sha256": ART_SHA},
+            expected_criterion_ids=["C-1"],
+        )
+        self.assertEqual(res_miss_sha["outcome"], "incomplete")
+        self.assertIn("qa_build_receipt_artifact_mismatch", res_miss_sha["reasons"])
+        self.assertIn("missing_subject_candidate_commit", res_miss_sha["reasons"])
+
+        # Non-dict truthy artifact field must not raise AttributeError.
+        exp_nondict_art = dict(exp_v2, artifact="not-a-dict")
+        res_nondict = import_native_qa_export(
+            export_doc=exp_nondict_art,
+            report_doc=rep_v2,
+            build_receipt_doc=br,
+            expected_export_sha256=EXPORT_SHA,
+            verify_export_result={"verified": True, "export_sha256": EXPORT_SHA},
+            expected_subject={"repository": REPO_ID, "base_commit": BASE, "candidate_commit": CAND, "tree": TREE, "artifact_sha256": ART_SHA},
+            expected_criterion_ids=["C-1"],
+        )
+        self.assertEqual(res_nondict["outcome"], "passed", res_nondict["reasons"])
+
 
         swap = import_native_qa_export(
             export_doc=_qa_export(commit="9" * 40),
@@ -518,10 +547,11 @@ class TestNativeCodeAdapter(unittest.TestCase):
         )
         self.assertEqual(res_ho["outcome"], "passed", res_ho["reasons"])
 
-        # Out-of-scope rename old_path and untracked_product_files must fail closed.
+        # Out-of-scope rename old_path, uncommitted_tracked_changes, and untracked_product_files must fail closed.
         rec_bad = copy.deepcopy(real_rec)
         rec_bad["git_inventory"]["entries"][0]["old_path"] = "secret/other.py"
         rec_bad["working_inventory"]["untracked_product_files"] = ["evil.py"]
+        rec_bad["working_inventory"]["uncommitted_tracked_changes"] = ["dirty.py"]
         res_bad = import_native_code_receipt(
             integrity_receipt_doc=rec_bad,
             handoff_doc=real_handoff,
@@ -530,6 +560,18 @@ class TestNativeCodeAdapter(unittest.TestCase):
         self.assertEqual(res_bad["outcome"], "incomplete")
         self.assertIn("out_of_scope_path:secret/other.py", res_bad["reasons"])
         self.assertIn("out_of_scope_path:evil.py", res_bad["reasons"])
+        self.assertIn("out_of_scope_path:dirty.py", res_bad["reasons"])
+
+        # Cross-document subject mismatch between integrity_receipt and handoff must fail closed.
+        handoff_mismatch = copy.deepcopy(real_handoff)
+        handoff_mismatch["subject"]["head"] = "9" * 40
+        res_mismatch = import_native_code_receipt(
+            integrity_receipt_doc=real_rec,
+            handoff_doc=handoff_mismatch,
+            allowed_paths=["manager_sensei/initiative_cli.py"],
+        )
+        self.assertEqual(res_mismatch["outcome"], "incomplete")
+        self.assertIn("subject_mismatch_candidate_commit", res_mismatch["reasons"])
 
 
 class TestStrictNativeDeliveryLedger(unittest.TestCase):

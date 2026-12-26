@@ -548,10 +548,11 @@ def import_native_qa_export(
             or cand.get("commit")
         )
         observed_subject["tree"] = observed_subject["tree"] or subj.get("tree") or cand.get("tree")
+        art_doc = doc.get("artifact") if isinstance(doc.get("artifact"), dict) else {}
         observed_subject["artifact_sha256"] = (
             observed_subject["artifact_sha256"]
             or doc.get("observed_artifact_sha256")
-            or (doc.get("artifact") or {}).get("observed_artifact_sha256")
+            or art_doc.get("observed_artifact_sha256")
             or art.get("expected_sha256")
             or doc.get("subject_digest")
         )
@@ -562,11 +563,10 @@ def import_native_qa_export(
         and export_doc.get("lineage_verified") is True
     ):
         br_art = build_receipt_doc.get("output_sha256")
-        if (
-            br_art
-            and observed_subject["artifact_sha256"]
-            and br_art != observed_subject["artifact_sha256"]
-        ):
+        obs_art = observed_subject["artifact_sha256"]
+        if build_receipt_doc.get("schema") != "sensei.code.build-receipt/1.0":
+            reasons.append("qa_build_receipt_artifact_mismatch")
+        elif not _is_hex64(br_art) or not _is_hex64(obs_art) or br_art != obs_art:
             reasons.append("qa_build_receipt_artifact_mismatch")
         else:
             observed_subject["repository"] = observed_subject["repository"] or build_receipt_doc.get("repository")
@@ -747,6 +747,9 @@ def import_native_code_receipt(
             changed_paths = _dedupe(changed_paths + entry_paths)
         if isinstance(raw_untracked, list):
             untracked_paths = [p for p in raw_untracked if isinstance(p, str) and p]
+        if isinstance(work_inv.get("uncommitted_tracked_changes"), list):
+            uncommitted_paths = [p for p in work_inv["uncommitted_tracked_changes"] if isinstance(p, str) and p]
+            changed_paths = _dedupe(changed_paths + uncommitted_paths)
         all_paths = _dedupe(changed_paths + untracked_paths)
         if allowed_paths or excluded_paths:
             for p in all_paths:
@@ -772,21 +775,20 @@ def import_native_code_receipt(
             cand = doc["subject"]
         else:
             cand = doc
-        observed_subject["repository"] = (
-            observed_subject["repository"]
-            or cand.get("repository_id")
-            or cand.get("repository")
-            or cand.get("repo")
-        )
-        observed_subject["base_commit"] = observed_subject["base_commit"] or cand.get("base_commit") or cand.get("base")
-        observed_subject["candidate_commit"] = (
-            observed_subject["candidate_commit"]
-            or cand.get("commit")
-            or cand.get("candidate_commit")
-            or cand.get("head")
-        )
-        observed_subject["tree"] = observed_subject["tree"] or cand.get("tree")
-        observed_subject["diff_sha256"] = observed_subject["diff_sha256"] or cand.get("diff_sha256")
+        doc_fields = {
+            "repository": cand.get("repository_id") or cand.get("repository") or cand.get("repo"),
+            "base_commit": cand.get("base_commit") or cand.get("base"),
+            "candidate_commit": cand.get("commit") or cand.get("candidate_commit") or cand.get("head"),
+            "tree": cand.get("tree"),
+            "diff_sha256": cand.get("diff_sha256"),
+        }
+        for key, val in doc_fields.items():
+            if not val:
+                continue
+            if observed_subject[key] and observed_subject[key] != val:
+                reasons.append(f"subject_mismatch_{key}")
+            elif not observed_subject[key]:
+                observed_subject[key] = val
     if isinstance(expected_subject, dict):
         _check_expected_subject(
             observed_subject,
