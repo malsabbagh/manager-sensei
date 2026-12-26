@@ -97,6 +97,14 @@ compares ordered method references and sorted omission IDs and reasons.
 It ignores explanatory prose. Only a stage receipt can record guidance
 observed in an outbound request. Neither output includes the method text.
 
+Frozen drafts store a digest per role. The planner validates the current
+selection against that role and compares the stored digest with its stable
+references. A historical v1 digest can be reused with matching references
+and no current omissions. A missing qualification digest or a newly omitted
+request requires fresh evidence. The [compatibility fixture](../fixtures/planner/default-v1.json)
+pins the default and named-method draft, messages and receipt from the
+previous implementation, excluding elapsed time from receipt comparison.
+
 ## Zero-Call Inspection
 
 ```sh

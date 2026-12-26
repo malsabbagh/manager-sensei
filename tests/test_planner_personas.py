@@ -14,7 +14,7 @@ from tempfile import TemporaryDirectory
 from manager_sensei.core import Refusal, sha
 from manager_sensei.initiative_schema import KNOWN_INITIATIVE_PROFILES
 from manager_sensei.planner_contracts import ADVICE_INPUT_SCHEMA, ADVICE_OUTPUT_SCHEMA
-from manager_sensei.planner_orchestrator import _method_selection_digest, run_model_planner
+from manager_sensei.planner_orchestrator import _method_selection_digests, run_model_planner
 from manager_sensei.planner_personas import (
     DEFAULT_PLANNING_RECIPE_ID,
     EFFECTIVE_PLANNING_WORKFLOW_SCHEMA,
@@ -242,7 +242,7 @@ class TestPlannerPersonas(unittest.TestCase):
         method, = stage.method_selection["selected"]
         self.assertEqual(method["persona"], "planner_tech_lead")
         self.assertRegex(method["qualification_sha256"], r"^[a-f0-9]{64}$")
-        self.assertEqual(_method_selection_digest(stage.method_selection), records["tech_lead"]["method_selection_sha256"])
+        self.assertEqual(_method_selection_digests(stage.stage_id, stage.method_selection)[0], records["tech_lead"]["method_selection_sha256"])
         stale = copy.deepcopy(out["draft"])
         stale["stages"]["tech_lead"]["method_selection_sha256"] = records["architect"]["method_selection_sha256"]
         repaired, rc = run_model_planner(req, prior_draft=stale, transport=ScriptedTransport([_delivery(req, arch)]), **kwargs)
@@ -251,22 +251,96 @@ class TestPlannerPersonas(unittest.TestCase):
             explain_planner_workflow(CFG, persona_overlay=overlay, persona_methods={"integration_specialist": []})
         self.assertEqual(err.exception.code, "invalid_contract")
 
+    def test_replay_packaged_and_named_profiles_from_the_previous_main(self) -> None:
+        # Captured twice against the pinned pre-fix source with this same scripted chain.
+        root = Path(__file__).resolve().parents[1]
+        fixture = json.loads((root / "fixtures/planner/default-v1.json").read_text(encoding="utf-8"))
+        req = _request()
+        brief = _pm_brief(req)
+        arch = _arch(req, brief)
+        delivery = _delivery(req, arch)
+        for case in ("shipped", "named"):
+            with self.subTest(case=case):
+                args = {}
+                if case == "named":
+                    args["method_pack"] = root / "examples/skill-methods/pack"
+                    args["persona_methods"] = {"planner_tech_lead": [
+                        {"skill_id": "pstack.principle-prove-it-works", "required": True},
+                    ]}
+                golden = fixture[case]
+                tx = ScriptedTransport([brief, arch, delivery])
+                created, rc = run_model_planner(req, planner_config=CFG, transport=tx, **args)
+                self.assertEqual(rc, 0)
+                receipt = copy.deepcopy(created["receipt"])
+                del receipt["budget"]["elapsed_seconds"]
+                for stage in receipt["stage_receipts"]:
+                    del stage["elapsed_seconds"]
+                self.assertEqual(sha(receipt), golden["receipt_without_elapsed_sha256"])
+                self.assertEqual(sha([c["messages"] for c in tx.calls]), golden["messages_sha256"])
+                prior = copy.deepcopy(created["draft"])
+                if case == "named":
+                    # Restore just the historical method references, then verify every byte.
+                    for sid, digest in golden["method_selection_sha256"].items():
+                        prior["stages"][sid]["method_selection_sha256"] = digest
+                self.assertEqual(sha(prior), golden["draft_sha256"])
+                replayed, rc = run_model_planner(
+                    req, planner_config=CFG, transport=ScriptedTransport([]), prior_draft=prior, **args,
+                )
+                self.assertEqual((rc, replayed["receipt"]["calls_made"]), (0, 0))
+                self.assertEqual(sha(replayed["draft"]), golden["draft_sha256"])
+                self.assertEqual(sha(prior), golden["draft_sha256"])
+
     def test_method_replay_identity_binds_references_and_reasons_only(self) -> None:
         selected = {"skill_id": "approved", "version": "1", "content_sha256": "a" * 64,
-                    "qualification_sha256": "b" * 64, "text": "private body"}
+                    "qualification_sha256": "b" * 64, "persona": "planner_tech_lead", "text": "method body"}
         omitted = [{"skill_id": "two", "reason": "unqualified_method", "detail": "unavailable"},
                    {"skill_id": "one", "reason": "blocked_by_policy", "detail": "not available"}]
         selection = {"persona": "planner_tech_lead", "selected": [selected], "omitted": omitted}
-        original = _method_selection_digest(selection)
+        original = _method_selection_digests("tech_lead", selection)[0]
+        self.assertEqual(len(_method_selection_digests("tech_lead", selection)), 1)
         selected["text"] = "changed body field with the same reference"
         omitted[0]["detail"] = "different explanatory prose"
         omitted.reverse()
-        self.assertEqual(_method_selection_digest(selection), original)
+        self.assertEqual(_method_selection_digests("tech_lead", selection)[0], original)
         for key in ("content_sha256", "qualification_sha256"):
             changed = {**selection, "selected": [{**selected, key: "c" * 64}]}
-            self.assertNotEqual(_method_selection_digest(changed), original)
+            self.assertNotEqual(_method_selection_digests("tech_lead", changed)[0], original)
         omitted[0]["reason"] = "pack_not_provided"
-        self.assertNotEqual(_method_selection_digest(selection), original)
+        self.assertNotEqual(_method_selection_digests("tech_lead", selection)[0], original)
+
+    def test_partial_method_references_refuse_and_unknown_legacy_digest_replans(self) -> None:
+        skill = "pstack.principle-prove-it-works"
+        pack = Path(__file__).resolve().parents[1] / "examples/skill-methods/pack"
+        kwargs = dict(planner_config=CFG, method_pack=pack, persona_methods={"tech_lead": [{"skill_id": skill}]})
+        lead = resolve_effective_planning_workflow(**kwargs).stage_map()["tech_lead"]
+        selected, = lead.method_selection["selected"]
+        incomplete = {k: v for k, v in selected.items() if k != "qualification_sha256"}
+        for case, changes in (
+            ("missing qualification", {"selected": [incomplete]}),
+            ("missing reason", {"omitted": [{"skill_id": skill}]}),
+            ("null omissions", {"omitted": None}),
+            ("wrong receiver", {"persona": "planner_architect"}),
+            ("null selection entry", {"selected": [None]}),
+            ("wrong entry receiver", {"selected": [{**selected, "persona": "planner_architect"}]}),
+        ):
+            with self.subTest(case=case):
+                with self.assertRaises(Refusal) as error:
+                    _method_selection_digests("tech_lead", {**lead.method_selection, **changes})
+                self.assertEqual(error.exception.code, "invalid_contract")
+
+        req = _request()
+        brief = _pm_brief(req)
+        arch = _arch(req, brief)
+        delivery = _delivery(req, arch)
+        result, rc = run_model_planner(req, transport=ScriptedTransport([brief, arch, delivery]), **kwargs)
+        self.assertEqual(rc, 0)
+        stale = copy.deepcopy(result["draft"])
+        prior = {"persona": "planner_tech_lead",
+                 "selected": [{k: selected[k] for k in ("skill_id", "version", "content_sha256")}]}
+        stale["stages"]["tech_lead"]["method_selection_sha256"] = sha(prior)
+        repaired, rc = run_model_planner(req, transport=ScriptedTransport([delivery]), prior_draft=stale, **kwargs)
+        self.assertEqual((rc, repaired["receipt"]["executed_stages"]), (0, ["tech_lead"]))
+        self.assertEqual(repaired["draft"], result["draft"])
 
     def test_skills_cannot_borrow_a_different_receiver_or_hide_malformed_requests(self) -> None:
         skill = "pstack.principle-prove-it-works"

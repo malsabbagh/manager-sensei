@@ -1,0 +1,23 @@
+{
+  "source": "1ce904f3471917408730f88abbf3dc196a73770b",
+  "shipped": {
+    "draft_sha256": "7b1ce0860efcfcbec4a207abbe34bcf08289dc6261298e58b4e0b144776d4e8f",
+    "receipt_without_elapsed_sha256": "c6381d14b01c09e8d127155b131d18b50bc2c7418e16014629709bd5bd0fbaa6",
+    "messages_sha256": "b0584eb16ee369393670a48eec197d2efa1178b818d46ca8f6c468e54dfc6b45",
+    "method_selection_sha256": {
+      "product": "92776c1bdb504045a5a699d57adca0dce74a1329745e56a3a8e5a10fe51f95ba",
+      "architect": "92776c1bdb504045a5a699d57adca0dce74a1329745e56a3a8e5a10fe51f95ba",
+      "tech_lead": "92776c1bdb504045a5a699d57adca0dce74a1329745e56a3a8e5a10fe51f95ba"
+    }
+  },
+  "named": {
+    "draft_sha256": "f8d1d2361eb4a3dba19664173665bb8323c4937ecf0176ca92b2fa6148af49b9",
+    "receipt_without_elapsed_sha256": "0a2bd689a125e056d690ac76a1e3731bc8f382b79c774de0102028f79fd7e777",
+    "messages_sha256": "fccb881b4910834c56f6eea225a8f385789efcf851a6916781343c82e11cbd9a",
+    "method_selection_sha256": {
+      "product": "29be2fc5da88bbf8aff320329c2cba342abb5f044160d65535d7fe7ec47fc8a7",
+      "architect": "e018939a32fc5a89390e71b941fa1d05262e5a1471705455b98ac80bd4c6693a",
+      "tech_lead": "70c7e58799355b3f416ce523a9893ec615e722ebfec853792960f7eabfebde50"
+    }
+  }
+}
