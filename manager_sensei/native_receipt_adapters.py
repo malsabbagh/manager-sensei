@@ -419,6 +419,15 @@ def _extract_qa_criteria(
                     st = val.get("status") or val.get("outcome") or val.get("verdict")
                     if isinstance(st, str):
                         obs[cid] = st.strip().lower()
+        crit_list = doc.get("criteria")
+        if isinstance(crit_list, list):
+            for entry in crit_list:
+                if not isinstance(entry, dict):
+                    continue
+                cid = entry.get("criterion_id")
+                st = entry.get("result") or entry.get("status") or entry.get("outcome") or entry.get("verdict")
+                if isinstance(cid, str) and isinstance(st, str):
+                    obs[cid] = st.strip().lower()
         checks = doc.get("checks")
         if isinstance(checks, list):
             for chk in checks:
@@ -446,6 +455,8 @@ def import_native_qa_export(
     verify_export_result: dict[str, Any] | None,
     gate_doc: dict[str, Any] | None = None,
     report_doc: dict[str, Any] | None = None,
+    build_receipt_doc: dict[str, Any] | None = None,
+    expected_export_sha256: str | None = None,
     expected_subject: dict[str, Any] | None = None,
     expected_criterion_ids: tuple[str, ...] | list[str] = (),
     require_integration: bool = False,
@@ -477,7 +488,10 @@ def import_native_qa_export(
             reasons.append(f"unclean_qa_cleanup:{cleanup_status or 'missing'}")
         plan_sha = export_doc.get("plan_sha256")
         oracle_sha = export_doc.get("oracle_sha256")
-        export_sha = export_doc.get("export_sha256")
+        raw_export_sha = export_doc.get("export_sha256")
+        if raw_export_sha is not None and expected_export_sha256 is not None and raw_export_sha != expected_export_sha256:
+            reasons.append("qa_export_sha256_mismatch")
+        export_sha = raw_export_sha if raw_export_sha is not None else expected_export_sha256
         if not _is_hex64(plan_sha):
             reasons.append("missing_or_invalid_plan_sha256")
         if not _is_hex64(oracle_sha):
@@ -536,9 +550,29 @@ def import_native_qa_export(
         observed_subject["tree"] = observed_subject["tree"] or subj.get("tree") or cand.get("tree")
         observed_subject["artifact_sha256"] = (
             observed_subject["artifact_sha256"]
+            or doc.get("observed_artifact_sha256")
+            or (doc.get("artifact") or {}).get("observed_artifact_sha256")
             or art.get("expected_sha256")
             or doc.get("subject_digest")
         )
+    # Only bind source identity from a build receipt when QA's export verified lineage.
+    if (
+        isinstance(build_receipt_doc, dict)
+        and isinstance(export_doc, dict)
+        and export_doc.get("lineage_verified") is True
+    ):
+        br_art = build_receipt_doc.get("output_sha256")
+        if (
+            br_art
+            and observed_subject["artifact_sha256"]
+            and br_art != observed_subject["artifact_sha256"]
+        ):
+            reasons.append("qa_build_receipt_artifact_mismatch")
+        else:
+            observed_subject["repository"] = observed_subject["repository"] or build_receipt_doc.get("repository")
+            observed_subject["base_commit"] = observed_subject["base_commit"] or build_receipt_doc.get("base_commit")
+            observed_subject["candidate_commit"] = observed_subject["candidate_commit"] or build_receipt_doc.get("commit")
+            observed_subject["tree"] = observed_subject["tree"] or build_receipt_doc.get("tree")
     if isinstance(expected_subject, dict):
         _check_expected_subject(
             observed_subject,

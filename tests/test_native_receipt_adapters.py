@@ -333,6 +333,80 @@ class TestNativeQAAdapter(unittest.TestCase):
         self.assertIn("missing_or_invalid_export_sha256", miss_sha["reasons"])
         self.assertIsNone(miss_sha["native_evidence"]["export_sha256"])
 
+    def test_real_qa_v2_export_shape_with_external_pin_and_build_receipt(self) -> None:
+        exp_v2 = {
+            "schema": "sensei.qa/2.0",
+            "plan_sha256": PLAN_SHA,
+            "oracle_sha256": ORACLE_SHA,
+            "observed_artifact_sha256": ART_SHA,
+            "artifact_match": True,
+            "lineage_status": "verified",
+            "lineage_verified": True,
+            "source_qualified": True,
+            "cleanup_status": "clean",
+            "verdict": "passed",
+        }
+        rep_v2 = {
+            "schema": "sensei.qa.report/2.0",
+            "criteria": [
+                {"criterion_id": "C-1", "result": "passed", "check_ids": ["CHK-1"]},
+            ],
+            "checks": [
+                {"id": "CHK-1", "required": True, "status": "passed", "criterion_ids": ["C-1"], "reason": None},
+            ],
+        }
+        br = {
+            "schema": "sensei.code.build-receipt/1.0",
+            "repository": REPO_ID,
+            "base_commit": BASE,
+            "commit": CAND,
+            "tree": TREE,
+            "output_sha256": ART_SHA,
+        }
+        res = import_native_qa_export(
+            export_doc=exp_v2,
+            report_doc=rep_v2,
+            build_receipt_doc=br,
+            expected_export_sha256=EXPORT_SHA,
+            verify_export_result={"verified": True, "export_sha256": EXPORT_SHA},
+            expected_subject={"repository": REPO_ID, "base_commit": BASE, "candidate_commit": CAND, "tree": TREE, "artifact_sha256": ART_SHA},
+            expected_criterion_ids=["C-1"],
+            producer_version="0.1.0a2",
+        )
+        self.assertEqual(res["outcome"], "passed", res["reasons"])
+        self.assertEqual(res["criteria_results"], {"C-1": "passed"})
+        self.assertEqual(res["subject"]["candidate_commit"], CAND)
+        self.assertEqual(res["receipt_digests"]["export_sha256"], EXPORT_SHA)
+
+        # Unverified lineage must NOT trust build_receipt_doc to supply subject identity.
+        exp_unver = dict(exp_v2, lineage_verified=False)
+        res_unver = import_native_qa_export(
+            export_doc=exp_unver,
+            report_doc=rep_v2,
+            build_receipt_doc=br,
+            expected_export_sha256=EXPORT_SHA,
+            verify_export_result={"verified": True, "export_sha256": EXPORT_SHA},
+            expected_subject={"repository": REPO_ID, "base_commit": BASE, "candidate_commit": CAND, "tree": TREE, "artifact_sha256": ART_SHA},
+            expected_criterion_ids=["C-1"],
+        )
+        self.assertEqual(res_unver["outcome"], "incomplete")
+        self.assertIn("missing_subject_candidate_commit", res_unver["reasons"])
+
+        # Mismatched build_receipt output_sha256 must fail closed.
+        br_bad = dict(br, output_sha256="9" * 64)
+        res_bad = import_native_qa_export(
+            export_doc=exp_v2,
+            report_doc=rep_v2,
+            build_receipt_doc=br_bad,
+            expected_export_sha256=EXPORT_SHA,
+            verify_export_result={"verified": True, "export_sha256": EXPORT_SHA},
+            expected_subject={"repository": REPO_ID, "base_commit": BASE, "candidate_commit": CAND, "tree": TREE, "artifact_sha256": ART_SHA},
+            expected_criterion_ids=["C-1"],
+        )
+        self.assertEqual(res_bad["outcome"], "incomplete")
+        self.assertIn("qa_build_receipt_artifact_mismatch", res_bad["reasons"])
+
+
         swap = import_native_qa_export(
             export_doc=_qa_export(commit="9" * 40),
             verify_export_result={"verified": True, "export_sha256": EXPORT_SHA},
