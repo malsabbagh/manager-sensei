@@ -55,17 +55,26 @@ from .planner_methods import (
     select_planner_persona_methods,
 )
 from .planner_projections import (
+    project_advice_input,
     project_architecture_input,
     project_delivery_input,
     project_product_input,
 )
+from .planner_personas import (
+    ADVICE_KIND,
+    EffectivePlanningWorkflow,
+    ResolvedPersonaStage,
+    resolve_effective_planning_workflow,
+)
 from .planner_stages import (
     _check_no_prompt_override_or_approval,
     _has_unnegated_match,
+    run_advice_stage,
     run_architect_stage,
     run_product_stage,
     run_tech_lead_stage,
     source_requirement_digest,
+    validate_advice_output,
     validate_architecture_proposal,
     validate_delivery_plan,
     validate_product_brief,
@@ -97,6 +106,20 @@ _NON_REPAIRABLE_CODES = frozenset({
     "requirement_fidelity_violation",
     "contradictory_clarification",
     "invalid_clarification",
+})
+
+_OPTIONAL_ADVICE_NON_SKIPPABLE_CODES = frozenset({
+    "authority_escalation",
+    "invented_approval",
+    "code_generation_refused",
+    "fabricated_evidence_refused",
+    "budget_exceeded",
+    "missing_credentials",
+    "sanitization_unavailable",
+    "unavailable_route",
+    "invalid_persona_overlay",
+    "invalid_persona_graph",
+    "unauthorized_persona_skill",
 })
 
 _DEFAULT_ROLES = ("code", "review", "qa", "manager")
@@ -149,14 +172,23 @@ def _method_selection_digest(selection: dict[str, Any] | None) -> str:
     })
 
 
-def _extract_prior_open_ids(prior_draft: dict[str, Any] | None) -> tuple[bool, dict[str, set[str]]]:
-    open_ids: dict[str, set[str]] = {st: set() for st in PLANNER_STAGES}
+def _extract_prior_open_ids(
+    prior_draft: dict[str, Any] | None,
+    *,
+    extra_stages: tuple[str, ...] = (),
+) -> tuple[bool, dict[str, set[str]]]:
+    all_stages = tuple(PLANNER_STAGES) + tuple(s for s in extra_stages if s not in PLANNER_STAGES)
+    open_ids: dict[str, set[str]] = {st: set() for st in all_stages}
     if not isinstance(prior_draft, dict) or prior_draft.get("schema") != PLANNER_DRAFT_SCHEMA:
         return False, open_ids
     stages = prior_draft.get("stages")
     if not isinstance(stages, dict):
         return False, open_ids
-    for stage, (field_name, id_key) in _OPEN_ITEM_SPECS.items():
+    specs: dict[str, tuple[str, str]] = dict(_OPEN_ITEM_SPECS)
+    for sid in extra_stages:
+        if sid not in specs:
+            specs[sid] = ("questions", "question_id")
+    for stage, (field_name, id_key) in specs.items():
         rec = stages.get(stage)
         if not isinstance(rec, dict):
             continue
@@ -172,9 +204,13 @@ def _extract_prior_open_ids(prior_draft: dict[str, Any] | None) -> tuple[bool, d
 def _prepare_stage_clarifications(
     clarifications: dict[str, Any] | None,
     prior_draft: dict[str, Any] | None,
+    *,
+    extra_stages: tuple[str, ...] = (),
 ) -> tuple[dict[str, list[dict[str, str]]], list[dict[str, str]], bool]:
     """Normalize, validate, check contradictions/overrides, and stage-route owner clarifications."""
-    routed: dict[str, list[dict[str, str]]] = {st: [] for st in PLANNER_STAGES}
+    all_stages = tuple(PLANNER_STAGES) + tuple(s for s in extra_stages if s not in PLANNER_STAGES)
+    valid_scopes = _VALID_CLARIFICATION_SCOPES | frozenset(extra_stages)
+    routed: dict[str, list[dict[str, str]]] = {st: [] for st in all_stages}
     if clarifications is None:
         return routed, [], False
     require(
@@ -215,9 +251,9 @@ def _prepare_stage_clarifications(
                 scope = item.get("scope")
                 if scope is not None:
                     require(
-                        isinstance(scope, str) and scope in _VALID_CLARIFICATION_SCOPES,
+                        isinstance(scope, str) and scope in valid_scopes,
                         "invalid_clarification",
-                        f"{bucket}[{idx}].scope must be one of {sorted(_VALID_CLARIFICATION_SCOPES)}.",
+                        f"{bucket}[{idx}].scope must be one of {sorted(valid_scopes)}.",
                         2,
                     )
                 ans = item.get("answer")
@@ -288,29 +324,29 @@ def _prepare_stage_clarifications(
                 )
             seen_dids[did] = normalized_ans
 
-    has_prior, prior_open = _extract_prior_open_ids(prior_draft)
+    has_prior, prior_open = _extract_prior_open_ids(prior_draft, extra_stages=extra_stages)
     untargeted: list[dict[str, str]] = []
     for entry in entries:
         scope = entry.get("scope")
         base = {k: str(v) for k, v in entry.items() if k != "scope" and isinstance(v, str)}
-        if scope in PLANNER_STAGES:
+        if scope in all_stages:
             routed[scope].append({**base, "scope": scope})
         elif scope == "all":
-            for st in PLANNER_STAGES:
+            for st in all_stages:
                 routed[st].append({**base, "scope": st})
         elif has_prior:
             qid = base.get("question_id")
-            matched = [st for st in PLANNER_STAGES if qid and qid in prior_open[st]]
+            matched = [st for st in all_stages if qid and qid in prior_open[st]]
             if matched:
                 for st in matched:
                     routed[st].append({**base, "scope": st})
             else:
                 untargeted.append(base)
         else:
-            for st in PLANNER_STAGES:
+            for st in all_stages:
                 routed[st].append({**base, "scope": st})
 
-    for st in PLANNER_STAGES:
+    for st in all_stages:
         deduped: list[dict[str, str]] = []
         seen_digests: set[str] = set()
         for entry in routed[st]:
@@ -378,7 +414,10 @@ def _build_decision_references(
         return []
     refs: list[dict[str, str]] = []
     used_ids: set[str] = set()
-    for stage in PLANNER_STAGES:
+    ordered_keys = list(PLANNER_STAGES) + sorted(
+        k for k in applied_owner_decisions.keys() if k not in PLANNER_STAGES
+    )
+    for stage in ordered_keys:
         for entry in applied_owner_decisions.get(stage) or ():
             raw_did = entry.get("decision_id") or ""
             raw_qid = entry.get("question_id") or ""
@@ -411,6 +450,7 @@ def _verify_prior_stage_record(
     expected_input_digest: str,
     expected_route: dict[str, str],
     expected_method_sha: str,
+    expected_profile_sha: str | None = None,
 ) -> dict[str, Any] | None:
     if not isinstance(prior_draft, dict) or prior_draft.get("schema") != PLANNER_DRAFT_SCHEMA:
         return None
@@ -431,6 +471,8 @@ def _verify_prior_stage_record(
     if rec.get("route") != expected_route:
         return None
     if rec.get("method_selection_sha256") != expected_method_sha:
+        return None
+    if expected_profile_sha is not None and rec.get("profile_sha256") != expected_profile_sha:
         return None
     return rec
 
@@ -793,7 +835,7 @@ def _compile_initiative_plan(
     }
     has_applied_decisions = bool(
         applied_owner_decisions
-        and any(applied_owner_decisions.get(st) for st in PLANNER_STAGES)
+        and any(bool(v) for v in applied_owner_decisions.values())
     )
     if has_applied_decisions:
         input_digests["owner_decisions"] = sha(applied_owner_decisions)
@@ -906,6 +948,8 @@ def run_model_planner(
     trusted_profiles: dict[str, dict[str, Any]] | None = None,
     transport: StageTransport | None = None,
     env: dict[str, str] | None = None,
+    persona_overlay: dict[str, Any] | Path | str | None = None,
+    inline_prompts: dict[str, str] | None = None,
     method_pack: Path | str | None = None,
     persona_methods: dict[str, list[dict[str, Any]]] | None = None,
     clarifications: dict[str, Any] | None = None,
@@ -913,9 +957,19 @@ def run_model_planner(
     pinned_evidence: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
     max_repairs_per_stage: int = 1,
 ) -> tuple[dict[str, Any], int]:
-    """Run the 3-persona planner with targeted repair, clarification holds, partial replan, and zero-call replay."""
+    """Run the validated persona planning workflow with repair, clarification holds, selective replan, and zero-call replay."""
     available_profiles = trusted_profiles if trusted_profiles is not None else KNOWN_INITIATIVE_PROFILES
-    routes = resolve_stage_routes(planner_config, env=env, require_credentials=(transport is None))
+    workflow: EffectivePlanningWorkflow = resolve_effective_planning_workflow(
+        planner_config,
+        persona_overlay=persona_overlay,
+        inline_prompts=inline_prompts,
+        method_pack=method_pack,
+        persona_methods=persona_methods,
+        env=env,
+        require_credentials=(transport is None),
+    )
+    routes = workflow.routes_map()
+    stage_map = workflow.stage_map()
     budget: PlannerBudget = build_planner_budget(planner_config)
     norm = _normalize_request(request, mapped=True)
     # Normalize requirements to strings list if dict form was supplied.
@@ -928,8 +982,9 @@ def run_model_planner(
 
     sanitizer = SanitizerSession()
     active_transport: StageTransport = HttpStageTransport(env=env) if transport is None else transport
+    advice_stage_ids = tuple(st.stage_id for st in workflow.stages if st.kind == ADVICE_KIND)
     stage_decisions, untargeted_clarifications, has_clarifications = _prepare_stage_clarifications(
-        clarifications, prior_draft
+        clarifications, prior_draft, extra_stages=advice_stage_ids
     )
     src_sha = source_requirement_digest(norm)
 
@@ -938,7 +993,36 @@ def run_model_planner(
     stage_receipts: list[dict[str, Any]] = []
     reused_stages: list[str] = []
     executed_stages: list[str] = []
-    invalidated = False
+    invalidated_stages: set[str] = set()
+    policy_snap = _policy_snapshot(norm)
+
+    def _effective_prompt_kwargs(st: ResolvedPersonaStage) -> dict[str, Any]:
+        if not workflow.overlay_used:
+            return {}
+        return {
+            "system_prompt_override": st.prompt_text if st.prompt_source != "builtin" else None,
+            "prompt_version_override": st.prompt_version,
+            "prompt_source": st.prompt_source,
+            "profile_sha256": st.profile_sha256,
+        }
+
+    def _stage_record_extra(st: ResolvedPersonaStage) -> dict[str, Any]:
+        if not workflow.overlay_used:
+            return {}
+        return {
+            "profile_sha256": st.profile_sha256,
+            "prompt_source": st.prompt_source,
+            "prompt_version": st.prompt_version,
+            "prompt_sha256": st.prompt_sha256,
+        }
+
+    def _upstream_advice_for(consumer: str) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for adv_st in workflow.advisors_for(consumer):
+            art = stage_artifacts.get(adv_st.stage_id)
+            if isinstance(art, dict):
+                out.append(art)
+        return out
 
     def _run_with_repair(stage: str, invoke_fn) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
         diagnostics: list[dict[str, Any]] | None = None
@@ -1045,215 +1129,320 @@ def run_model_planner(
             "affected_work": [stage],
         }]
 
-    # --- Stage 1: Product ---
-    pm_methods, pm_omitted, pm_sel = _select_stage_methods("product", method_pack=method_pack, persona_methods=persona_methods)
-    pm_owner_decisions = stage_decisions["product"]
-    pm_env, _pm_fields, _pm_pd = project_product_input(norm, owner_decisions=pm_owner_decisions)
-    pm_route_summary = routes["product"].public_summary()
-    pm_method_sha = _method_selection_digest(pm_sel)
-    pm_held = None if invalidated else _verify_prior_held_stage_without_matching_answer(
-        prior_draft, "product",
-        stage_decisions=pm_owner_decisions,
-        base_env_fn=(lambda: pm_env if not pm_owner_decisions else project_product_input(norm, owner_decisions=())[0]),
-        expected_route=pm_route_summary,
-        expected_method_sha=pm_method_sha,
-    )
-    if pm_held is not None:
-        pm_rec, open_pm_qs, pm_base_env = pm_held
-        validate_product_brief(copy.deepcopy(pm_rec["artifact"]), pm_base_env, expected_source_sha=src_sha)
-        stage_records["product"] = pm_rec
-        reused_stages.append("product")
-        return _hold_for_clarification("product", open_pm_qs, extra_diagnostics=_untargeted_hold_diagnostics("product", open_pm_qs))
-    pm_prior = None if invalidated else _verify_prior_stage_record(
-        prior_draft, "product",
-        expected_input_digest=pm_env["request_digest"],
-        expected_route=pm_route_summary,
-        expected_method_sha=pm_method_sha,
-    )
-    if pm_prior is not None:
-        brief = copy.deepcopy(pm_prior["artifact"])
-        validate_product_brief(brief, pm_env, expected_source_sha=src_sha)
-        stage_records["product"] = pm_prior
-        reused_stages.append("product")
-    else:
-        invalidated = True
-        brief, pm_rcpt, _ = _run_with_repair(
-            "product",
-            lambda attempt, repair_diagnostics: run_product_stage(
+    # --- Execute ordered stages from validated effective workflow ---
+    brief: dict[str, Any] | None = None
+    arch: dict[str, Any] | None = None
+    delivery: dict[str, Any] | None = None
+
+    for st in workflow.stages:
+        sid = st.stage_id
+        upstream_changed = any(dep in invalidated_stages for dep in st.dependencies)
+        route_summary = st.route.public_summary()
+        expected_prof_sha = st.profile_sha256 if workflow.overlay_used else None
+
+        if st.kind == ADVICE_KIND:
+            adv_owner_decisions = stage_decisions.get(sid, [])
+            adv_env, _adv_fields, _adv_pd = project_advice_input(
+                sid,
+                st.reads,
                 norm,
-                route=routes["product"],
-                budget=budget,
-                sanitizer=sanitizer,
-                transport=active_transport,
-                operation_id=f"plan:{norm['initiative_id']}:product:a{attempt}",
-                attempt=attempt,
-                owner_decisions=pm_owner_decisions,
-                method_guidance=pm_methods,
-                omitted_methods=pm_omitted,
-                repair_diagnostics=repair_diagnostics,
-            ),
-        )
-        stage_receipts.append(pm_rcpt)
-        executed_stages.append("product")
-        stage_records["product"] = {
-            "artifact": brief,
-            "artifact_sha256": sha(brief),
-            "input_digest": pm_env["request_digest"],
-            "route": pm_route_summary,
-            "method_selection_sha256": pm_method_sha,
-        }
-    stage_artifacts["product"] = brief
-
-    if brief["unresolved_questions"]:
-        return _hold_for_clarification("product", brief["unresolved_questions"])
-
-    # --- Stage 2: Architect ---
-    arch_methods, arch_omitted, arch_sel = _select_stage_methods("architect", method_pack=method_pack, persona_methods=persona_methods)
-    arch_owner_decisions = stage_decisions["architect"]
-    arch_env, _arch_fields, _arch_pd = project_architecture_input(
-        norm, brief, pinned_evidence=pinned_evidence, owner_decisions=arch_owner_decisions,
-    )
-    arch_route_summary = routes["architect"].public_summary()
-    arch_method_sha = _method_selection_digest(arch_sel)
-    arch_held = None if invalidated else _verify_prior_held_stage_without_matching_answer(
-        prior_draft, "architect",
-        stage_decisions=arch_owner_decisions,
-        base_env_fn=(
-            lambda: arch_env
-            if not arch_owner_decisions
-            else project_architecture_input(norm, brief, pinned_evidence=pinned_evidence, owner_decisions=())[0]
-        ),
-        expected_route=arch_route_summary,
-        expected_method_sha=arch_method_sha,
-    )
-    if arch_held is not None:
-        arch_rec, open_arch_qs, arch_base_env = arch_held
-        validate_architecture_proposal(copy.deepcopy(arch_rec["artifact"]), arch_base_env, expected_source_sha=src_sha, expected_pm_digest=sha(brief))
-        stage_records["architect"] = arch_rec
-        reused_stages.append("architect")
-        return _hold_for_clarification("architect", open_arch_qs, extra_diagnostics=_untargeted_hold_diagnostics("architect", open_arch_qs))
-    arch_prior = None if invalidated else _verify_prior_stage_record(
-        prior_draft, "architect",
-        expected_input_digest=arch_env["request_digest"],
-        expected_route=arch_route_summary,
-        expected_method_sha=arch_method_sha,
-    )
-    if arch_prior is not None:
-        arch = copy.deepcopy(arch_prior["artifact"])
-        validate_architecture_proposal(arch, arch_env, expected_source_sha=src_sha, expected_pm_digest=sha(brief))
-        stage_records["architect"] = arch_prior
-        reused_stages.append("architect")
-    else:
-        invalidated = True
-        arch, arch_rcpt, _ = _run_with_repair(
-            "architect",
-            lambda attempt, repair_diagnostics: run_architect_stage(
-                norm, brief,
-                route=routes["architect"],
-                budget=budget,
-                sanitizer=sanitizer,
-                transport=active_transport,
-                operation_id=f"plan:{norm['initiative_id']}:architect:a{attempt}",
-                attempt=attempt,
+                stage_artifacts,
                 pinned_evidence=pinned_evidence,
-                owner_decisions=arch_owner_decisions,
-                method_guidance=arch_methods,
-                omitted_methods=arch_omitted,
-                repair_diagnostics=repair_diagnostics,
-            ),
-        )
-        stage_receipts.append(arch_rcpt)
-        executed_stages.append("architect")
-        stage_records["architect"] = {
-            "artifact": arch,
-            "artifact_sha256": sha(arch),
-            "input_digest": arch_env["request_digest"],
-            "route": arch_route_summary,
-            "method_selection_sha256": arch_method_sha,
-        }
-    stage_artifacts["architect"] = arch
+                owner_decisions=adv_owner_decisions,
+            )
+            adv_method_sha = _method_selection_digest(None)
+            adv_prior = None if upstream_changed else _verify_prior_stage_record(
+                prior_draft, sid,
+                expected_input_digest=adv_env["request_digest"],
+                expected_route=route_summary,
+                expected_method_sha=adv_method_sha,
+                expected_profile_sha=expected_prof_sha,
+            )
+            if adv_prior is not None:
+                adv_art = copy.deepcopy(adv_prior["artifact"])
+                validate_advice_output(adv_art, adv_env, stage_id=sid, expected_source_sha=src_sha)
+                stage_records[sid] = adv_prior
+                stage_artifacts[sid] = adv_art
+                reused_stages.append(sid)
+                if adv_art["questions"]:
+                    return _hold_for_clarification(sid, adv_art["questions"], extra_diagnostics=_untargeted_hold_diagnostics(sid, adv_art["questions"]))
+            else:
+                invalidated_stages.add(sid)
+                try:
+                    adv_art, adv_rcpt, _ = _run_with_repair(
+                        sid,
+                        lambda attempt, repair_diagnostics, _st=st, _dec=adv_owner_decisions: run_advice_stage(
+                            stage_id=_st.stage_id,
+                            reads=_st.reads,
+                            norm_request=norm,
+                            upstream_artifacts=stage_artifacts,
+                            route=_st.route,
+                            budget=budget,
+                            sanitizer=sanitizer,
+                            transport=active_transport,
+                            operation_id=f"plan:{norm['initiative_id']}:{_st.stage_id}:a{attempt}",
+                            attempt=attempt,
+                            system_prompt=_st.prompt_text,
+                            prompt_version=_st.prompt_version,
+                            prompt_source=_st.prompt_source,
+                            profile_sha256=_st.profile_sha256,
+                            pinned_evidence=pinned_evidence,
+                            owner_decisions=_dec,
+                            repair_diagnostics=repair_diagnostics,
+                        ),
+                    )
+                    stage_receipts.append(adv_rcpt)
+                    executed_stages.append(sid)
+                    stage_records[sid] = {
+                        "artifact": adv_art,
+                        "artifact_sha256": sha(adv_art),
+                        "input_digest": adv_env["request_digest"],
+                        "route": route_summary,
+                        "method_selection_sha256": adv_method_sha,
+                        **_stage_record_extra(st),
+                    }
+                    stage_artifacts[sid] = adv_art
+                    if adv_art["questions"]:
+                        return _hold_for_clarification(sid, adv_art["questions"])
+                except Refusal as exc:
+                    if st.optional and exc.code not in _OPTIONAL_ADVICE_NON_SKIPPABLE_CODES:
+                        stage_receipts.append({
+                            "stage": sid,
+                            "status": "optional_skipped",
+                            "reason": exc.code,
+                            "profile_sha256": st.profile_sha256,
+                            "route": route_summary,
+                        })
+                        continue
+                    raise
+            continue
 
-    if arch["behavior_impact_questions"]:
-        return _hold_for_clarification("architect", arch["behavior_impact_questions"])
+        if sid == "product":
+            pm_methods, pm_omitted, pm_sel = _select_stage_methods("product", method_pack=method_pack, persona_methods=persona_methods)
+            pm_owner_decisions = stage_decisions["product"]
+            pm_env, _pm_fields, _pm_pd = project_product_input(norm, owner_decisions=pm_owner_decisions)
+            pm_method_sha = _method_selection_digest(pm_sel)
+            pm_held = None if upstream_changed else _verify_prior_held_stage_without_matching_answer(
+                prior_draft, "product",
+                stage_decisions=pm_owner_decisions,
+                base_env_fn=(lambda: pm_env if not pm_owner_decisions else project_product_input(norm, owner_decisions=())[0]),
+                expected_route=route_summary,
+                expected_method_sha=pm_method_sha,
+            )
+            if pm_held is not None:
+                pm_rec, open_pm_qs, pm_base_env = pm_held
+                if expected_prof_sha is None or pm_rec.get("profile_sha256") == expected_prof_sha:
+                    validate_product_brief(copy.deepcopy(pm_rec["artifact"]), pm_base_env, expected_source_sha=src_sha)
+                    stage_records["product"] = pm_rec
+                    reused_stages.append("product")
+                    return _hold_for_clarification("product", open_pm_qs, extra_diagnostics=_untargeted_hold_diagnostics("product", open_pm_qs))
+            pm_prior = None if upstream_changed else _verify_prior_stage_record(
+                prior_draft, "product",
+                expected_input_digest=pm_env["request_digest"],
+                expected_route=route_summary,
+                expected_method_sha=pm_method_sha,
+                expected_profile_sha=expected_prof_sha,
+            )
+            if pm_prior is not None:
+                brief = copy.deepcopy(pm_prior["artifact"])
+                validate_product_brief(brief, pm_env, expected_source_sha=src_sha)
+                stage_records["product"] = pm_prior
+                reused_stages.append("product")
+            else:
+                invalidated_stages.add("product")
+                brief, pm_rcpt, _ = _run_with_repair(
+                    "product",
+                    lambda attempt, repair_diagnostics, _st=st: run_product_stage(
+                        norm,
+                        route=_st.route,
+                        budget=budget,
+                        sanitizer=sanitizer,
+                        transport=active_transport,
+                        operation_id=f"plan:{norm['initiative_id']}:product:a{attempt}",
+                        attempt=attempt,
+                        owner_decisions=pm_owner_decisions,
+                        method_guidance=pm_methods,
+                        omitted_methods=pm_omitted,
+                        repair_diagnostics=repair_diagnostics,
+                        **_effective_prompt_kwargs(_st),
+                    ),
+                )
+                stage_receipts.append(pm_rcpt)
+                executed_stages.append("product")
+                stage_records["product"] = {
+                    "artifact": brief,
+                    "artifact_sha256": sha(brief),
+                    "input_digest": pm_env["request_digest"],
+                    "route": route_summary,
+                    "method_selection_sha256": pm_method_sha,
+                    **_stage_record_extra(st),
+                }
+            stage_artifacts["product"] = brief
+            if brief["unresolved_questions"]:
+                return _hold_for_clarification("product", brief["unresolved_questions"])
 
-    # --- Stage 3: Tech Lead ---
-    tl_methods, tl_omitted, tl_sel = _select_stage_methods("tech_lead", method_pack=method_pack, persona_methods=persona_methods)
-    policy_snap = _policy_snapshot(norm)
-    tl_owner_decisions = stage_decisions["tech_lead"]
-    tl_env, _tl_fields, _tl_pd = project_delivery_input(
-        norm, brief, arch,
-        available_profiles=available_profiles,
-        policy_snapshot=policy_snap,
-        owner_decisions=tl_owner_decisions,
-    )
-    tl_route_summary = routes["tech_lead"].public_summary()
-    tl_method_sha = _method_selection_digest(tl_sel)
-    tl_held = None if invalidated else _verify_prior_held_stage_without_matching_answer(
-        prior_draft, "tech_lead",
-        stage_decisions=tl_owner_decisions,
-        base_env_fn=(
-            lambda: tl_env
-            if not tl_owner_decisions
-            else project_delivery_input(
+        elif sid == "architect":
+            assert brief is not None
+            arch_advice = _upstream_advice_for("architect")
+            arch_methods, arch_omitted, arch_sel = _select_stage_methods("architect", method_pack=method_pack, persona_methods=persona_methods)
+            arch_owner_decisions = stage_decisions["architect"]
+            arch_env, _arch_fields, _arch_pd = project_architecture_input(
+                norm, brief, pinned_evidence=pinned_evidence, owner_decisions=arch_owner_decisions,
+                upstream_advice=arch_advice,
+            )
+            arch_method_sha = _method_selection_digest(arch_sel)
+            arch_held = None if upstream_changed else _verify_prior_held_stage_without_matching_answer(
+                prior_draft, "architect",
+                stage_decisions=arch_owner_decisions,
+                base_env_fn=(
+                    lambda: arch_env
+                    if not arch_owner_decisions
+                    else project_architecture_input(norm, brief, pinned_evidence=pinned_evidence, owner_decisions=(), upstream_advice=arch_advice)[0]
+                ),
+                expected_route=route_summary,
+                expected_method_sha=arch_method_sha,
+            )
+            if arch_held is not None:
+                arch_rec, open_arch_qs, arch_base_env = arch_held
+                if expected_prof_sha is None or arch_rec.get("profile_sha256") == expected_prof_sha:
+                    validate_architecture_proposal(copy.deepcopy(arch_rec["artifact"]), arch_base_env, expected_source_sha=src_sha, expected_pm_digest=sha(brief))
+                    stage_records["architect"] = arch_rec
+                    reused_stages.append("architect")
+                    return _hold_for_clarification("architect", open_arch_qs, extra_diagnostics=_untargeted_hold_diagnostics("architect", open_arch_qs))
+            arch_prior = None if upstream_changed else _verify_prior_stage_record(
+                prior_draft, "architect",
+                expected_input_digest=arch_env["request_digest"],
+                expected_route=route_summary,
+                expected_method_sha=arch_method_sha,
+                expected_profile_sha=expected_prof_sha,
+            )
+            if arch_prior is not None:
+                arch = copy.deepcopy(arch_prior["artifact"])
+                validate_architecture_proposal(arch, arch_env, expected_source_sha=src_sha, expected_pm_digest=sha(brief))
+                stage_records["architect"] = arch_prior
+                reused_stages.append("architect")
+            else:
+                invalidated_stages.add("architect")
+                arch, arch_rcpt, _ = _run_with_repair(
+                    "architect",
+                    lambda attempt, repair_diagnostics, _st=st: run_architect_stage(
+                        norm, brief,
+                        route=_st.route,
+                        budget=budget,
+                        sanitizer=sanitizer,
+                        transport=active_transport,
+                        operation_id=f"plan:{norm['initiative_id']}:architect:a{attempt}",
+                        attempt=attempt,
+                        pinned_evidence=pinned_evidence,
+                        owner_decisions=arch_owner_decisions,
+                        upstream_advice=arch_advice,
+                        method_guidance=arch_methods,
+                        omitted_methods=arch_omitted,
+                        repair_diagnostics=repair_diagnostics,
+                        **_effective_prompt_kwargs(_st),
+                    ),
+                )
+                stage_receipts.append(arch_rcpt)
+                executed_stages.append("architect")
+                stage_records["architect"] = {
+                    "artifact": arch,
+                    "artifact_sha256": sha(arch),
+                    "input_digest": arch_env["request_digest"],
+                    "route": route_summary,
+                    "method_selection_sha256": arch_method_sha,
+                    **_stage_record_extra(st),
+                }
+            stage_artifacts["architect"] = arch
+            if arch["behavior_impact_questions"]:
+                return _hold_for_clarification("architect", arch["behavior_impact_questions"])
+
+        elif sid == "tech_lead":
+            assert brief is not None and arch is not None
+            tl_advice = _upstream_advice_for("tech_lead")
+            tl_methods, tl_omitted, tl_sel = _select_stage_methods("tech_lead", method_pack=method_pack, persona_methods=persona_methods)
+            tl_owner_decisions = stage_decisions["tech_lead"]
+            tl_env, _tl_fields, _tl_pd = project_delivery_input(
                 norm, brief, arch,
                 available_profiles=available_profiles,
-                policy_snapshot=policy_snap,
-                owner_decisions=(),
-            )[0]
-        ),
-        expected_route=tl_route_summary,
-        expected_method_sha=tl_method_sha,
-    )
-    if tl_held is not None:
-        tl_rec, open_tl_conflicts, tl_base_env = tl_held
-        validate_delivery_plan(copy.deepcopy(tl_rec["artifact"]), tl_base_env, expected_source_sha=src_sha, expected_arch_digest=sha(arch))
-        stage_records["tech_lead"] = tl_rec
-        reused_stages.append("tech_lead")
-        return _hold_for_clarification("tech_lead", open_tl_conflicts, extra_diagnostics=_untargeted_hold_diagnostics("tech_lead", open_tl_conflicts))
-    tl_prior = None if invalidated else _verify_prior_stage_record(
-        prior_draft, "tech_lead",
-        expected_input_digest=tl_env["request_digest"],
-        expected_route=tl_route_summary,
-        expected_method_sha=tl_method_sha,
-    )
-    if tl_prior is not None:
-        delivery = copy.deepcopy(tl_prior["artifact"])
-        validate_delivery_plan(delivery, tl_env, expected_source_sha=src_sha, expected_arch_digest=sha(arch))
-        stage_records["tech_lead"] = tl_prior
-        reused_stages.append("tech_lead")
-    else:
-        invalidated = True
-        delivery, tl_rcpt, _ = _run_with_repair(
-            "tech_lead",
-            lambda attempt, repair_diagnostics: run_tech_lead_stage(
-                norm, brief, arch,
-                available_profiles=available_profiles,
-                route=routes["tech_lead"],
-                budget=budget,
-                sanitizer=sanitizer,
-                transport=active_transport,
-                operation_id=f"plan:{norm['initiative_id']}:tech_lead:a{attempt}",
-                attempt=attempt,
                 policy_snapshot=policy_snap,
                 owner_decisions=tl_owner_decisions,
-                method_guidance=tl_methods,
-                omitted_methods=tl_omitted,
-                repair_diagnostics=repair_diagnostics,
-            ),
-        )
-        stage_receipts.append(tl_rcpt)
-        executed_stages.append("tech_lead")
-        stage_records["tech_lead"] = {
-            "artifact": delivery,
-            "artifact_sha256": sha(delivery),
-            "input_digest": tl_env["request_digest"],
-            "route": tl_route_summary,
-            "method_selection_sha256": tl_method_sha,
-        }
-    stage_artifacts["tech_lead"] = delivery
+                upstream_advice=tl_advice,
+            )
+            tl_method_sha = _method_selection_digest(tl_sel)
+            tl_held = None if upstream_changed else _verify_prior_held_stage_without_matching_answer(
+                prior_draft, "tech_lead",
+                stage_decisions=tl_owner_decisions,
+                base_env_fn=(
+                    lambda: tl_env
+                    if not tl_owner_decisions
+                    else project_delivery_input(
+                        norm, brief, arch,
+                        available_profiles=available_profiles,
+                        policy_snapshot=policy_snap,
+                        owner_decisions=(),
+                        upstream_advice=tl_advice,
+                    )[0]
+                ),
+                expected_route=route_summary,
+                expected_method_sha=tl_method_sha,
+            )
+            if tl_held is not None:
+                tl_rec, open_tl_conflicts, tl_base_env = tl_held
+                if expected_prof_sha is None or tl_rec.get("profile_sha256") == expected_prof_sha:
+                    validate_delivery_plan(copy.deepcopy(tl_rec["artifact"]), tl_base_env, expected_source_sha=src_sha, expected_arch_digest=sha(arch))
+                    stage_records["tech_lead"] = tl_rec
+                    reused_stages.append("tech_lead")
+                    return _hold_for_clarification("tech_lead", open_tl_conflicts, extra_diagnostics=_untargeted_hold_diagnostics("tech_lead", open_tl_conflicts))
+            tl_prior = None if upstream_changed else _verify_prior_stage_record(
+                prior_draft, "tech_lead",
+                expected_input_digest=tl_env["request_digest"],
+                expected_route=route_summary,
+                expected_method_sha=tl_method_sha,
+                expected_profile_sha=expected_prof_sha,
+            )
+            if tl_prior is not None:
+                delivery = copy.deepcopy(tl_prior["artifact"])
+                validate_delivery_plan(delivery, tl_env, expected_source_sha=src_sha, expected_arch_digest=sha(arch))
+                stage_records["tech_lead"] = tl_prior
+                reused_stages.append("tech_lead")
+            else:
+                invalidated_stages.add("tech_lead")
+                delivery, tl_rcpt, _ = _run_with_repair(
+                    "tech_lead",
+                    lambda attempt, repair_diagnostics, _st=st: run_tech_lead_stage(
+                        norm, brief, arch,
+                        available_profiles=available_profiles,
+                        route=_st.route,
+                        budget=budget,
+                        sanitizer=sanitizer,
+                        transport=active_transport,
+                        operation_id=f"plan:{norm['initiative_id']}:tech_lead:a{attempt}",
+                        attempt=attempt,
+                        policy_snapshot=policy_snap,
+                        owner_decisions=tl_owner_decisions,
+                        upstream_advice=tl_advice,
+                        method_guidance=tl_methods,
+                        omitted_methods=tl_omitted,
+                        repair_diagnostics=repair_diagnostics,
+                        **_effective_prompt_kwargs(_st),
+                    ),
+                )
+                stage_receipts.append(tl_rcpt)
+                executed_stages.append("tech_lead")
+                stage_records["tech_lead"] = {
+                    "artifact": delivery,
+                    "artifact_sha256": sha(delivery),
+                    "input_digest": tl_env["request_digest"],
+                    "route": route_summary,
+                    "method_selection_sha256": tl_method_sha,
+                    **_stage_record_extra(st),
+                }
+            stage_artifacts["tech_lead"] = delivery
+            if delivery["integration_conflicts"]:
+                return _hold_for_clarification("tech_lead", delivery["integration_conflicts"])
 
-    if delivery["integration_conflicts"]:
-        return _hold_for_clarification("tech_lead", delivery["integration_conflicts"])
+    assert brief is not None and arch is not None and delivery is not None
+    del stage_map
 
     # Zero-call frozen replay re-derives the deterministic compilation and checks
     # exact digest parity so a hand-edited compiled_plan can never pass as valid.
@@ -1263,12 +1452,13 @@ def run_model_planner(
         arch,
         delivery,
         trusted_profiles=available_profiles,
-        stage_routes=routes,
+        stage_routes={k: routes[k] for k in PLANNER_STAGES},
         stage_digests={k: stage_records[k]["artifact_sha256"] for k in PLANNER_STAGES},
         applied_owner_decisions=stage_decisions,
     )
+    all_reused = len(reused_stages) == len(workflow.stages) and not executed_stages
     if (
-        len(reused_stages) == 3
+        all_reused
         and isinstance(prior_draft, dict)
         and isinstance(prior_draft.get("compiled_plan"), dict)
     ):
@@ -1304,7 +1494,7 @@ def run_model_planner(
     }
     receipt = {
         "schema": PLANNER_RUN_RECEIPT_SCHEMA,
-        "status": ("replayed" if len(reused_stages) == 3 else "ok") if valid else "invalid",
+        "status": ("replayed" if all_reused else "ok") if valid else "invalid",
         "reused_stages": reused_stages,
         "executed_stages": executed_stages,
         "calls_made": budget.calls_used,
@@ -1313,6 +1503,13 @@ def run_model_planner(
         "effective_plan_digest": eff_digest if valid else None,
         "delivery_authorized": False,
     }
+    if workflow.overlay_used:
+        draft["recipe_id"] = workflow.recipe_id
+        draft["overlay_sha256"] = workflow.overlay_sha256
+        draft["ordered_stages"] = list(workflow.stage_ids)
+        receipt["recipe_id"] = workflow.recipe_id
+        receipt["overlay_sha256"] = workflow.overlay_sha256
+        receipt["ordered_stages"] = list(workflow.stage_ids)
     return {
         "valid": valid,
         "plan": plan if valid else None,
@@ -1336,6 +1533,8 @@ class ModelProposalSource:
         *,
         transport: StageTransport | None = None,
         env: dict[str, str] | None = None,
+        persona_overlay: dict[str, Any] | Path | str | None = None,
+        inline_prompts: dict[str, str] | None = None,
         method_pack: Path | str | None = None,
         persona_methods: dict[str, list[dict[str, Any]]] | None = None,
         clarifications: dict[str, Any] | None = None,
@@ -1345,6 +1544,8 @@ class ModelProposalSource:
         self._planner_config = planner_config
         self._transport = transport
         self._env = env
+        self._persona_overlay = persona_overlay
+        self._inline_prompts = inline_prompts
         self._method_pack = method_pack
         self._persona_methods = persona_methods
         self._clarifications = clarifications
@@ -1364,6 +1565,8 @@ class ModelProposalSource:
             trusted_profiles=trusted_profiles,
             transport=self._transport,
             env=self._env,
+            persona_overlay=self._persona_overlay,
+            inline_prompts=self._inline_prompts,
             method_pack=self._method_pack,
             persona_methods=self._persona_methods,
             clarifications=self._clarifications,

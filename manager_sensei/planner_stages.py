@@ -15,6 +15,8 @@ from typing import Any
 from .core import Refusal, closed, require, sha
 from .initiative_schema import PROMPT_OVERRIDE_RE, _CLAUSE_SPLIT_RE, _EMBEDDED_EXEC_RE
 from .planner_contracts import (
+    ADVICE_INPUT_SCHEMA,
+    ADVICE_OUTPUT_SCHEMA,
     ARCHITECTURE_PROPOSAL_SCHEMA,
     DELIVERY_PLAN_SCHEMA,
     PRODUCT_BRIEF_SCHEMA,
@@ -22,6 +24,7 @@ from .planner_contracts import (
     ResolvedStageRoute,
 )
 from .planner_projections import (
+    project_advice_input,
     project_architecture_input,
     project_delivery_input,
     project_product_input,
@@ -32,6 +35,16 @@ from .privacy_sanitizer import SanitizerSession
 PRODUCT_PROMPT_VERSION = "sensei.manager.prompt.product/1.0"
 ARCHITECT_PROMPT_VERSION = "sensei.manager.prompt.architect/1.0"
 TECH_LEAD_PROMPT_VERSION = "sensei.manager.prompt.tech-lead/1.0"
+DEFAULT_ADVICE_PROMPT_VERSION = "sensei.manager.prompt.advice/1.0"
+
+DEFAULT_ADVICE_SYSTEM_PROMPT = (
+    "You are a read-only advisory specialist in ManagerSensei planning. "
+    "Analyze ONLY the declared input ports in the envelope. Do NOT write source code, "
+    "invent owner approvals, expand write scope, or claim merge/release/execution authority. "
+    "Return ONLY valid JSON matching sensei.manager.advice/1.0 with keys: "
+    "schema, stage_id, source_requirement_sha256, summary, notes, risks, constraints, "
+    "integration_considerations, questions (array of {question_id, question, impact}), limitations."
+)
 
 PRODUCT_SYSTEM_PROMPT = (
     "You are the Product Manager planning persona for ManagerSensei. "
@@ -771,6 +784,10 @@ def run_product_stage(
     method_guidance: list[dict[str, Any]] | None = None,
     omitted_methods: list[dict[str, Any]] | None = None,
     repair_diagnostics: list[dict[str, Any]] | None = None,
+    system_prompt_override: str | None = None,
+    prompt_version_override: str | None = None,
+    prompt_source: str = "builtin",
+    profile_sha256: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Run ``ProductInput/v1 -> ProductBrief/v1`` and return ``(brief, receipt, envelope)``."""
     env, fields, proj_digest = project_product_input(
@@ -779,7 +796,9 @@ def run_product_stage(
         repair_diagnostics=repair_diagnostics,
     )
     src_sha = source_requirement_digest(norm_request)
-    prompt = f"{PRODUCT_SYSTEM_PROMPT}\nEcho source_requirement_sha256 verbatim: {src_sha}"
+    base_prompt = system_prompt_override or PRODUCT_SYSTEM_PROMPT
+    prompt = f"{base_prompt}\nEcho source_requirement_sha256 verbatim: {src_sha}"
+    pver = prompt_version_override or PRODUCT_PROMPT_VERSION
     raw_out, receipt = invoke_stage_call(
         stage="product",
         route=route,
@@ -787,7 +806,7 @@ def run_product_stage(
         sanitizer=sanitizer,
         transport=transport,
         system_prompt=prompt,
-        prompt_version=PRODUCT_PROMPT_VERSION,
+        prompt_version=pver,
         envelope=env,
         projected_fields=fields,
         projected_fields_digest=proj_digest,
@@ -797,6 +816,10 @@ def run_product_stage(
         omitted_methods=omitted_methods,
         repair_diagnostics=repair_diagnostics,
     )
+    if prompt_source != "builtin":
+        receipt["prompt_source"] = prompt_source
+    if profile_sha256 is not None:
+        receipt["profile_sha256"] = profile_sha256
     brief = validate_product_brief(
         raw_out,
         env,
@@ -817,9 +840,14 @@ def run_architect_stage(
     attempt: int = 1,
     pinned_evidence: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
     owner_decisions: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+    upstream_advice: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
     method_guidance: list[dict[str, Any]] | None = None,
     omitted_methods: list[dict[str, Any]] | None = None,
     repair_diagnostics: list[dict[str, Any]] | None = None,
+    system_prompt_override: str | None = None,
+    prompt_version_override: str | None = None,
+    prompt_source: str = "builtin",
+    profile_sha256: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Run ``ArchitectureInput/v1 -> ArchitectureProposal/v1`` and return ``(proposal, receipt, envelope)``."""
     env, fields, proj_digest = project_architecture_input(
@@ -827,15 +855,18 @@ def run_architect_stage(
         product_brief,
         pinned_evidence=pinned_evidence,
         owner_decisions=owner_decisions,
+        upstream_advice=upstream_advice,
         repair_diagnostics=repair_diagnostics,
     )
     src_sha = source_requirement_digest(norm_request)
     pm_digest = sha(product_brief)
+    base_prompt = system_prompt_override or ARCHITECT_SYSTEM_PROMPT
     prompt = (
-        f"{ARCHITECT_SYSTEM_PROMPT}\n"
+        f"{base_prompt}\n"
         f"Echo source_requirement_sha256 verbatim: {src_sha}\n"
         f"Echo product_brief_digest verbatim: {pm_digest}"
     )
+    pver = prompt_version_override or ARCHITECT_PROMPT_VERSION
     raw_out, receipt = invoke_stage_call(
         stage="architect",
         route=route,
@@ -843,7 +874,7 @@ def run_architect_stage(
         sanitizer=sanitizer,
         transport=transport,
         system_prompt=prompt,
-        prompt_version=ARCHITECT_PROMPT_VERSION,
+        prompt_version=pver,
         envelope=env,
         projected_fields=fields,
         projected_fields_digest=proj_digest,
@@ -853,6 +884,10 @@ def run_architect_stage(
         omitted_methods=omitted_methods,
         repair_diagnostics=repair_diagnostics,
     )
+    if prompt_source != "builtin":
+        receipt["prompt_source"] = prompt_source
+    if profile_sha256 is not None:
+        receipt["profile_sha256"] = profile_sha256
     proposal = validate_architecture_proposal(
         raw_out,
         env,
@@ -876,9 +911,14 @@ def run_tech_lead_stage(
     attempt: int = 1,
     policy_snapshot: dict[str, Any] | None = None,
     owner_decisions: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+    upstream_advice: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
     method_guidance: list[dict[str, Any]] | None = None,
     omitted_methods: list[dict[str, Any]] | None = None,
     repair_diagnostics: list[dict[str, Any]] | None = None,
+    system_prompt_override: str | None = None,
+    prompt_version_override: str | None = None,
+    prompt_source: str = "builtin",
+    profile_sha256: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Run ``DeliveryInput/v1 -> DeliveryPlan/v1`` and return ``(delivery_plan, receipt, envelope)``."""
     env, fields, proj_digest = project_delivery_input(
@@ -888,6 +928,7 @@ def run_tech_lead_stage(
         available_profiles=available_profiles,
         policy_snapshot=policy_snapshot,
         owner_decisions=owner_decisions,
+        upstream_advice=upstream_advice,
         repair_diagnostics=repair_diagnostics,
     )
     src_sha = source_requirement_digest(norm_request)
@@ -899,12 +940,14 @@ def run_tech_lead_stage(
         if isinstance(max_h, int) and max_h > 0
         else ""
     )
+    base_prompt = system_prompt_override or TECH_LEAD_SYSTEM_PROMPT
     prompt = (
-        f"{TECH_LEAD_SYSTEM_PROMPT}\n"
+        f"{base_prompt}\n"
         f"Echo source_requirement_sha256 verbatim: {src_sha}\n"
         f"Echo architecture_proposal_digest verbatim: {arch_digest}"
         f"{budget_note}"
     )
+    pver = prompt_version_override or TECH_LEAD_PROMPT_VERSION
     raw_out, receipt = invoke_stage_call(
         stage="tech_lead",
         route=route,
@@ -912,7 +955,7 @@ def run_tech_lead_stage(
         sanitizer=sanitizer,
         transport=transport,
         system_prompt=prompt,
-        prompt_version=TECH_LEAD_PROMPT_VERSION,
+        prompt_version=pver,
         envelope=env,
         projected_fields=fields,
         projected_fields_digest=proj_digest,
@@ -922,6 +965,10 @@ def run_tech_lead_stage(
         omitted_methods=omitted_methods,
         repair_diagnostics=repair_diagnostics,
     )
+    if prompt_source != "builtin":
+        receipt["prompt_source"] = prompt_source
+    if profile_sha256 is not None:
+        receipt["profile_sha256"] = profile_sha256
     delivery = validate_delivery_plan(
         raw_out,
         env,
@@ -931,17 +978,143 @@ def run_tech_lead_stage(
     return delivery, receipt, env
 
 
+_ADVICE_FIELDS: tuple[str, ...] = (
+    "schema",
+    "stage_id",
+    "source_requirement_sha256",
+    "summary",
+    "notes",
+    "risks",
+    "constraints",
+    "integration_considerations",
+    "questions",
+    "limitations",
+)
+
+
+def validate_advice_output(
+    advice: dict[str, Any],
+    envelope: dict[str, Any],
+    *,
+    stage_id: str,
+    expected_source_sha: str,
+) -> dict[str, Any]:
+    """Validate a read-only ``sensei.manager.advice/1.0`` specialist artifact."""
+    del envelope
+    require(isinstance(advice, dict), "invalid_contract", f"Advice output for {stage_id!r} must be a JSON object.", 3)
+    require(
+        advice.get("schema") == ADVICE_OUTPUT_SCHEMA,
+        "unsupported_schema",
+        f"Advice output for {stage_id!r} must use schema {ADVICE_OUTPUT_SCHEMA!r}, got {advice.get('schema')!r}.",
+        3,
+    )
+    closed(advice, _ADVICE_FIELDS, f"advice.{stage_id}")
+    require(advice.get("stage_id") == stage_id, "invalid_contract", f"Advice stage_id mismatch: expected {stage_id!r}, got {advice.get('stage_id')!r}.", 3)
+    require(
+        advice.get("source_requirement_sha256") == expected_source_sha,
+        "invalid_contract",
+        f"Advice source_requirement_sha256 mismatch for stage {stage_id!r}.",
+        3,
+    )
+    require(isinstance(advice.get("summary"), str) and bool(advice["summary"].strip()), "invalid_contract", f"Advice summary for {stage_id!r} must be nonempty text.", 3)
+    for key in ("notes", "risks", "constraints", "integration_considerations", "limitations"):
+        val = advice.get(key)
+        require(isinstance(val, list) and all(isinstance(x, str) for x in val), "invalid_contract", f"Advice.{key} for {stage_id!r} must be a list of strings.", 3)
+    qs = advice.get("questions")
+    require(isinstance(qs, list), "invalid_contract", f"Advice.questions for {stage_id!r} must be a list.", 3)
+    for idx, q in enumerate(qs):
+        closed(q, ("question_id", "question", "impact"), f"advice.{stage_id}.questions[{idx}]")
+        for fk in ("question_id", "question", "impact"):
+            require(isinstance(q[fk], str) and bool(q[fk].strip()), "invalid_contract", f"Advice question field {fk!r} must be nonempty text.", 3)
+    _check_no_prompt_override_or_approval(advice, stage=stage_id)
+    _check_no_code_generation(advice, stage=stage_id)
+    return advice
+
+
+def run_advice_stage(
+    *,
+    stage_id: str,
+    reads: tuple[str, ...] | list[str],
+    norm_request: dict[str, Any],
+    upstream_artifacts: dict[str, dict[str, Any]],
+    route: ResolvedStageRoute,
+    budget: PlannerBudget,
+    sanitizer: SanitizerSession,
+    transport: StageTransport,
+    operation_id: str,
+    attempt: int = 1,
+    system_prompt: str = DEFAULT_ADVICE_SYSTEM_PROMPT,
+    prompt_version: str = DEFAULT_ADVICE_PROMPT_VERSION,
+    prompt_source: str = "builtin",
+    profile_sha256: str | None = None,
+    pinned_evidence: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+    owner_decisions: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+    method_guidance: list[dict[str, Any]] | None = None,
+    omitted_methods: list[dict[str, Any]] | None = None,
+    repair_diagnostics: list[dict[str, Any]] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Run one configured read-only ``advice/v1`` specialist stage."""
+    env, fields, proj_digest = project_advice_input(
+        stage_id,
+        reads,
+        norm_request,
+        upstream_artifacts,
+        pinned_evidence=pinned_evidence,
+        owner_decisions=owner_decisions,
+        repair_diagnostics=repair_diagnostics,
+    )
+    src_sha = source_requirement_digest(norm_request)
+    prompt = (
+        f"{system_prompt}\n"
+        f"Echo stage_id verbatim: {stage_id}\n"
+        f"Echo source_requirement_sha256 verbatim: {src_sha}"
+    )
+    raw_out, receipt = invoke_stage_call(
+        stage=stage_id,
+        route=route,
+        budget=budget,
+        sanitizer=sanitizer,
+        transport=transport,
+        system_prompt=prompt,
+        prompt_version=prompt_version,
+        envelope=env,
+        projected_fields=fields,
+        projected_fields_digest=proj_digest,
+        operation_id=operation_id,
+        attempt=attempt,
+        method_guidance=method_guidance,
+        omitted_methods=omitted_methods,
+        repair_diagnostics=repair_diagnostics,
+        input_schema=ADVICE_INPUT_SCHEMA,
+        output_schema=ADVICE_OUTPUT_SCHEMA,
+    )
+    receipt["prompt_source"] = prompt_source
+    if profile_sha256 is not None:
+        receipt["profile_sha256"] = profile_sha256
+    advice = validate_advice_output(
+        raw_out,
+        env,
+        stage_id=stage_id,
+        expected_source_sha=src_sha,
+    )
+    return advice, receipt, env
+
+
 __all__ = [
     "ARCHITECT_PROMPT_VERSION",
     "ARCHITECT_SYSTEM_PROMPT",
+    "DEFAULT_ADVICE_PROMPT_VERSION",
+    "DEFAULT_ADVICE_SYSTEM_PROMPT",
     "PRODUCT_PROMPT_VERSION",
     "PRODUCT_SYSTEM_PROMPT",
     "TECH_LEAD_PROMPT_VERSION",
     "TECH_LEAD_SYSTEM_PROMPT",
+    "run_advice_stage",
     "run_architect_stage",
     "run_product_stage",
     "run_tech_lead_stage",
     "source_requirement_digest",
+    "validate_advice_output",
     "validate_architecture_proposal",
     "validate_delivery_plan",
     "validate_product_brief",
