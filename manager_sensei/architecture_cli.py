@@ -7,7 +7,7 @@ from .architecture import check, digest, epoch, instant, manifest, snapshot
 from .architecture_adapter import dispatch, retained, settle
 from .architecture_cadence import checkpoints, evaluate, ledger
 from .architecture_evidence import raw_hash, validate
-from .architecture_report import markdown, report
+from .architecture_report import _validate_qa_observations, markdown, report
 from .architecture_store import active, approve, journal, read_run, subjects
 from .core import canonical, load, load_bytes, path_scope, require, string, strings
 
@@ -158,7 +158,7 @@ def execute(args):
             diagnostics["settlement_errors"] = errors
     qa_obs = None
     if action == "report" and getattr(args, "qa_observations", None):
-        qa_obs = load(args.qa_observations)
+        qa_obs = _validate_qa_observations(load(args.qa_observations))
     with journal(args.db, readonly=True) as db:
         data = report(db, args.run_id, getattr(args, "previous", None), qa_observations=qa_obs)
     if action == "report" and args.markdown:

@@ -314,6 +314,17 @@ class RetryBaselineAndTrends(unittest.TestCase):
         c_bogus = compare(r3, r9_bogus_layers)
         self.assertEqual(c_bogus["retry_trends"][0]["introducing_layers"], ["service"])
 
+        # RS-90A4FD: partial assessment missing required fields -> unknown_delta (no KeyError)
+        for missing_field in ("limit", "unit"):
+            r9_partial = copy.deepcopy(r9)
+            r9_partial["retry_assessments"][0].pop(missing_field)
+            c_miss = compare(r3, r9_partial)
+            self.assertEqual(c_miss["status"], "partial")
+            self.assertEqual(c_miss["resolved"], [])
+            t_miss = c_miss["retry_trends"][0]
+            self.assertEqual((t_miss["status"], t_miss["trend"], t_miss["reason"]),
+                             ("unknown_delta", "coverage_gap", "missing_assessment_field"))
+
 
 class RetryCliWorkflow(unittest.TestCase):
     def setUp(self):
@@ -520,6 +531,20 @@ class RetryCliWorkflow(unittest.TestCase):
         # Missing peers mean s9 vs s3 stays partial / unknown_delta (never falsely resolved)
         self.assertEqual(rep["comparison"]["retry_trends"][0]["status"], "unknown_delta")
         self.assertIn("missing_peer:", rep["comparison"]["retry_trends"][0]["reason"])
+
+        # RS-534C13: reject malformed --qa-observations payloads
+        valid_obs = dict(operation="POST /v1/payments", dependency="ledger-api", observed_attempts=1)
+        bad_payloads = [
+            ("non_list", {"operation": "POST /v1/payments"}),
+            ("unknown_key", [valid_obs | {"extra": "boom"}]),
+            ("bool_attempts", [valid_obs | {"observed_attempts": True}]),
+            ("neg_attempts", [valid_obs | {"observed_attempts": -1}]),
+            ("oversized", [valid_obs] * 1001),
+        ]
+        for label, payload in bad_payloads:
+            bad_path = write(self.root / f"qa_bad_{label}.json", payload)
+            err = self.cli("report", "--run-id", "s9", "--qa-observations", bad_path, code=2)
+            self.assertEqual(err["code"], "invalid_architecture", label)
 
 
 if __name__ == "__main__":

@@ -2,9 +2,39 @@
 import json
 from collections import Counter
 
-from .architecture import digest
+from .architecture import check, digest
 from .architecture_adapter import retained
 from .architecture_store import read_run, subjects
+
+_QA_OBS_REQUIRED = frozenset({"operation", "dependency", "observed_attempts"})
+_QA_OBS_OPTIONAL = frozenset({"source", "scenario", "outcome", "unit", "revision", "receipt_sha256", "notes"})
+_QA_OBS_ALLOWED = _QA_OBS_REQUIRED | _QA_OBS_OPTIONAL
+_REQUIRED_ASSESSMENT_FIELDS = (
+    "unit", "limit", "max_retry_layers", "retry_owner",
+    "proven_bound", "bound_status", "ordered_factors", "obligations",
+)
+
+
+def _validate_qa_observations(obs):
+    check(type(obs) is list and len(obs) <= 1000,
+          "QA observations must be a list of at most 1000 entries.")
+    for item in obs:
+        check(isinstance(item, dict), "Each QA observation must be an object.")
+        keys = item.keys()
+        check(_QA_OBS_REQUIRED <= keys <= _QA_OBS_ALLOWED,
+              "Unexpected or missing field in QA observation.")
+        for field in ("operation", "dependency"):
+            val = item[field]
+            check(isinstance(val, str) and bool(val.strip()) and len(val) <= 256,
+                  f"Invalid QA observation {field}.")
+        attempts = item["observed_attempts"]
+        check(type(attempts) is int and 0 <= attempts <= 1_000_000_000,
+              "QA observation observed_attempts must be a non-negative integer.")
+        for field in keys & _QA_OBS_OPTIONAL:
+            val = item[field]
+            check(isinstance(val, str) and len(val) <= 256,
+                  f"Invalid QA observation {field}.")
+    return obs
 
 
 def scope(row):
@@ -37,26 +67,35 @@ def _any_obligation_unknown(assessment):
     return any(v == "unknown" for v in assessment["obligations"].values())
 
 
+def _has_required_assessment_fields(assessment):
+    return (isinstance(assessment, dict)
+            and all(field in assessment for field in _REQUIRED_ASSESSMENT_FIELDS)
+            and isinstance(assessment["obligations"], dict)
+            and isinstance(assessment["ordered_factors"], list))
+
+
 def _is_assessment_consistent(assessment):
     """Verify internal consistency of a Review-provided proven retry assessment."""
-    if assessment["bound_status"] != "proven":
+    if assessment.get("bound_status") != "proven":
         return True
-    proven_bound = assessment["proven_bound"]
+    proven_bound = assessment.get("proven_bound")
     if type(proven_bound) is not int:
         return False
-    obligations = assessment["obligations"]
-    if obligations["budget"] != ("fail" if proven_bound > assessment["limit"] else "pass"):
+    obligations = assessment.get("obligations")
+    if not isinstance(obligations, dict):
         return False
-    non_owner = [f for f in assessment["ordered_factors"] if not f["is_owner"]]
-    if any(type(f["normalized_attempts"]) is int and f["normalized_attempts"] > 1 for f in non_owner):
-        if obligations["owner"] != "fail":
+    if obligations.get("budget") != ("fail" if proven_bound > assessment.get("limit") else "pass"):
+        return False
+    non_owner = [f for f in assessment.get("ordered_factors", []) if not f.get("is_owner")]
+    if any(type(f.get("normalized_attempts")) is int and f.get("normalized_attempts") > 1 for f in non_owner):
+        if obligations.get("owner") != "fail":
             return False
-    elif all(type(f["normalized_attempts"]) is int for f in non_owner):
-        if obligations["owner"] != "pass":
+    elif all(type(f.get("normalized_attempts")) is int for f in non_owner):
+        if obligations.get("owner") != "pass":
             return False
-    active_layers = assessment["active_retry_layers"]
-    if type(active_layers) is int and active_layers > assessment["max_retry_layers"]:
-        if obligations["retry_layers"] != "fail":
+    active_layers = assessment.get("active_retry_layers")
+    if type(active_layers) is int and active_layers > assessment.get("max_retry_layers"):
+        if obligations.get("retry_layers") != "fail":
             return False
     return True
 
@@ -126,20 +165,21 @@ def compare_retry_assessments(old, new, compatible, incompatible_fields):
     for key in sorted(before.keys() | after.keys()):
         prev, curr = before.get(key), after.get(key)
         repo_id, rule_id, operation, dependency = key
-        sample = curr or prev
+        sample = curr if curr is not None else prev
         entry = dict(
             repo_id=repo_id,
             rule_id=rule_id,
             operation=operation,
             dependency=dependency,
-            unit=sample["unit"],
+            unit=sample.get("unit") if isinstance(sample, dict) else None,
             basis="static_worst_case_bound",
-            previous_bound=prev["proven_bound"] if prev else None,
-            current_bound=curr["proven_bound"] if curr else None,
-            limit=curr["limit"] if curr else prev["limit"],
+            previous_bound=prev.get("proven_bound") if isinstance(prev, dict) else None,
+            current_bound=curr.get("proven_bound") if isinstance(curr, dict) else None,
+            limit=(curr.get("limit") if isinstance(curr, dict) and "limit" in curr
+                   else prev.get("limit") if isinstance(prev, dict) else None),
             delta_percent=None,
             introducing_layers=[],
-            review_comparison=curr.get("comparison") if curr else None,
+            review_comparison=curr.get("comparison") if isinstance(curr, dict) else None,
         )
         if not compatible:
             entry.update(status="unknown_delta", trend="coverage_gap",
@@ -155,19 +195,23 @@ def compare_retry_assessments(old, new, compatible, incompatible_fields):
             entry.update(status="unknown_delta", trend="coverage_gap", reason=reason)
             trends.append(entry)
             continue
-        if prev["unit"] != curr["unit"]:
+        if not _has_required_assessment_fields(prev) or not _has_required_assessment_fields(curr):
+            entry.update(status="unknown_delta", trend="coverage_gap", reason="missing_assessment_field")
+            trends.append(entry)
+            continue
+        if prev.get("unit") != curr.get("unit"):
             entry.update(status="unknown_delta", trend="coverage_gap", reason="incompatible_unit")
             trends.append(entry)
             continue
-        if (prev["limit"] != curr["limit"] or prev["max_retry_layers"] != curr["max_retry_layers"]
-                or prev["retry_owner"] != curr["retry_owner"]):
+        if (prev.get("limit") != curr.get("limit") or prev.get("max_retry_layers") != curr.get("max_retry_layers")
+                or prev.get("retry_owner") != curr.get("retry_owner")):
             entry.update(status="unknown_delta", trend="coverage_gap", reason="incompatible_policy")
             trends.append(entry)
             continue
         prev_ok, prev_gap = _rule_coverage_complete(old, prev)
         curr_ok, curr_gap = _rule_coverage_complete(new, curr)
-        if (prev["bound_status"] != "proven" or curr["bound_status"] != "proven"
-                or prev["proven_bound"] is None or curr["proven_bound"] is None
+        if (prev.get("bound_status") != "proven" or curr.get("bound_status") != "proven"
+                or prev.get("proven_bound") is None or curr.get("proven_bound") is None
                 or _any_obligation_unknown(prev) or _any_obligation_unknown(curr)):
             entry.update(status="unknown_delta", trend="coverage_gap", reason="unknown_bound",
                          introducing_layers=_introducing_layers(prev, curr))
@@ -183,7 +227,7 @@ def compare_retry_assessments(old, new, compatible, incompatible_fields):
                          introducing_layers=_introducing_layers(prev, curr))
             trends.append(entry)
             continue
-        prev_b, curr_b = prev["proven_bound"], curr["proven_bound"]
+        prev_b, curr_b = prev.get("proven_bound"), curr.get("proven_bound")
         entry["delta_percent"] = _delta_percent(prev_b, curr_b)
         entry["introducing_layers"] = _introducing_layers(prev, curr)
         prev_violating = _any_obligation_fail(prev)
@@ -312,6 +356,7 @@ def report(db, name, previous=None, *, qa_observations=None):
                 counts=dict(counts), gaps=gaps, complete=complete, conclusion=conclusion,
                 severity="unspecified_by_review_v1", next_actions=actions, advisory_only=True)
     if qa_observations is not None:
+        _validate_qa_observations(qa_observations)
         data["qa_runtime_observations"] = dict(
             basis="qa_runtime_observation",
             separate_from_static_bounds=True,
