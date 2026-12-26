@@ -435,6 +435,53 @@ class TestNativeQAAdapter(unittest.TestCase):
         )
         self.assertEqual(res_nondict["outcome"], "passed", res_nondict["reasons"])
 
+        # Omitted in-export export_sha256 MUST be bound to verify_export_result["export_sha256"].
+        res_unbound_pin = import_native_qa_export(
+            export_doc=exp_v2,
+            report_doc=rep_v2,
+            build_receipt_doc=br,
+            expected_export_sha256=EXPORT_SHA,
+            verify_export_result={"verified": True},
+            expected_subject={"repository": REPO_ID, "base_commit": BASE, "candidate_commit": CAND, "tree": TREE, "artifact_sha256": ART_SHA},
+            expected_criterion_ids=["C-1"],
+        )
+        self.assertEqual(res_unbound_pin["outcome"], "incomplete")
+        self.assertIn("qa_export_sha256_mismatch", res_unbound_pin["reasons"])
+
+        # Conflicting criterion status across report criteria list and checks must fail closed.
+        rep_conflict = copy.deepcopy(rep_v2)
+        rep_conflict["criteria"] = [{"criterion_id": "C-1", "result": "failed"}]
+        rep_conflict["checks"] = [{"id": "CHK-1", "required": True, "status": "passed", "criterion_ids": ["C-1"]}]
+        res_conflict = import_native_qa_export(
+            export_doc=exp_v2,
+            report_doc=rep_conflict,
+            build_receipt_doc=br,
+            expected_export_sha256=EXPORT_SHA,
+            verify_export_result={"verified": True, "export_sha256": EXPORT_SHA},
+            expected_subject={"repository": REPO_ID, "base_commit": BASE, "candidate_commit": CAND, "tree": TREE, "artifact_sha256": ART_SHA},
+            expected_criterion_ids=["C-1"],
+        )
+        self.assertIn("criteria_status_conflict:C-1", res_conflict["reasons"])
+        self.assertNotEqual(res_conflict["outcome"], "passed")
+
+        # Export-level criteria_results conflict with report criteria list fails closed too.
+        exp_conflict = dict(exp_v2, criteria_results={"C-1": "passed"})
+        rep_fail = copy.deepcopy(rep_v2)
+        rep_fail["criteria"] = [{"criterion_id": "C-1", "result": "failed"}]
+        rep_fail["checks"] = []
+        res_exp_conflict = import_native_qa_export(
+            export_doc=exp_conflict,
+            report_doc=rep_fail,
+            build_receipt_doc=br,
+            expected_export_sha256=EXPORT_SHA,
+            verify_export_result={"verified": True, "export_sha256": EXPORT_SHA},
+            expected_subject={"repository": REPO_ID, "base_commit": BASE, "candidate_commit": CAND, "tree": TREE, "artifact_sha256": ART_SHA},
+            expected_criterion_ids=["C-1"],
+        )
+        self.assertIn("criteria_status_conflict:C-1", res_exp_conflict["reasons"])
+        self.assertEqual(res_exp_conflict["criteria_results"]["C-1"], "failed")
+        self.assertNotEqual(res_exp_conflict["outcome"], "passed")
+
 
         swap = import_native_qa_export(
             export_doc=_qa_export(commit="9" * 40),
@@ -571,7 +618,7 @@ class TestNativeCodeAdapter(unittest.TestCase):
             allowed_paths=["manager_sensei/initiative_cli.py"],
         )
         self.assertEqual(res_mismatch["outcome"], "incomplete")
-        self.assertIn("subject_mismatch_candidate_commit", res_mismatch["reasons"])
+        self.assertEqual(res_mismatch["reasons"].count("subject_mismatch_candidate_commit"), 1)
 
 
 class TestStrictNativeDeliveryLedger(unittest.TestCase):

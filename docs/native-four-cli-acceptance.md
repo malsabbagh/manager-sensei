@@ -24,11 +24,14 @@ Live execution surfaced two producer-shape mismatches that were fixed in
 `manager_sensei/native_receipt_adapters.py` without relaxing fail-closed checks:
 
 1. **QA-Sensei v2 export shape:** `import_native_qa_export` now parses
-   `report_doc["criteria"]` (`{criterion_id, result}`), accepts an external
-   64-hex `expected_export_sha256` pin (no self-hash fallback), reads
+   `report_doc["criteria"]` (`{criterion_id, result}`), fails closed on
+   conflicting criterion statuses (`criteria_status_conflict:<cid>`), accepts
+   an external 64-hex `expected_export_sha256` pin when bound to
+   `verify_export_result["export_sha256"]` (no self-hash fallback), reads
    `observed_artifact_sha256`, and binds source identity from
-   `build_receipt_doc` only when `export_doc["lineage_verified"] is True` and
-   `output_sha256` matches.
+   `build_receipt_doc` only when `export_doc["lineage_verified"] is True`,
+   `build_receipt_doc["schema"] == "sensei.code.build-receipt/1.0"`, and both
+   64-hex `output_sha256` and `observed_artifact_sha256` match.
 2. **Code-Sensei `f4319e7e` receipt/handoff shape:**
    `import_native_code_receipt` now reads `git_inventory.touched_paths` (plus
    `old_path`/`new_path` rename entries) and

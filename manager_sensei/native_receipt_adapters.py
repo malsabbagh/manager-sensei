@@ -402,9 +402,21 @@ def import_native_review_receipt(
 def _extract_qa_criteria(
     export_doc: dict[str, Any] | None,
     report_doc: dict[str, Any] | None,
+    reasons: list[str] | None = None,
 ) -> tuple[dict[str, str], list[dict[str, Any]]]:
     obs: dict[str, str] = {}
     checks_out: list[dict[str, Any]] = []
+
+    def _record(cid: str, raw_st: str) -> None:
+        norm_st = raw_st.strip().lower()
+        if cid in obs and obs[cid] != norm_st:
+            if reasons is not None:
+                reasons.append(f"criteria_status_conflict:{cid}")
+            if norm_st in ("failed", "fail"):
+                obs[cid] = norm_st
+            return
+        obs[cid] = norm_st
+
     for doc in (export_doc, report_doc):
         if not isinstance(doc, dict):
             continue
@@ -414,11 +426,11 @@ def _extract_qa_criteria(
                 if not isinstance(cid, str):
                     continue
                 if isinstance(val, str):
-                    obs[cid] = val.strip().lower()
+                    _record(cid, val)
                 elif isinstance(val, dict):
                     st = val.get("status") or val.get("outcome") or val.get("verdict")
                     if isinstance(st, str):
-                        obs[cid] = st.strip().lower()
+                        _record(cid, st)
         crit_list = doc.get("criteria")
         if isinstance(crit_list, list):
             for entry in crit_list:
@@ -427,7 +439,7 @@ def _extract_qa_criteria(
                 cid = entry.get("criterion_id")
                 st = entry.get("result") or entry.get("status") or entry.get("outcome") or entry.get("verdict")
                 if isinstance(cid, str) and isinstance(st, str):
-                    obs[cid] = st.strip().lower()
+                    _record(cid, st)
         checks = doc.get("checks")
         if isinstance(checks, list):
             for chk in checks:
@@ -436,15 +448,14 @@ def _extract_qa_criteria(
                 st = chk.get("status") or chk.get("outcome") or chk.get("verdict")
                 if not isinstance(st, str):
                     continue
-                norm_st = st.strip().lower()
                 cid = chk.get("criterion_id")
                 cids = chk.get("criterion_ids")
                 if isinstance(cid, str):
-                    obs[cid] = norm_st
+                    _record(cid, st)
                 if isinstance(cids, list):
                     for item in cids:
                         if isinstance(item, str):
-                            obs[item] = norm_st
+                            _record(item, st)
                 checks_out.append(dict(chk))
     return obs, checks_out
 
@@ -507,7 +518,15 @@ def import_native_qa_export(
     else:
         verify_ok = True
         v_sha = verify_export_result.get("export_sha256")
-        if v_sha is not None and export_sha is not None and v_sha != export_sha:
+        if (
+            isinstance(export_doc, dict)
+            and export_doc.get("export_sha256") is None
+            and expected_export_sha256 is not None
+        ):
+            if not _is_hex64(v_sha) or v_sha != expected_export_sha256:
+                reasons.append("qa_export_sha256_mismatch")
+                verify_ok = False
+        elif v_sha is not None and export_sha is not None and v_sha != export_sha:
             reasons.append("qa_export_sha256_mismatch")
             verify_ok = False
 
@@ -582,7 +601,7 @@ def import_native_qa_export(
         )
 
     # Criterion-level check observations.
-    crit_obs, checks_out = _extract_qa_criteria(export_doc, report_doc)
+    crit_obs, checks_out = _extract_qa_criteria(export_doc, report_doc, reasons)
     for cid in expected_criterion_ids:
         st = crit_obs.get(cid)
         if st is None:
