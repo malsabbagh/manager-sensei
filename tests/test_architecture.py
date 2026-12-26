@@ -3,11 +3,13 @@ import hashlib
 import json
 import os
 import runpy
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -134,6 +136,11 @@ class Project(unittest.TestCase):
         self.assertEqual(sha(json.loads(out.read_bytes())["proposal"]), proposal["proposal_sha256"])
         approval = ["--owner", "Owner", "--authority-ref", "explicit-42", "--approve-sha256",
                     proposal["proposal_sha256"]]
+        self.cli("follow-up", *args, "--path", "core/service.py", "--output", out, code=2)
+        self.cli("follow-up", *args, *approval, "--output", out, code=4)
+        self.assertIsNone(json.loads(out.read_bytes())["approval"])
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM followup").fetchone()[0], 0)
         self.cli("follow-up", *args, *approval, "--output", self.root / "approved.json")
         commit(self.app, {"core/service.py": None, "core/new.py": b"import sdk\n"}, "rename")
         self.cli("follow-up", *args, *approval, "--output", self.root / "stale.json", code=2)
@@ -151,6 +158,7 @@ class Project(unittest.TestCase):
         b = fixture("boundary.request")["baseline"]
         b["rules"] = b["rules"][:1]
         self.enroll(policy=b)
+        commit(self.app, {"core/service.py": b"import sdk\n"}, "drift")
         self.peer.rename(self.root / "missing-peer")
         self.freeze("gap", AT, code=3)
         source = self.export("gap")
@@ -160,7 +168,7 @@ class Project(unittest.TestCase):
                 REVIEW, "architecture-audit", "--request", source, "--repo", f"app={self.app}",
                 "--approved-baseline", sha(b), "--format", "json", "--full"], cwd=self.root))
         else:
-            native = fixture("clean.report")
+            native = fixture("drift.report")
             native.update(request_digest=sha(request), baseline_digest=sha(b), baseline_revision=b["revision"],
                           execution="partial", conclusion="incomplete")
             native["coverage"].insert(0, dict(rule_id="_inventory", repo_id="app", kind="module",
@@ -173,7 +181,8 @@ class Project(unittest.TestCase):
         self.assertEqual(result["repositories"][0]["state"], "partial")
         self.assertEqual(result["assessed"], 1)
         self.assertNotIn("import_error", result)
-        native.update(execution="completed", conclusion="aligned")
+        self.assertEqual(result["counts"], {"confirmed_drift": 1})
+        native.update(execution="completed", conclusion="drift")
         self.assertIn("import_error", self.admit("gap", sign(native), code=3))
         self.assertIsNone(self.cli("ledger")["last_qualified"])
 
@@ -219,6 +228,24 @@ settle(db, 'race', 'app', raw, None, reservation=b'{"receipt":"old"}')
 """)
         self.assertEqual(self.status("race", code=3)["repositories"][0]["state"], "reserved")
 
+    def test_failed_qualification_retains_reservation_for_offline_recovery(self):
+        self.enroll()
+        self.freeze("fault")
+        tool = json.dumps({"receipt": str(FIX / "clean.report.json")}).encode()
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("UPDATE subject SET state='reserved', tool=?", (tool,))
+            db.execute("""CREATE TRIGGER fail_qualification BEFORE UPDATE OF qualified ON audit
+                       BEGIN SELECT RAISE(ABORT, 'fixture fault'); END""")
+        result = self.cli("resume", "--run-id", "fault", "--review", "absent", code=3)
+        self.assertEqual(result["repositories"][0]["state"], "reserved")
+        self.assertIsNone(self.cli("ledger")["last_qualified"])
+        with closing(sqlite3.connect(self.db)) as db, db:
+            self.assertEqual(db.execute("SELECT state,reason FROM attempt").fetchall(),
+                             [("invalid", "settlement_failed")])
+            db.execute("DROP TRIGGER fail_qualification")
+        self.assertTrue(self.cli("resume", "--run-id", "fault", "--review", "absent")["complete"])
+        self.assertEqual(self.cli("ledger")["last_qualified"], "fault")
+
     def test_joint_replay_selects_exact_finding_and_unique_paths(self):
         helpers = runpy.run_path(str(ROOT / "tests/qualify_architecture_joint.py"))
         selected, same = helpers["selected_finding"], helpers["same_paths"]
@@ -246,6 +273,30 @@ settle(db, 'race', 'app', raw, None, reservation=b'{"receipt":"old"}')
         self.assertTrue(later["comparison"]["changed_disposition"])
         self.assertEqual(self.status("before"), first)
         self.assertEqual(self.freeze("before")["evaluated_at"], first["evaluated_at"])
+
+    def test_approval_cannot_reuse_a_different_exception_epoch(self):
+        self.enroll("before")
+        commit(self.app, {"core/service.py": b"import sdk\n"}, "drift")
+        self.freeze("expiry")
+        first = self.admit("expiry", "expiry")
+        args = ["--run-id", "expiry", "--repo-id", "app", "--role", "qa", "--finding",
+                first["findings"][0]["finding_id"], "--path", "core/service.py", "--objective", "Verify"]
+        proposal = self.cli("follow-up", *args, "--output", self.root / "proposal")
+        # Simulate an evaluation from a future epoch relative to the owner.
+        script = """
+from manager_sensei import architecture_cli, cli
+architecture_cli.instant = lambda: '2025-12-31T23:59:59Z'
+raise SystemExit(cli.main())
+"""
+        python = Path(MANAGER).with_name("python") if MANAGER else sys.executable
+        p = subprocess.run([python, "-c", script, "architecture", "follow-up", "--db", self.db, *args,
+                            "--owner", "Owner", "--authority-ref", "decision", "--approve-sha256",
+                            proposal["proposal_sha256"], "--output", self.root / "approved"],
+                           cwd=self.root if MANAGER else ROOT, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertIn("Exception policy changed", json.loads(p.stdout)["error"]["message"])
+        self.assertFalse((self.root / "approved").exists())
+        self.assertEqual(self.status("expiry"), first)
 
     def test_missing_peer_stale_tampered_and_unsupported(self):
         self.enroll("boundary")
@@ -421,13 +472,21 @@ settle(db, 'race', 'app', raw, None, reservation=b'{"receipt":"old"}')
             self.cli("validate", "--manifest", write(self.file, m), code=2)
             ex[k] = original
         commit(self.app, {"core/service.py": b"import sdk\n"}, "drift")
-        self.freeze("expiry")
-        wrong = fixture("before.report")
-        right = fixture("expiry.report")
-        for k in ("evaluated_at", "request_digest"):
-            wrong[k] = right[k]
-        self.assertIn("import_error", self.admit("expiry", sign(wrong), code=3))
-        self.admit("expiry", right)
+        for run, at in (("expiry", AT), ("later", "2026-01-01T00:00:01Z")):
+            self.freeze(run, at)
+            request = json.loads(self.export(run).read_bytes())
+            right = fixture("expiry.report")
+            right.update(evaluated_at=at, request_digest=sha(request))
+            if run == "expiry":
+                self.assertEqual(sign(right), fixture("expiry.report"))
+            wrong = fixture("before.report")
+            wrong.update(evaluated_at=at, request_digest=sha(request))
+            rejected = self.admit(run, sign(wrong), code=3)
+            self.assertIn("import_error", rejected)
+            self.assertEqual(rejected["repositories"][0]["state"], "invalid")
+            admitted = self.admit(run, sign(right))
+            self.assertEqual(admitted["repositories"][0]["state"], "complete")
+            self.assertEqual(admitted["counts"], {"confirmed_drift": 1})
 
 
     def test_gh_pagination_wake_and_unavailable_api(self):

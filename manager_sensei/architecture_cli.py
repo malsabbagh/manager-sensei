@@ -88,9 +88,16 @@ def followup(db, run, row, args):
     if args.approve_sha256 is not None:
         string(args.authority_ref, "independent authority")
         check(key == args.approve_sha256 and args.owner == b["approved_by"], "Wrong proposal or owner.")
-        check(active(db) == m and snapshot(m) == (run["snapshot"], []) and
-              epoch(b, instant()) == run["expired"], "Subject or policy changed. Reassess and reapprove.")
-        validate(row["raw"], json.loads(row["request"]), m["locations"], native["report_digest"])
+        # Verify the frozen decision at its own instant. A new owner decision
+        # additionally requires that it still applies to the current subject.
+        evaluated = run["evaluated_at"]
+        request = json.loads(row["request"])
+        check(request["evaluated_at"] == evaluated and epoch(b, evaluated) == run["expired"],
+              "Inconsistent audit time.")
+        validate(row["raw"], request, m["locations"], native["report_digest"])
+        check(active(db) == m and snapshot(m) == (run["snapshot"], []),
+              "Subject or policy changed. Reassess and reapprove.")
+        check(epoch(b, instant()) == epoch(b, evaluated), "Exception policy changed. Reassess before approval.")
         envelope["approval"] = dict(owner=args.owner, authority_ref=args.authority_ref, proposal_sha256=key)
         prior = db.execute("SELECT envelope FROM followup WHERE proposal=?", (key,)).fetchone()
         check(not prior or prior[0] == canonical(envelope), "Conflicting authority.")
@@ -135,7 +142,8 @@ def execute(args):
                 data = row["request" if args.kind == "request" else "raw"]
                 return write_new(args.output, data), 0
             envelope = followup(db, run, row, args)
-        return write_new(args.output, canonical(envelope)) | envelope, 0
+            # A failed exclusive export rolls back the journal insertion.
+            return write_new(args.output, canonical(envelope)) | envelope, 0
     problem = None
     if action == "import":
         problem = settle(args.db, args.run_id, args.repo_id, load_bytes(args.receipt), args.report_digest)
@@ -146,8 +154,10 @@ def execute(args):
         data = report(db, args.run_id, getattr(args, "previous", None))
     if action == "report" and args.markdown:
         write_new(args.markdown, markdown(data).encode())
+    diagnostics = {}
     if problem:
-        data["import_error"] = problem
+        diagnostics["import_error"] = problem
     if action == "run-if-due":
-        data["discovery_gaps"] = decision.get("discovery_gaps", [])
-    return data, 0 if data["complete"] and not problem and not data.get("discovery_gaps") else 3
+        diagnostics["discovery_gaps"] = decision.get("discovery_gaps", [])
+    ok = data["complete"] and not problem and not diagnostics.get("discovery_gaps")
+    return data | diagnostics, 0 if ok else 3

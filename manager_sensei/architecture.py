@@ -193,8 +193,13 @@ def snapshot(m):
     return vector, gaps
 
 
+def expired(exception, at):
+    """Canonical UTC instants. The expiry second is already outside the grant."""
+    return at >= exception["expires_at"]
+
+
 def epoch(baseline, at):
-    return sorted(e["exception_id"] for e in baseline["exceptions"] if at >= e["expires_at"])
+    return sorted(e["exception_id"] for e in baseline["exceptions"] if expired(e, at))
 
 
 def request(run, rid):

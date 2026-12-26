@@ -2,7 +2,7 @@
 from functools import lru_cache
 from hashlib import sha256
 
-from .architecture import OID, check, digest, git, matches, pin
+from .architecture import OID, check, digest, expired, git, matches, pin
 from .core import closed, parse, path_scope, require, string
 
 REPORT = "architecture-report/v1"
@@ -110,7 +110,7 @@ def validate(raw, req, locations, expected_digest):
     check(expected <= coverage.keys() and coverage, "Missing required coverage.")
     check(report["inventory_digest"] == inventory_hash, "Stale repository inventory.")
     exceptions = {(e["rule_id"], e["path"]): e["exception_id"] for e in b["exceptions"]
-                  if e["repo_id"] == rid and req["evaluated_at"] < e["expires_at"]}
+                  if e["repo_id"] == rid and not expired(e, req["evaluated_at"])}
     seen = set()
     drift = False
     for f in report["findings"]:
@@ -126,9 +126,12 @@ def validate(raw, req, locations, expected_digest):
         check(f["finding_id"] == digest([b["project_id"], rid, *key, identity]), "Wrong finding ID.")
         exception = exceptions.get(key)
         disposition = f["disposition"]
-        check(disposition in ("confirmed_drift", "approved_exception", "observation") and
-              (disposition == "approved_exception") == (exception is not None)
-              and f["exception_id"] == exception, "Invalid exception disposition.")
+        if exception is None:
+            check(disposition in ("confirmed_drift", "observation") and f["exception_id"] is None,
+                  "Unapproved or expired exception.")
+        else:
+            check(disposition == "approved_exception" and f["exception_id"] == exception,
+                  "Missing or incorrect active exception.")
         drift |= disposition == "confirmed_drift"
     rules_complete = bool(expected) and all(coverage[key]["status"] == "assessed" for key in expected)
     complete = rules_complete and not inventory_gaps

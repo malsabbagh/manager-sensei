@@ -2,6 +2,7 @@
 import json
 import os
 import shutil
+import sqlite3
 import tempfile
 from pathlib import Path
 
@@ -80,11 +81,24 @@ def settle(path, name, rid, raw, expected, *, reservation=None):
                 record(db, run, rid, "invalid", tool, raw, reason)
             return reason
         state = "complete" if report["execution"] == "completed" else "partial"
-        record(db, run, rid, state, tool, raw)
-        if state == "complete":
-            for other in subjects(db, run).values():
-                retained(other)
-            qualify(db, run)
+        # A local failure must not consume events, replace a receipt or
+        # authorize another producer call. Keep the original reservation and
+        # receipt available to resume, even when qualification fails midway.
+        db.execute("SAVEPOINT settlement")
+        try:
+            record(db, run, rid, state, tool, raw)
+            if state == "complete":
+                for other in subjects(db, run).values():
+                    retained(other)
+                qualify(db, run)
+        except (sqlite3.Error, Refusal, KeyError, TypeError, ValueError, AttributeError):
+            db.execute("ROLLBACK TO settlement")
+            reason = "settlement_failed"
+            db.execute("INSERT INTO attempt VALUES(?,?,?,?,?,?)",
+                       (run["run_id"], rid, "invalid", canonical(tool), raw, reason))
+            return reason
+        finally:
+            db.execute("RELEASE settlement")
 
 
 def capability(executable, cwd):

@@ -46,7 +46,10 @@ envelope. The optional Markdown output and exports require new file names.
 - See [a complete R1 policy](../examples/architecture/boundary.request.json)
   in the request's `baseline` field. Every rule names its repository, scope globs,
   stable ID, expected behavior and Markdown ADR pinned by repo, commit, path and
-  raw SHA-256. Contract rules also name the peer and exact producer path. Include
+  raw SHA-256. This is an independent policy pin. An ADR may live on a
+  separate documentation branch and need not be an ancestor of the assessed
+  source commit. Manager reads the exact blob at the approved revision.
+  Contract rules also name the peer and exact producer path. Include
   a mandatory rule for each assessed repo. Rule-less subjects remain incomplete.
   A module names a group of paths. It does not prove coverage. A scoped
   exception names one literal path, rule, repo, owner, rationale and UTC expiry.
@@ -197,7 +200,10 @@ exact subject. To approve, repeat with a fresh output filename and
 `--owner Owner --authority-ref "$DECISION" --approve-sha256 "$PROPOSAL_SHA256"`.
 An equivalent `--role code` proposal has a different digest. The owner must
 reapprove changed scope. Manager checks the active policy, all default branch
-pins, expiry and retained evidence before exporting approval. The recipient
+pins and retained evidence at the frozen evaluation time. A new approval
+also requires the current exception epoch to match the frozen one. Crossing
+expiry requires a fresh audit even when historical replay is still valid.
+If exclusive output creation fails the approval transaction rolls back. The recipient
 must independently verify and authorize execution. No Code or QA launch
 follows automatically. Preserve mandatory QA observations and independently
 reaudit the changed vector. Neither the candidate nor a process exit resolves
