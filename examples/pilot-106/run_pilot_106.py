@@ -1039,9 +1039,30 @@ def _write_repo_file(repo: Path, rel: str, content: str) -> None:
 
 def _run_dev_check_s1(repo: Path) -> tuple[bool, str]:
     script = r"""
-import json, sys, tempfile, unittest
+import inspect, sys, tempfile
+from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 from src.storage.store import NoteStore
+
+text = inspect.signature(NoteStore.create_note).parameters.get("text")
+assert text is not None and text.kind is inspect.Parameter.KEYWORD_ONLY and text.default is inspect.Parameter.empty, (
+    "S1_STORAGE_COMPATIBILITY:required_text create_note text must remain required and keyword-only"
+)
+for data_dir in (None, ""):
+    memory = NoteStore(data_dir=data_dir)
+    try:
+        assert memory.health()["mode"] == "memory" and not Path("notes.db").exists(), (
+            "S1_STORAGE_COMPATIBILITY:empty_path default and empty data_dir must stay in memory"
+        )
+        try:
+            memory.create_note(title="Missing text")
+        except TypeError:
+            pass
+        else:
+            raise AssertionError("S1_STORAGE_COMPATIBILITY:required_text create_note accepted omitted text")
+    finally:
+        if hasattr(memory, "close"):
+            memory.close()
 
 with tempfile.TemporaryDirectory() as td:
     s1 = NoteStore(data_dir=td)
@@ -1096,11 +1117,15 @@ with tempfile.TemporaryDirectory() as td:
         s2.close()
 print("S1_STORAGE_DEV_CHECK_OK")
 """
-    proc = _run_cmd(
-        [sys.executable, "-B", "-c", script, str(repo)],
-        timeout=60,
-        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
-    )
+    # A broken empty-path implementation must not create files in the
+    # caller's current checkout while this read-only compatibility runs.
+    with tempfile.TemporaryDirectory(prefix="pilot106-s1-check-") as scratch:
+        proc = _run_cmd(
+            [sys.executable, "-B", "-c", script, str(repo.resolve())],
+            cwd=Path(scratch),
+            timeout=60,
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+        )
     return proc.returncode == 0, (proc.stdout + proc.stderr).strip()
 
 
@@ -1364,10 +1389,12 @@ def _implement_story(
             "Implement durable SQLite persistence in `src/storage/store.py` ONLY using Python stdlib `sqlite3`.\n"
             "Requirements:\n"
             "- Keep exact public interface expected by read-only `src/storage/server.py` below: "
-            "`NoteStore(data_dir=None, *, volume_id=None)`, `health()`, `create_note(title='', text=..., note_id=None)`, "
+            "`NoteStore(data_dir=None, *, volume_id=None)`, `health()`, `create_note(*, title='', text, note_id=None)`, "
             "`update_note(note_id, *, text=..., title=None)`, `get_note(note_id)`, `list_notes()`, plus `close()`.\n"
-            "- When `data_dir` is given, create it, connect to `Path(data_dir) / 'notes.db'` with `check_same_thread=False`, "
-            "`PRAGMA journal_mode=WAL`, `PRAGMA busy_timeout=5000`; when `None`, use `':memory:'`.\n"
+            "- Preserve baseline compatibility: `create_note` requires the keyword-only `text` argument without a default. "
+            "Omitting `data_dir`, passing `None` or passing the empty string uses `':memory:'`, never the working directory.\n"
+            "- With a nonempty `data_dir`, create it, connect to `Path(data_dir) / 'notes.db'` with `check_same_thread=False`, "
+            "`PRAGMA journal_mode=WAL`, `PRAGMA busy_timeout=5000`.\n"
             "- Table: `notes(id TEXT PRIMARY KEY, title TEXT NOT NULL, text TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`. "
             "Use parameterized `?` SQL queries ONLY under `self._lock`; commit each write; wrap locked SQLite read/write operations in "
             "`try ... except BaseException: self._conn.rollback(); raise` (mapping `sqlite3.IntegrityError` to `ValueError('note id already exists')` "

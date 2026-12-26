@@ -48,6 +48,29 @@ def _map_upstream_400_to_503(mod) -> str:
 
 
 class TestPilot106(unittest.TestCase):
+    def test_s1_dev_check_rejects_ordinary_default_path_and_signature_drift(self) -> None:
+        mod = _load_pilot_module()
+        base = mod.TARGET_STORE_PY
+        path_before = "self.data_dir = Path(data_dir) if data_dir else None"
+        text_before = "def create_note(self, *, title: object = \"\", text: object, note_id: object = None)"
+        self.assertEqual(base.count(path_before), 1)
+        self.assertEqual(base.count(text_before), 1)
+        candidates = (
+            ("empty_path", base.replace(path_before, "self.data_dir = Path(data_dir) if data_dir is not None else None")),
+            ("required_text", base.replace(text_before, text_before.replace("text: object,", "text: object = None,"))),
+        )
+        with TemporaryDirectory() as td:
+            repo = Path(td)
+            mod._write_repo_file(repo, "src/storage/store.py", base)
+            correct, evidence = mod._run_dev_check_s1(repo)
+            self.assertTrue(correct, evidence)
+            for name, mutant in candidates:
+                with self.subTest(name=name):
+                    mod._write_repo_file(repo, "src/storage/store.py", mutant)
+                    passed, evidence = mod._run_dev_check_s1(repo)
+                    self.assertFalse(passed, evidence)
+                    self.assertIn("S1_STORAGE_COMPATIBILITY:" + name, evidence)
+
     def test_s2_dev_check_rejects_masking_a_real_upstream_validation_status(self) -> None:
         mod = _load_pilot_module()
         with TemporaryDirectory() as td:
