@@ -54,6 +54,13 @@ the top-level subject you inspected to require that exact value in both
 the manifest and the journal. After a plan change, sync and inspect
 again before choosing a handoff.
 
+Inspection leaves the last export unchanged. For a readable initiative
+journal, `subject_stale` compares the last synced subject with the
+active native digest. When they differ, inspection reports
+`last_seen_export` and `hold`. A null value means this inspection
+could not compare initiative subjects. Sync on the original owner to
+refresh the projection.
+
 Each supplied selector narrows recovery in the original journal. Select
 one pending operation with `--handoff-id` if several match. An unknown or
 mismatched selector stops before a probe. A settled handoff is a no-op
@@ -61,6 +68,9 @@ whose ID appears in `native_resume.already_settled`. A missing or
 misdirected creation event returns `stale_subject_ref` and exit 3.
 An unobserved effect stays on hold (exit 3). Omitting all stage, story,
 revision and handoff selectors keeps journal-wide reconciliation.
+Without selectors or an explicit expected subject, that operation uses
+the native journal directly. Add `--expected-subject-ref` to check
+the inspected subject and guard each write against plan changes.
 
 ## Unsupported Lanes
 - Mid-provider-call resume

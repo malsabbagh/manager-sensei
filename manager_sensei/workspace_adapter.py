@@ -1353,9 +1353,15 @@ def inspect_manager_run(
         matched_ckpts.append(ckpt)
 
     effect_counts: dict[str, Any] = {}
+    subject_stale = None
     if ok and locator.get("store_kind") == "sqlite_v2":
         conn = _open_ro_sqlite(Path(locator["journal_path"]))
         try:
+            # Inspect the last published subject without refreshing it or
+            # requiring any of the historical plans to be readable.
+            meta = conn.execute("SELECT active_effective_digest FROM initiative_meta WHERE id=1").fetchone()
+            native_subject = sha({"empty": True}) if meta is None else meta["active_effective_digest"]
+            subject_stale = native_subject != manifest["subject_ref"]
             handoff_rows = [dict(r) for r in conn.execute("SELECT handoff_id, dispatch_state, state FROM handoff ORDER BY created_seq").fetchall()]
             ledger_rows = [dict(r) for r in conn.execute("SELECT status, handoffs_delta FROM budget_ledger").fetchall()]
             approval_count = conn.execute("SELECT COUNT(*) FROM approval_history WHERE status='active'").fetchone()[0]
@@ -1373,7 +1379,8 @@ def inspect_manager_run(
             conn.close()
 
     next_action = "inspect"
-    if not ok or artifact_errors:
+    held = not ok or bool(artifact_errors) or subject_stale is True
+    if held:
         next_action = "hold"
     elif matched_ckpts:
         matched_ckpts.sort(key=lambda c: c["native_sequence"])
@@ -1384,9 +1391,12 @@ def inspect_manager_run(
         "run_namespace": run_namespace,
         "native_run_id": manifest["native_run_id"],
         "subject_ref": manifest["subject_ref"],
+        "subject_stale": subject_stale,
         "authority_mode": manifest["authority_mode"],
-        "writer_eligibility": manifest["writer_eligibility"] if (ok and not artifact_errors) else ("inspect_only" if manifest["authority_mode"] == "read_only_replica" else "held_requires_reconcile"),
-        "freshness": manifest["freshness"] if ok else {"mode": "last_seen_export", "observed_at": manifest["freshness"]["observed_at"]},
+        "writer_eligibility": manifest["writer_eligibility"] if not held else (
+            "inspect_only" if manifest["authority_mode"] == "read_only_replica" else "held_requires_reconcile"),
+        "freshness": manifest["freshness"] if ok and not subject_stale else {
+            "mode": "last_seen_export", "observed_at": manifest["freshness"]["observed_at"]},
         "native_locator_ok": ok,
         "native_locator_error": err_code,
         "checkpoints": matched_ckpts,

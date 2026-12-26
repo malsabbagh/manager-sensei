@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import closing, redirect_stdout
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -12,7 +13,7 @@ from unittest.mock import patch
 
 from manager_sensei import workspace_adapter
 from manager_sensei.cli import main
-from manager_sensei.core import Refusal
+from manager_sensei.core import Refusal, canonical
 from manager_sensei.initiative_exec import (
     advance_initiative, commit_supersede, event_plan_bindings, handoff_step, record_initiative_receipt, resume_initiative,
 )
@@ -21,6 +22,7 @@ from manager_sensei.initiative_store import InitiativeJournal
 from manager_sensei.workspace_adapter import (
     bind_manager_run, inspect_manager_run, resume_manager_run, sync_manager_exports,
 )
+from test_initiative_execution import _admit_notes
 from test_workspace_manager_binding import COMMIT_O, _ready_journal, _story_rcpt
 
 
@@ -46,6 +48,18 @@ class HandoffSelectionTests(unittest.TestCase):
                                              handoff_id="H-story", receipt=_story_rcpt("H-story"))
         return journal, receipt["seq"]
 
+    def test_pending_baseline_is_probed_and_held_without_a_receipt(self):
+        journal, _, _ = _admit_notes(self.db)
+        self.addCleanup(journal.close)
+        advance_initiative(journal, command_id="baseline", expected_seq=1, handoff_id="H-base", step="baseline")
+        self.bind()
+        probes = []
+        result = resume_manager_run(self.root, self.ns, stage_id="initiative:baseline", revision=1,
+                                    probe_fn=lambda r: probes.append(r["handoff_id"]))
+        self.assertEqual(probes, ["H-base"])
+        self.assertEqual(result["native_resume"]["held_unknown"], ["H-base"])
+        self.assertEqual(result["native_resume"]["already_settled"], [])
+
     def test_pending_obligation_retains_original_plan_after_another_approval(self):
         journal, seq = self.story()
         ack = advance_initiative(
@@ -57,14 +71,24 @@ class HandoffSelectionTests(unittest.TestCase):
         before = inspect_manager_run(self.root, self.ns, **select)["checkpoints"][0]
         plan, meta = journal._active_plan_locked()
         digest = derive_story_native_plan(plan, "S2", COMMIT_O)["child_behavior_digest"]
-        journal.approve("other", ack["seq"], "child_behavior", "auth:child:2", "product-owner", digest,
-                        story_id="S2", resolved_base_commit=COMMIT_O)
-        self.assertEqual(journal._active_plan_locked()[1]["active_revision"], meta["active_revision"] + 1)
+        approved = journal.approve("other", ack["seq"], "child_behavior", "auth:child:2", "product-owner", digest,
+                                   story_id="S2", resolved_base_commit=COMMIT_O)
+        new_plan, current = journal.active_plan()
+        self.assertEqual(current["active_revision"], meta["active_revision"] + 1)
+        advance_initiative(journal, command_id="qa", expected_seq=approved["seq"], handoff_id="H-qa",
+                           step="obligation", obligation_id="OB-S1-qa", resolved_base_commit=COMMIT_O)
         sync_manager_exports(self.root, self.ns)
+        rows = inspect_manager_run(self.root, self.ns, **select)["checkpoints"]
+        inputs = {row["native_operation_id"]: row["input_refs"][0]["sha256"] for row in rows}
+        for hid, original in (("H-review", plan), ("H-qa", new_plan)):
+            self.assertEqual(inputs[hid], hashlib.sha256(canonical(original) + b"\n").hexdigest())
+        self.assertNotEqual(inputs["H-review"], inputs["H-qa"])
         seen = []
-        result = resume_manager_run(self.root, self.ns, **select, probe_fn=lambda row: seen.append(row["handoff_id"]))
+        result = resume_manager_run(self.root, self.ns, **select, handoff_id="H-review",
+                                    probe_fn=lambda row: seen.append(row["handoff_id"]))
         self.assertEqual((result["native_resume"]["held_unknown"], seen), (["H-review"], ["H-review"]))
-        after = inspect_manager_run(self.root, self.ns, **select)["checkpoints"][0]
+        inspected = inspect_manager_run(self.root, self.ns, **select)["checkpoints"]
+        after = next(row for row in inspected if row["native_operation_id"] == "H-review")
         for field in ("revision", "subject_ref", "input_refs"):
             self.assertEqual(after[field], before[field], field)
 
@@ -122,12 +146,22 @@ class HandoffSelectionTests(unittest.TestCase):
                                   change_request={"story_ids": ["S1"]}, decision_digest="2" * 64,
                                   reason="Fixture change after completion")
         self.assertTrue(change["committed"])
+        stale_view = inspect_manager_run(self.root, self.ns)
+        self.assertEqual(stale_view["subject_ref"], old["subject_ref"])
+        self.assertEqual(stale_view["freshness"]["mode"], "last_seen_export")
+        self.assertEqual(stale_view["next_safe_action"], "hold")
+        self.assertEqual(stale_view["writer_eligibility"], "held_requires_reconcile")
+        self.assertIs(stale_view["subject_stale"], True)
+        self.assertIs(stale_view["native_locator_ok"], True)
         for guard in ({}, {"expected_subject_ref": old["subject_ref"]}):
             with self.assertRaises(Refusal) as stale:
                 resume_manager_run(self.root, self.ns, **select, **guard)
             self.assertEqual((stale.exception.code, stale.exception.exit_code), ("stale_subject_ref", 3))
+            self.assertIn("Native plan changed since workspace inspection", stale.exception.message)
         sync_manager_exports(self.root, self.ns)
         view = inspect_manager_run(self.root, self.ns, stage_id=select["stage_id"])
+        self.assertIs(view["subject_stale"], False)
+        self.assertEqual(view["freshness"]["mode"], "fresh_readback")
         self.assertNotEqual(old["subject_ref"], view["subject_ref"])
         self.assertEqual(view["checkpoints"][0]["subject_ref"], old["subject_ref"])
         with self.assertRaises(Refusal) as stale:
@@ -188,9 +222,10 @@ class HandoffSelectionTests(unittest.TestCase):
                 self.assertEqual(inspect_manager_run(self.root, self.ns)["checkpoints"], original)
 
     def test_missing_or_misdirected_creation_event_returns_cli_hold(self):
-        journal, _, _ = _ready_journal(self.db)
-        journal.close()
+        self.story()
         self.bind()
+        previous = inspect_manager_run(self.root, self.ns)["checkpoints"]
+        self.assertEqual({r["native_operation_id"] for r in previous}, {"H-story", "H-base"})
         # Only the handoff pointer in this disposable fixture changes.
         # The admission event exists but cannot stand in for a handoff intent.
         for sequence in (1, 9999):
@@ -211,6 +246,7 @@ class HandoffSelectionTests(unittest.TestCase):
                     self.assertEqual(error["code"], "stale_subject_ref")
                     detail = "Creation event does not match" if sequence == 1 else "no recorded creation event"
                     self.assertIn(detail, error["message"])
+                    self.assertEqual(inspect_manager_run(self.root, self.ns)["checkpoints"], previous)
 
     def test_no_handoff_needs_no_plan_history_lookup(self):
         j = InitiativeJournal(self.db, create=True)
