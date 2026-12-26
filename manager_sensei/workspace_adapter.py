@@ -20,7 +20,9 @@ from typing import Any, Callable
 
 from . import __version__
 from .core import Refusal, canonical, ident, now, parse, require, sha
-from .initiative_exec import resume_initiative, verify_child_journal
+from .initiative_exec import (
+    event_plan_bindings, handoff_step, initiative_event_payload, resume_initiative, verify_child_journal,
+)
 from .initiative_store import InitiativeJournal, check_journal_path, journal_user_version
 from .journal_evolution import (
     export_journal_archive,
@@ -862,19 +864,22 @@ def _collect_v2_exports(
     subject_ref, active_rev, init_id, active_plan = _subject_ref_from_v2(conn)
     issues: list[dict[str, Any]] = []
 
-    # Export active plan artifact.
-    plan_ref = None
+    plan_refs: dict[int, dict] = {}
+
+    def export_plan(revision: int, subject: str) -> dict:
+        if revision not in plan_refs:
+            row = conn.execute("SELECT plan_json FROM plan_revision WHERE plan_revision=?", (revision,)).fetchone()
+            require(row is not None, "stale_subject_ref", "Original admitted revision is missing.", 3)
+            plan = json.loads(row["plan_json"])
+            plan_refs[revision] = _artifact_ref(
+                rdir, canonical(plan) + b"\n", kind="initiative_plan", producer_run_id=run_id,
+                schema_version=str(plan.get("schema") or "sensei.manager.initiative.plan/1.0"),
+                subject_ref=subject, classification="redacted_export", provenance="native_owner",
+            )
+        return plan_refs[revision]
+
     if active_plan is not None:
-        plan_ref = _artifact_ref(
-            rdir,
-            canonical(active_plan) + b"\n",
-            kind="initiative_plan",
-            producer_run_id=run_id,
-            schema_version=str(active_plan.get("schema") or "sensei.manager.initiative.plan/1.0"),
-            subject_ref=subject_ref,
-            classification="redacted_export",
-            provenance="native_owner",
-        )
+        export_plan(active_rev, subject_ref)
 
     # Verify all bound child journals strictly against original dev/ino/pinned_identity.
     child_rows = [dict(r) for r in conn.execute("SELECT * FROM child_binding ORDER BY story_id, story_revision").fetchall()]
@@ -901,11 +906,13 @@ def _collect_v2_exports(
 
     ev_by_handoff = {e["handoff_id"]: e for e in evidence_rows if e.get("handoff_id")}
     checkpoints: list[dict[str, Any]] = []
+    origins = event_plan_bindings(conn, handoff_rows) if handoff_rows else {}
     for hr in handoff_rows:
         hid = hr["handoff_id"]
         st_id = hr["story_id"]
-        st_rev = int(hr["story_revision"]) if hr["story_revision"] is not None else active_rev
-        step_kind = "story" if st_id else ("baseline" if hr["purpose"] == "qualify_route" else "obligation")
+        plan_rev, original_subject = origins[hr["created_seq"]]
+        st_rev = int(hr["story_revision"]) if hr["story_revision"] is not None else plan_rev
+        step_kind = handoff_step(hr)
         stage_id = f"initiative:{step_kind}"
         ds = hr["dispatch_state"]
         state = hr["state"]
@@ -959,7 +966,7 @@ def _collect_v2_exports(
             if nxt == "resume":
                 nxt = "inspect"
 
-        in_refs = [plan_ref] if plan_ref is not None else []
+        in_refs = [export_plan(plan_rev, original_subject)]
         out_refs: list[dict[str, Any]] = []
         ev_row = ev_by_handoff.get(hid)
         if ev_row is not None:
@@ -971,7 +978,7 @@ def _collect_v2_exports(
                     kind="native_receipt",
                     producer_run_id=run_id,
                     schema_version=str(rcpt_obj.get("schema") or "sensei.manager.initiative.receipt/1.0"),
-                    subject_ref=subject_ref,
+                    subject_ref=original_subject,
                     classification="native_receipt_export",
                     provenance="native_owner",
                 )
@@ -986,7 +993,7 @@ def _collect_v2_exports(
                         kind="staged_receipt",
                         producer_run_id=run_id,
                         schema_version="sensei.manager.initiative.receipt/1.0",
-                        subject_ref=subject_ref,
+                        subject_ref=original_subject,
                         classification="native_receipt_export",
                         provenance="native_owner",
                     )
@@ -1003,7 +1010,7 @@ def _collect_v2_exports(
             "stage_id": stage_id,
             "story_id": st_id,
             "revision": st_rev,
-            "subject_ref": subject_ref,
+            "subject_ref": original_subject,
             "input_refs": in_refs,
             "output_refs": out_refs,
             "native_operation_id": hid,
@@ -1033,7 +1040,7 @@ def _collect_v2_exports(
     for er in event_rows:
         seq = int(er["seq"])
         kind = str(er["kind"])
-        payload = json.loads(er["payload_json"])
+        payload = initiative_event_payload(er["payload_json"])
         ev_id = f"ev-m-{seq}"
         hid = payload.get("handoff_id") or er["operation_id"]
         art_refs: list[str] = []
@@ -1251,7 +1258,13 @@ def sync_manager_exports(
         conn = _open_ro_sqlite(Path(locator["journal_path"]))
         try:
             if locator["user_version"] == 2:
-                checkpoints, events, effect_counts, child_issues = _collect_v2_exports(conn, rdir, ws_id=ws_id, manifest=manifest)
+                try:
+                    checkpoints, events, effect_counts, child_issues = _collect_v2_exports(
+                        conn, rdir, ws_id=ws_id, manifest=manifest,
+                    )
+                except Refusal as exc:
+                    # The prior projection is still available. Never guess its replacement.
+                    raise Refusal(exc.code, f"Workspace export held. {exc.message}", exc.exit_code) from exc
                 issues.extend(child_issues)
                 subject_ref, active_rev, init_id, _ = _subject_ref_from_v2(conn)
             else:
@@ -1346,9 +1359,15 @@ def inspect_manager_run(
         matched_ckpts.append(ckpt)
 
     effect_counts: dict[str, Any] = {}
+    subject_stale = None
     if ok and locator.get("store_kind") == "sqlite_v2":
         conn = _open_ro_sqlite(Path(locator["journal_path"]))
         try:
+            # Inspect the last published subject without refreshing it or
+            # requiring any of the historical plans to be readable.
+            meta = conn.execute("SELECT active_effective_digest FROM initiative_meta WHERE id=1").fetchone()
+            native_subject = sha({"empty": True}) if meta is None else meta["active_effective_digest"]
+            subject_stale = native_subject != manifest["subject_ref"]
             handoff_rows = [dict(r) for r in conn.execute("SELECT handoff_id, dispatch_state, state FROM handoff ORDER BY created_seq").fetchall()]
             ledger_rows = [dict(r) for r in conn.execute("SELECT status, handoffs_delta FROM budget_ledger").fetchall()]
             approval_count = conn.execute("SELECT COUNT(*) FROM approval_history WHERE status='active'").fetchone()[0]
@@ -1366,7 +1385,8 @@ def inspect_manager_run(
             conn.close()
 
     next_action = "inspect"
-    if not ok or artifact_errors:
+    held = not ok or bool(artifact_errors) or subject_stale is True
+    if held:
         next_action = "hold"
     elif matched_ckpts:
         matched_ckpts.sort(key=lambda c: c["native_sequence"])
@@ -1376,9 +1396,13 @@ def inspect_manager_run(
         "workspace_id": ws_manifest["workspace_id"],
         "run_namespace": run_namespace,
         "native_run_id": manifest["native_run_id"],
+        "subject_ref": manifest["subject_ref"],
+        "subject_stale": subject_stale,
         "authority_mode": manifest["authority_mode"],
-        "writer_eligibility": manifest["writer_eligibility"] if (ok and not artifact_errors) else ("inspect_only" if manifest["authority_mode"] == "read_only_replica" else "held_requires_reconcile"),
-        "freshness": manifest["freshness"] if ok else {"mode": "last_seen_export", "observed_at": manifest["freshness"]["observed_at"]},
+        "writer_eligibility": manifest["writer_eligibility"] if not held else (
+            "inspect_only" if manifest["authority_mode"] == "read_only_replica" else "held_requires_reconcile"),
+        "freshness": manifest["freshness"] if ok and not subject_stale else {
+            "mode": "last_seen_export", "observed_at": manifest["freshness"]["observed_at"]},
         "native_locator_ok": ok,
         "native_locator_error": err_code,
         "checkpoints": matched_ckpts,
@@ -1397,6 +1421,7 @@ def resume_manager_run(
     story_id: str | None = None,
     stage_id: str | None = None,
     revision: int | None = None,
+    handoff_id: str | None = None,
     expected_subject_ref: str | None = None,
     probe_fn: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
     planner_request: dict[str, Any] | None = None,
@@ -1456,6 +1481,9 @@ def resume_manager_run(
             raise Refusal("stage_mismatch", f"Stage {stage_id!r} requires a planner_draft run, not {store_kind!r}.", 3)
         if stage_id.startswith("initiative:") and store_kind == "planner_draft":
             raise Refusal("stage_mismatch", f"Stage {stage_id!r} is incompatible with a planner_draft run.", 3)
+
+    require(store_kind != "planner_draft" or handoff_id is None, "stage_mismatch",
+            "A planner draft has no native initiative handoff.", 3)
 
     # Planner draft recovery / partial replan lane (#118 / #140).
     if store_kind == "planner_draft":
@@ -1538,26 +1566,41 @@ def resume_manager_run(
         child_rows = [dict(r) for r in journal.db.execute("SELECT * FROM child_binding ORDER BY story_id, story_revision").fetchall()]
         for ch in child_rows:
             verify_child_journal(ch)
-        if story_id is not None:
-            # Verify optional expected revision matches bound story before resuming.
-            if revision is not None:
-                st_match = journal.db.execute(
-                    "SELECT 1 FROM handoff WHERE story_id=? AND story_revision=? LIMIT 1",
-                    (story_id, revision),
-                ).fetchone()
-                require(st_match is not None, "stale_subject_ref", f"No handoff for story {story_id} rev{revision}.", 3)
-        rec = resume_initiative(journal, probe_fn=probe_fn)
+        require(stage_id is None or stage_id.startswith("initiative:"), "stage_mismatch",
+                "A journal handoff needs an initiative stage.", 3)
+        scoped = any(v is not None for v in (stage_id, story_id, revision, handoff_id))
+        # The caller must match the manifest above and the journal inside
+        # resume_initiative. Use the inspected binding only when omitted.
+        guard = expected_subject_ref
+        if scoped and guard is None:
+            guard = manifest["subject_ref"]
+        rec = resume_initiative(
+            journal, probe_fn=probe_fn, step=stage_id.removeprefix("initiative:") if stage_id is not None else None,
+            story_id=story_id, revision=revision, handoff_id=handoff_id,
+            expected_subject_ref=guard,
+        )
     finally:
         journal.close()
 
-    synced = sync_manager_exports(root, run_namespace)
-    next_action = "hold" if rec.get("held_unknown") else "replay"
+    try:
+        synced = sync_manager_exports(root, run_namespace)
+    except (Refusal, OSError, sqlite3.Error) as exc:
+        # Recovery committed before this readback. A failed export cannot undo it.
+        count = len(rec["promoted"])
+        summary = f"Native resume promoted {count} {'receipt' if count == 1 else 'receipts'} before sync failed."
+        if isinstance(exc, Refusal):
+            raise Refusal(exc.code, f"{summary} {exc.message}", exc.exit_code) from exc
+        raise Refusal("local_operation_failed", f"{summary} Inspect the native journal before retrying.", 4) from exc
+    sync_issues = list(synced.get("issues") or ())
+    writer_held = synced["manifest"].get("writer_eligibility") != "eligible_native_owner"
+    next_action = "hold" if (rec.get("held_unknown") or sync_issues or writer_held) else "replay"
     return {
         "mode": "initiative_v2",
         "native_resume": rec,
         "next_safe_action": next_action,
         "effect_counts": synced["effect_counts"],
         "manifest": synced["manifest"],
+        "issues": sync_issues,
         "derived_status": synced["derived_status"],
     }
 

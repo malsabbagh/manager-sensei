@@ -97,7 +97,8 @@ def register_workspace_parser(sub) -> None:
     p.add_argument("--story-id", default=None)
     p.add_argument("--stage-id", default=None)
     p.add_argument("--revision", type=int, default=None)
-    p.add_argument("--expected-subject-ref", default=None)
+    p.add_argument("--expected-subject-ref", help="Current run subject_ref from workspace inspect.")
+    p.add_argument("--handoff-id", help="Exact native_operation_id from workspace inspect for initiative:* stages only.")
 
     p = ws_sub.add_parser("timeline", help="Rebuild and render read-only causal timeline across all products.")
     _add_root_flags(p)
@@ -172,6 +173,7 @@ def execute_workspace(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             stage_id=args.stage_id,
             revision=args.revision,
             expected_subject_ref=args.expected_subject_ref,
+            handoff_id=args.handoff_id,
         )
         code = 3 if res.get("next_safe_action") == "hold" else 0
         return res, code

@@ -741,20 +741,133 @@ def handoff_action(journal: InitiativeJournal, *, command_id: str, expected_seq:
         return result, 3 if action == "cancel" else 0
 
 
-def resume_initiative(journal: InitiativeJournal, *, probe_fn: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None) -> dict[str, Any]:
-    """Reconcile pending, unknown, and unpromoted handoffs idempotently without relaunching."""
+_PENDING_STATES = ("intent_committed", "child_reserved", "launch_claimed", "unknown", "child_receipt_recorded")
+
+
+def initiative_event_payload(raw: str | bytes) -> dict[str, Any]:
+    """Malformed recorded history is a recovery hold, including on read-only export."""
+    try:
+        payload = json.loads(raw)
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise Refusal("stale_subject_ref", "Cannot read the original initiative event.", 3) from exc
+    require(isinstance(payload, dict), "stale_subject_ref", "Invalid initiative event payload.", 3)
+    return payload
+
+
+def event_plan_bindings(
+    db: sqlite3.Connection, handoffs: list[dict[str, Any]],
+) -> dict[int, tuple[int, str]]:
+    """Match each selected handoff to its own intent and the last plan preceding it."""
+    if not handoffs:
+        return {}
+    selected = {}
+    for handoff in handoffs:
+        seq = handoff.get("created_seq")
+        require(type(seq) is int and seq > 0, "stale_subject_ref", "Missing or invalid handoff creation sequence.", 3)
+        require(seq not in selected, "stale_subject_ref", "Duplicate handoff creation sequence.", 3)
+        selected[seq] = handoff
+    history = {}
+    latest_plan = None
+    plans = {r["plan_revision"]: r["effective_plan_digest"] for r in
+             db.execute("SELECT plan_revision, effective_plan_digest FROM plan_revision")}
+    for row in db.execute(
+        "SELECT seq, operation_id, kind, payload_json FROM event WHERE seq<=? ORDER BY seq", (max(selected),),
+    ):
+        if row["kind"] in {"initiative.admit.v1", "initiative.approve.v1", "initiative.supersede.v1"}:
+            latest_plan = row["payload_json"]
+        intent = selected.get(row["seq"])
+        if intent is None:
+            continue
+        payload = initiative_event_payload(row["payload_json"])
+        require(row["kind"] == "initiative.advance.intent.v1"
+                and row["operation_id"] == intent["command_id"]
+                and payload.get("step") == handoff_step(intent)
+                and all(payload.get(k) == intent[k] for k in (
+                    "handoff_id", "story_id", "obligation_id", "role", "purpose",
+                )), "stale_subject_ref", "Creation event does not match the selected handoff.", 3)
+        require(latest_plan is not None, "stale_subject_ref", "No plan preceded the selected handoff.", 3)
+        plan = initiative_event_payload(latest_plan)
+        revision = plan.get("plan_revision")
+        require(type(revision) is int and revision > 0, "stale_subject_ref",
+                "Invalid plan revision in the original initiative event.", 3)
+        require(revision in plans and plan.get("effective_plan_digest") == plans[revision],
+                "stale_subject_ref", "Cannot prove the selected handoff's original plan revision.", 3)
+        history[row["seq"]] = (revision, plans[revision])
+    require(history.keys() == selected.keys(), "stale_subject_ref",
+            "The original handoff has no recorded creation event.", 3)
+    return history
+
+
+def handoff_step(row: dict[str, Any] | sqlite3.Row) -> str:
+    """Selection filters native SQLite rows. Export reads materialized dictionaries."""
+    try:
+        request = json.loads(row["request_json"])
+    except (IndexError, KeyError, TypeError, ValueError, RecursionError) as exc:
+        raise Refusal("invalid_handoff", "Cannot read the original handoff request.", 3) from exc
+    step = request.get("step") if isinstance(request, dict) else None
+    require(isinstance(step, str) and step in _VALID_STEPS, "invalid_handoff", "Missing native step.", 3)
+    return step
+
+
+def _recovery_plan_key(meta: dict[str, Any]) -> tuple[str, int]:
+    """Capture the same subject and revision at selection and at each write."""
+    digest, revision = meta.get("active_effective_digest"), meta.get("active_revision")
+    require(isinstance(digest, str) and digest and type(revision) is int and revision > 0,
+            "stale_subject_ref", "Active initiative plan metadata is incomplete.", 3)
+    return digest, revision
+
+
+def resume_initiative(
+    journal: InitiativeJournal, *,
+    probe_fn: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
+    step: str | None = None,
+    story_id: str | None = None,
+    revision: int | None = None,
+    handoff_id: str | None = None,
+    expected_subject_ref: str | None = None,
+) -> dict[str, Any]:
+    """Reconcile the selected native handoff, or all pending work when unfiltered."""
     promoted: list[str] = []
     held_unknown: list[str] = []
     already_settled: list[str] = []
+    scoped = any(v is not None for v in (step, story_id, revision, handoff_id))
+    require(step is None or step in _VALID_STEPS, "stage_mismatch", "Select a native handoff stage.", 3)
     with journal._read_transaction():
-        candidates = [dict(r) for r in journal.db.execute(
-            "SELECT * FROM handoff WHERE dispatch_state IN ('intent_committed', 'child_reserved', 'launch_claimed', 'unknown', 'child_receipt_recorded') "
-            "ORDER BY created_seq ASC"
-        ).fetchall()]
+        if scoped or expected_subject_ref is not None:
+            _, meta = journal._active_plan_locked()
+            selected_plan = _recovery_plan_key(meta)
+            require(expected_subject_ref is None or selected_plan[0] == expected_subject_ref,
+                    "stale_subject_ref", "Native plan changed since workspace inspection.", 3)
+        if scoped:
+            rows = [
+                dict(row) for row in journal.db.execute("SELECT * FROM handoff ORDER BY created_seq")
+                if (handoff_id is None or row["handoff_id"] == handoff_id)
+                and (story_id is None or row["story_id"] == story_id)
+                and (step is None or handoff_step(row) == step)
+            ]
+            origins = event_plan_bindings(journal.db, rows)
+            if revision is not None:
+                rows = [row for row in rows
+                        if (row["story_revision"] or origins[row["created_seq"]][0]) == revision]
+            require(rows, "stale_subject_ref", "No native handoff matches all supplied selectors.", 3)
+            candidates = [row for row in rows if row["dispatch_state"] in _PENDING_STATES]
+            if not candidates:
+                already_settled.extend(row["handoff_id"] for row in rows
+                                       if row["dispatch_state"] in ("confirmed", "not_sent"))
+            require(len(candidates) <= 1, "ambiguous_handoff",
+                    "Several pending handoffs match. Use --handoff-id from workspace inspect.", 3)
+        else:
+            candidates = [dict(row) for row in journal.db.execute(
+                "SELECT * FROM handoff WHERE dispatch_state IN (?, ?, ?, ?, ?) ORDER BY created_seq", _PENDING_STATES,
+            )]
 
     for cand in candidates:
         hid = cand["handoff_id"]
         with journal._write_transaction():
+            if scoped or expected_subject_ref is not None:
+                _, current = journal._active_plan_locked()
+                require(_recovery_plan_key(current) == selected_plan,
+                        "stale_subject_ref", "Native plan changed before handoff reconciliation.", 3)
             hrow = journal.db.execute("SELECT * FROM handoff WHERE handoff_id=?", (hid,)).fetchone()
             if hrow is None or hrow["dispatch_state"] in ("confirmed", "not_sent"):
                 already_settled.append(hid)
