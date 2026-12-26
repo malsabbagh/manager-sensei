@@ -12,6 +12,7 @@ from .core import (Journal, MAX_ARTIFACTS, MAX_BYTES, Refusal, behavior_digest,
 from .initiative_cli import execute_initiative, register_initiative_parser
 from .initiative_schema import (DEFAULT_INITIATIVE_LIMITS, KNOWN_INITIATIVE_PROFILES,
                                 initiative_starts_enabled)
+from .workspace_cli import execute_workspace, register_workspace_parser
 
 
 class Parser(argparse.ArgumentParser):
@@ -80,6 +81,7 @@ def parser():
         if name == "events": p.add_argument("--after-seq", type=int, default=0)
         if name == "export-artifact": p.add_argument("--sha256", required=True); p.add_argument("--output", required=True)
     register_initiative_parser(sub)
+    register_workspace_parser(sub)
     return root
 
 
@@ -88,8 +90,8 @@ def capabilities():
             "qualified_review_versions": {"independent": REVIEW_VERSION, "code_sensei_fixture": REVIEW_VERSION},
             "review_wheel": review_provenance(),
             "typed_fixture_wheel": review_provenance(typed=True),
-            "operations": ["plan", "validate", "interview", "init", "claim", "dispatch", "submit", "proposal-owner", "qualify-proposal", "propose", "handoff", "record", "observe", "status", "resume", "report", "gate", "events", "export-artifact", "initiative"],
-            "schemas": ["sensei.manager.plan/1.0", "sensei.manager.handoff/1.0", "sensei.manager.receipt/1.0", "sensei.candidate/1.0", "sensei.manager.initiative.plan/1.0", "sensei.manager.initiative.status/1.0", "sensei.manager.initiative.decision/1.0"],
+            "operations": ["plan", "validate", "interview", "init", "claim", "dispatch", "submit", "proposal-owner", "qualify-proposal", "propose", "handoff", "record", "observe", "status", "resume", "report", "gate", "events", "export-artifact", "initiative", "workspace"],
+            "schemas": ["sensei.manager.plan/1.0", "sensei.manager.handoff/1.0", "sensei.manager.receipt/1.0", "sensei.candidate/1.0", "sensei.manager.initiative.plan/1.0", "sensei.manager.initiative.status/1.0", "sensei.manager.initiative.decision/1.0", "sensei.workspace.root/1.0", "sensei.workspace.run-manifest/1.0", "sensei.workspace.artifact-ref/1.0", "sensei.workspace.checkpoint/1.0", "sensei.workspace.event/1.0", "sensei.workspace.capabilities/1.0", "sensei.workspace.derived-status/1.0"],
             "initiative_limits": DEFAULT_INITIATIVE_LIMITS,
             "initiative_starts_enabled": initiative_starts_enabled(),
             "initiative_profiles": sorted(KNOWN_INITIATIVE_PROFILES),
@@ -106,6 +108,8 @@ def execute(args):
     cmd = args.command
     if cmd == "initiative":
         return execute_initiative(args)
+    if cmd == "workspace":
+        return execute_workspace(args)
     if cmd == "capabilities":
         require_live = getattr(args, "require_live", False)
         if getattr(args, "keyed", False):

@@ -1,0 +1,1801 @@
+"""ManagerSensei native durable workspace binding (#125, epic #123).
+
+Binds existing Manager v2 initiative journals, v1 child/workflow journals,
+#118/#140 planner stage artifacts, and M5 quiescent backup/restore into the
+normative #124 workspace layout WITHOUT replacing native SQLite authority,
+writer locks, child inode/lineage fences, or approval gates.
+"""
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import os
+import shutil
+import sqlite3
+import stat
+import urllib.parse
+from pathlib import Path
+from typing import Any, Callable
+
+from . import __version__
+from .core import Refusal, canonical, ident, now, parse, require, sha
+from .initiative_exec import resume_initiative, verify_child_journal
+from .initiative_store import InitiativeJournal, check_journal_path, journal_user_version
+from .journal_evolution import (
+    export_journal_archive,
+    import_journal_archive,
+)
+from .planner_orchestrator import PLANNER_DRAFT_SCHEMA, run_model_planner
+from .review_exchange import journal_identity
+from .workspace_contract import (
+    CONTRACT_VERSION,
+    DERIVED_STATUS_FILENAME,
+    RUN_MANIFEST_FILENAME,
+    RUN_SUBDIRS,
+    SCHEMA_ARTIFACT_REF,
+    SCHEMA_CAPABILITIES,
+    SCHEMA_CHECKPOINT,
+    SCHEMA_DESIGN,
+    SCHEMA_EVENT,
+    SCHEMA_ROOT,
+    SCHEMA_RUN_MANIFEST,
+    SCHEMA_STORY,
+    SCHEMA_TICKET,
+    TIMELINE_MARKDOWN_FILENAME,
+    WORKSPACE_LAYOUT_VERSION,
+    WORKSPACE_ROOT_FILENAME,
+    derive_run_namespace,
+    rebuild_derived_status,
+    render_timeline_markdown,
+    run_directory,
+    validate_artifact_ref,
+    validate_capability_matrix,
+    validate_checkpoint,
+    validate_event,
+    validate_run_manifest,
+    validate_snapshot_record,
+    validate_workspace_root_manifest,
+)
+
+MANAGER_PRODUCT = "manager-sensei"
+LOCATOR_FILENAME = "locator.json"
+BACKUP_MANIFEST_FILENAME = "backup-manifest.json"
+BACKUP_COMPLETE_FILENAME = "COMPLETE"
+ADOPTION_INCOMPLETE_MARKER = ".adoption-incomplete"
+PLANNER_DRAFT_FILENAME = "planner-draft.json"
+PLANNER_RECEIPT_FILENAME = "planner-receipt.json"
+PLANNER_REVISION_FILENAME = "planner-revision.json"
+
+_MANAGER_STAGES = (
+    ("planner:product", "supported", "unsupported", "supported", "supported", "Reuses verified ProductBrief/v1 stage artifact; no mid-call provider resume."),
+    ("planner:architect", "supported", "unsupported", "supported", "supported", "Reuses verified ArchitectureProposal/v1 stage artifact; invalidates only dependent stages on owner decision change."),
+    ("planner:tech_lead", "supported", "unsupported", "supported", "supported", "Reuses verified DeliveryPlan/v1 stage artifact; preserves #140 Tech Lead clarification routing."),
+    ("planner:compile", "supported", "unsupported", "supported", "supported", "Deterministic zero-call compilation of verified stage artifacts; never grants approvals."),
+    ("initiative:admit", "supported", "supported", "supported", "supported", "Admitted into authoritative initiative.sqlite (v2)."),
+    ("initiative:baseline", "supported", "supported", "supported", "supported", "Reconciles original baseline handoff without duplicate reservation."),
+    ("initiative:approve", "supported", "supported", "unsupported", "supported", "Owner-recorded immutable approval; never fabricated on recovery."),
+    ("initiative:story", "supported", "supported", "supported", "supported", "Binds v1 child journal with inode/dev/pinned_identity fence; promotes staged receipts and holds unknown launch."),
+    ("initiative:obligation", "supported", "supported", "supported", "supported", "Reconciles original obligation handoff; holds unknown effects."),
+    ("initiative:gate", "supported", "unsupported", "unsupported", "supported", "Read-only gate evaluation projection; never grants delivery authorization."),
+)
+
+
+def manager_workspace_capabilities() -> dict[str, Any]:
+    """Return ManagerSensei's normative v1 workspace capability matrix."""
+    doc = {
+        "schema": SCHEMA_CAPABILITIES,
+        "contract_version": CONTRACT_VERSION,
+        "product": MANAGER_PRODUCT,
+        "product_version": __version__,
+        "authoritative_store": "initiative.sqlite(v2) + bound child *.sqlite(v1) / standalone workflow v1",
+        "supports_standalone_without_peers": True,
+        "stages": [
+            {
+                "stage_id": sid,
+                "inspect": insp,
+                "reconcile": rec,
+                "resume": res,
+                "replay": rep,
+                "hold": "supported",
+                "read_only_copy_resumable": False,
+                "notes": notes,
+            }
+            for sid, insp, rec, res, rep, notes in _MANAGER_STAGES
+        ],
+        "unsupported_lanes": [
+            "mid_provider_call_resume",
+            "cross_tool_peer_dispatch",
+            "read_only_copy_as_writer",
+            "actions_cache_as_authority",
+            "shared_network_sqlite_as_authority",
+            "relocated_unverified_child_journal_replacement",
+            "unobservable_hosted_job_resume",
+        ],
+    }
+    return validate_capability_matrix(doc)
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}"
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+    except BaseException:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_write_json(path: Path, obj: Any) -> None:
+    _atomic_write_bytes(path, canonical(obj) + b"\n")
+
+
+def _write_immutable_blob(rdir: Path, content: bytes) -> tuple[str, int]:
+    digest = hashlib.sha256(content).hexdigest()
+    blob_path = rdir / "artifacts" / "sha256" / digest
+    blob_path.parent.mkdir(parents=True, exist_ok=True)
+    if blob_path.exists():
+        require(not blob_path.is_symlink(), "unsafe_workspace_path", f"Blob path must not be symlink: {digest}.", 3)
+        existing = blob_path.read_bytes()
+        require(existing == content, "artifact_digest_mismatch", f"Existing blob collision for {digest}.", 3)
+    else:
+        _atomic_write_bytes(blob_path, content)
+    return digest, len(content)
+
+
+def _artifact_ref(
+    rdir: Path,
+    content: bytes,
+    *,
+    kind: str,
+    producer_run_id: str,
+    schema_version: str,
+    subject_ref: str,
+    classification: str,
+    provenance: str,
+    media_type: str = "application/json",
+) -> dict[str, Any]:
+    digest, size = _write_immutable_blob(rdir, content)
+    ref = {
+        "schema": SCHEMA_ARTIFACT_REF,
+        "sha256": digest,
+        "bytes": size,
+        "media_type": media_type,
+        "relative_path": f"artifacts/sha256/{digest}",
+        "kind": kind,
+        "producer": MANAGER_PRODUCT,
+        "producer_run_id": producer_run_id,
+        "schema_version": schema_version,
+        "subject_ref": subject_ref,
+        "classification": classification,
+        "provenance": provenance,
+        "contains_secrets": False,
+        "contains_raw_prompt": False,
+    }
+    return validate_artifact_ref(ref, run_dir=rdir, verify_bytes=True)
+
+
+def _read_json(path: Path) -> Any:
+    require(path.exists() and not path.is_symlink(), "invalid_workspace_root", f"Required file missing or symlink: {path}.", 3)
+    return parse(path.read_bytes())
+
+
+def _safe_filename_token(value: str) -> str:
+    return "".join(ch if (ch.isalnum() or ch in "._-") else "_" for ch in value)[:64] or "item"
+
+
+def _stat_journal(path: Path) -> dict[str, Any]:
+    p, st = check_journal_path(path)
+    require(st is not None, "journal_missing", f"Journal does not exist: {p}.", 3)
+    assert st is not None
+    resolved = p.resolve()
+    rst = os.lstat(resolved)
+    require(not stat.S_ISLNK(rst.st_mode) and stat.S_ISREG(rst.st_mode), "unsafe_path", "Journal must be a regular non-symlink file.", 3)
+    version = journal_user_version(resolved)
+    return {
+        "path": str(resolved),
+        "dev": int(rst.st_dev),
+        "ino": int(rst.st_ino),
+        "user_version": version,
+        "pinned_identity": journal_identity(resolved),
+        "file_sha256": _file_sha256(resolved),
+        "bytes": int(rst.st_size),
+    }
+
+
+def _open_ro_sqlite(path: Path) -> sqlite3.Connection:
+    uri = f"file:{urllib.parse.quote(str(path.resolve()))}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=5)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _fire_fault(fault_hook: Callable[[str], None] | None, window: str) -> None:
+    if fault_hook is not None:
+        fault_hook(window)
+
+
+def init_workspace_root(
+    sensei_root: str | Path,
+    *,
+    workspace_id: str | None = None,
+    backend_kind: str = "local_private_fs",
+    backend_ref: str | None = "local:private-dir",
+    durable_across_job_loss: bool = False,
+    single_writer_fenced: bool = True,
+) -> dict[str, Any]:
+    """Initialize or verify <sensei-root>/workspace.v1.json atomically."""
+    root = Path(sensei_root)
+    require(not root.is_symlink(), "unsafe_workspace_path", "Workspace root must not be a symlink.", 3)
+    root.mkdir(parents=True, exist_ok=True)
+    ws_path = root / WORKSPACE_ROOT_FILENAME
+    if ws_path.exists() or ws_path.is_symlink():
+        existing = validate_workspace_root_manifest(_read_json(ws_path))
+        if workspace_id is not None:
+            require(
+                existing["workspace_id"] == workspace_id,
+                "workspace_id_mismatch",
+                f"Existing workspace_id {existing['workspace_id']!r} does not match requested {workspace_id!r}.",
+                3,
+            )
+        return existing
+
+    ws_id = workspace_id or f"ws-{hashlib.sha256(str(root.resolve()).encode('utf-8')).hexdigest()[:16]}"
+    doc = {
+        "schema": SCHEMA_ROOT,
+        "contract_version": CONTRACT_VERSION,
+        "layout_version": WORKSPACE_LAYOUT_VERSION,
+        "workspace_id": ws_id,
+        "created_at": now(),
+        "authority_model": "per_product_native_owner",
+        "storage_backend": {
+            "kind": backend_kind,
+            "durable_across_job_loss": durable_across_job_loss,
+            "single_writer_fenced": single_writer_fenced,
+            "authoritative_eligible": backend_kind != "unavailable",
+            "backend_ref": backend_ref,
+        },
+        "privacy_policy": {
+            "shared_exports_redacted": True,
+            "forbid_secrets": True,
+            "forbid_raw_prompts": True,
+            "allow_private_logs": False,
+        },
+        "retention_policy": {
+            "keep_all_originals": True,
+            "retain_unknown_effects": True,
+            "retain_pending_operations": True,
+            "retain_allowances": True,
+            "min_retention_days": 30,
+        },
+    }
+    validate_workspace_root_manifest(doc)
+    fd = os.open(ws_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(canonical(doc) + b"\n")
+    except BaseException:
+        ws_path.unlink(missing_ok=True)
+        raise
+    return doc
+
+
+def _read_root_manifest(sensei_root: str | Path) -> dict[str, Any]:
+    root = Path(sensei_root)
+    require(root.is_dir() and not root.is_symlink(), "unsafe_workspace_path", "Workspace root must be a regular directory.", 3)
+    return validate_workspace_root_manifest(_read_json(root / WORKSPACE_ROOT_FILENAME))
+
+
+def _record_snapshot(
+    rdir: Path,
+    *,
+    schema: str,
+    subdir: str,
+    workspace_id: str,
+    run_namespace: str,
+    native_run_id: str,
+    record_id: str,
+    revision: int,
+    subject_ref: str,
+    provenance: str,
+    payload: dict[str, Any],
+    title: str | None = None,
+    external_ref: str | None = None,
+) -> dict[str, Any]:
+    raw = canonical(payload) + b"\n"
+    aref = _artifact_ref(
+        rdir,
+        raw,
+        kind=subdir,
+        producer_run_id=native_run_id,
+        schema_version=schema,
+        subject_ref=subject_ref,
+        classification="immutable_snapshot",
+        provenance=provenance,
+    )
+    snap = {
+        "schema": schema,
+        "contract_version": CONTRACT_VERSION,
+        "workspace_id": workspace_id,
+        "product": MANAGER_PRODUCT,
+        "run_namespace": run_namespace,
+        "record_id": record_id,
+        "revision": revision,
+        "subject_ref": subject_ref,
+        "provenance": provenance,
+        "title": title,
+        "external_ref": external_ref,
+        "artifact_ref": aref,
+        "mutates_native_authority": False,
+        "redacted": True,
+        "recorded_at": now(),
+    }
+    validate_snapshot_record(snap, run_dir=rdir, verify_bytes=True)
+    snap_path = rdir / subdir / f"{_safe_filename_token(record_id)}.rev{revision}.{aref['sha256'][:12]}.json"
+    _atomic_write_json(snap_path, snap)
+    return snap
+
+
+def _subject_ref_from_v2(conn: sqlite3.Connection) -> tuple[str, int, str, dict[str, Any] | None]:
+    meta = conn.execute("SELECT * FROM initiative_meta WHERE id=1").fetchone()
+    if meta is None:
+        return sha({"empty": True}), 0, "uninitialized", None
+    rev_row = conn.execute(
+        "SELECT plan_json, effective_plan_digest FROM plan_revision WHERE plan_revision=?",
+        (meta["active_revision"],),
+    ).fetchone()
+    plan = json.loads(rev_row["plan_json"]) if rev_row is not None else None
+    eff = meta["active_effective_digest"]
+    return eff, int(meta["active_revision"]), meta["initiative_id"], plan
+
+
+def _subject_ref_from_v1(conn: sqlite3.Connection) -> tuple[str, int, str, dict[str, Any] | None]:
+    tbl = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('native_workflow', 'workflow')").fetchone()
+    if tbl is None:
+        return sha({"empty": True}), 0, "workflow-empty", None
+    row = conn.execute(f"SELECT plan, revision FROM {tbl[0]} WHERE id=1").fetchone()
+    if row is None:
+        return sha({"empty": True}), 0, "workflow-empty", None
+    plan = json.loads(row["plan"])
+    wf_id = str(plan.get("workflow_id") or "workflow")
+    return sha(plan), int(row["revision"]), wf_id, plan
+
+
+def _write_planner_draft_artifacts(
+    rdir: Path,
+    *,
+    workspace_id: str,
+    run_namespace: str,
+    native_run_id: str,
+    revision: int,
+    draft: dict[str, Any],
+    receipt: dict[str, Any] | None = None,
+    source_request: dict[str, Any] | None = None,
+    clarifications: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    require(type(draft) is dict and draft.get("schema") == PLANNER_DRAFT_SCHEMA, "invalid_workspace_contract", f"Expected {PLANNER_DRAFT_SCHEMA} draft.")
+    src_sha = draft.get("source_requirement_sha256")
+    require(type(src_sha) is str and len(src_sha) == 64, "invalid_workspace_contract", "Draft missing source_requirement_sha256.")
+    eff = draft.get("effective_plan_digest")
+    subject_ref = eff if (isinstance(eff, str) and len(eff) == 64) else src_sha
+
+    # Persist canonical draft & optional receipt inside checkpoints/ (Manager-owned).
+    ckpt_dir = rdir / "checkpoints"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    _atomic_write_json(ckpt_dir / PLANNER_DRAFT_FILENAME, draft)
+    if receipt is not None:
+        _atomic_write_json(ckpt_dir / PLANNER_RECEIPT_FILENAME, receipt)
+    rev_meta = {
+        "revision": revision,
+        "subject_ref": subject_ref,
+        "source_requirement_sha256": src_sha,
+        "effective_plan_digest": eff,
+        "recorded_at": now(),
+    }
+    if source_request is not None:
+        req_ref = _artifact_ref(
+            rdir,
+            canonical(source_request) + b"\n",
+            kind="planner_source_request",
+            producer_run_id=native_run_id,
+            schema_version="sensei.manager.initiative.request/1.0",
+            subject_ref=subject_ref,
+            classification="immutable_snapshot",
+            provenance="operator_supplied",
+        )
+        rev_meta["source_request_ref"] = req_ref["sha256"]
+    if clarifications is not None:
+        clr_ref = _artifact_ref(
+            rdir,
+            canonical(clarifications) + b"\n",
+            kind="owner_decision",
+            producer_run_id=native_run_id,
+            schema_version="sensei.manager.clarifications/1.0",
+            subject_ref=subject_ref,
+            classification="immutable_snapshot",
+            provenance="owner_decision",
+        )
+        rev_meta["clarifications_ref"] = clr_ref["sha256"]
+    _atomic_write_json(ckpt_dir / PLANNER_REVISION_FILENAME, rev_meta)
+
+    stages = draft.get("stages") or {}
+    stage_order = ("product", "architect", "tech_lead")
+    events: list[dict[str, Any]] = []
+    prev_ev_id: str | None = None
+    seq = revision * 100
+    prev_out_ref: dict[str, Any] | None = None
+    for idx, st_name in enumerate(stage_order):
+        rec = stages.get(st_name)
+        if not isinstance(rec, dict) or not isinstance(rec.get("artifact"), dict):
+            continue
+        seq += 1
+        art = rec["artifact"]
+        out_ref = _artifact_ref(
+            rdir,
+            canonical(art) + b"\n",
+            kind=f"planner_{st_name}_artifact",
+            producer_run_id=native_run_id,
+            schema_version=str(art.get("schema") or f"{st_name}/v1"),
+            subject_ref=subject_ref,
+            classification="redacted_export",
+            provenance="manager_planner",
+        )
+        stage_id = f"planner:{st_name}"
+        ckpt = {
+            "schema": SCHEMA_CHECKPOINT,
+            "contract_version": CONTRACT_VERSION,
+            "workspace_id": workspace_id,
+            "product": MANAGER_PRODUCT,
+            "repository_id": str((source_request or {}).get("repository") or native_run_id),
+            "run_id": native_run_id,
+            "run_namespace": run_namespace,
+            "stage_id": stage_id,
+            "story_id": None,
+            "revision": revision,
+            "subject_ref": subject_ref,
+            "input_refs": [prev_out_ref] if prev_out_ref is not None else [],
+            "output_refs": [out_ref],
+            "native_operation_id": f"planner:{native_run_id}:{st_name}:rev{revision}",
+            "native_sequence": seq,
+            "correlation_id": f"corr:{native_run_id}",
+            "execution_state": "completed",
+            "effect_certainty": "not_requested",
+            "acknowledgment_state": "acknowledged",
+            "next_safe_action": "replay",
+            "authority_mode": "native_authoritative",
+            "writer_eligibility": "eligible_native_owner",
+            "freshness": {"mode": "fresh_readback", "observed_at": now()},
+            "record_authority": "immutable_export",
+            "redacted_reason": f"Planner stage {st_name} artifact verified; zero approvals granted.",
+            "contains_secrets": False,
+            "contains_raw_prompt": False,
+            "recorded_at": now(),
+        }
+        validate_checkpoint(ckpt, run_dir=rdir, verify_bytes=True)
+        _atomic_write_json(ckpt_dir / f"planner_{st_name}.rev{revision}.checkpoint.json", ckpt)
+        ev_id = f"ev-planner-{st_name}-r{revision}-s{seq}"
+        ev = {
+            "schema": SCHEMA_EVENT,
+            "contract_version": CONTRACT_VERSION,
+            "workspace_id": workspace_id,
+            "product": MANAGER_PRODUCT,
+            "run_id": native_run_id,
+            "run_namespace": run_namespace,
+            "event_id": ev_id,
+            "native_sequence": seq,
+            "event_kind": f"planner.{st_name}.completed.v1",
+            "stage_id": stage_id,
+            "revision": revision,
+            "subject_ref": subject_ref,
+            "correlation_id": f"corr:{native_run_id}",
+            "causal_parent_event_ids": [prev_ev_id] if prev_ev_id else [],
+            "native_operation_id": ckpt["native_operation_id"],
+            "artifact_refs": [out_ref["sha256"]],
+            "acknowledgment_state": "acknowledged",
+            "next_safe_action": "replay",
+            "summary": f"Planner stage {st_name} artifact exported (rev {revision}).",
+            "emitted_at": now(),
+            "record_authority": "immutable_export",
+            "contains_secrets": False,
+            "contains_raw_prompt": False,
+        }
+        validate_event(ev)
+        events.append(ev)
+        prev_ev_id = ev_id
+        prev_out_ref = out_ref
+
+    if isinstance(draft.get("compiled_plan"), dict):
+        seq += 1
+        plan_ref = _artifact_ref(
+            rdir,
+            canonical(draft["compiled_plan"]) + b"\n",
+            kind="planner_compiled_plan",
+            producer_run_id=native_run_id,
+            schema_version=str(draft["compiled_plan"].get("schema") or "sensei.manager.initiative.plan/1.0"),
+            subject_ref=subject_ref,
+            classification="redacted_export",
+            provenance="manager_planner",
+        )
+        ckpt = {
+            "schema": SCHEMA_CHECKPOINT,
+            "contract_version": CONTRACT_VERSION,
+            "workspace_id": workspace_id,
+            "product": MANAGER_PRODUCT,
+            "repository_id": str((source_request or {}).get("repository") or native_run_id),
+            "run_id": native_run_id,
+            "run_namespace": run_namespace,
+            "stage_id": "planner:compile",
+            "story_id": None,
+            "revision": revision,
+            "subject_ref": subject_ref,
+            "input_refs": [prev_out_ref] if prev_out_ref is not None else [],
+            "output_refs": [plan_ref],
+            "native_operation_id": f"planner:{native_run_id}:compile:rev{revision}",
+            "native_sequence": seq,
+            "correlation_id": f"corr:{native_run_id}",
+            "execution_state": "completed",
+            "effect_certainty": "not_requested",
+            "acknowledgment_state": "acknowledged",
+            "next_safe_action": "replay",
+            "authority_mode": "native_authoritative",
+            "writer_eligibility": "eligible_native_owner",
+            "freshness": {"mode": "fresh_readback", "observed_at": now()},
+            "record_authority": "immutable_export",
+            "redacted_reason": "Compiled initiative plan draft (delivery_authorized=false; zero approvals granted).",
+            "contains_secrets": False,
+            "contains_raw_prompt": False,
+            "recorded_at": now(),
+        }
+        validate_checkpoint(ckpt, run_dir=rdir, verify_bytes=True)
+        _atomic_write_json(ckpt_dir / f"planner_compile.rev{revision}.checkpoint.json", ckpt)
+        ev_id = f"ev-planner-compile-r{revision}-s{seq}"
+        ev = {
+            "schema": SCHEMA_EVENT,
+            "contract_version": CONTRACT_VERSION,
+            "workspace_id": workspace_id,
+            "product": MANAGER_PRODUCT,
+            "run_id": native_run_id,
+            "run_namespace": run_namespace,
+            "event_id": ev_id,
+            "native_sequence": seq,
+            "event_kind": "planner.compiled.v1",
+            "stage_id": "planner:compile",
+            "revision": revision,
+            "subject_ref": subject_ref,
+            "correlation_id": f"corr:{native_run_id}",
+            "causal_parent_event_ids": [prev_ev_id] if prev_ev_id else [],
+            "native_operation_id": ckpt["native_operation_id"],
+            "artifact_refs": [plan_ref["sha256"]],
+            "acknowledgment_state": "acknowledged",
+            "next_safe_action": "replay",
+            "summary": f"Compiled draft plan exported (rev {revision}, no approvals).",
+            "emitted_at": now(),
+            "record_authority": "immutable_export",
+            "contains_secrets": False,
+            "contains_raw_prompt": False,
+        }
+        validate_event(ev)
+        events.append(ev)
+
+    return {"subject_ref": subject_ref, "events": events, "revision": revision}
+
+
+def bind_manager_run(
+    sensei_root: str | Path,
+    *,
+    repository_id: str,
+    native_run_id: str,
+    journal_path: str | Path | None = None,
+    adopt: bool = False,
+    planner_draft: dict[str, Any] | None = None,
+    planner_receipt: dict[str, Any] | None = None,
+    planner_source_request: dict[str, Any] | None = None,
+    design_snapshot: dict[str, Any] | None = None,
+    story_snapshots: list[dict[str, Any]] | None = None,
+    ticket_snapshots: list[dict[str, Any]] | None = None,
+    fault_hook: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Bind a new or existing Manager journal / planner draft into the #124 workspace."""
+    root = Path(sensei_root)
+    ws_manifest = init_workspace_root(root)
+    ws_id = ws_manifest["workspace_id"]
+    run_ns = derive_run_namespace(native_run_id, repository_id)
+    rdir = run_directory(root, MANAGER_PRODUCT, run_ns)
+
+    # Guard against namespace alias collisions if manifest already exists.
+    manifest_path = rdir / RUN_MANIFEST_FILENAME
+    if manifest_path.exists():
+        existing_m = validate_run_manifest(_read_json(manifest_path))
+        require(
+            existing_m["repository_id"] == repository_id
+            and existing_m["native_run_id"] == native_run_id
+            and existing_m["product"] == MANAGER_PRODUCT,
+            "run_namespace_collision",
+            f"Run namespace {run_ns} already binds a different run.",
+            3,
+        )
+
+    for sub in RUN_SUBDIRS:
+        (rdir / sub).mkdir(parents=True, exist_ok=True)
+    (rdir / "artifacts" / "sha256").mkdir(parents=True, exist_ok=True)
+
+    # If adopting an existing journal, mark incomplete until finalized so interrupted adoption can roll back cleanly.
+    marker_path = rdir / ADOPTION_INCOMPLETE_MARKER
+    if adopt:
+        marker_path.write_text(f"adopting:{native_run_id}\n", encoding="utf-8")
+    _fire_fault(fault_hook, "after_adoption_marker")
+
+    if journal_path is not None:
+        jinfo = _stat_journal(Path(journal_path))
+        version = jinfo["user_version"]
+        require(version in (1, 2), "unsupported_journal", f"Unsupported Manager journal user_version {version}.", 3)
+        conn = _open_ro_sqlite(Path(jinfo["path"]))
+        try:
+            if version == 2:
+                subject_ref, rev, init_id, plan = _subject_ref_from_v2(conn)
+                store_kind = "sqlite_v2"
+            else:
+                subject_ref, rev, init_id, plan = _subject_ref_from_v1(conn)
+                store_kind = "sqlite_v1"
+        finally:
+            conn.close()
+        auth_mode = "adopted_native" if adopt else "native_authoritative"
+        locator = {
+            "mode": auth_mode,
+            "store_kind": store_kind,
+            "journal_path": jinfo["path"],
+            "dev": jinfo["dev"],
+            "ino": jinfo["ino"],
+            "user_version": version,
+            "pinned_identity": jinfo["pinned_identity"],
+            "initial_file_sha256": jinfo["file_sha256"],
+            "adopted_at": now() if adopt else None,
+        }
+        native_store = {
+            "kind": store_kind,
+            "locator": jinfo["path"] if adopt else f"checkpoints/{Path(jinfo['path']).name}",
+            "native_schema_version": f"sqlite_user_version:{version}",
+            "identity_sha256": hashlib.sha256(jinfo["pinned_identity"].encode("utf-8")).hexdigest(),
+            "inode": jinfo["ino"],
+            "device": jinfo["dev"],
+            "adopted_from": jinfo["path"] if adopt else None,
+        }
+        story_id = None
+        if isinstance(plan, dict) and isinstance(plan.get("stories"), list) and len(plan["stories"]) == 1:
+            story_id = plan["stories"][0].get("story_id")
+    elif planner_draft is not None:
+        src_sha = str(planner_draft.get("source_requirement_sha256") or sha(planner_draft))
+        eff = planner_draft.get("effective_plan_digest")
+        subject_ref = eff if (isinstance(eff, str) and len(eff) == 64) else src_sha
+        rev = 1
+        init_id = str((planner_draft.get("compiled_plan") or {}).get("initiative_id") or native_run_id)
+        auth_mode = "native_authoritative"
+        locator = {
+            "mode": "planner_draft",
+            "store_kind": "planner_draft",
+            "draft_file": f"checkpoints/{PLANNER_DRAFT_FILENAME}",
+            "revision": rev,
+            "source_requirement_sha256": src_sha,
+        }
+        native_store = {
+            "kind": "planner_draft",
+            "locator": f"checkpoints/{PLANNER_DRAFT_FILENAME}",
+            "native_schema_version": PLANNER_DRAFT_SCHEMA,
+            "identity_sha256": src_sha,
+            "inode": None,
+            "device": None,
+            "adopted_from": None,
+        }
+        story_id = None
+    else:
+        raise Refusal("invalid_cli", "Provide either journal_path or planner_draft to bind a Manager run.", 2)
+
+    _fire_fault(fault_hook, "before_manifest_write")
+
+    _atomic_write_json(rdir / "checkpoints" / LOCATOR_FILENAME, locator)
+
+    ts = now()
+    manifest = {
+        "schema": SCHEMA_RUN_MANIFEST,
+        "contract_version": CONTRACT_VERSION,
+        "layout_version": WORKSPACE_LAYOUT_VERSION,
+        "workspace_id": ws_id,
+        "product": MANAGER_PRODUCT,
+        "repository_id": repository_id,
+        "native_run_id": native_run_id,
+        "run_namespace": run_ns,
+        "story_id": story_id,
+        "initiative_id": init_id,
+        "ticket_refs": [],
+        "subject_ref": subject_ref,
+        "admitted_revision": rev,
+        "authority_mode": auth_mode,
+        "writer_eligibility": "eligible_native_owner",
+        "freshness": {"mode": "fresh_readback", "observed_at": ts},
+        "storage_backend": copy.deepcopy(ws_manifest["storage_backend"]),
+        "native_store": native_store,
+        "schema_versions": {
+            "checkpoint": SCHEMA_CHECKPOINT,
+            "event": SCHEMA_EVENT,
+            "artifact_ref": SCHEMA_ARTIFACT_REF,
+            "native_receipt": "sensei.manager.initiative.receipt/1.0",
+        },
+        "created_at": ts,
+        "updated_at": ts,
+        "record_authority": "immutable_export",
+        "contains_secrets": False,
+        "contains_raw_prompt": False,
+    }
+    validate_run_manifest(manifest)
+    _atomic_write_json(manifest_path, manifest)
+
+    if design_snapshot is not None:
+        _record_snapshot(
+            rdir,
+            schema=SCHEMA_DESIGN,
+            subdir="design",
+            workspace_id=ws_id,
+            run_namespace=run_ns,
+            native_run_id=native_run_id,
+            record_id=str(design_snapshot.get("record_id") or f"DES-{native_run_id}"),
+            revision=int(design_snapshot.get("revision") or 1),
+            subject_ref=subject_ref,
+            provenance=str(design_snapshot.get("provenance") or "operator_supplied"),
+            payload=design_snapshot["payload"] if isinstance(design_snapshot.get("payload"), dict) else design_snapshot,
+            title=design_snapshot.get("title"),
+        )
+    for st_snap in story_snapshots or ():
+        _record_snapshot(
+            rdir,
+            schema=SCHEMA_STORY,
+            subdir="stories",
+            workspace_id=ws_id,
+            run_namespace=run_ns,
+            native_run_id=native_run_id,
+            record_id=str(st_snap.get("record_id") or st_snap.get("story_id") or "S1"),
+            revision=int(st_snap.get("revision") or 1),
+            subject_ref=subject_ref,
+            provenance=str(st_snap.get("provenance") or "manager_planner"),
+            payload=st_snap["payload"] if isinstance(st_snap.get("payload"), dict) else st_snap,
+            title=st_snap.get("title"),
+        )
+    ticket_refs: list[str] = []
+    for tk_snap in ticket_snapshots or ():
+        ext_ref = tk_snap.get("external_ref")
+        if isinstance(ext_ref, str) and ext_ref:
+            ticket_refs.append(ext_ref)
+        _record_snapshot(
+            rdir,
+            schema=SCHEMA_TICKET,
+            subdir="tickets",
+            workspace_id=ws_id,
+            run_namespace=run_ns,
+            native_run_id=native_run_id,
+            record_id=str(tk_snap.get("record_id") or "T-1"),
+            revision=int(tk_snap.get("revision") or 1),
+            subject_ref=subject_ref,
+            provenance=str(tk_snap.get("provenance") or "operator_supplied"),
+            payload=tk_snap["payload"] if isinstance(tk_snap.get("payload"), dict) else tk_snap,
+            title=tk_snap.get("title"),
+            external_ref=ext_ref,
+        )
+    if ticket_refs:
+        manifest["ticket_refs"] = ticket_refs
+        _atomic_write_json(manifest_path, manifest)
+
+    if planner_draft is not None:
+        p_out = _write_planner_draft_artifacts(
+            rdir,
+            workspace_id=ws_id,
+            run_namespace=run_ns,
+            native_run_id=native_run_id,
+            revision=1,
+            draft=planner_draft,
+            receipt=planner_receipt,
+            source_request=planner_source_request,
+        )
+        events_path = rdir / "events" / "events.jsonl"
+        _atomic_write_bytes(events_path, b"".join(canonical(e) + b"\n" for e in p_out["events"]))
+
+    if marker_path.exists():
+        marker_path.unlink()
+
+    synced = sync_manager_exports(root, run_ns)
+    return {
+        "workspace_id": ws_id,
+        "run_namespace": run_ns,
+        "run_dir": str(rdir),
+        "manifest": synced["manifest"],
+        "effect_counts": synced["effect_counts"],
+    }
+
+
+def _verify_native_locator(locator: dict[str, Any], manifest: dict[str, Any]) -> tuple[bool, str | None, dict[str, Any] | None]:
+    if locator.get("store_kind") == "planner_draft":
+        return True, None, None
+    jp = locator.get("journal_path")
+    if not isinstance(jp, str) or not jp:
+        return False, "journal_missing", None
+    p = Path(jp)
+    try:
+        current = _stat_journal(p)
+    except Refusal as exc:
+        return False, exc.code, None
+    if current["dev"] != locator.get("dev") or current["ino"] != locator.get("ino"):
+        return False, "native_journal_identity_mismatch", current
+    if current["pinned_identity"] != locator.get("pinned_identity"):
+        return False, "native_journal_identity_mismatch", current
+    if current["user_version"] != locator.get("user_version"):
+        return False, "unsupported_journal", current
+    return True, None, current
+
+
+def _collect_v2_exports(
+    conn: sqlite3.Connection,
+    rdir: Path,
+    *,
+    ws_id: str,
+    manifest: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any], list[dict[str, Any]]]:
+    """Read v2 initiative.sqlite read-only and project immutable exports, checkpoints, and events."""
+    repo_id = manifest["repository_id"]
+    run_id = manifest["native_run_id"]
+    run_ns = manifest["run_namespace"]
+    subject_ref, active_rev, init_id, active_plan = _subject_ref_from_v2(conn)
+    issues: list[dict[str, Any]] = []
+
+    # Export active plan artifact.
+    plan_ref = None
+    if active_plan is not None:
+        plan_ref = _artifact_ref(
+            rdir,
+            canonical(active_plan) + b"\n",
+            kind="initiative_plan",
+            producer_run_id=run_id,
+            schema_version=str(active_plan.get("schema") or "sensei.manager.initiative.plan/1.0"),
+            subject_ref=subject_ref,
+            classification="redacted_export",
+            provenance="native_owner",
+        )
+
+    # Verify all bound child journals strictly against original dev/ino/pinned_identity.
+    child_rows = [dict(r) for r in conn.execute("SELECT * FROM child_binding ORDER BY story_id, story_revision").fetchall()]
+    bad_children: dict[tuple[str, int], str] = {}
+    for ch in child_rows:
+        try:
+            verify_child_journal(ch)
+        except Refusal as exc:
+            bad_children[(ch["story_id"], int(ch["story_revision"]))] = exc.code
+            issues.append({
+                "code": exc.code,
+                "story_id": ch["story_id"],
+                "story_revision": int(ch["story_revision"]),
+                "message": exc.message,
+            })
+
+    handoff_rows = [dict(r) for r in conn.execute("SELECT * FROM handoff ORDER BY created_seq ASC").fetchall()]
+    approval_rows = [dict(r) for r in conn.execute("SELECT * FROM approval_history ORDER BY id ASC").fetchall()]
+    evidence_rows = [dict(r) for r in conn.execute("SELECT * FROM evidence ORDER BY recorded_seq ASC").fetchall()]
+    ledger_rows = [dict(r) for r in conn.execute("SELECT * FROM budget_ledger ORDER BY id ASC").fetchall()]
+    op_rows = [dict(r) for r in conn.execute("SELECT command_id, kind, payload_digest, seq FROM operation ORDER BY seq ASC").fetchall()]
+    event_rows = [dict(r) for r in conn.execute("SELECT seq, operation_id, kind, timestamp, payload_json FROM event ORDER BY seq ASC").fetchall()]
+    lock_row = conn.execute("SELECT * FROM writer_lock WHERE id=1").fetchone()
+
+    ev_by_handoff = {e["handoff_id"]: e for e in evidence_rows if e.get("handoff_id")}
+    checkpoints: list[dict[str, Any]] = []
+    for hr in handoff_rows:
+        hid = hr["handoff_id"]
+        st_id = hr["story_id"]
+        st_rev = int(hr["story_revision"]) if hr["story_revision"] is not None else active_rev
+        step_kind = "story" if st_id else ("baseline" if hr["purpose"] == "qualify_route" else "obligation")
+        stage_id = f"initiative:{step_kind}"
+        ds = hr["dispatch_state"]
+        state = hr["state"]
+        child_bad = bad_children.get((st_id, st_rev)) if st_id else None
+
+        if child_bad is not None:
+            ack = "unknown"
+            exec_st = "unknown"
+            eff_cert = "unknown"
+            nxt = "hold"
+            w_elig = "held_requires_reconcile"
+            reason = f"Child journal identity failed verification ({child_bad}); held."
+        elif ds == "confirmed":
+            ack = "acknowledged"
+            exec_st = "completed" if state in ("passed", "failed") else ("cancelled" if state == "cancelled" else "unknown")
+            eff_cert = "confirmed"
+            nxt = "replay"
+            w_elig = manifest["writer_eligibility"]
+            reason = f"Native handoff {hid} confirmed ({state})."
+        elif ds == "child_receipt_recorded":
+            ack = "receipt_staged"
+            exec_st = "completed"
+            eff_cert = "pending"
+            nxt = "resume" if manifest["writer_eligibility"] == "eligible_native_owner" else "inspect"
+            w_elig = manifest["writer_eligibility"]
+            reason = f"Child receipt staged for {hid}; eligible for local promotion without relaunch."
+        elif ds in ("intent_committed", "child_reserved", "launch_claimed"):
+            ack = "dispatched_unacknowledged" if ds == "launch_claimed" else "intent_committed"
+            exec_st = "running"
+            eff_cert = "pending"
+            nxt = "reconcile"
+            w_elig = manifest["writer_eligibility"]
+            reason = f"Handoff {hid} at {ds}; reconcile original operation before any action."
+        elif ds == "not_sent":
+            ack = "not_sent"
+            exec_st = "failed"
+            eff_cert = "not_sent"
+            nxt = "inspect"
+            w_elig = manifest["writer_eligibility"]
+            reason = f"Handoff {hid} confirmed not_sent."
+        else:
+            ack = "unknown"
+            exec_st = "unknown"
+            eff_cert = "unknown"
+            nxt = "hold"
+            w_elig = "held_requires_reconcile"
+            reason = f"Handoff {hid} dispatch_state={ds}; held without replacement dispatch."
+
+        if manifest["authority_mode"] == "read_only_replica":
+            w_elig = "inspect_only"
+            if nxt == "resume":
+                nxt = "inspect"
+
+        in_refs = [plan_ref] if plan_ref is not None else []
+        out_refs: list[dict[str, Any]] = []
+        ev_row = ev_by_handoff.get(hid)
+        if ev_row is not None:
+            rcpt_obj = json.loads(ev_row["receipt_json"])
+            out_refs.append(
+                _artifact_ref(
+                    rdir,
+                    canonical(rcpt_obj) + b"\n",
+                    kind="native_receipt",
+                    producer_run_id=run_id,
+                    schema_version=str(rcpt_obj.get("schema") or "sensei.manager.initiative.receipt/1.0"),
+                    subject_ref=subject_ref,
+                    classification="native_receipt_export",
+                    provenance="native_owner",
+                )
+            )
+        elif hr["receipt_sha256"]:
+            arow = conn.execute("SELECT content FROM artifact WHERE sha256=?", (hr["receipt_sha256"],)).fetchone()
+            if arow is not None:
+                out_refs.append(
+                    _artifact_ref(
+                        rdir,
+                        bytes(arow["content"]),
+                        kind="staged_receipt",
+                        producer_run_id=run_id,
+                        schema_version="sensei.manager.initiative.receipt/1.0",
+                        subject_ref=subject_ref,
+                        classification="native_receipt_export",
+                        provenance="native_owner",
+                    )
+                )
+
+        ckpt = {
+            "schema": SCHEMA_CHECKPOINT,
+            "contract_version": CONTRACT_VERSION,
+            "workspace_id": ws_id,
+            "product": MANAGER_PRODUCT,
+            "repository_id": repo_id,
+            "run_id": run_id,
+            "run_namespace": run_ns,
+            "stage_id": stage_id,
+            "story_id": st_id,
+            "revision": st_rev,
+            "subject_ref": subject_ref,
+            "input_refs": in_refs,
+            "output_refs": out_refs,
+            "native_operation_id": hid,
+            "native_sequence": int(hr["updated_seq"]),
+            "correlation_id": f"init:{init_id}",
+            "execution_state": exec_st,
+            "effect_certainty": eff_cert,
+            "acknowledgment_state": ack,
+            "next_safe_action": nxt,
+            "authority_mode": manifest["authority_mode"],
+            "writer_eligibility": w_elig,
+            "freshness": dict(manifest["freshness"]),
+            "record_authority": "immutable_export",
+            "redacted_reason": reason[:512],
+            "contains_secrets": False,
+            "contains_raw_prompt": False,
+            "recorded_at": now(),
+        }
+        validate_checkpoint(ckpt, run_dir=rdir, verify_bytes=True)
+        checkpoints.append(ckpt)
+
+    # Export causal native-sequenced events.
+    events: list[dict[str, Any]] = []
+    prev_ev_id: str | None = None
+    for er in event_rows:
+        seq = int(er["seq"])
+        kind = str(er["kind"])
+        payload = json.loads(er["payload_json"])
+        ev_id = f"ev-m-{seq}"
+        hid = payload.get("handoff_id") or er["operation_id"]
+        art_refs: list[str] = []
+        if isinstance(payload.get("receipt_sha256"), str):
+            rsha = payload["receipt_sha256"]
+            if (rdir / "artifacts" / "sha256" / rsha).exists():
+                art_refs.append(rsha)
+        if kind == "initiative.receipt_recorded.v1":
+            ack, nxt = "acknowledged", "replay"
+        elif kind == "initiative.child_receipt_staged.v1":
+            ack, nxt = "receipt_staged", "resume"
+        elif kind in ("initiative.advance.intent.v1", "initiative.child_bound.v1"):
+            ack, nxt = "intent_committed", "reconcile"
+        elif kind == "initiative.launch_claimed.v1":
+            ack, nxt = "dispatched_unacknowledged", "reconcile"
+        elif "unknown" in kind or "hold" in kind:
+            ack, nxt = "unknown", "hold"
+        else:
+            ack, nxt = "acknowledged", "inspect"
+        if manifest["authority_mode"] == "read_only_replica" and nxt == "resume":
+            nxt = "inspect"
+
+        stage_label = f"initiative:{payload['step']}" if payload.get("step") else ("initiative:story" if payload.get("story_id") else "initiative:admit")
+        ev = {
+            "schema": SCHEMA_EVENT,
+            "contract_version": CONTRACT_VERSION,
+            "workspace_id": ws_id,
+            "product": MANAGER_PRODUCT,
+            "run_id": run_id,
+            "run_namespace": run_ns,
+            "event_id": ev_id,
+            "native_sequence": seq,
+            "event_kind": kind,
+            "stage_id": stage_label,
+            "revision": active_rev,
+            "subject_ref": subject_ref,
+            "correlation_id": f"init:{init_id}",
+            "causal_parent_event_ids": [prev_ev_id] if prev_ev_id else [],
+            "native_operation_id": str(hid)[:128] if hid else None,
+            "artifact_refs": art_refs,
+            "acknowledgment_state": ack,
+            "next_safe_action": nxt,
+            "summary": f"{kind} (op={str(er['operation_id'])[:64]})"[:512],
+            "emitted_at": str(er["timestamp"]),
+            "record_authority": "immutable_export",
+            "contains_secrets": False,
+            "contains_raw_prompt": False,
+        }
+        validate_event(ev)
+        events.append(ev)
+        prev_ev_id = ev_id
+
+    effect_counts = {
+        "initiative_id": init_id,
+        "active_revision": active_rev,
+        "handoff_count": len(handoff_rows),
+        "reservation_count": sum(1 for lr in ledger_rows if lr["status"] in ("reserved", "consumed", "charged", "unknown")),
+        "charged_handoffs": sum(int(lr["handoffs_delta"]) for lr in ledger_rows if lr["status"] in ("consumed", "charged")),
+        "reserved_handoffs": sum(int(lr["handoffs_delta"]) for lr in ledger_rows if lr["status"] == "reserved"),
+        "unknown_effects": sum(1 for hr in handoff_rows if hr["dispatch_state"] == "unknown"),
+        "approval_count": sum(1 for ar in approval_rows if ar["status"] == "active"),
+        "evidence_count": len(evidence_rows),
+        "operation_count": len(op_rows),
+        "child_binding_count": len(child_rows),
+        "writer_lock_held": lock_row is not None,
+        "native_ids": {
+            "handoff_ids": [hr["handoff_id"] for hr in handoff_rows],
+            "command_ids": [op["command_id"] for op in op_rows],
+            "evidence_ids": [ev["evidence_id"] for ev in evidence_rows],
+            "child_workflow_ids": [ch["workflow_id"] for ch in child_rows],
+        },
+    }
+    return checkpoints, events, effect_counts, issues
+
+
+def _collect_v1_exports(
+    conn: sqlite3.Connection,
+    rdir: Path,
+    *,
+    ws_id: str,
+    manifest: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any], list[dict[str, Any]]]:
+    subject_ref, rev, wf_id, plan = _subject_ref_from_v1(conn)
+    repo_id = manifest["repository_id"]
+    run_id = manifest["native_run_id"]
+    run_ns = manifest["run_namespace"]
+    task_rows = [dict(r) for r in conn.execute("SELECT * FROM task ORDER BY id").fetchall()]
+    event_rows = [dict(r) for r in conn.execute("SELECT seq, operation_id, kind, timestamp, payload FROM event ORDER BY seq ASC").fetchall()]
+    checkpoints: list[dict[str, Any]] = []
+    for idx, tr in enumerate(task_rows, 1):
+        rcpt_state = tr.get("state")
+        ack = "acknowledged" if tr.get("receipt") else ("dispatched_unacknowledged" if tr.get("active_operation") else "not_started")
+        nxt = "replay" if tr.get("receipt") else ("reconcile" if tr.get("active_operation") else "inspect")
+        ckpt = {
+            "schema": SCHEMA_CHECKPOINT,
+            "contract_version": CONTRACT_VERSION,
+            "workspace_id": ws_id,
+            "product": MANAGER_PRODUCT,
+            "repository_id": repo_id,
+            "run_id": run_id,
+            "run_namespace": run_ns,
+            "stage_id": f"workflow:{tr['id']}",
+            "story_id": None,
+            "revision": rev,
+            "subject_ref": subject_ref,
+            "input_refs": [],
+            "output_refs": [],
+            "native_operation_id": tr.get("active_operation") or f"task:{tr['id']}",
+            "native_sequence": idx,
+            "correlation_id": f"wf:{wf_id}",
+            "execution_state": "completed" if rcpt_state in ("passed", "failed") else ("running" if tr.get("active_operation") else "not_started"),
+            "effect_certainty": "confirmed" if tr.get("receipt") else ("pending" if tr.get("active_operation") else "not_requested"),
+            "acknowledgment_state": ack,
+            "next_safe_action": nxt,
+            "authority_mode": manifest["authority_mode"],
+            "writer_eligibility": manifest["writer_eligibility"],
+            "freshness": dict(manifest["freshness"]),
+            "record_authority": "immutable_export",
+            "redacted_reason": f"Adopted v1 workflow task {tr['id']} state={rcpt_state}.",
+            "contains_secrets": False,
+            "contains_raw_prompt": False,
+            "recorded_at": now(),
+        }
+        validate_checkpoint(ckpt, run_dir=rdir, verify_bytes=False)
+        checkpoints.append(ckpt)
+    events: list[dict[str, Any]] = []
+    prev_ev_id: str | None = None
+    for er in event_rows:
+        seq = int(er["seq"])
+        ev_id = f"ev-m-v1-{seq}"
+        ev = {
+            "schema": SCHEMA_EVENT,
+            "contract_version": CONTRACT_VERSION,
+            "workspace_id": ws_id,
+            "product": MANAGER_PRODUCT,
+            "run_id": run_id,
+            "run_namespace": run_ns,
+            "event_id": ev_id,
+            "native_sequence": seq,
+            "event_kind": str(er["kind"]),
+            "stage_id": "workflow:event",
+            "revision": rev,
+            "subject_ref": subject_ref,
+            "correlation_id": f"wf:{wf_id}",
+            "causal_parent_event_ids": [prev_ev_id] if prev_ev_id else [],
+            "native_operation_id": str(er["operation_id"])[:128],
+            "artifact_refs": [],
+            "acknowledgment_state": "acknowledged",
+            "next_safe_action": "inspect",
+            "summary": f"v1 {er['kind']} ({er['operation_id']})"[:512],
+            "emitted_at": str(er["timestamp"]),
+            "record_authority": "immutable_export",
+            "contains_secrets": False,
+            "contains_raw_prompt": False,
+        }
+        validate_event(ev)
+        events.append(ev)
+        prev_ev_id = ev_id
+    effect_counts = {
+        "workflow_id": wf_id,
+        "active_revision": rev,
+        "task_count": len(task_rows),
+        "attempts_total": sum(int(tr["attempts"]) for tr in task_rows),
+    }
+    return checkpoints, events, effect_counts, []
+
+
+def sync_manager_exports(
+    sensei_root: str | Path,
+    run_namespace: str,
+    *,
+    fault_hook: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Read native Manager store read-only and project immutable exports & disposable status."""
+    root = Path(sensei_root)
+    ws_manifest = _read_root_manifest(root)
+    ws_id = ws_manifest["workspace_id"]
+    rdir = run_directory(root, MANAGER_PRODUCT, run_namespace)
+    manifest_path = rdir / RUN_MANIFEST_FILENAME
+    manifest = validate_run_manifest(_read_json(manifest_path))
+    locator = _read_json(rdir / "checkpoints" / LOCATOR_FILENAME)
+
+    ok, err_code, _current = _verify_native_locator(locator, manifest)
+    issues: list[dict[str, Any]] = []
+    effect_counts: dict[str, Any] = {}
+    checkpoints: list[dict[str, Any]] = []
+
+    if locator.get("store_kind") == "planner_draft":
+        draft_path = rdir / "checkpoints" / PLANNER_DRAFT_FILENAME
+        if draft_path.exists():
+            draft = _read_json(draft_path)
+            effect_counts = {
+                "kind": "planner_draft",
+                "source_requirement_sha256": draft.get("source_requirement_sha256"),
+                "effective_plan_digest": draft.get("effective_plan_digest"),
+                "stages_present": sorted((draft.get("stages") or {}).keys()),
+                "approvals_granted": 0,
+            }
+        fresh_mode = "offline_archive" if manifest["authority_mode"] == "read_only_replica" else "fresh_readback"
+        manifest["freshness"] = {"mode": fresh_mode, "observed_at": now()}
+        manifest["updated_at"] = now()
+        validate_run_manifest(manifest)
+        _atomic_write_json(manifest_path, manifest)
+    elif not ok:
+        manifest["writer_eligibility"] = "inspect_only" if manifest["authority_mode"] == "read_only_replica" else "held_requires_reconcile"
+        manifest["freshness"] = {"mode": "last_seen_export", "observed_at": now()}
+        manifest["updated_at"] = now()
+        validate_run_manifest(manifest)
+        _atomic_write_json(manifest_path, manifest)
+        issues.append({"code": err_code or "native_journal_unavailable", "message": "Native journal failed verification; exports left at last seen state."})
+    else:
+        conn = _open_ro_sqlite(Path(locator["journal_path"]))
+        try:
+            if locator["user_version"] == 2:
+                checkpoints, events, effect_counts, child_issues = _collect_v2_exports(conn, rdir, ws_id=ws_id, manifest=manifest)
+                issues.extend(child_issues)
+                subject_ref, active_rev, init_id, _ = _subject_ref_from_v2(conn)
+            else:
+                checkpoints, events, effect_counts, child_issues = _collect_v1_exports(conn, rdir, ws_id=ws_id, manifest=manifest)
+                issues.extend(child_issues)
+                subject_ref, active_rev, init_id, _ = _subject_ref_from_v1(conn)
+        finally:
+            conn.close()
+
+        _fire_fault(fault_hook, "before_checkpoint_export")
+
+        ckpt_dir = rdir / "checkpoints"
+        for old in list(ckpt_dir.glob("*.checkpoint.json")):
+            old.unlink()
+        for ckpt in checkpoints:
+            sname = _safe_filename_token(ckpt["stage_id"])
+            oname = _safe_filename_token(ckpt["native_operation_id"] or f"seq{ckpt['native_sequence']}")
+            _atomic_write_json(ckpt_dir / f"{sname}.{oname}.rev{ckpt['revision']}.checkpoint.json", ckpt)
+
+        _fire_fault(fault_hook, "before_event_export")
+        events_path = rdir / "events" / "events.jsonl"
+        _atomic_write_bytes(events_path, b"".join(canonical(e) + b"\n" for e in events))
+
+        manifest["subject_ref"] = subject_ref
+        manifest["admitted_revision"] = active_rev
+        manifest["initiative_id"] = init_id
+        if manifest["authority_mode"] == "read_only_replica":
+            manifest["writer_eligibility"] = "inspect_only"
+            manifest["freshness"] = {"mode": "offline_archive", "observed_at": now()}
+        elif any(i.get("code") == "child_identity_mismatch" for i in issues):
+            manifest["writer_eligibility"] = "held_requires_reconcile"
+            manifest["freshness"] = {"mode": "fresh_readback", "observed_at": now()}
+        else:
+            manifest["freshness"] = {"mode": "fresh_readback", "observed_at": now()}
+        manifest["updated_at"] = now()
+        validate_run_manifest(manifest)
+        _atomic_write_json(manifest_path, manifest)
+
+    _fire_fault(fault_hook, "before_derived_status")
+    derived = rebuild_derived_status(root, expected_workspace_id=ws_id, verify_artifacts=True)
+    _atomic_write_json(rdir / "status" / DERIVED_STATUS_FILENAME, derived)
+    _atomic_write_bytes(rdir / "status" / TIMELINE_MARKDOWN_FILENAME, render_timeline_markdown(derived).encode("utf-8"))
+    return {
+        "manifest": manifest,
+        "effect_counts": effect_counts,
+        "issues": issues,
+        "checkpoint_count": len(checkpoints),
+        "derived_status": derived,
+    }
+
+
+def inspect_manager_run(
+    sensei_root: str | Path,
+    run_namespace: str,
+    *,
+    story_id: str | None = None,
+    stage_id: str | None = None,
+    revision: int | None = None,
+) -> dict[str, Any]:
+    """Strictly read-only inspection of a Manager workspace run; never writes or dispatches."""
+    root = Path(sensei_root)
+    ws_manifest = _read_root_manifest(root)
+    rdir = run_directory(root, MANAGER_PRODUCT, run_namespace)
+    manifest = validate_run_manifest(_read_json(rdir / RUN_MANIFEST_FILENAME))
+    locator = _read_json(rdir / "checkpoints" / LOCATOR_FILENAME)
+    ok, err_code, _ = _verify_native_locator(locator, manifest)
+
+    ckpt_dir = rdir / "checkpoints"
+    matched_ckpts: list[dict[str, Any]] = []
+    artifact_errors: list[dict[str, Any]] = []
+    for cfile in sorted(ckpt_dir.glob("*.checkpoint.json")):
+        ckpt = validate_checkpoint(_read_json(cfile), run_dir=rdir, verify_bytes=False)
+        if story_id is not None and ckpt.get("story_id") != story_id:
+            continue
+        if stage_id is not None and ckpt.get("stage_id") != stage_id:
+            continue
+        if revision is not None and ckpt.get("revision") != revision:
+            continue
+        for ref in (*ckpt["input_refs"], *ckpt["output_refs"]):
+            try:
+                validate_artifact_ref(ref, run_dir=rdir, verify_bytes=True)
+            except Refusal as exc:
+                artifact_errors.append({"code": exc.code, "sha256": ref["sha256"], "message": exc.message})
+        matched_ckpts.append(ckpt)
+
+    effect_counts: dict[str, Any] = {}
+    if ok and locator.get("store_kind") == "sqlite_v2":
+        conn = _open_ro_sqlite(Path(locator["journal_path"]))
+        try:
+            handoff_rows = [dict(r) for r in conn.execute("SELECT handoff_id, dispatch_state, state FROM handoff ORDER BY created_seq").fetchall()]
+            ledger_rows = [dict(r) for r in conn.execute("SELECT status, handoffs_delta FROM budget_ledger").fetchall()]
+            approval_count = conn.execute("SELECT COUNT(*) FROM approval_history WHERE status='active'").fetchone()[0]
+            op_count = conn.execute("SELECT COUNT(*) FROM operation").fetchone()[0]
+            effect_counts = {
+                "handoff_count": len(handoff_rows),
+                "reservation_count": sum(1 for lr in ledger_rows if lr["status"] in ("reserved", "consumed", "charged", "unknown")),
+                "charged_handoffs": sum(int(lr["handoffs_delta"]) for lr in ledger_rows if lr["status"] in ("consumed", "charged")),
+                "approval_count": int(approval_count),
+                "operation_count": int(op_count),
+                "unknown_effects": sum(1 for hr in handoff_rows if hr["dispatch_state"] == "unknown"),
+                "handoff_ids": [hr["handoff_id"] for hr in handoff_rows],
+            }
+        finally:
+            conn.close()
+
+    next_action = "inspect"
+    if not ok or artifact_errors:
+        next_action = "hold"
+    elif matched_ckpts:
+        matched_ckpts.sort(key=lambda c: c["native_sequence"])
+        next_action = matched_ckpts[-1]["next_safe_action"]
+
+    return {
+        "workspace_id": ws_manifest["workspace_id"],
+        "run_namespace": run_namespace,
+        "native_run_id": manifest["native_run_id"],
+        "authority_mode": manifest["authority_mode"],
+        "writer_eligibility": manifest["writer_eligibility"] if (ok and not artifact_errors) else ("inspect_only" if manifest["authority_mode"] == "read_only_replica" else "held_requires_reconcile"),
+        "freshness": manifest["freshness"] if ok else {"mode": "last_seen_export", "observed_at": manifest["freshness"]["observed_at"]},
+        "native_locator_ok": ok,
+        "native_locator_error": err_code,
+        "checkpoints": matched_ckpts,
+        "artifact_errors": artifact_errors,
+        "effect_counts": effect_counts,
+        "next_safe_action": next_action,
+        "read_only": True,
+        "dispatched": False,
+    }
+
+
+def resume_manager_run(
+    sensei_root: str | Path,
+    run_namespace: str,
+    *,
+    story_id: str | None = None,
+    stage_id: str | None = None,
+    revision: int | None = None,
+    expected_subject_ref: str | None = None,
+    probe_fn: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
+    planner_request: dict[str, Any] | None = None,
+    planner_config: dict[str, Any] | None = None,
+    clarifications: dict[str, Any] | None = None,
+    transport: Any = None,
+    env: dict[str, str] | None = None,
+    trusted_profiles: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Reconcile and resume ONLY the eligible original Manager operation; never fabricate approvals."""
+    root = Path(sensei_root)
+    ws_manifest = _read_root_manifest(root)
+    ws_id = ws_manifest["workspace_id"]
+    rdir = run_directory(root, MANAGER_PRODUCT, run_namespace)
+    manifest = validate_run_manifest(_read_json(rdir / RUN_MANIFEST_FILENAME))
+    locator = _read_json(rdir / "checkpoints" / LOCATOR_FILENAME)
+
+    # Read-only replicas can NEVER resume as writers.
+    require(
+        manifest["authority_mode"] != "read_only_replica",
+        "inspect_only_replica",
+        "Read-only replica is inspect-only and cannot resume native writer operations.",
+        3,
+    )
+    require(
+        manifest["writer_eligibility"] == "eligible_native_owner",
+        "writer_not_eligible",
+        f"Run writer_eligibility is {manifest['writer_eligibility']!r}; held or inspect-only.",
+        3,
+    )
+    require(
+        manifest["storage_backend"]["authoritative_eligible"] is True,
+        "unsupported_storage_backend",
+        "Storage backend is not eligible for authoritative resume.",
+        3,
+    )
+
+    if expected_subject_ref is not None:
+        require(
+            manifest["subject_ref"] == expected_subject_ref,
+            "stale_subject_ref",
+            f"Expected subject_ref {expected_subject_ref}, manifest binds {manifest['subject_ref']}.",
+            3,
+        )
+
+    # Verify all exported checkpoint artifact blobs are intact before resuming.
+    ckpt_dir = rdir / "checkpoints"
+    for cfile in sorted(ckpt_dir.glob("*.checkpoint.json")):
+        ckpt = validate_checkpoint(_read_json(cfile), run_dir=rdir, verify_bytes=False)
+        for ref in (*ckpt["input_refs"], *ckpt["output_refs"]):
+            validate_artifact_ref(ref, run_dir=rdir, verify_bytes=True)
+
+    # Planner draft recovery / partial replan lane (#118 / #140).
+    if locator.get("store_kind") == "planner_draft" or (stage_id and stage_id.startswith("planner:")):
+        require(
+            planner_request is not None and planner_config is not None,
+            "invalid_cli",
+            "Planner stage resume requires planner_request and planner_config.",
+            2,
+        )
+        assert planner_request is not None and planner_config is not None
+        draft_path = ckpt_dir / PLANNER_DRAFT_FILENAME
+        require(draft_path.exists(), "planner_draft_missing", "Prior planner draft missing from checkpoints/.", 3)
+        prior_draft = _read_json(draft_path)
+        rev_meta = _read_json(ckpt_dir / PLANNER_REVISION_FILENAME) if (ckpt_dir / PLANNER_REVISION_FILENAME).exists() else {"revision": 1}
+        old_rev = int(rev_meta.get("revision") or 1)
+        res, code = run_model_planner(
+            planner_request,
+            planner_config=planner_config,
+            trusted_profiles=trusted_profiles,
+            transport=transport,
+            env=env,
+            clarifications=clarifications,
+            prior_draft=prior_draft,
+        )
+        if code != 0 or not isinstance(res.get("draft"), dict):
+            return {
+                "mode": "planner_stage",
+                "status": "held",
+                "next_safe_action": "hold",
+                "result": res,
+                "exit_code": code,
+                "approvals_granted": 0,
+            }
+        rcpt = res["receipt"]
+        changed = bool(rcpt.get("executed_stages"))
+        new_rev = old_rev + 1 if changed else old_rev
+        p_out = _write_planner_draft_artifacts(
+            rdir,
+            workspace_id=ws_id,
+            run_namespace=run_namespace,
+            native_run_id=manifest["native_run_id"],
+            revision=new_rev,
+            draft=res["draft"],
+            receipt=rcpt,
+            source_request=planner_request,
+            clarifications=clarifications,
+        )
+        # Append only new events on revision change; unchanged replay leaves event log idempotent.
+        if changed:
+            events_path = rdir / "events" / "events.jsonl"
+            existing_bytes = events_path.read_bytes() if events_path.exists() else b""
+            _atomic_write_bytes(events_path, existing_bytes + b"".join(canonical(e) + b"\n" for e in p_out["events"]))
+            manifest["subject_ref"] = p_out["subject_ref"]
+            manifest["admitted_revision"] = new_rev
+            manifest["updated_at"] = now()
+            _atomic_write_json(rdir / RUN_MANIFEST_FILENAME, manifest)
+        synced = sync_manager_exports(root, run_namespace)
+        return {
+            "mode": "planner_stage",
+            "status": rcpt["status"],
+            "revision": new_rev,
+            "previous_revision": old_rev,
+            "reused_stages": rcpt["reused_stages"],
+            "executed_stages": rcpt["executed_stages"],
+            "calls_made": rcpt["calls_made"],
+            "effective_plan_digest": res.get("effective_plan_digest"),
+            "approvals_granted": 0,
+            "delivery_authorized": False,
+            "derived_status": synced["derived_status"],
+        }
+
+    # Authoritative initiative v2 journal recovery.
+    ok, err_code, _ = _verify_native_locator(locator, manifest)
+    require(ok, err_code or "native_journal_identity_mismatch", "Authoritative native journal failed identity/fence check.", 3)
+    require(locator.get("user_version") == 2, "unsupported_journal", "Workspace resume currently supports initiative v2 journals; v1 workflow journals are inspect-only.", 3)
+
+    journal = InitiativeJournal(locator["journal_path"], create=False)
+    try:
+        # Verify child bindings before promoting/reconciling anything.
+        child_rows = [dict(r) for r in journal.db.execute("SELECT * FROM child_binding ORDER BY story_id, story_revision").fetchall()]
+        for ch in child_rows:
+            verify_child_journal(ch)
+        if story_id is not None:
+            # Verify optional expected revision matches bound story before resuming.
+            if revision is not None:
+                st_match = journal.db.execute(
+                    "SELECT 1 FROM handoff WHERE story_id=? AND story_revision=? LIMIT 1",
+                    (story_id, revision),
+                ).fetchone()
+                require(st_match is not None, "stale_subject_ref", f"No handoff for story {story_id} rev{revision}.", 3)
+        rec = resume_initiative(journal, probe_fn=probe_fn)
+    finally:
+        journal.close()
+
+    synced = sync_manager_exports(root, run_namespace)
+    next_action = "hold" if rec.get("held_unknown") else "replay"
+    return {
+        "mode": "initiative_v2",
+        "native_resume": rec,
+        "next_safe_action": next_action,
+        "effect_counts": synced["effect_counts"],
+        "manifest": synced["manifest"],
+        "derived_status": synced["derived_status"],
+    }
+
+
+def backup_manager_workspace_run(
+    sensei_root: str | Path,
+    run_namespace: str,
+    archive_dir: str | Path,
+    *,
+    archive_id: str,
+    fault_hook: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Create a quiescent, byte-verified backup archive of a Manager run and its bound child DBs."""
+    ident(archive_id, "archive_id")
+    root = Path(sensei_root)
+    ws_manifest = _read_root_manifest(root)
+    rdir = run_directory(root, MANAGER_PRODUCT, run_namespace)
+    manifest = validate_run_manifest(_read_json(rdir / RUN_MANIFEST_FILENAME))
+    locator = _read_json(rdir / "checkpoints" / LOCATOR_FILENAME)
+
+    adir = Path(archive_dir)
+    require(not adir.is_symlink() and (not adir.exists() or not any(adir.iterdir())), "archive_exists", "Backup destination must be empty and not a symlink.", 3)
+    adir.mkdir(parents=True, exist_ok=True)
+
+    journal_archives: list[dict[str, Any]] = []
+    if locator.get("store_kind") in ("sqlite_v2", "sqlite_v1"):
+        jp = Path(locator["journal_path"])
+        main_arch_dir = adir / "journals" / "main"
+        main_manifest = export_journal_archive(jp, main_arch_dir, archive_id=f"{archive_id}-main", fault_hook=fault_hook)
+        journal_archives.append({"role": "main", "rel_dir": "journals/main", "archive_sha256": main_manifest["archive_sha256"], "journal_sha256": main_manifest["journal_sha256"], "original_path": str(jp.resolve())})
+
+        if locator["user_version"] == 2:
+            conn = _open_ro_sqlite(jp)
+            try:
+                child_rows = [dict(r) for r in conn.execute("SELECT * FROM child_binding ORDER BY story_id, story_revision").fetchall()]
+                lock_row = conn.execute("SELECT * FROM writer_lock WHERE id=1").fetchone()
+                writer_lock_held = lock_row is not None
+            finally:
+                conn.close()
+            for idx, ch in enumerate(child_rows):
+                verify_child_journal(ch)
+                cpath = Path(ch["path"])
+                crel = f"journals/child-{idx}-{_safe_filename_token(ch['story_id'])}-rev{ch['story_revision']}"
+                cman = export_journal_archive(cpath, adir / crel, archive_id=f"{archive_id}-child-{idx}")
+                journal_archives.append({
+                    "role": "child",
+                    "story_id": ch["story_id"],
+                    "story_revision": int(ch["story_revision"]),
+                    "workflow_id": ch["workflow_id"],
+                    "rel_dir": crel,
+                    "archive_sha256": cman["archive_sha256"],
+                    "journal_sha256": cman["journal_sha256"],
+                    "original_path": str(cpath.resolve()),
+                })
+        else:
+            writer_lock_held = False
+    else:
+        writer_lock_held = False
+
+    # Copy immutable workspace exports (excluding disposable status/).
+    export_files: list[dict[str, Any]] = []
+    exp_root = adir / "run_exports"
+    for item in sorted(rdir.rglob("*")):
+        rel = item.relative_to(rdir)
+        if rel.parts[0] == "status" or item.name.endswith(".sqlite") or "-wal" in item.name or "-shm" in item.name or "-journal" in item.name:
+            continue
+        if item.is_file() and not item.is_symlink():
+            dest = exp_root / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            raw = item.read_bytes()
+            dest.write_bytes(raw)
+            export_files.append({"rel_path": str(rel), "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()})
+
+    bman = {
+        "schema": "sensei.manager.workspace-backup/1.0",
+        "archive_id": archive_id,
+        "workspace_id": ws_manifest["workspace_id"],
+        "run_namespace": run_namespace,
+        "native_run_id": manifest["native_run_id"],
+        "repository_id": manifest["repository_id"],
+        "subject_ref": manifest["subject_ref"],
+        "writer_lock_held_at_backup": writer_lock_held,
+        "journal_archives": journal_archives,
+        "export_files": export_files,
+        "created_at": now(),
+    }
+    bman["backup_sha256"] = sha({k: v for k, v in bman.items() if k != "backup_sha256"})
+    _atomic_write_json(adir / BACKUP_MANIFEST_FILENAME, bman)
+    _atomic_write_json(adir / BACKUP_COMPLETE_FILENAME, {"state": "complete", "backup_sha256": bman["backup_sha256"]})
+    return bman
+
+
+def restore_manager_workspace_run(
+    archive_dir: str | Path,
+    dest_sensei_root: str | Path,
+    *,
+    mode: str = "read_only",
+    authority_ref: str | None = None,
+) -> dict[str, Any]:
+    """Restore a sealed backup archive as read_only_replica (default) or qualified isolated writer."""
+    require(mode in ("read_only", "writer_qualified"), "invalid_cli", "mode must be 'read_only' or 'writer_qualified'.", 2)
+    adir = Path(archive_dir)
+    require((adir / BACKUP_COMPLETE_FILENAME).exists(), "incomplete_archive", "Backup archive lacks COMPLETE marker.", 3)
+    bman = _read_json(adir / BACKUP_MANIFEST_FILENAME)
+    expected_bsha = sha({k: v for k, v in bman.items() if k != "backup_sha256"})
+    require(bman.get("backup_sha256") == expected_bsha, "archive_corrupt", "Backup manifest digest mismatch.", 3)
+
+    dest_root = Path(dest_sensei_root)
+    init_workspace_root(dest_root, workspace_id=bman["workspace_id"])
+    run_ns = bman["run_namespace"]
+    rdir = run_directory(dest_root, MANAGER_PRODUCT, run_ns)
+    require(not rdir.exists(), "destination_exists", f"Restore destination already exists: {rdir}.", 3)
+    for sub in RUN_SUBDIRS:
+        (rdir / sub).mkdir(parents=True, exist_ok=True)
+
+    # Restore verified export files.
+    exp_root = adir / "run_exports"
+    for ef in bman["export_files"]:
+        src = exp_root / ef["rel_path"]
+        raw = src.read_bytes()
+        require(len(raw) == ef["bytes"] and hashlib.sha256(raw).hexdigest() == ef["sha256"], "artifact_digest_mismatch", f"Corrupt export file in backup: {ef['rel_path']}.", 3)
+        dst = rdir / ef["rel_path"]
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(raw)
+
+    # Restore native SQLite journals into isolated run checkpoints/ directory.
+    main_dest: Path | None = None
+    restored_children: dict[tuple[str, int], Path] = {}
+    for jentry in bman["journal_archives"]:
+        j_adir = adir / jentry["rel_dir"]
+        if jentry["role"] == "main":
+            main_dest = rdir / "checkpoints" / "initiative.sqlite"
+            import_journal_archive(j_adir, main_dest, expected_archive_sha256=jentry["archive_sha256"])
+        else:
+            cdir = rdir / "checkpoints" / "children"
+            cdir.mkdir(parents=True, exist_ok=True)
+            cdest = cdir / f"{jentry['story_id']}.rev{jentry['story_revision']}.sqlite"
+            import_journal_archive(j_adir, cdest, expected_archive_sha256=jentry["archive_sha256"])
+            restored_children[(jentry["story_id"], int(jentry["story_revision"]))] = cdest
+
+    # Determine authority & writer eligibility strictly without escalating read-only copies.
+    lock_held = bool(bman.get("writer_lock_held_at_backup"))
+    if mode == "read_only":
+        auth_mode = "read_only_replica"
+        writer_elig = "inspect_only"
+        fresh_mode = "offline_archive"
+    else:
+        require(isinstance(authority_ref, str) and bool(authority_ref.strip()), "missing_approval", "writer_qualified restore requires explicit authority_ref.", 3)
+        if lock_held:
+            auth_mode = "native_authoritative"
+            writer_elig = "held_requires_reconcile"
+            fresh_mode = "last_seen_export"
+        else:
+            auth_mode = "native_authoritative"
+            writer_elig = "eligible_native_owner"
+            fresh_mode = "fresh_readback"
+
+    locator_path = rdir / "checkpoints" / LOCATOR_FILENAME
+    locator = _read_json(locator_path)
+    if main_dest is not None:
+        new_info = _stat_journal(main_dest)
+        # Rebind child paths ONLY inside isolated writer_qualified restore with no active writer lock.
+        if mode == "writer_qualified" and not lock_held and restored_children and new_info["user_version"] == 2:
+            j = InitiativeJournal(main_dest, create=False)
+            try:
+                with j._write_transaction():
+                    for (sid, srev), cpath in restored_children.items():
+                        ci = _stat_journal(cpath)
+                        j.db.execute(
+                            "UPDATE child_binding SET path=?, dev=?, ino=?, pinned_identity=? WHERE story_id=? AND story_revision=?",
+                            (ci["path"], ci["dev"], ci["ino"], ci["pinned_identity"], sid, srev),
+                        )
+            finally:
+                j.close()
+            new_info = _stat_journal(main_dest)
+        locator["journal_path"] = new_info["path"]
+        locator["dev"] = new_info["dev"]
+        locator["ino"] = new_info["ino"]
+        locator["pinned_identity"] = new_info["pinned_identity"]
+        locator["mode"] = auth_mode
+        locator["restored_authority_ref"] = authority_ref
+        _atomic_write_json(locator_path, locator)
+
+    manifest_path = rdir / RUN_MANIFEST_FILENAME
+    manifest = _read_json(manifest_path)
+    manifest["authority_mode"] = auth_mode
+    manifest["writer_eligibility"] = writer_elig
+    manifest["freshness"] = {"mode": fresh_mode, "observed_at": now()}
+    manifest["updated_at"] = now()
+    if main_dest is not None:
+        manifest["native_store"]["locator"] = "checkpoints/initiative.sqlite"
+        manifest["native_store"]["inode"] = locator["ino"]
+        manifest["native_store"]["device"] = locator["dev"]
+        manifest["native_store"]["identity_sha256"] = hashlib.sha256(locator["pinned_identity"].encode("utf-8")).hexdigest()
+    validate_run_manifest(manifest)
+    _atomic_write_json(manifest_path, manifest)
+
+    derived = rebuild_derived_status(dest_root, expected_workspace_id=bman["workspace_id"], verify_artifacts=True)
+    _atomic_write_json(rdir / "status" / DERIVED_STATUS_FILENAME, derived)
+    _atomic_write_bytes(rdir / "status" / TIMELINE_MARKDOWN_FILENAME, render_timeline_markdown(derived).encode("utf-8"))
+    return {
+        "run_namespace": run_ns,
+        "run_dir": str(rdir),
+        "authority_mode": auth_mode,
+        "writer_eligibility": writer_elig,
+        "writer_lock_held_at_backup": lock_held,
+        "manifest": manifest,
+        "derived_status": derived,
+    }
+
+
+def rollback_manager_adoption(sensei_root: str | Path, run_namespace: str) -> dict[str, Any]:
+    """Roll back an adopted or interrupted-adoption workspace projection without touching the original DB."""
+    root = Path(sensei_root)
+    rdir = run_directory(root, MANAGER_PRODUCT, run_namespace)
+    require(rdir.exists() and rdir.is_dir() and not rdir.is_symlink(), "run_missing", f"Run directory does not exist: {rdir}.", 3)
+
+    marker = rdir / ADOPTION_INCOMPLETE_MARKER
+    manifest_path = rdir / RUN_MANIFEST_FILENAME
+    locator_path = rdir / "checkpoints" / LOCATOR_FILENAME
+    orig_check: dict[str, Any] | None = None
+
+    if locator_path.exists():
+        locator = _read_json(locator_path)
+        require(
+            locator.get("mode") == "adopted_native" or marker.exists(),
+            "rollback_refused",
+            "Rollback is permitted only for adopted_native or incomplete adoption runs.",
+            3,
+        )
+        jp = locator.get("journal_path")
+        if isinstance(jp, str) and Path(jp).exists():
+            orig_check = _stat_journal(Path(jp))
+    elif manifest_path.exists():
+        manifest = _read_json(manifest_path)
+        require(
+            manifest.get("authority_mode") == "adopted_native" or marker.exists(),
+            "rollback_refused",
+            "Rollback is permitted only for adopted_native or incomplete adoption runs.",
+            3,
+        )
+    else:
+        require(marker.exists(), "rollback_refused", "Run is not an adopted or incomplete adoption projection.", 3)
+
+    shutil.rmtree(rdir)
+    return {
+        "rolled_back": True,
+        "run_namespace": run_namespace,
+        "original_journal_preserved": orig_check is not None or not locator_path.exists(),
+        "original_journal": orig_check,
+    }
+
+
+__all__ = [
+    "BACKUP_COMPLETE_FILENAME",
+    "BACKUP_MANIFEST_FILENAME",
+    "LOCATOR_FILENAME",
+    "backup_manager_workspace_run",
+    "bind_manager_run",
+    "init_workspace_root",
+    "inspect_manager_run",
+    "manager_workspace_capabilities",
+    "restore_manager_workspace_run",
+    "resume_manager_run",
+    "rollback_manager_adoption",
+    "sync_manager_exports",
+]
