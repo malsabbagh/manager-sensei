@@ -1357,14 +1357,15 @@ def _run_review(
     exit_code = 0
     mode = "fixture"
     summary = "deterministic offline review envelope"
-    cli_coverage_complete: bool | None = None
-    cli_verdict: str | None = None
-    missing_cli_output = False
+    native_import: dict[str, Any] | None = None
     if live_llm:
+        from manager_sensei.native_receipt_adapters import import_native_review_receipt
+
         assert review_bin is not None
         mode = "actual"
         budget.consume("review", f"review-{review_id}")
         out_json = work_dir / f"{review_id}-cli-result.json"
+        out_outcome_json = work_dir / f"{review_id}-cli-outcome.json"
         review_instructions = (
             "Repository contract (verified by symbol context from the base snapshot): "
             "src/storage/server.py calls store.update_note(nid, text=..., title=...) on POST /notes/<id>, "
@@ -1391,6 +1392,7 @@ def _run_review(
                 "--instructions", review_instructions,
                 "--format", "json",
                 "--output", str(out_json),
+                "--outcome", str(out_outcome_json),
                 "--exit-semantics", "operational",
                 "--allow-unqualified-profile",
             ],
@@ -1398,64 +1400,58 @@ def _run_review(
             timeout=300,
         )
         exit_code = rev_proc.returncode
-        if out_json.is_file():
-            cli_doc = _parse_json_obj(out_json.read_text(encoding="utf-8"))
+        cli_doc = _parse_json_obj(out_json.read_text(encoding="utf-8")) if out_json.is_file() else None
+        outcome_doc = _parse_json_obj(out_outcome_json.read_text(encoding="utf-8")) if out_outcome_json.is_file() else None
+        if isinstance(cli_doc, dict):
             summary = _redact(str(cli_doc.get("summary") or "")[:300])
-            if isinstance(cli_doc.get("coverage_complete"), bool):
-                cli_coverage_complete = cli_doc["coverage_complete"]
-            elif isinstance(cli_doc.get("coverage"), dict) and isinstance(cli_doc["coverage"].get("complete"), bool):
-                cli_coverage_complete = cli_doc["coverage"]["complete"]
-            if isinstance(cli_doc.get("verdict"), str) and cli_doc["verdict"].strip():
-                cli_verdict = cli_doc["verdict"].strip().lower()
-            for idx, cm in enumerate(cli_doc.get("comments") or []):
-                if not isinstance(cm, dict):
-                    continue
-                sev = str(cm.get("severity") or "medium").lower()
-                is_blocking = (
-                    bool(cm["blocking"])
-                    if "blocking" in cm
-                    else bool(cm.get("category") == "required_fix" or sev in ("critical", "high"))
-                )
-                cpath = str(cm.get("path") or (inventory["paths"][0] if inventory["paths"] else "unknown"))[:4096]
-                cbody = _redact(str(cm.get("body") or "")[:600])
-                if is_blocking and cbody:
-                    loc = f"{cpath}:{cm.get('line')}" if cm.get("line") is not None else cpath
-                    blocking_feedback.append(f"{loc} [{sev}] {cbody}")
-                findings.append(
-                    {
-                        "fingerprint": str(cm.get("fingerprint") or f"{review_id}-{idx}")[:256],
-                        "path": cpath,
-                        "severity": sev[:32],
-                        "blocking": is_blocking,
-                        "status": "open" if is_blocking else "advisory",
-                    }
-                )
         else:
-            missing_cli_output = True
             summary = _redact((rev_proc.stderr or rev_proc.stdout)[:300])
+        native_import = import_native_review_receipt(
+            result_doc=cli_doc,
+            outcome_doc=outcome_doc,
+            expected_subject={"base_commit": base_sha, "candidate_commit": head_sha},
+            expected_diff_sha256=diff_sha256,
+            exit_code=exit_code,
+        )
+        for item in native_import["findings"]:
+            if item["blocking"] and item.get("body"):
+                loc = f"{item['path']}:{item['line']}" if item.get("line") is not None else item["path"]
+                blocking_feedback.append(f"{loc} [{item['severity']}] {_redact(item['body'])}")
+            findings.append({
+                "fingerprint": item["fingerprint"],
+                "path": item["path"],
+                "severity": item["severity"],
+                "blocking": item["blocking"],
+                "status": item["status"],
+            })
 
     result_obj = {"commit": head_sha, "base_sha": base_sha, "diff_sha256": diff_sha256, "mode": mode, "summary": summary, "findings": findings}
     outcome_obj = {"exit_code": exit_code, "commit": head_sha, "mode": mode}
     result_bytes = _canonical_bytes(result_obj)
     outcome_bytes = _canonical_bytes(outcome_obj)
-    unresolved = sum(1 for f in findings if f["blocking"] and f["status"] == "open")
-    if exit_code != 0 or missing_cli_output or cli_coverage_complete is False or cli_verdict == "incomplete":
-        coverage_complete, covered_paths, covered_hunks = False, [], 0
-        ver_status, verdict, obligations = "incomplete", "incomplete", ["complete_coverage"]
+    if live_llm:
+        assert native_import is not None
+        unresolved = int(native_import["unresolved_blocking"])
+        verdict = str(native_import["verdict"])
+        coverage_complete = bool(native_import["coverage_complete"]) and verdict != "incomplete"
+        if coverage_complete:
+            covered_paths = list(native_import["covered_paths"])
+            covered_hunks = int(native_import["covered_hunks"])
+            ver_status = "verified"
+            obligations: list[str] = []
+        else:
+            covered_paths = []
+            covered_hunks = 0
+            ver_status = "incomplete"
+            obligations = ["complete_coverage"]
     else:
+        unresolved = sum(1 for f in findings if f["blocking"] and f["status"] == "open")
         coverage_complete = True
         covered_paths = list(inventory["paths"])
         covered_hunks = len(inventory["hunks"])
         ver_status = "verified"
-        if unresolved > 0 or cli_verdict in ("changes_requested", "request_changes", "rejected", "failed"):
-            verdict = "changes_requested"
-        elif exit_code == 0 and (cli_verdict is None or cli_verdict in ("approved", "approve", "pass", "passed")):
-            verdict = "approved"
-        else:
-            verdict = "incomplete"
-            ver_status = "incomplete"
-            coverage_complete = False
-        obligations = [] if verdict != "incomplete" else ["complete_coverage"]
+        verdict = "changes_requested" if unresolved > 0 else "approved"
+        obligations = []
 
     res_env = {
         "schema": "sensei.review/1.0",

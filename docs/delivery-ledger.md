@@ -61,3 +61,37 @@ produces an identical `ledger_sha256` with zero dispatches or journal writes.
 Limitations: the ledger can only detect out-of-scope paths, runtime mutations,
 or skipped checks that are present in independent peer receipts or verified by
 `--require-current`. It does not claim total detection of unobservable actions.
+
+## Strict Native Receipt Adapters (`--require-native-evidence`)
+
+[manager_sensei/native_receipt_adapters.py](../manager_sensei/native_receipt_adapters.py)
+adds fail-closed importers for native peer CLI outputs:
+
+- **`import_native_review_receipt`** (`sensei.manager.native-review-import/1.0`):
+  requires explicit `review_status == "complete"`, affirmative
+  `CoverageManifest` (`enumeration_complete: true`, `fully_reviewed: true`,
+  every file/hunk `outcome == "reviewed"`), and explicit native completion or
+  verdict (`--outcome` `RunOutcome.status == "reviewed"` or digest-matched
+  `sensei.review/1.0` envelope). `exit_code == 0` with absent verdict or
+  coverage fails closed as `incomplete`; covered paths/hunks are never inferred
+  from a diff inventory.
+- **`import_native_qa_export`** (`sensei.manager.native-qa-import/1.0`):
+  requires `sensei.qa/2.0` (or `1.0`) export, independent
+  `verify_export.verified == true`, `cleanup_status == "clean"`, valid 64-hex
+  `export_sha256`/`plan_sha256`/`oracle_sha256`, exact subject match, passing
+  per-criterion observations, and (when required) verified integration/formal
+  evidence.
+- **`import_native_code_receipt`** (`sensei.manager.native-code-import/1.0`):
+  requires `sensei.code.integrity-receipt/1.0` (`status == "verified_pass"`),
+  rejects producer self-claims (`implemented`/`tested`/`all_green`), checks
+  changed/untracked paths against allowed/excluded scope, and verifies build
+  receipt lineage when supplied.
+
+Passing `--require-native-evidence` to `manager-sensei initiative gate` (or
+`require_native_evidence=True` to `evaluate_initiative_gate` /
+`build_delivery_ledger`) rejects missing, unverifiable, fabricated, or
+`harness_constructed` receipts, missing subjects or digests, missing native
+review verdicts or coverage, missing QA export/criterion/integration/formal
+evidence, unclean cleanup, missing Code integrity, and duplicate
+pre-merge/landed build receipt identities. Existing `require_native_evidence=False`
+callers retain identical output and `ledger_sha256`.

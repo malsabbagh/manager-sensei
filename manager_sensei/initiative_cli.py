@@ -161,6 +161,7 @@ def register_initiative_parser(sub) -> None:
     p.add_argument("--scope", default="initiative")
     p.add_argument("--decision", action="store_true")
     p.add_argument("--require-current", action="store_true")
+    p.add_argument("--require-native-evidence", action="store_true")
     p.add_argument("--render-out")
 
 
@@ -561,6 +562,7 @@ def _cmd_gate(args) -> tuple[dict, int]:
             journal,
             scope=args.scope,
             require_current=args.require_current,
+            require_native_evidence=args.require_native_evidence,
         )
         if args.render_out:
             summary = result.get("summary_markdown") if isinstance(result, dict) else None
