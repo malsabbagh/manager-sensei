@@ -1,0 +1,360 @@
+{
+  "contract_version": "1.0.0",
+  "entries": [
+    {
+      "bytes": 1615,
+      "expected": "valid",
+      "kind": "schema",
+      "path": "schemas/workspace-v1/artifact-ref.schema.json",
+      "root_relative": true,
+      "sha256": "9844da03e756fa977b597a939cd00b37773e2fccb4d1f7daa9c633ef1ae612e7"
+    },
+    {
+      "bytes": 1989,
+      "expected": "valid",
+      "kind": "schema",
+      "path": "schemas/workspace-v1/capability-matrix.schema.json",
+      "root_relative": true,
+      "sha256": "9e9a7d68bb9e84512fe4b5c3a27b9c8622f97e194d158ed521a0ec995fc46d6a"
+    },
+    {
+      "bytes": 3562,
+      "expected": "valid",
+      "kind": "schema",
+      "path": "schemas/workspace-v1/checkpoint.schema.json",
+      "root_relative": true,
+      "sha256": "b71c0517600ea84cf39aa4c6bc31ca5c0dc1e267fee2641e0f9df4bb5bfde78d"
+    },
+    {
+      "bytes": 5584,
+      "expected": "valid",
+      "kind": "schema",
+      "path": "schemas/workspace-v1/derived-status.schema.json",
+      "root_relative": true,
+      "sha256": "a980345cc68382a54575b3101aa0f63158f1bf8abb7c87e000c1e2b3725aa89e"
+    },
+    {
+      "bytes": 2716,
+      "expected": "valid",
+      "kind": "schema",
+      "path": "schemas/workspace-v1/event.schema.json",
+      "root_relative": true,
+      "sha256": "c27511d099bbb681707459aeb227c54b33a48f1c39a0cbef93ebf5842d720511"
+    },
+    {
+      "bytes": 4471,
+      "expected": "valid",
+      "kind": "schema",
+      "path": "schemas/workspace-v1/run-manifest.schema.json",
+      "root_relative": true,
+      "sha256": "73b477dbf25ae3981790b4e4c2b1f0196847bcc51763a7642a268e833fed02c8"
+    },
+    {
+      "bytes": 1752,
+      "expected": "valid",
+      "kind": "schema",
+      "path": "schemas/workspace-v1/snapshot-records.schema.json",
+      "root_relative": true,
+      "sha256": "bb262ae7c41c0a24e44abf1d428737e3d02b3bea920fbb0a7accc912b6b35546"
+    },
+    {
+      "bytes": 2465,
+      "expected": "valid",
+      "kind": "schema",
+      "path": "schemas/workspace-v1/workspace-root.schema.json",
+      "root_relative": true,
+      "sha256": "745b1753b33e574982a7237880683dcb46e450d9d64e6277791cca18cb0894fe"
+    },
+    {
+      "bytes": 14326,
+      "expected": "valid",
+      "kind": "document",
+      "path": "docs/checkpoint-workspace-v1.md",
+      "root_relative": true,
+      "sha256": "54131c113e822e464e023dcafe02285462059e18d5ea5accb8af4323afeed0dc"
+    },
+    {
+      "bytes": 103,
+      "expected": "valid",
+      "kind": "blob",
+      "path": "artifacts/sha256/1607d4d6a7039a790989eea95e68e45fdbc0c6c2a17cb52f49d3464275e23116",
+      "sha256": "1607d4d6a7039a790989eea95e68e45fdbc0c6c2a17cb52f49d3464275e23116"
+    },
+    {
+      "bytes": 103,
+      "expected": "valid",
+      "kind": "blob",
+      "path": "artifacts/sha256/2b3b1949bde2036e65194d1f8cbba9c5eef8876c1d41b5448ab4bb27255a7d19",
+      "sha256": "2b3b1949bde2036e65194d1f8cbba9c5eef8876c1d41b5448ab4bb27255a7d19"
+    },
+    {
+      "bytes": 111,
+      "expected": "valid",
+      "kind": "blob",
+      "path": "artifacts/sha256/356d2b9372782ec0c6ab78cdede6151c17b61f6ea6bae6641a4a15091f7e41d9",
+      "sha256": "356d2b9372782ec0c6ab78cdede6151c17b61f6ea6bae6641a4a15091f7e41d9"
+    },
+    {
+      "bytes": 76,
+      "expected": "valid",
+      "kind": "blob",
+      "path": "artifacts/sha256/485f3beb228b2ec2f0c00c1baf1196cdb9ce848b01ac4f467e4cb2341617c090",
+      "sha256": "485f3beb228b2ec2f0c00c1baf1196cdb9ce848b01ac4f467e4cb2341617c090"
+    },
+    {
+      "bytes": 18,
+      "expected": "valid",
+      "kind": "blob",
+      "path": "artifacts/sha256/708f4bc9b9f9e50aafe54c3dfb20da28c6d667623f8a7dcaec56aada19623a27",
+      "sha256": "708f4bc9b9f9e50aafe54c3dfb20da28c6d667623f8a7dcaec56aada19623a27"
+    },
+    {
+      "bytes": 103,
+      "expected": "valid",
+      "kind": "blob",
+      "path": "artifacts/sha256/8ef3420b1129b53bb4465b170d1015eb70696b53fc594baac5babaad585d219c",
+      "sha256": "8ef3420b1129b53bb4465b170d1015eb70696b53fc594baac5babaad585d219c"
+    },
+    {
+      "bytes": 1286,
+      "expected": "valid",
+      "kind": "root_resolution_cases",
+      "path": "valid/root-resolution-cases.json",
+      "sha256": "98a341ac0202a406ad5a0d415aa017c9cc32dc28817592768a5131f09eda33de"
+    },
+    {
+      "bytes": 788,
+      "expected": "valid",
+      "kind": "workspace_root",
+      "path": "valid/workspace-root-v1.json",
+      "sha256": "269193a5024e903b1fe8529da328274b6bb70f1abf8d66687fd61fecb7f9afa1"
+    },
+    {
+      "bytes": 753,
+      "expected": "valid",
+      "kind": "run_namespaces",
+      "path": "valid/run-namespaces.json",
+      "sha256": "e4413324edabb0f73141ffacbd50c1cfdbf3347d475c31e707972350af4031cd"
+    },
+    {
+      "bytes": 1634,
+      "expected": "valid",
+      "kind": "run_manifest",
+      "path": "valid/manager-run-manifest.json",
+      "sha256": "7b5fe74f5c4dcb8d7c2d61ed4f99d1399064347864a72132c747943bffee2342"
+    },
+    {
+      "bytes": 1635,
+      "expected": "valid",
+      "kind": "run_manifest",
+      "path": "valid/code-run-manifest.json",
+      "sha256": "5cf2d5c5ad41500745088d997508b4975e14ea414d3c8a92d8fa5371f7866ead"
+    },
+    {
+      "bytes": 1642,
+      "expected": "valid",
+      "kind": "run_manifest",
+      "path": "valid/review-run-manifest.json",
+      "sha256": "f05fbfb39b03285a16ebe30c4d163ffe8a9dfb25fddd2a0ad9ee7c985eed55ba"
+    },
+    {
+      "bytes": 1625,
+      "expected": "valid",
+      "kind": "run_manifest",
+      "path": "valid/qa-run-manifest.json",
+      "sha256": "056410bcbaf653fb1e9ab60ffa32f0ed00c0b49ddcdedf17bda702fed6917076"
+    },
+    {
+      "bytes": 1220,
+      "expected": "valid",
+      "kind": "snapshot",
+      "path": "valid/design-snapshot.json",
+      "sha256": "df32ea2bab58fda68f34fde11958c143f571f6148248a18cc9f9352c52e55a89"
+    },
+    {
+      "bytes": 1200,
+      "expected": "valid",
+      "kind": "snapshot",
+      "path": "valid/story-snapshot.json",
+      "sha256": "7919750fde0e72f5e6b88785dbea2dd5ee91c0d4743c78895878306779aee1f8"
+    },
+    {
+      "bytes": 1257,
+      "expected": "valid",
+      "kind": "snapshot",
+      "path": "valid/ticket-snapshot.json",
+      "sha256": "51c84660b76272069c9d7e750d936e6d08402aebfef0aac16a47d2cf823d23e0"
+    },
+    {
+      "bytes": 3436,
+      "expected": "valid",
+      "kind": "artifact_ref",
+      "path": "valid/artifact-refs.json",
+      "sha256": "edb633997801a52af54b2a7275c07b4571aa6f1ce45aba6f339339ee5469e75a"
+    },
+    {
+      "bytes": 9992,
+      "expected": "valid",
+      "kind": "checkpoint",
+      "path": "valid/checkpoints-four-products.json",
+      "sha256": "c785dc9a829cb21431983fcb7a86e39c6f906f5cc0dcc53e6c93fbe1ffe14b84"
+    },
+    {
+      "bytes": 2534,
+      "expected": "valid",
+      "kind": "events_jsonl",
+      "path": "valid/events-causal-and-concurrent.jsonl",
+      "sha256": "ff7aed79a8f751426225f518d09724318476d46dbb97d700f68b016c45ab4f57"
+    },
+    {
+      "bytes": 3112,
+      "expected": "valid",
+      "kind": "capability_matrix",
+      "path": "valid/capabilities-four-products.json",
+      "sha256": "4e44c6627b1d8dd55f324a5dd80a9770cfb799c4e3c3c3cffd22ea0f507d6a54"
+    },
+    {
+      "bytes": 3518,
+      "expected": "valid",
+      "kind": "derived_status",
+      "path": "valid/derived-status-standalone-missing-peers.json",
+      "sha256": "392b81b6668bd4131b8601dfe989e2c0c1f9b61345dabaca249f8c6718fbf406"
+    },
+    {
+      "bytes": 317,
+      "expected": "valid",
+      "kind": "document",
+      "path": "valid/migration-adoption-rollback.json",
+      "sha256": "57eedd8e1295f3813fbae2e68e70a46af4dee9a9f014df24b7f47618c5a662d0"
+    },
+    {
+      "bytes": 722,
+      "expected": "valid",
+      "kind": "root_resolution_cases",
+      "path": "invalid/invalid-root-precedence-cases.json",
+      "sha256": "99f1f2f369301e53bda11ad79701ebe01ca6e40a3a3932c946b6e2cf709b5bf6"
+    },
+    {
+      "bytes": 789,
+      "expected": "invalid",
+      "expected_error_code": "unsupported_layout_version",
+      "kind": "workspace_root",
+      "path": "invalid/unsupported-layout-version.json",
+      "sha256": "afd5d7dcdc1c40e34380b6ab6050dd0c3f94a50577be509240b1817b5a7b510d"
+    },
+    {
+      "bytes": 788,
+      "expected": "invalid",
+      "expected_error_code": "unsupported_schema_version",
+      "kind": "workspace_root",
+      "path": "invalid/unknown-schema-version.json",
+      "sha256": "2d6b89cf0667ba013b84c02cb8fda22405d0b2f96cb07d12ad1cb56d0c4d8601"
+    },
+    {
+      "bytes": 49,
+      "expected": "invalid",
+      "expected_error_code": "invalid_run_namespace",
+      "kind": "run_namespaces",
+      "path": "invalid/run-namespace-traversal.json",
+      "sha256": "0ca42fb62194178f018a08df5f009e5e92952384edaecfbf93100777aeb8c59a"
+    },
+    {
+      "bytes": 651,
+      "expected": "invalid",
+      "expected_error_code": "artifact_digest_mismatch",
+      "kind": "artifact_ref",
+      "path": "invalid/artifact-digest-mismatch.json",
+      "run_dir": "invalid/corrupt-root",
+      "sha256": "bea9ec2c82c71cd7b11a5371273c7f393c4f1f055398b15820e9044c723cd60f"
+    },
+    {
+      "bytes": 652,
+      "expected": "invalid",
+      "expected_error_code": "artifact_size_mismatch",
+      "kind": "artifact_ref",
+      "path": "invalid/artifact-size-mismatch.json",
+      "sha256": "ba74bd0b92702b5a065a830eae8d45be71922442bd74bd5495a6017556299c72"
+    },
+    {
+      "bytes": 611,
+      "expected": "invalid",
+      "expected_error_code": "artifact_media_type_mismatch",
+      "kind": "artifact_ref",
+      "path": "invalid/artifact-media-type-mismatch.json",
+      "sha256": "58f2cfdbfd13537d3fb70746ab78a1df4d500a8df44273b46e2b3ed67af6e308"
+    },
+    {
+      "bytes": 652,
+      "expected": "invalid",
+      "expected_error_code": "artifact_missing",
+      "kind": "artifact_ref",
+      "path": "invalid/artifact-orphan-missing.json",
+      "sha256": "4d881414ef22df7462b11a57066534912aa638d4b11d1f970948818aced9d0e3"
+    },
+    {
+      "bytes": 1824,
+      "expected": "invalid",
+      "expected_error_code": "unsafe_next_action",
+      "kind": "checkpoint",
+      "path": "invalid/checkpoint-unknown-next-action.json",
+      "sha256": "e33774f71185fc4b4ae46c4c6f9f62298d168c654996fad224dea71bd8e3d975"
+    },
+    {
+      "bytes": 2549,
+      "expected": "invalid",
+      "expected_error_code": "run_namespace_collision",
+      "kind": "checkpoint",
+      "path": "invalid/checkpoint-namespace-collision.json",
+      "sha256": "08e91e6ecfd5583b022a5103751c61fb5f56ffc7b66b350cfdcb82d57a08881c"
+    },
+    {
+      "bytes": 2544,
+      "expected": "invalid",
+      "expected_error_code": "secret_leak_detected",
+      "kind": "checkpoint",
+      "path": "invalid/checkpoint-secret-leak.json",
+      "sha256": "ae3c70573dc84798459b532b54848e4630fad6efae2da039046f6aad06392f25"
+    },
+    {
+      "bytes": 3517,
+      "expected": "invalid",
+      "expected_error_code": "authority_escalation_refused",
+      "kind": "derived_status",
+      "path": "invalid/checkpoint-derived-claiming-authority.json",
+      "sha256": "0a844e99526edf4b64f35b7cb9838afa26ca7271db4d4c030dd2218040116352"
+    },
+    {
+      "bytes": 1631,
+      "expected": "invalid",
+      "expected_error_code": "readonly_copy_cannot_write",
+      "kind": "run_manifest",
+      "path": "invalid/readonly-copy-claiming-writer.json",
+      "sha256": "2588447c85318aa950e9035a86deb8b69b6da8fa651892e1a438c0969ceb13ae"
+    },
+    {
+      "bytes": 785,
+      "expected": "invalid",
+      "expected_error_code": "unsupported_storage_backend",
+      "kind": "workspace_root",
+      "path": "invalid/hosted-actions-cache-as-authority.json",
+      "sha256": "191d92bb8e8520fcb372f223d3215f4e11a56889b51595a7e18bcb0f523cb668"
+    },
+    {
+      "bytes": 1720,
+      "expected": "invalid",
+      "expected_error_code": "corrupt_event_log",
+      "kind": "events_jsonl",
+      "path": "invalid/corrupt-event-sequence-regression.json",
+      "sha256": "6aa21d7568f4a426c269a1114af6bc533820fb14b723236348f072e51255e6a7"
+    },
+    {
+      "bytes": 36,
+      "expected": "valid",
+      "kind": "blob",
+      "path": "invalid/corrupt-root/artifacts/sha256/a60a1ffe325fcc1ec9dd418e46a1ff04645d929125357816d089c50aba38e199",
+      "sha256": "9de5f588cdddb0ed1f410fc5e0772128ed462adf2fa5e8fc87e5963db315cd3e"
+    }
+  ],
+  "layout_version": 1,
+  "schema": "sensei.workspace.fixture-manifest/1.0"
+}

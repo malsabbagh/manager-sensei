@@ -18,6 +18,8 @@ dist/
 *.log
 evidence/
 artifacts/
+!fixtures/workspace-v1/artifacts/
+!fixtures/workspace-v1/invalid/corrupt-root/artifacts/
 private/
 .DS_Store
 

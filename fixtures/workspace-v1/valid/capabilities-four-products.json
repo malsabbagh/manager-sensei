@@ -1,0 +1,105 @@
+[
+  {
+    "authoritative_store": "initiative.sqlite(v2) + child *.sqlite(v1)",
+    "contract_version": "1.0.0",
+    "product": "manager-sensei",
+    "product_version": "0.1.0a1",
+    "schema": "sensei.workspace.capabilities/1.0",
+    "stages": [
+      {
+        "hold": "supported",
+        "inspect": "supported",
+        "notes": "Reuses verified stage artifact; no mid-call provider resume.",
+        "read_only_copy_resumable": false,
+        "reconcile": "unsupported",
+        "replay": "supported",
+        "resume": "supported",
+        "stage_id": "planner:product"
+      },
+      {
+        "hold": "supported",
+        "inspect": "supported",
+        "notes": "Reconciles native handoff; holds unknown launch.",
+        "read_only_copy_resumable": false,
+        "reconcile": "supported",
+        "replay": "supported",
+        "resume": "supported",
+        "stage_id": "initiative:story"
+      }
+    ],
+    "supports_standalone_without_peers": true,
+    "unsupported_lanes": [
+      "mid_provider_call_resume",
+      "cross_tool_peer_dispatch"
+    ]
+  },
+  {
+    "authoritative_store": "code run DB + worktree lease",
+    "contract_version": "1.0.0",
+    "product": "code-sensei",
+    "product_version": "0.1.0",
+    "schema": "sensei.workspace.capabilities/1.0",
+    "stages": [
+      {
+        "hold": "supported",
+        "inspect": "supported",
+        "notes": "Requires live worktree lease and driver readback.",
+        "read_only_copy_resumable": false,
+        "reconcile": "supported",
+        "replay": "supported",
+        "resume": "conditional",
+        "stage_id": "code:attempt"
+      }
+    ],
+    "supports_standalone_without_peers": true,
+    "unsupported_lanes": [
+      "retired_worktree_resume"
+    ]
+  },
+  {
+    "authoritative_store": "local session ledger / hosted v6 PR ledger",
+    "contract_version": "1.0.0",
+    "product": "review-sensei",
+    "product_version": "6.0.0",
+    "schema": "sensei.workspace.capabilities/1.0",
+    "stages": [
+      {
+        "hold": "supported",
+        "inspect": "supported",
+        "notes": "Reconciles original PR check/review ID.",
+        "read_only_copy_resumable": false,
+        "reconcile": "supported",
+        "replay": "supported",
+        "resume": "conditional",
+        "stage_id": "review:publish"
+      }
+    ],
+    "supports_standalone_without_peers": true,
+    "unsupported_lanes": [
+      "local_sqlite_as_hosted_authority"
+    ]
+  },
+  {
+    "authoritative_store": "frozen oracle + immutable evidence bundle",
+    "contract_version": "1.0.0",
+    "product": "qa-sensei",
+    "product_version": "2.0.0",
+    "schema": "sensei.workspace.capabilities/1.0",
+    "stages": [
+      {
+        "hold": "supported",
+        "inspect": "supported",
+        "notes": "Read-only verification; never dispatches checks.",
+        "read_only_copy_resumable": false,
+        "reconcile": "supported",
+        "replay": "supported",
+        "resume": "unsupported",
+        "stage_id": "qa:verify-export"
+      }
+    ],
+    "supports_standalone_without_peers": true,
+    "unsupported_lanes": [
+      "mid_container_resume"
+    ]
+  }
+]

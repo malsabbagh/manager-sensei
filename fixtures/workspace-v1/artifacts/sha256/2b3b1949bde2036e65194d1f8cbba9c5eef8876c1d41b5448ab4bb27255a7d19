@@ -1,0 +1,8 @@
+{
+  "acceptance_ids": [
+    "AC-1",
+    "AC-2"
+  ],
+  "story_id": "S1",
+  "title": "Edit note by ID"
+}
