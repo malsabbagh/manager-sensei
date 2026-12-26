@@ -143,11 +143,18 @@ class TestPlannerPersonas(unittest.TestCase):
         self.assertEqual([s["qualified_skills"] for s in explained["stages"]], [[], [], [], [skill]])
         result, code = run_model_planner(req, transport=transport, **kwargs)
         self.assertEqual(code, 0, result.get("diagnostics"))
-        for call in transport.calls[:-1]:
+        expected_text = (pack / "methods/prove-it-works/METHOD.md").read_text(encoding="utf-8")
+        receipts = result["receipt"]["stage_receipts"]
+        self.assertEqual([r["stage"] for r in receipts], ["product", "architect", "integration_specialist", "tech_lead"])
+        for call, receipt in zip(transport.calls[:-1], receipts[:-1], strict=True):
+            self.assertEqual(call["route"].stage, receipt["stage"])
+            payload = json.loads(next(m["content"] for m in call["messages"] if m["role"] == "user"))
+            self.assertNotIn("method_guidance", payload)
             self.assertNotIn(skill, json.dumps(call["messages"]))
+            self.assertNotIn(json.dumps(expected_text), json.dumps(call["messages"]))
+            self.assertEqual(receipt["method_guidance"], {"selected": [], "observed": [], "omitted": []})
         user = next(m for m in transport.calls[-1]["messages"] if m["role"] == "user")
         guidance, = json.loads(user["content"])["method_guidance"]
-        expected_text = (pack / "methods/prove-it-works/METHOD.md").read_text(encoding="utf-8")
         self.assertEqual(guidance["skill_id"], skill)
         self.assertEqual(guidance["text"], expected_text)
         receipt = result["receipt"]["stage_receipts"][-1]
@@ -211,6 +218,38 @@ class TestPlannerPersonas(unittest.TestCase):
                 CFG, persona_methods=named, method_pack=Path(__file__).resolve().parents[1] / "examples/skill-methods/pack",
             )
             self.assertEqual(resolved["stages"][-1]["qualified_skills"], [skill])
+
+    def test_equal_omissions_are_bound_to_each_receiving_persona(self) -> None:
+        req = _request()
+        brief = _pm_brief(req)
+        arch = _arch(req, brief)
+        skill = "pstack.principle-prove-it-works"
+        pack = Path(__file__).resolve().parents[1] / "examples/skill-methods/pack"
+        overlay = _specialist_overlay(tl_override={"qualified_skills": [skill]})
+        named = {"product": [{"skill_id": skill}], "planner_architect": [{"skill_id": skill}]}
+        tx = ScriptedTransport([brief, arch, _advice(req, "integration_specialist"), _delivery(req, arch)])
+        kwargs = dict(planner_config=CFG, persona_overlay=overlay, persona_methods=named, method_pack=pack)
+        out, rc = run_model_planner(req, transport=tx, **kwargs)
+        self.assertEqual(rc, 0)
+        pm, architect, specialist, lead = (r["method_guidance"] for r in out["receipt"]["stage_receipts"])
+        self.assertEqual(pm["omitted"], architect["omitted"])
+        self.assertEqual(pm["omitted"][0]["reason"], "blocked_by_policy")
+        self.assertEqual([pm["selected"], architect["observed"], specialist["omitted"], lead["omitted"]], [[], [], [], []])
+        self.assertEqual(lead["observed"][0]["skill_id"], skill)
+        records = out["draft"]["stages"]
+        self.assertEqual(len({v["method_selection_sha256"] for v in records.values()}), 4)
+        stage = resolve_effective_planning_workflow(**kwargs).stage_map()["tech_lead"]
+        method, = stage.method_selection["selected"]
+        self.assertEqual(method["persona"], "planner_tech_lead")
+        self.assertRegex(method["qualification_sha256"], r"^[a-f0-9]{64}$")
+        self.assertEqual(_method_selection_digest(stage.method_selection), records["tech_lead"]["method_selection_sha256"])
+        stale = copy.deepcopy(out["draft"])
+        stale["stages"]["tech_lead"]["method_selection_sha256"] = records["architect"]["method_selection_sha256"]
+        repaired, rc = run_model_planner(req, prior_draft=stale, transport=ScriptedTransport([_delivery(req, arch)]), **kwargs)
+        self.assertEqual((rc, repaired["receipt"]["executed_stages"]), (0, ["tech_lead"]))
+        with self.assertRaises(Refusal) as err:
+            explain_planner_workflow(CFG, persona_overlay=overlay, persona_methods={"integration_specialist": []})
+        self.assertEqual(err.exception.code, "invalid_contract")
 
     def test_method_replay_identity_binds_references_and_reasons_only(self) -> None:
         selected = {"skill_id": "approved", "version": "1", "content_sha256": "a" * 64,
