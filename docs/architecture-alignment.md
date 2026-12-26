@@ -209,11 +209,12 @@ a finding. See [bounded remediation](remediation.md) for separate delivery work.
 python3 -m unittest discover -s tests -p test_architecture.py -v
 ARCHITECTURE_MANAGER=/absolute/bin/manager-sensei \
 ARCHITECTURE_REVIEW=/absolute/bin/review-sensei \
-python3 -I -m unittest discover -s tests -p test_architecture.py -v
+python3 -I -m unittest discover -s tests -p qualify_architecture_pair.py -v
 ```
 
 The first form uses public R1 golden bytes and synthetic event fixtures.
-The second launches installed artifacts outside the checkout, including
+The second requires both executables, reruns the standalone controls and launches
+installed artifacts outside the checkout, including
 native two-repo partial recovery and before/expiry cache replay. The public
 [fixture builder](../examples/architecture/repositories.py) reconstructs
 the golden Git objects. Pin builds by source commit and wheel SHA-256 because
