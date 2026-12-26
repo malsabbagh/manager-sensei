@@ -341,6 +341,8 @@ def invoke_stage_call(
     method_guidance: list[dict[str, Any]] | None = None,
     omitted_methods: list[dict[str, Any]] | None = None,
     repair_diagnostics: list[dict[str, Any]] | None = None,
+    input_schema: str | None = None,
+    output_schema: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Sanitize, budget-fence, invoke one single-turn stage call, and emit its receipt."""
     # Step 1: sanitize ALL outbound components together in one task-scoped session.
@@ -391,8 +393,8 @@ def invoke_stage_call(
     receipt = {
         "schema": STAGE_RECEIPT_SCHEMA,
         "stage": stage,
-        "input_schema": STAGE_INPUT_SCHEMAS[stage],
-        "output_schema": STAGE_OUTPUT_SCHEMAS[stage],
+        "input_schema": input_schema if input_schema is not None else STAGE_INPUT_SCHEMAS[stage],
+        "output_schema": output_schema if output_schema is not None else STAGE_OUTPUT_SCHEMAS[stage],
         "operation_id": operation_id,
         "attempt": attempt,
         "call_index": call_index,

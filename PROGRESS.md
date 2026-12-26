@@ -614,6 +614,25 @@ replay, and `#119` installed-wheel live qualification):
   and scope limits (`review_install.py` / `code-sensei` `0.9.5` pin vs `0.9.11`,
   `#121` Daybreak separate, `#123`–`#126` excluded).
 
+## Configurable planning personas (`#134`–`#139`)
+
+- Added closed `sensei.manager.persona-overlay/1` loader, built-in
+  `manager.planning/1` registry, typed `advice/v1` specialist stages, route
+  precedence (`default` → `planner.stages` → `overlay`), selective stage
+  invalidation, advice-stage clarification routing, non-skippable security
+  codes for `optional: true`, and zero-call `manager-sensei initiative
+  plan-explain`.
+- Default three-persona runs omit overlay receipt keys and remain byte-for-byte
+  compatible with zero offline calls.
+- Verified **49/49** planner tests (`test_planner_personas`,
+  `test_planner_orchestrator`, `test_planner_stages`, `test_planner_contracts`,
+  `test_planner_methods`), **393/393** full unit tests (`skipped=20`), and
+  installed standalone wheel live `#135` qualification across 4 distinct
+  `local-ollama` models (`deepseek-v4.1-flash:1214`, `glm-5.2`, `kimi-k3`,
+  `deepseek-v4-pro`) plus zero-call replay (`0` calls) and 1-call `tech_lead`
+  override replan (`3` stages reused). See
+  [docs/configurable-personas.md](docs/configurable-personas.md).
+
 ## Recording future progress
 
 Use a milestone issue for each bounded roadmap item. Record its acceptance

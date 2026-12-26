@@ -48,6 +48,7 @@ def register_initiative_parser(sub) -> None:
         default="deterministic",
     )
     p.add_argument("--planner-config", help="JSON config defining default/per-stage routes and budgets for --proposal-source model.")
+    p.add_argument("--persona-overlay", help="Optional path to a closed sensei.manager.persona-overlay/1 JSON file.")
     p.add_argument("--method-pack", help="Optional path to a reviewed method pack directory for persona guidance.")
     p.add_argument("--persona-methods", help="Optional JSON file declaring per-persona requested methods.")
     p.add_argument("--clarifications", help="Optional JSON file containing owner answers to prior interview questions.")
@@ -55,6 +56,14 @@ def register_initiative_parser(sub) -> None:
     p.add_argument("--plan-receipt-out", help="Optional path to write the non-sensitive planner run receipt (created exclusively).")
     p.add_argument("--trusted-profiles")
     p.add_argument("--render-out")
+
+    p = init_sub.add_parser("plan-explain", help="Explain the effective planning persona graph and routes without making model calls.")
+    _add_common_flags(p)
+    p.add_argument("--planner-config", required=True, help="JSON config defining default/per-stage routes and budgets.")
+    p.add_argument("--persona-overlay", help="Optional path to a closed sensei.manager.persona-overlay/1 JSON file.")
+    p.add_argument("--method-pack", help="Optional path to a reviewed method pack directory.")
+    p.add_argument("--persona-methods", help="Optional JSON file declaring per-persona requested methods.")
+    p.add_argument("--check-credentials", action="store_true", help="Fail pre-call if any resolved stage route is missing credentials.")
 
     p = init_sub.add_parser("validate", help="Validate an initiative plan without mutating a journal.")
     _add_common_flags(p)
@@ -246,6 +255,7 @@ def _cmd_plan(args) -> tuple[dict, int]:
     trusted_profiles = _load_optional(args.trusted_profiles)
     model_only_flags = (
         args.planner_config,
+        args.persona_overlay,
         args.method_pack,
         args.persona_methods,
         args.clarifications,
@@ -265,6 +275,7 @@ def _cmd_plan(args) -> tuple[dict, int]:
             request,
             planner_config=planner_cfg,
             trusted_profiles=trusted_profiles,
+            persona_overlay=args.persona_overlay,
             method_pack=args.method_pack,
             persona_methods=persona_methods,
             clarifications=clarifications,
@@ -274,6 +285,7 @@ def _cmd_plan(args) -> tuple[dict, int]:
             args.input,
             args.trusted_profiles,
             args.planner_config,
+            args.persona_overlay,
             args.persona_methods,
             args.clarifications,
             args.prior_draft,
@@ -294,6 +306,7 @@ def _cmd_plan(args) -> tuple[dict, int]:
                     args.input,
                     args.trusted_profiles,
                     args.planner_config,
+                    args.persona_overlay,
                     args.persona_methods,
                     args.clarifications,
                     args.prior_draft,
@@ -306,7 +319,7 @@ def _cmd_plan(args) -> tuple[dict, int]:
     require(
         all(flag is None for flag in model_only_flags),
         "invalid_cli",
-        "Planner flags (--planner-config, --method-pack, --persona-methods, --clarifications, --prior-draft, --plan-receipt-out) require --proposal-source model.",
+        "Planner flags (--planner-config, --persona-overlay, --method-pack, --persona-methods, --clarifications, --prior-draft, --plan-receipt-out) require --proposal-source model.",
         2,
     )
     source = (
@@ -574,8 +587,24 @@ def _cmd_gate(args) -> tuple[dict, int]:
     return result, exit_code
 
 
+def _cmd_plan_explain(args) -> tuple[dict, int]:
+    from .planner_personas import explain_planner_workflow
+
+    planner_cfg = load(args.planner_config)
+    persona_methods = _load_optional(args.persona_methods)
+    result = explain_planner_workflow(
+        planner_cfg,
+        persona_overlay=args.persona_overlay,
+        method_pack=args.method_pack,
+        persona_methods=persona_methods,
+        require_credentials=bool(getattr(args, "check_credentials", False)),
+    )
+    return result, 0
+
+
 _DISPATCH = {
     "plan": _cmd_plan,
+    "plan-explain": _cmd_plan_explain,
     "validate": _cmd_validate,
     "interview": _cmd_interview,
     "admit": _cmd_admit,
