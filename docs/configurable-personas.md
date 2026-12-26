@@ -66,6 +66,35 @@ Undeclared upstream fields are omitted from the outbound envelope.
   invalidates only that stage and downstream dependents; unaffected upstream
   and sibling stages replay with zero calls.
 
+### Optional guidance for a planning role
+
+Use `--method-pack examples/skill-methods/pack` with this overlay on either
+`initiative plan-explain` or `initiative plan --proposal-source model`.
+
+```json
+{
+  "schema": "sensei.manager.persona-overlay/1",
+  "recipe": "manager.planning/1",
+  "overrides": {
+    "tech_lead": {"qualified_skills": ["pstack.principle-prove-it-works"]}
+  }
+}
+```
+
+Only Tech Lead has this [reviewed method](planner-methods.md). Product,
+Architect and advice specialists cannot inherit it. The optional
+`--persona-methods` JSON object accepts a built-in stage or its persona name
+(for example `tech_lead` or `planner_tech_lead`) once per role. Each value
+is a list of objects with `skill_id` and an optional boolean `required`.
+
+An overlay's `qualified_skills` replaces the role's optional list, including
+`[]` to clear it. Omitting the field keeps the named list. A required request
+must remain present and pass verification before the first call. With no
+pack, optional requests report `pack_not_provided` and use the base prompt.
+For a requested method, inspect `method_guidance` in the explanation for
+selected references or omissions. Only a stage receipt can record guidance
+observed in an outbound request. Neither output includes the method text.
+
 ## Zero-Call Inspection
 
 ```sh

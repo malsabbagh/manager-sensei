@@ -25,7 +25,7 @@ import json
 import os
 import re
 import stat
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -40,10 +40,8 @@ from .planner_contracts import (
     resolve_stage_routes,
 )
 from .planner_methods import (
-    DEFAULT_MAX_CONTEXT_BYTES,
     PLANNER_PERSONA_DECISIONS,
     STAGE_TO_PERSONA,
-    default_planner_persona_policy,
     select_planner_persona_methods,
 )
 from .planner_stages import (
@@ -133,10 +131,6 @@ _VALIDATOR_VERSIONS: dict[str, str] = {
     ADVICE_KIND: "sensei.manager.validator.advice/1.0",
 }
 
-_ALLOWED_ADOPTED_SKILLS: frozenset[str] = frozenset(
-    d["skill_id"] for d in PLANNER_PERSONA_DECISIONS if d.get("decision") == "adopted_passive_opt_in"
-)
-
 
 @dataclass(frozen=True)
 class ResolvedPersonaStage:
@@ -160,10 +154,12 @@ class ResolvedPersonaStage:
     dependencies: tuple[str, ...]
     optional: bool
     profile_sha256: str
+    # Verified method text is for transport only. Public metadata contains references.
+    method_selection: dict[str, Any] | None = field(default=None, repr=False, compare=False)
 
     def public_summary(self) -> dict[str, Any]:
         """Return redacted, non-secret stage metadata safe for receipts and explain output."""
-        return {
+        summary: dict[str, Any] = {
             "stage_id": self.stage_id,
             "kind": self.kind,
             "role": self.role,
@@ -182,6 +178,16 @@ class ResolvedPersonaStage:
             "optional": self.optional,
             "profile_sha256": self.profile_sha256,
         }
+        if self.method_selection:
+            summary["method_guidance"] = {
+                "selected": [
+                    {key: method[key] for key in ("skill_id", "version", "content_sha256")}
+                    for method in self.method_selection["selected"]
+                ],
+                "observed": [],
+                "omitted": [dict(item) for item in self.method_selection["omitted"]],
+            }
+        return summary
 
 
 @dataclass(frozen=True)
@@ -293,33 +299,57 @@ def _load_prompt_override(
     return rel_str, stripped, _sha256_text(stripped)
 
 
-def _validate_skills_list(raw: object, *, stage_id: str, is_builtin: bool) -> tuple[str, ...]:
-    if raw is None:
-        return ()
-    require(isinstance(raw, list) and all(isinstance(s, str) and bool(s.strip()) for s in raw), "invalid_persona_overlay", f"qualified_skills for {stage_id!r} must be a list of non-empty strings.", 2)
-    seen: list[str] = []
-    for sid in raw:
-        val = sid.strip()
-        if val not in _ALLOWED_ADOPTED_SKILLS:
-            raise Refusal(
-                "unauthorized_persona_skill",
-                f"Skill {val!r} is not an owner-adopted passive planner skill for stage {stage_id!r}.",
-                3,
-            )
-        if is_builtin:
-            persona = STAGE_TO_PERSONA.get(stage_id)
-            if persona:
-                policy = default_planner_persona_policy(persona)
-                allowed_for_persona = {d["skill_id"] for d in PLANNER_PERSONA_DECISIONS if d.get("persona") == persona and d.get("decision") == "adopted_passive_opt_in"}
-                if val not in allowed_for_persona and policy.get("role") != "advisory":
-                    raise Refusal(
-                        "unauthorized_persona_skill",
-                        f"Skill {val!r} is not approved for built-in persona {persona!r}.",
-                        3,
-                    )
-        if val not in seen:
-            seen.append(val)
-    return tuple(seen)
+def _validate_skills_list(raw: object, *, stage_id: str) -> tuple[str, ...]:
+    require(
+        isinstance(raw, list) and all(isinstance(s, str) and s.strip() for s in raw),
+        "invalid_persona_overlay", f"qualified_skills for {stage_id!r} must be a list of non-empty strings.", 2,
+    )
+    # A specialist has no reviewed receiver policy, even if its name resembles one.
+    persona = STAGE_TO_PERSONA.get(stage_id)
+    allowed = {
+        d["skill_id"] for d in PLANNER_PERSONA_DECISIONS
+        if persona and d["persona"] == persona and d["decision"] == "adopted_passive_opt_in"
+    }
+    skills = tuple(dict.fromkeys(s.strip() for s in raw))
+    for skill in skills:
+        require(skill in allowed, "unauthorized_persona_skill",
+                f"Skill {skill!r} is not approved for stage {stage_id!r}.", 3)
+    return skills
+
+
+def _resolve_builtin_methods(
+    stage_id: str,
+    override: dict[str, Any],
+    persona_methods: dict[str, list[dict[str, Any]]] | None,
+    method_pack: Path | str | None,
+) -> tuple[tuple[str, ...], dict[str, Any] | None]:
+    """Resolve once before any call. A stage override may replace optional requests only."""
+    persona = STAGE_TO_PERSONA[stage_id]
+    named = persona_methods or {}
+    require(not (stage_id in named and persona in named), "invalid_contract",
+            f"Specify only one method list for {stage_id!r}.", 2)
+    requested = named.get(persona, named.get(stage_id, []))
+    require(isinstance(requested, list), "invalid_contract", f"Expected a method list for {stage_id!r}.", 2)
+    for req in requested:
+        require(
+            isinstance(req, dict) and set(req) <= {"skill_id", "required"}
+            and isinstance(req.get("skill_id"), str) and req["skill_id"].strip()
+            and isinstance(req.get("required", False), bool),
+            "invalid_contract", "A method requires a skill_id and an optional boolean required flag.", 2,
+        )
+    if "qualified_skills" in override:
+        skills = _validate_skills_list(override["qualified_skills"], stage_id=stage_id)
+        required = {r["skill_id"].strip() for r in requested if r.get("required")}
+        require(required.issubset(skills), "missing_required_method",
+                f"Override for {stage_id!r} excludes a required method.", 3)
+        requested = [{"skill_id": skill, "required": skill in required} for skill in skills]
+    else:
+        skills = tuple(r["skill_id"].strip() for r in requested)
+    if not requested:
+        return (), None
+    return skills, select_planner_persona_methods(
+        persona=persona, requested_methods=requested, pack_dir=method_pack,
+    )
 
 
 def load_persona_overlay(
@@ -409,6 +439,10 @@ def resolve_effective_planning_workflow(
     require_credentials: bool = True,
 ) -> EffectivePlanningWorkflow:
     """Build and strictly validate the ordered effective planning workflow before any model call."""
+    if persona_methods is not None:
+        allowed = set(STAGE_TO_PERSONA) | set(STAGE_TO_PERSONA.values())
+        require(isinstance(persona_methods, dict) and set(persona_methods) <= allowed,
+                "invalid_contract", "Expected method lists keyed by known planning persona or stage.", 2)
     if persona_overlay is None:
         routes = resolve_stage_routes(planner_config, env=env, require_credentials=require_credentials)
         stages_out: list[ResolvedPersonaStage] = []
@@ -425,13 +459,7 @@ def resolve_effective_planning_workflow(
                     else tuple(sorted(PRODUCED_PORTS["product"] | PRODUCED_PORTS["architect"]))
                 )
             )
-            skills: tuple[str, ...] = ()
-            if persona_methods and sid in persona_methods:
-                skills = tuple(
-                    str(m.get("skill_id"))
-                    for m in persona_methods[sid]
-                    if isinstance(m, dict) and isinstance(m.get("skill_id"), str)
-                )
+            skills, selection = _resolve_builtin_methods(sid, {}, persona_methods, method_pack)
             prof_sha = sha({
                 "stage_id": sid,
                 "kind": "builtin",
@@ -458,6 +486,7 @@ def resolve_effective_planning_workflow(
                 prompt_sha256=psha,
                 route=routes[sid],
                 qualified_skills=skills,
+                method_selection=selection,
                 reads=reads,
                 deliver_to=None,
                 dependencies=deps,
@@ -557,16 +586,7 @@ def resolve_effective_planning_workflow(
             else:
                 psrc, ptxt, psha = "builtin", default_ptxt, _sha256_text(default_ptxt)
                 pver = str(ov.get("prompt_version") or default_pver)
-            if "qualified_skills" in ov:
-                skills = _validate_skills_list(ov["qualified_skills"], stage_id=sid, is_builtin=True)
-            elif persona_methods and sid in persona_methods:
-                skills = tuple(
-                    str(m.get("skill_id"))
-                    for m in persona_methods[sid]
-                    if isinstance(m, dict) and isinstance(m.get("skill_id"), str)
-                )
-            else:
-                skills = ()
+            skills, selection = _resolve_builtin_methods(sid, ov, persona_methods, method_pack)
             if sid == "product":
                 reads = tuple(sorted(PRODUCED_PORTS["request"]))
                 deps = ()
@@ -604,6 +624,7 @@ def resolve_effective_planning_workflow(
                 prompt_sha256=psha,
                 route=routes[sid],
                 qualified_skills=skills,
+                method_selection=selection,
                 reads=reads,
                 deliver_to=None,
                 dependencies=deps,
@@ -619,7 +640,7 @@ def resolve_effective_planning_workflow(
             else:
                 psrc, ptxt, psha = "builtin", DEFAULT_ADVICE_SYSTEM_PROMPT, _sha256_text(DEFAULT_ADVICE_SYSTEM_PROMPT)
                 pver = str(spec.get("prompt_version") or DEFAULT_ADVICE_PROMPT_VERSION)
-            skills = _validate_skills_list(spec.get("qualified_skills"), stage_id=sid, is_builtin=False)
+            skills = _validate_skills_list(spec.get("qualified_skills", []), stage_id=sid)
             reads = tuple(spec["reads"])
             dep_set: list[str] = []
             for port in reads:
@@ -662,17 +683,6 @@ def resolve_effective_planning_workflow(
                 optional=optional,
                 profile_sha256=prof_sha,
             ))
-
-    # Validate method_pack compatibility if provided (no calls).
-    if method_pack is not None:
-        for st in stages_out:
-            if st.qualified_skills and st.builtin:
-                select_planner_persona_methods(
-                    STAGE_TO_PERSONA[st.stage_id],
-                    method_pack=method_pack,
-                    requested_methods=[{"skill_id": s} for s in st.qualified_skills],
-                    max_context_bytes=DEFAULT_MAX_CONTEXT_BYTES,
-                )
 
     return EffectivePlanningWorkflow(
         recipe_id=DEFAULT_PLANNING_RECIPE_ID,

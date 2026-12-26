@@ -49,11 +49,6 @@ from .planner_contracts import (
     build_planner_budget,
     resolve_stage_routes,
 )
-from .planner_methods import (
-    STAGE_TO_PERSONA,
-    mark_observed_methods,
-    select_planner_persona_methods,
-)
 from .planner_projections import (
     project_advice_input,
     project_architecture_input,
@@ -136,30 +131,12 @@ _OPEN_ITEM_SPECS: dict[str, tuple[str, str]] = {
 }
 
 
-def _select_stage_methods(
-    stage: str,
-    *,
-    method_pack: Path | str | None,
-    persona_methods: dict[str, list[dict[str, Any]]] | None,
-) -> tuple[list[dict[str, Any]] | None, list[dict[str, Any]], dict[str, Any] | None]:
-    persona = STAGE_TO_PERSONA[stage]
-    requested = (persona_methods or {}).get(persona) or (persona_methods or {}).get(stage) or ()
-    if not requested and method_pack is None:
-        return None, [], None
-    sel = select_planner_persona_methods(
-        persona=persona,
-        requested_methods=requested,
-        pack_dir=method_pack,
-    )
-    selected = sel["selected"] if sel["selected"] else None
-    return selected, list(sel["omitted"]), sel
-
-
 def _method_selection_digest(selection: dict[str, Any] | None) -> str:
     if not isinstance(selection, dict):
         return sha({"selected": [], "omitted": []})
     return sha({
         "persona": selection.get("persona"),
+        **({"omitted": selection["omitted"]} if selection.get("omitted") else {}),
         "selected": [
             {
                 "skill_id": m.get("skill_id"),
@@ -1217,17 +1194,20 @@ def run_model_planner(
                     raise
             continue
 
+        selection = st.method_selection
+        methods = (selection or {}).get("selected") or None
+        omitted = (selection or {}).get("omitted", [])
+        method_sha = _method_selection_digest(selection)
+
         if sid == "product":
-            pm_methods, pm_omitted, pm_sel = _select_stage_methods("product", method_pack=method_pack, persona_methods=persona_methods)
             pm_owner_decisions = stage_decisions["product"]
             pm_env, _pm_fields, _pm_pd = project_product_input(norm, owner_decisions=pm_owner_decisions)
-            pm_method_sha = _method_selection_digest(pm_sel)
             pm_held = None if upstream_changed else _verify_prior_held_stage_without_matching_answer(
                 prior_draft, "product",
                 stage_decisions=pm_owner_decisions,
                 base_env_fn=(lambda: pm_env if not pm_owner_decisions else project_product_input(norm, owner_decisions=())[0]),
                 expected_route=route_summary,
-                expected_method_sha=pm_method_sha,
+                expected_method_sha=method_sha,
             )
             if pm_held is not None:
                 pm_rec, open_pm_qs, pm_base_env = pm_held
@@ -1240,7 +1220,7 @@ def run_model_planner(
                 prior_draft, "product",
                 expected_input_digest=pm_env["request_digest"],
                 expected_route=route_summary,
-                expected_method_sha=pm_method_sha,
+                expected_method_sha=method_sha,
                 expected_profile_sha=expected_prof_sha,
             )
             if pm_prior is not None:
@@ -1261,8 +1241,8 @@ def run_model_planner(
                         operation_id=f"plan:{norm['initiative_id']}:product:a{attempt}",
                         attempt=attempt,
                         owner_decisions=pm_owner_decisions,
-                        method_guidance=pm_methods,
-                        omitted_methods=pm_omitted,
+                        method_guidance=methods,
+                        omitted_methods=omitted,
                         repair_diagnostics=repair_diagnostics,
                         **_effective_prompt_kwargs(_st),
                     ),
@@ -1274,7 +1254,7 @@ def run_model_planner(
                     "artifact_sha256": sha(brief),
                     "input_digest": pm_env["request_digest"],
                     "route": route_summary,
-                    "method_selection_sha256": pm_method_sha,
+                    "method_selection_sha256": method_sha,
                     **_stage_record_extra(st),
                 }
             stage_artifacts["product"] = brief
@@ -1284,13 +1264,11 @@ def run_model_planner(
         elif sid == "architect":
             require(brief is not None, "missing_required_stage", "Stage 'product' must run before 'architect'.", 3)
             arch_advice = _upstream_advice_for("architect")
-            arch_methods, arch_omitted, arch_sel = _select_stage_methods("architect", method_pack=method_pack, persona_methods=persona_methods)
             arch_owner_decisions = stage_decisions["architect"]
             arch_env, _arch_fields, _arch_pd = project_architecture_input(
                 norm, brief, pinned_evidence=pinned_evidence, owner_decisions=arch_owner_decisions,
                 upstream_advice=arch_advice,
             )
-            arch_method_sha = _method_selection_digest(arch_sel)
             arch_held = None if upstream_changed else _verify_prior_held_stage_without_matching_answer(
                 prior_draft, "architect",
                 stage_decisions=arch_owner_decisions,
@@ -1300,7 +1278,7 @@ def run_model_planner(
                     else project_architecture_input(norm, brief, pinned_evidence=pinned_evidence, owner_decisions=(), upstream_advice=arch_advice)[0]
                 ),
                 expected_route=route_summary,
-                expected_method_sha=arch_method_sha,
+                expected_method_sha=method_sha,
             )
             if arch_held is not None:
                 arch_rec, open_arch_qs, arch_base_env = arch_held
@@ -1313,7 +1291,7 @@ def run_model_planner(
                 prior_draft, "architect",
                 expected_input_digest=arch_env["request_digest"],
                 expected_route=route_summary,
-                expected_method_sha=arch_method_sha,
+                expected_method_sha=method_sha,
                 expected_profile_sha=expected_prof_sha,
             )
             if arch_prior is not None:
@@ -1336,8 +1314,8 @@ def run_model_planner(
                         pinned_evidence=pinned_evidence,
                         owner_decisions=arch_owner_decisions,
                         upstream_advice=arch_advice,
-                        method_guidance=arch_methods,
-                        omitted_methods=arch_omitted,
+                        method_guidance=methods,
+                        omitted_methods=omitted,
                         repair_diagnostics=repair_diagnostics,
                         **_effective_prompt_kwargs(_st),
                     ),
@@ -1349,7 +1327,7 @@ def run_model_planner(
                     "artifact_sha256": sha(arch),
                     "input_digest": arch_env["request_digest"],
                     "route": route_summary,
-                    "method_selection_sha256": arch_method_sha,
+                    "method_selection_sha256": method_sha,
                     **_stage_record_extra(st),
                 }
             stage_artifacts["architect"] = arch
@@ -1359,7 +1337,6 @@ def run_model_planner(
         elif sid == "tech_lead":
             require(brief is not None and arch is not None, "missing_required_stage", "Stages 'product' and 'architect' must run before 'tech_lead'.", 3)
             tl_advice = _upstream_advice_for("tech_lead")
-            tl_methods, tl_omitted, tl_sel = _select_stage_methods("tech_lead", method_pack=method_pack, persona_methods=persona_methods)
             tl_owner_decisions = stage_decisions["tech_lead"]
             tl_env, _tl_fields, _tl_pd = project_delivery_input(
                 norm, brief, arch,
@@ -1368,7 +1345,6 @@ def run_model_planner(
                 owner_decisions=tl_owner_decisions,
                 upstream_advice=tl_advice,
             )
-            tl_method_sha = _method_selection_digest(tl_sel)
             tl_held = None if upstream_changed else _verify_prior_held_stage_without_matching_answer(
                 prior_draft, "tech_lead",
                 stage_decisions=tl_owner_decisions,
@@ -1384,7 +1360,7 @@ def run_model_planner(
                     )[0]
                 ),
                 expected_route=route_summary,
-                expected_method_sha=tl_method_sha,
+                expected_method_sha=method_sha,
             )
             if tl_held is not None:
                 tl_rec, open_tl_conflicts, tl_base_env = tl_held
@@ -1397,7 +1373,7 @@ def run_model_planner(
                 prior_draft, "tech_lead",
                 expected_input_digest=tl_env["request_digest"],
                 expected_route=route_summary,
-                expected_method_sha=tl_method_sha,
+                expected_method_sha=method_sha,
                 expected_profile_sha=expected_prof_sha,
             )
             if tl_prior is not None:
@@ -1421,8 +1397,8 @@ def run_model_planner(
                         policy_snapshot=policy_snap,
                         owner_decisions=tl_owner_decisions,
                         upstream_advice=tl_advice,
-                        method_guidance=tl_methods,
-                        omitted_methods=tl_omitted,
+                        method_guidance=methods,
+                        omitted_methods=omitted,
                         repair_diagnostics=repair_diagnostics,
                         **_effective_prompt_kwargs(_st),
                     ),
@@ -1434,7 +1410,7 @@ def run_model_planner(
                     "artifact_sha256": sha(delivery),
                     "input_digest": tl_env["request_digest"],
                     "route": route_summary,
-                    "method_selection_sha256": tl_method_sha,
+                    "method_selection_sha256": method_sha,
                     **_stage_record_extra(st),
                 }
             stage_artifacts["tech_lead"] = delivery

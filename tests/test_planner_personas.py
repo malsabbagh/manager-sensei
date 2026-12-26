@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import subprocess
@@ -125,6 +126,95 @@ class TestPlannerPersonas(unittest.TestCase):
         self.assertNotIn("ordered_stages", result["receipt"])
         for call in transport.calls:
             self.assertNotIn("upstream_advice", _wire_payload(call)["payload"])
+
+    def test_overlay_skill_follows_only_tech_lead_through_explain_call_and_replay(self) -> None:
+        skill = "pstack.principle-prove-it-works"
+        pack = Path(__file__).resolve().parents[1] / "examples/skill-methods/pack"
+        overlay = _specialist_overlay(tl_override={"qualified_skills": [skill]})
+        req = _request()
+        brief = _pm_brief(req)
+        arch = _arch(req, brief)
+        delivery = _delivery(req, arch)
+        advice = _advice(req, "integration_specialist")
+        transport = ScriptedTransport([brief, arch, advice, delivery])
+        kwargs = dict(planner_config=CFG, persona_overlay=overlay, method_pack=pack)
+        explained = explain_planner_workflow(**kwargs)
+        self.assertEqual(explained["calls_made"], 0)
+        self.assertEqual([s["qualified_skills"] for s in explained["stages"]], [[], [], [], [skill]])
+        result, code = run_model_planner(req, transport=transport, **kwargs)
+        self.assertEqual(code, 0, result.get("diagnostics"))
+        for call in transport.calls[:-1]:
+            self.assertNotIn(skill, json.dumps(call["messages"]))
+        user = next(m for m in transport.calls[-1]["messages"] if m["role"] == "user")
+        guidance, = json.loads(user["content"])["method_guidance"]
+        expected_text = (pack / "methods/prove-it-works/METHOD.md").read_text(encoding="utf-8")
+        self.assertEqual(guidance["skill_id"], skill)
+        self.assertEqual(guidance["text"], expected_text)
+        receipt = result["receipt"]["stage_receipts"][-1]
+        self.assertEqual(receipt["profile_sha256"], explained["stages"][-1]["profile_sha256"])
+        ref = {"skill_id": skill, "version": "0.15.49", "content_sha256": hashlib.sha256(expected_text.encode()).hexdigest()}
+        self.assertEqual(receipt["method_guidance"], {"selected": [ref], "observed": [ref], "omitted": []})
+        self.assertEqual(explained["stages"][-1]["method_guidance"],
+                         {"selected": [ref], "observed": [], "omitted": []})
+        self.assertNotIn(json.dumps(expected_text), json.dumps([explained, result]))
+        replay, code = run_model_planner(req, transport=ScriptedTransport([]), prior_draft=result["draft"], **kwargs)
+        self.assertEqual((code, replay["receipt"]["calls_made"]), (0, 0))
+
+        # An explicit empty overlay wins even if the named request remains.
+        overlay["overrides"]["tech_lead"]["qualified_skills"] = []
+        cleared = ScriptedTransport([delivery])
+        changed, code = run_model_planner(
+            req, transport=cleared, prior_draft=result["draft"],
+            persona_methods={"planner_tech_lead": [{"skill_id": skill}]}, **kwargs,
+        )
+        self.assertEqual((code, changed["receipt"]["executed_stages"]), (0, ["tech_lead"]))
+        self.assertNotIn(skill, json.dumps(cleared.calls[0]["messages"]))
+        self.assertEqual(changed["receipt"]["stage_receipts"][0]["method_guidance"]["selected"], [])
+
+    def test_skill_omissions_and_named_requirements_are_preflighted(self) -> None:
+        skill = "pstack.principle-prove-it-works"
+        req = _request()
+        brief = _pm_brief(req)
+        arch = _arch(req, brief)
+        overlay = _specialist_overlay(tl_override={"qualified_skills": [skill]})
+        transport = ScriptedTransport([brief, arch, _advice(req, "integration_specialist"), _delivery(req, arch)])
+        result, code = run_model_planner(req, planner_config=CFG, persona_overlay=overlay, transport=transport)
+        self.assertEqual(code, 0)
+        methods = result["receipt"]["stage_receipts"][-1]["method_guidance"]
+        self.assertEqual((methods["selected"], methods["observed"]), ([], []))
+        self.assertEqual(methods["omitted"][0]["reason"], "pack_not_provided")
+        self.assertEqual(explain_planner_workflow(CFG, persona_overlay=overlay)["stages"][-1]["method_guidance"], methods)
+        for alias in ("tech_lead", "planner_tech_lead"):
+            named = {alias: [{"skill_id": skill, "required": True}]}
+            for doc in (None, overlay, _specialist_overlay(tl_override={"qualified_skills": []})):
+                with self.subTest(alias=alias, overlay=doc):
+                    with self.assertRaises(Refusal) as ctx:
+                        run_model_planner(req, planner_config=CFG, persona_overlay=doc,
+                                          persona_methods=named, transport=ScriptedTransport([]))
+                    self.assertEqual(ctx.exception.code, "missing_required_method")
+            resolved = explain_planner_workflow(
+                CFG, persona_methods=named, method_pack=Path(__file__).resolve().parents[1] / "examples/skill-methods/pack",
+            )
+            self.assertEqual(resolved["stages"][-1]["qualified_skills"], [skill])
+
+    def test_skills_cannot_borrow_a_different_receiver_or_hide_malformed_requests(self) -> None:
+        skill = "pstack.principle-prove-it-works"
+        for sid in ("product", "architect", "integration_specialist"):
+            overlay = _specialist_overlay()
+            if sid == "integration_specialist":
+                overlay["add"][0]["qualified_skills"] = [skill]
+            else:
+                overlay["overrides"] = {sid: {"qualified_skills": [skill]}}
+            with self.subTest(sid=sid):
+                with self.assertRaises(Refusal) as ctx:
+                    run_model_planner(_request(), planner_config=CFG, persona_overlay=overlay, transport=ScriptedTransport([]))
+                self.assertEqual(ctx.exception.code, "unauthorized_persona_skill")
+        for bad in ({"unknown": []}, {"tech_lead": {}}, {"tech_lead": [{"skill_id": skill, "required": "false"}]},
+                    {"tech_lead": [], "planner_tech_lead": [{"skill_id": skill}]}):
+            with self.subTest(methods=bad):
+                with self.assertRaises(Refusal) as ctx:
+                    explain_planner_workflow(CFG, persona_methods=bad)
+                self.assertEqual(ctx.exception.code, "invalid_contract")
 
     def test_route_precedence_and_zero_call_explain_cli(self) -> None:
         with TemporaryDirectory() as tmp:
