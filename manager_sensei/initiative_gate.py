@@ -190,6 +190,7 @@ def _run_current_probe(
 
 def evaluate_initiative_gate(
     journal: Any, *, scope: str = "initiative", require_current: bool = False,
+    require_native_evidence: bool = False,
     probe_fn: Callable[..., Any] | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Evaluate initiative obligations across all scopes without mutating the journal."""
@@ -332,6 +333,7 @@ def evaluate_initiative_gate(
         selected_obligations=selected["obligations"],
         ob_eval=ob_eval,
         require_current=require_current,
+        require_native_evidence=require_native_evidence,
     )
     if delivery_ledger["ledger_blockers"]:
         selected["blockers"] = list(dict.fromkeys([*selected["blockers"], *delivery_ledger["ledger_blockers"]]))

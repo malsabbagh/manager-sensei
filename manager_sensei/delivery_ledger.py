@@ -17,9 +17,25 @@ import json
 from pathlib import PurePosixPath
 from typing import Any
 
-from .core import sha
+from .core import HEX, sha
 
 DELIVERY_LEDGER_SCHEMA = "sensei.manager.delivery-ledger/1.0"
+
+_EXPECTED_PRODUCERS: dict[str, tuple[str, str]] = {
+    "code": ("code-sensei", "sensei.manager.native-code-import/1.0"),
+    "review": ("review-sensei", "sensei.manager.native-review-import/1.0"),
+    "qa": ("qa-sensei", "sensei.manager.native-qa-import/1.0"),
+}
+
+
+def _is_hex64(value: object) -> bool:
+    return isinstance(value, str) and bool(HEX.fullmatch(value))
+
+
+def _valid_digests_map(value: object) -> bool:
+    if not isinstance(value, dict) or not value:
+        return False
+    return all(isinstance(k, str) and _is_hex64(v) for k, v in value.items())
 
 
 def _parse_receipt(ev: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -220,6 +236,7 @@ def _evaluate_obligation_join(
     expected_repo: str | None,
     story: dict[str, Any] | None,
     ob_eval_tuple: tuple[list[str], list[str], list[str], list[str]],
+    require_native_evidence: bool = False,
 ) -> tuple[dict[str, Any], list[str]]:
     oid = ob["obligation_id"]
     role = ob.get("role", "unknown")
@@ -292,6 +309,64 @@ def _evaluate_obligation_join(
         ):
             failed_joins.append(f"ledger_empty_qa_checks:{oid}:{cid}")
 
+        # 6. Strict native producer reconciliation (always active when require_native_evidence=True
+        #    or when the receipt declares native_evidence / fabricated / harness_constructed).
+        ne = rcpt.get("native_evidence") if isinstance(rcpt.get("native_evidence"), dict) else None
+        if rcpt.get("fabricated") is True or rcpt.get("harness_constructed") is True:
+            failed_joins.append(f"ledger_unverifiable_producer:{oid}")
+        check_native = require_native_evidence or ne is not None
+        if require_native_evidence and role in _EXPECTED_PRODUCERS:
+            exp_prod, exp_schema = _EXPECTED_PRODUCERS[role]
+            if ne is None or ne.get("producer") != exp_prod or ne.get("adapter_schema") != exp_schema:
+                failed_joins.append(f"ledger_unverifiable_producer:{oid}")
+            for req_field in ("repository", "base_commit", "candidate_commit", "tree"):
+                if not isinstance(subj.get(req_field), str) or not subj[req_field].strip():
+                    failed_joins.append(f"ledger_missing_subject:{oid}")
+                    break
+        if role == "review" and check_native:
+            n_verdict = ne.get("native_verdict") if ne is not None else None
+            if not isinstance(n_verdict, str) or not n_verdict.strip():
+                failed_joins.append(f"ledger_missing_native_review_verdict:{oid}")
+            elif n_verdict.strip().lower() != "approved":
+                failed_joins.append(f"ledger_unapproved_native_review:{oid}")
+            if ne is None or ne.get("coverage_complete") is not True or ne.get("coverage_inferred_from_inventory") is True:
+                failed_joins.append(f"ledger_missing_native_review_coverage:{oid}")
+            if ne is None or ne.get("unresolved_blocking") != 0:
+                failed_joins.append(f"ledger_unapproved_native_review:{oid}")
+            if ne is None or not _valid_digests_map(ne.get("receipt_digests")):
+                failed_joins.append(f"ledger_missing_receipt_digest:{oid}")
+        if role == "qa" and check_native:
+            if not isinstance(verify_export, dict) or verify_export.get("verified") is not True:
+                failed_joins.append(f"ledger_missing_native_qa_export:{oid}")
+            n_verdict = ne.get("native_verdict") if ne is not None else None
+            if not isinstance(n_verdict, str) or n_verdict.strip().lower() != "passed":
+                failed_joins.append(f"ledger_qa_verdict_not_passed:{oid}")
+            if ne is None or ne.get("cleanup_status") != "clean":
+                failed_joins.append(f"ledger_unclean_qa_cleanup:{oid}")
+            if ne is None or not (_is_hex64(ne.get("export_sha256")) and _is_hex64(ne.get("plan_sha256")) and _is_hex64(ne.get("oracle_sha256"))):
+                failed_joins.append(f"ledger_missing_native_qa_export:{oid}")
+            if isinstance(verify_export, dict) and verify_export.get("export_sha256") is not None and ne is not None and verify_export.get("export_sha256") != ne.get("export_sha256"):
+                failed_joins.append(f"ledger_qa_export_digest_mismatch:{oid}")
+            if require_native_evidence and isinstance(cid, str) and not crit_obs:
+                failed_joins.append(f"ledger_missing_criterion_observation:{oid}:{cid}")
+            if (ob.get("require_integration") is True or (ne is not None and ne.get("require_integration") is True)) and (
+                ne is None or ne.get("integration_verified") is not True
+            ):
+                failed_joins.append(f"ledger_missing_integration_evidence:{oid}")
+            if (ob.get("require_formal") is True or (ne is not None and ne.get("require_formal") is True)) and (
+                ne is None or ne.get("formal_verified") is not True
+            ):
+                failed_joins.append(f"ledger_missing_formal_evidence:{oid}")
+        if role == "code" and check_native:
+            if ne is None or ne.get("integrity_status") != "verified_pass":
+                failed_joins.append(f"ledger_missing_native_code_integrity:{oid}")
+            if ne is not None and ne.get("outcome") is not None and ne.get("outcome") != "passed":
+                failed_joins.append(f"ledger_missing_native_code_integrity:{oid}")
+            if ne is None or not _valid_digests_map(ne.get("receipt_digests")):
+                failed_joins.append(f"ledger_missing_receipt_digest:{oid}")
+            if rcpt.get("producer_claim_only") is True:
+                failed_joins.append(f"ledger_producer_self_claim_rejected:{oid}")
+
     failed_joins = list(dict.fromkeys(failed_joins))
     new_blockers = [
         fj for fj in failed_joins
@@ -341,6 +416,7 @@ def build_delivery_ledger(
     selected_obligations: list[str],
     ob_eval: dict[str, tuple[list[str], list[str], list[str], list[str]]],
     require_current: bool = False,
+    require_native_evidence: bool = False,
 ) -> dict[str, Any]:
     """Build the exact criterion -> obligation -> subject -> receipt ledger for a gate run."""
     del approvals, handoffs_by_id, artifacts  # Retained in signature for callers; already evaluated in ob_eval.
@@ -377,6 +453,7 @@ def build_delivery_ledger(
             expected_repo=expected_repo,
             story=story,
             ob_eval_tuple=ob_eval.get(oid, ([], [], [], [])),
+            require_native_evidence=require_native_evidence,
         )
         obligation_rows.append(row)
         if in_scope:
@@ -427,6 +504,29 @@ def build_delivery_ledger(
         b for b in cross_receipt_blockers
         if not b.startswith("ledger_cross_receipt_base_mismatch:")
     )
+
+    # Reject reused build receipt identity across pre-merge and release/landed stages.
+    pre_build_ops: set[str] = set()
+    pre_build_ids: set[str] = set()
+    rel_build_ops: set[str] = set()
+    rel_build_ids: set[str] = set()
+    for ob in obligations:
+        oid = ob["obligation_id"]
+        if oid not in selected_set:
+            continue
+        rcpt = _parse_receipt(latest_ev.get(oid))
+        br = rcpt.get("build_receipt") if isinstance(rcpt, dict) and isinstance(rcpt.get("build_receipt"), dict) else None
+        if br is None:
+            continue
+        is_rel = ob.get("gate_stage") == "release" or br.get("stage") in ("release", "landed")
+        target_ops = rel_build_ops if is_rel else pre_build_ops
+        target_ids = rel_build_ids if is_rel else pre_build_ids
+        if isinstance(br.get("operation_id"), str) and br["operation_id"]:
+            target_ops.add(br["operation_id"])
+        if isinstance(br.get("receipt_id"), str) and br["receipt_id"]:
+            target_ids.add(br["receipt_id"])
+    if (pre_build_ops & rel_build_ops) or (pre_build_ids & rel_build_ids):
+        ledger_blockers.append("ledger_duplicate_build_receipt_identity")
 
     ob_by_criterion: dict[str, list[dict[str, Any]]] = {}
     for row in obligation_rows:
@@ -523,6 +623,8 @@ def build_delivery_ledger(
             "changes not captured in independent peer receipts."
         ),
     }
+    if require_native_evidence:
+        ledger_body["require_native_evidence"] = True
     ledger_body["ledger_sha256"] = sha(ledger_body)
     return ledger_body
 

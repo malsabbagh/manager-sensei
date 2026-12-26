@@ -217,7 +217,32 @@ class TestPilot106(unittest.TestCase):
                 if "envelope" in cmd:
                     return SimpleNamespace(returncode=0, stdout="{}", stderr="")
                 out_idx = cmd.index("--output") + 1
-                Path(cmd[out_idx]).write_text(json.dumps({"summary": "ok", "comments": [], "coverage": {"complete": True}}), encoding="utf-8")
+                Path(cmd[out_idx]).write_text(
+                    json.dumps({
+                        "summary": "ok",
+                        "comments": [],
+                        "review_status": "complete",
+                        "coverage": {
+                            "schema_version": "1.0",
+                            "enumeration_complete": True,
+                            "fully_reviewed": True,
+                            "enumerated_paths": ["a.py"],
+                            "files": [{"path": "a.py", "outcome": "reviewed"}],
+                            "hunks": [{"index": 0, "path": "a.py", "outcome": "reviewed"}],
+                        },
+                    }),
+                    encoding="utf-8",
+                )
+                oc_idx = cmd.index("--outcome") + 1
+                Path(cmd[oc_idx]).write_text(
+                    json.dumps({
+                        "schema_version": "1.0",
+                        "status": "reviewed",
+                        "base_sha": base_sha,
+                        "head_sha": head_sha,
+                    }),
+                    encoding="utf-8",
+                )
                 return SimpleNamespace(returncode=0, stdout="", stderr="")
 
             with patch.object(mod, "_run_cmd", side_effect=fake_run):
@@ -228,7 +253,9 @@ class TestPilot106(unittest.TestCase):
                     model="m", budget=mod.ProviderBudget(),
                 )
             self.assertEqual(rev["verdict"], "approved")
+            self.assertTrue(rev["result_envelope"]["coverage_complete"])
             live_cmd = next(c for c in captured_cmds if "--provider" in c)
+            self.assertIn("--outcome", live_cmd)
             self.assertIn("--context-root", live_cmd)
             self.assertEqual(live_cmd[live_cmd.index("--context-root") + 1], str(repo))
             self.assertIn("--enable-symbol-context", live_cmd)
@@ -238,6 +265,53 @@ class TestPilot106(unittest.TestCase):
             instr = live_cmd[live_cmd.index("--instructions") + 1]
             self.assertIn("KeyError -> 404", instr)
             self.assertIn("_http_json", instr)
+
+    def test_review_live_missing_coverage_or_outcome_fails_closed(self) -> None:
+        import subprocess
+        from types import SimpleNamespace
+        mod = _load_pilot_module()
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "-C", str(repo), "init", "-b", "main"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.invalid"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+            (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "a.py"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "base"], check=True, capture_output=True)
+            base_sha = mod._git(repo, "rev-parse", "HEAD")
+            (repo / "a.py").write_text("x = 2\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "a.py"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "head"], check=True, capture_output=True)
+            head_sha = mod._git(repo, "rev-parse", "HEAD")
+            diff_bytes = mod._git(repo, "diff", "--no-ext-diff", "--no-textconv", "--binary", base_sha, head_sha, "--", binary=True)
+            diff_sha = mod._sha256_bytes(diff_bytes)
+
+            def fake_no_cov_no_outcome(cmd, **_kw):
+                if "plan" in cmd:
+                    return SimpleNamespace(
+                        returncode=0,
+                        stdout=json.dumps({"inventory": {"diff_sha256": diff_sha, "paths": ["a.py"], "hunks": [{"path": "a.py", "index": 0}]}}),
+                        stderr="",
+                    )
+                if "envelope" in cmd:
+                    return SimpleNamespace(returncode=0, stdout="{}", stderr="")
+                out_idx = cmd.index("--output") + 1
+                Path(cmd[out_idx]).write_text(json.dumps({"summary": "looks good", "comments": []}), encoding="utf-8")
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            with patch.object(mod, "_run_cmd", side_effect=fake_no_cov_no_outcome):
+                rev = mod._run_review(
+                    review_bin="review-sensei", repo=repo, base_sha=base_sha, head_sha=head_sha,
+                    diff_sha256=diff_sha, policy_sha256="a" * 64,
+                    work_dir=root / "reviews", review_id="R-nocov", live_llm=True,
+                    model="m", budget=mod.ProviderBudget(),
+                )
+            self.assertEqual(rev["verdict"], "incomplete")
+            self.assertFalse(rev["result_envelope"]["coverage_complete"])
+            self.assertEqual(rev["covered_paths"], [])
+            self.assertEqual(rev["covered_hunks"], 0)
 
 
 if __name__ == "__main__":
