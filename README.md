@@ -3,6 +3,11 @@ Part of the four-CLI Sensei family: CodeSensei implements, ReviewSensei reviews,
 ManagerSensei coordinates, and QASensei independently verifies. Code Sensei (`code-sensei`) is the implementation CLI for bounded coding tasks.
 
 
+For independent project audits, see the [architecture quickstart](docs/architecture-alignment.md).
+`manager-sensei architecture` freezes an owner-approved policy and Git vector,
+runs ReviewSensei or imports exact receipts, and compares covered scopes.
+Manual by default. Advisory results grant no delivery or repair authority.
+
 Manager coordinates one fixed five-task pilot in a local SQLite journal. A trusted
 operator supplies the plan, existing authority references and installed component
 CLIs. Native workflows reserve each handoff before launching it, bind independent
