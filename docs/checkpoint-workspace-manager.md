@@ -46,13 +46,17 @@ A story uses its story revision. A handoff without one uses the plan
 revision at the time of its original request. Later approvals cannot
 move a baseline to a new revision. The checkpoint retains the original
 plan input and subject. The top-level subject describes the last sync.
-If supplied, the expected subject must match both that manifest and
-the active native plan. Without an explicit expected subject, a scoped
-resume checks the manifest against the native plan.
+A scoped resume always requires agreement between the last synced
+manifest and the active native plan. This check also applies when
+`--expected-subject-ref` is omitted. Supplying the option additionally
+checks the caller's value against both. After a plan change, sync and
+inspect again before choosing a handoff.
 
 Each supplied selector narrows recovery in the original journal. Select
 one pending operation with `--handoff-id` if several match. An unknown or
-mismatched selector stops before a probe. A settled handoff is a no-op.
+mismatched selector stops before a probe. A settled handoff is a no-op
+whose ID appears in `native_resume.already_settled`. A missing or
+misdirected creation event returns `stale_subject_ref` and exit 3.
 An unobserved effect stays on hold (exit 3). Omitting all stage, story,
 revision and handoff selectors keeps journal-wide reconciliation.
 

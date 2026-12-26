@@ -353,9 +353,13 @@ class WorkspaceManagerBindingTests(unittest.TestCase):
             baseline = {"stage_id": "initiative:baseline", "revision": 1}
             exported = inspect_manager_run(root, ns, **baseline)
             self.assertEqual([r["native_operation_id"] for r in exported["checkpoints"]], ["H-base"])
-            self.assertEqual(resume(**baseline)["native_resume"]["held_unknown"], [])
-            with self.assertRaisesRegex(Refusal, "No native handoff"):
+            for match in (baseline, {"stage_id": "initiative:baseline", "handoff_id": "H-base"}):
+                result = resume(**match)["native_resume"]
+                self.assertEqual(result["already_settled"], ["H-base"])
+                self.assertEqual(result["held_unknown"], [])
+            with self.assertRaises(Refusal) as mismatch:
                 resume(stage_id="initiative:baseline", revision=4, handoff_id="H-base")
+            self.assertEqual((mismatch.exception.code, mismatch.exception.exit_code), ("stale_subject_ref", 3))
             self.assertEqual((observed, native_states()), ([], prior))
             for stage in ("initiative:baseline", "initiative:story"):
                 selected = resume(stage_id=stage)

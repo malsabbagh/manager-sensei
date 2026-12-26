@@ -906,7 +906,7 @@ def _collect_v2_exports(
 
     ev_by_handoff = {e["handoff_id"]: e for e in evidence_rows if e.get("handoff_id")}
     checkpoints: list[dict[str, Any]] = []
-    origins = event_plan_bindings(conn, {row["created_seq"] for row in handoff_rows}) if handoff_rows else {}
+    origins = event_plan_bindings(conn, handoff_rows) if handoff_rows else {}
     for hr in handoff_rows:
         hid = hr["handoff_id"]
         st_id = hr["story_id"]

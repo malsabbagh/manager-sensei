@@ -1,6 +1,9 @@
 """Exact selection across approval changes and historical checkpoint exports."""
 from __future__ import annotations
 
+from contextlib import closing, redirect_stdout
+import io
+import json
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
@@ -8,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from manager_sensei import workspace_adapter
+from manager_sensei.cli import main
 from manager_sensei.core import Refusal
 from manager_sensei.initiative_exec import (
     advance_initiative, commit_supersede, handoff_step, record_initiative_receipt, resume_initiative,
@@ -73,9 +77,10 @@ class HandoffSelectionTests(unittest.TestCase):
                                   change_request={"story_ids": ["S1"]}, decision_digest="2" * 64,
                                   reason="Fixture change after completion")
         self.assertTrue(change["committed"])
-        with self.assertRaises(Refusal) as stale:
-            resume_manager_run(self.root, self.ns, **select, expected_subject_ref=old["subject_ref"])
-        self.assertEqual(stale.exception.code, "stale_subject_ref")
+        for guard in ({}, {"expected_subject_ref": old["subject_ref"]}):
+            with self.assertRaises(Refusal) as stale:
+                resume_manager_run(self.root, self.ns, **select, **guard)
+            self.assertEqual((stale.exception.code, stale.exception.exit_code), ("stale_subject_ref", 3))
         sync_manager_exports(self.root, self.ns)
         view = inspect_manager_run(self.root, self.ns, stage_id=select["stage_id"])
         self.assertNotEqual(old["subject_ref"], view["subject_ref"])
@@ -91,7 +96,13 @@ class HandoffSelectionTests(unittest.TestCase):
         journal.close()
         self.bind()
         original = inspect_manager_run(self.root, self.ns)["checkpoints"]
-        for raw in ("{", "[]", "null", "{}", '{"plan_revision":1,"effective_plan_digest":"other"}'):
+        with closing(sqlite3.connect(self.db)) as conn:
+            data = json.loads(conn.execute("SELECT payload_json FROM event WHERE seq=1").fetchone()[0])
+        invalid = ("{", "[]", "null", "{}", b"{", b"\x80\xfe", b"null",
+                   json.dumps(dict(data, plan_revision=True)),
+                   json.dumps(dict(data, plan_revision=False)),
+                   json.dumps(dict(data, effective_plan_digest="other")))
+        for raw in invalid:
             with self.subTest(payload=raw):
                 # Inject a read fault in a disposable connection. The native
                 # append-only event table stays unchanged for every case.
@@ -111,16 +122,40 @@ class HandoffSelectionTests(unittest.TestCase):
                 with patch.object(workspace_adapter, "_open_ro_sqlite", faulty_reader):
                     with self.assertRaises(Refusal) as refused:
                         sync_manager_exports(self.root, self.ns)
-                    self.assertEqual(refused.exception.code, "stale_subject_ref")
+                    self.assertEqual((refused.exception.code, refused.exception.exit_code),
+                                     ("stale_subject_ref", 3))
                 owner = InitiativeJournal(self.db, create=False)
                 try:
                     owner.db.row_factory = broken_row
                     with self.assertRaises(Refusal) as refused:
                         resume_initiative(owner, handoff_id="H-base", probe_fn=self.fail)
-                    self.assertEqual(refused.exception.code, "stale_subject_ref")
+                    self.assertEqual((refused.exception.code, refused.exception.exit_code),
+                                     ("stale_subject_ref", 3))
                 finally:
                     owner.close()
                 self.assertEqual(inspect_manager_run(self.root, self.ns)["checkpoints"], original)
+
+    def test_missing_or_misdirected_creation_event_returns_cli_hold(self):
+        journal, _, _ = _ready_journal(self.db)
+        journal.close()
+        self.bind()
+        # Only the handoff pointer in this disposable fixture changes.
+        # The admission event exists but cannot stand in for a handoff intent.
+        for sequence in (1, 9999):
+            con = sqlite3.connect(self.db)
+            try:
+                with con:
+                    con.execute("UPDATE handoff SET created_seq=? WHERE handoff_id='H-base'", (sequence,))
+            finally:
+                con.close()
+            for method, flags in (("sync", []), ("resume", ["--handoff-id", "H-base"])):
+                with self.subTest(sequence=sequence, method=method):
+                    out = io.StringIO()
+                    with redirect_stdout(out):
+                        code = main(["workspace", method, "--sensei-dir", str(self.root),
+                                     "--run-namespace", self.ns, *flags, "--json"])
+                    self.assertEqual(code, 3)
+                    self.assertEqual(json.loads(out.getvalue())["error"]["code"], "stale_subject_ref")
 
     def test_no_handoff_needs_no_plan_history_lookup(self):
         j = InitiativeJournal(self.db, create=True)

@@ -754,29 +754,41 @@ def initiative_event_payload(raw: str | bytes) -> dict[str, Any]:
     return payload
 
 
-def event_plan_bindings(db: sqlite3.Connection, sequences: set[int]) -> dict[int, tuple[int, str]]:
-    """Resolve only the plan revisions needed by the selected handoffs."""
-    if not sequences:
+def event_plan_bindings(
+    db: sqlite3.Connection, handoffs: list[dict[str, Any]],
+) -> dict[int, tuple[int, str]]:
+    """Match each selected handoff to its own intent and the last plan preceding it."""
+    if not handoffs:
         return {}
+    selected = {h["created_seq"]: h for h in handoffs}
+    require(len(selected) == len(handoffs), "stale_subject_ref", "Duplicate handoff creation sequence.", 3)
     history = {}
-    active = None
+    latest_plan = None
     plans = {r["plan_revision"]: r["effective_plan_digest"] for r in
              db.execute("SELECT plan_revision, effective_plan_digest FROM plan_revision")}
-    for row in db.execute("SELECT seq, kind, payload_json FROM event WHERE seq<=? ORDER BY seq", (max(sequences),)):
+    for row in db.execute(
+        "SELECT seq, operation_id, kind, payload_json FROM event WHERE seq<=? ORDER BY seq", (max(selected),),
+    ):
         if row["kind"] in {"initiative.admit.v1", "initiative.approve.v1", "initiative.supersede.v1"}:
-            payload = initiative_event_payload(row["payload_json"])
-            revision = payload.get("plan_revision")
-            # A later valid admission can stand alone. Never carry a previous
-            # binding through a missing or inconsistent historical revision.
-            active = None
-            if (type(revision) is int and revision in plans
-                    and payload.get("effective_plan_digest") == plans[revision]):
-                active = (revision, plans[revision])
-        if row["seq"] in sequences:
-            require(active is not None, "stale_subject_ref",
-                    "Cannot prove the plan revision for the selected handoff.", 3)
-            history[row["seq"]] = active
-    require(history.keys() == sequences, "stale_subject_ref",
+            latest_plan = row["payload_json"]
+        intent = selected.get(row["seq"])
+        if intent is None:
+            continue
+        payload = initiative_event_payload(row["payload_json"])
+        require(row["kind"] == "initiative.advance.intent.v1"
+                and row["operation_id"] == intent["command_id"]
+                and payload.get("step") == handoff_step(intent)
+                and all(payload.get(k) == intent[k] for k in (
+                    "handoff_id", "story_id", "obligation_id", "role", "purpose",
+                )), "stale_subject_ref", "Creation event does not match the selected handoff.", 3)
+        require(latest_plan is not None, "stale_subject_ref", "No plan preceded the selected handoff.", 3)
+        plan = initiative_event_payload(latest_plan)
+        revision = plan.get("plan_revision")
+        require(type(revision) is int and revision in plans
+                and plan.get("effective_plan_digest") == plans[revision],
+                "stale_subject_ref", "Cannot prove the selected handoff's original plan revision.", 3)
+        history[row["seq"]] = (revision, plans[revision])
+    require(history.keys() == selected.keys(), "stale_subject_ref",
             "The original handoff has no recorded creation event.", 3)
     return history
 
@@ -819,12 +831,15 @@ def resume_initiative(
                 and (story_id is None or row["story_id"] == story_id)
                 and (step is None or handoff_step(row) == step)
             ]
-            origins = event_plan_bindings(journal.db, {row["created_seq"] for row in rows})
+            origins = event_plan_bindings(journal.db, rows)
             if revision is not None:
                 rows = [row for row in rows
                         if (row["story_revision"] or origins[row["created_seq"]][0]) == revision]
             require(rows, "stale_subject_ref", "No native handoff matches all supplied selectors.", 3)
             candidates = [row for row in rows if row["dispatch_state"] in _PENDING_STATES]
+            if not candidates:
+                already_settled.extend(row["handoff_id"] for row in rows
+                                       if row["dispatch_state"] in ("confirmed", "not_sent"))
             require(len(candidates) <= 1, "ambiguous_handoff",
                     "Several pending handoffs match. Use --handoff-id from workspace inspect.", 3)
         else:
