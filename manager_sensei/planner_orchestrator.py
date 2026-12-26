@@ -1282,7 +1282,7 @@ def run_model_planner(
                 return _hold_for_clarification("product", brief["unresolved_questions"])
 
         elif sid == "architect":
-            assert brief is not None
+            require(brief is not None, "missing_required_stage", "Stage 'product' must run before 'architect'.", 3)
             arch_advice = _upstream_advice_for("architect")
             arch_methods, arch_omitted, arch_sel = _select_stage_methods("architect", method_pack=method_pack, persona_methods=persona_methods)
             arch_owner_decisions = stage_decisions["architect"]
@@ -1357,7 +1357,7 @@ def run_model_planner(
                 return _hold_for_clarification("architect", arch["behavior_impact_questions"])
 
         elif sid == "tech_lead":
-            assert brief is not None and arch is not None
+            require(brief is not None and arch is not None, "missing_required_stage", "Stages 'product' and 'architect' must run before 'tech_lead'.", 3)
             tl_advice = _upstream_advice_for("tech_lead")
             tl_methods, tl_omitted, tl_sel = _select_stage_methods("tech_lead", method_pack=method_pack, persona_methods=persona_methods)
             tl_owner_decisions = stage_decisions["tech_lead"]
@@ -1441,7 +1441,12 @@ def run_model_planner(
             if delivery["integration_conflicts"]:
                 return _hold_for_clarification("tech_lead", delivery["integration_conflicts"])
 
-    assert brief is not None and arch is not None and delivery is not None
+    require(
+        brief is not None and arch is not None and delivery is not None,
+        "missing_required_stage",
+        "Required planning stages (product, architect, tech_lead) did not all complete.",
+        3,
+    )
     del stage_map
 
     # Zero-call frozen replay re-derives the deterministic compilation and checks

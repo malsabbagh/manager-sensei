@@ -24,14 +24,24 @@ from manager_sensei.planner_personas import (
 )
 from manager_sensei.planner_projections import project_advice_input
 from manager_sensei.planner_stages import source_requirement_digest, validate_advice_output
-from tests.test_planner_orchestrator import (
-    CFG,
-    ScriptedTransport,
-    _arch,
-    _delivery,
-    _pm_brief,
-    _request,
-)
+try:
+    from test_planner_orchestrator import (
+        CFG,
+        ScriptedTransport,
+        _arch,
+        _delivery,
+        _pm_brief,
+        _request,
+    )
+except ImportError:
+    from tests.test_planner_orchestrator import (
+        CFG,
+        ScriptedTransport,
+        _arch,
+        _delivery,
+        _pm_brief,
+        _request,
+    )
 
 
 def _advice(req: dict, stage_id: str, *, summary: str = "Verify cross-boundary serialization.") -> dict:
@@ -515,6 +525,54 @@ class TestPlannerPersonas(unittest.TestCase):
         self.assertTrue(
             any(d.get("scope") == "integration_specialist" for d in (r2["plan"].get("decision_references") or []))
         )
+
+    def test_plan_explain_check_credentials_and_relative_overlay_path(self) -> None:
+        with TemporaryDirectory() as tmp:
+            orig_cwd = os.getcwd()
+            try:
+                os.chdir(tmp)
+                Path("ov/prompts").mkdir(parents=True)
+                Path("ov/prompts/spec.md").write_text("Focus on integration boundaries.", encoding="utf-8")
+                ov_rel = Path("ov/overlay.json")
+                ov_rel.write_text(json.dumps(_specialist_overlay(prompt_rel="prompts/spec.md")), encoding="utf-8")
+                cfg_rel = Path("ov/planner.json")
+                cfg_cloud = {
+                    "default": {"provider": "cloud-ollama", "model": "m1"},
+                    "limits": {"max_calls": 4},
+                }
+                cfg_rel.write_text(json.dumps(cfg_cloud), encoding="utf-8")
+
+                # Relative overlay + prompt resolve cleanly against overlay dir (not CWD).
+                ex = explain_planner_workflow(cfg_cloud, persona_overlay=ov_rel)
+                self.assertEqual(ex["ordered_stages"], ["product", "architect", "integration_specialist", "tech_lead"])
+                self.assertFalse(ex["credentials_checked"])
+
+                # Opt-in credential check refuses when API key is missing.
+                with self.assertRaises(Refusal) as ctx:
+                    explain_planner_workflow(cfg_cloud, persona_overlay=ov_rel, env={}, require_credentials=True)
+                self.assertEqual(ctx.exception.code, "missing_credentials")
+
+                # CLI --check-credentials refuses cleanly without OLLAMA_API_KEY.
+                clean_env = {k: v for k, v in os.environ.items() if k != "OLLAMA_API_KEY"}
+                clean_env["PYTHONPATH"] = orig_cwd
+                proc = subprocess.run(
+                    [
+                        sys.executable, "-m", "manager_sensei",
+                        "initiative", "plan-explain",
+                        "--planner-config", str(cfg_rel),
+                        "--persona-overlay", str(ov_rel),
+                        "--check-credentials",
+                        "--json",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    env=clean_env,
+                    check=False,
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertEqual(json.loads(proc.stdout)["error"]["code"], "missing_credentials")
+            finally:
+                os.chdir(orig_cwd)
 
 
 if __name__ == "__main__":

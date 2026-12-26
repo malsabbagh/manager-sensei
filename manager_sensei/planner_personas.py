@@ -324,8 +324,6 @@ def _validate_skills_list(raw: object, *, stage_id: str, is_builtin: bool) -> tu
 
 def load_persona_overlay(
     overlay: dict[str, Any] | Path | str,
-    *,
-    inline_prompts: dict[str, str] | None = None,
 ) -> tuple[dict[str, Any], Path | None, str]:
     """Load and validate one closed ``sensei.manager.persona-overlay/1`` document."""
     base_dir: Path | None = None
@@ -397,7 +395,6 @@ def load_persona_overlay(
         if "optional" in spec:
             require(type(spec["optional"]) is bool, "invalid_persona_overlay", f"Specialist {sid!r} 'optional' must be a boolean.", 2)
 
-    del inline_prompts  # Validated when resolving prompts below.
     return doc, base_dir, sha(doc)
 
 
@@ -474,7 +471,14 @@ def resolve_effective_planning_workflow(
             stages=tuple(stages_out),
         )
 
-    doc, base_dir, overlay_sha = load_persona_overlay(persona_overlay, inline_prompts=inline_prompts)
+    if inline_prompts is not None:
+        require(isinstance(inline_prompts, dict), "invalid_persona_overlay", "inline_prompts must be a mapping of relative paths to text.", 2)
+        for k, v in inline_prompts.items():
+            _validate_rel_prompt_path(k, label="inline_prompts key")
+            require(isinstance(v, str) and bool(v.strip()), "invalid_persona_overlay", f"inline_prompts[{k!r}] must be non-empty text.", 2)
+            require(len(v.encode("utf-8")) <= MAX_PROMPT_BYTES, "invalid_persona_overlay", f"inline_prompts[{k!r}] exceeds {MAX_PROMPT_BYTES} bytes.", 2)
+
+    doc, base_dir, overlay_sha = load_persona_overlay(persona_overlay)
     overrides: dict[str, dict[str, Any]] = dict(doc.get("overrides") or {})
     adds: list[dict[str, Any]] = list(doc.get("add") or [])
 
@@ -686,6 +690,7 @@ def explain_planner_workflow(
     method_pack: Path | str | None = None,
     persona_methods: dict[str, list[dict[str, Any]]] | None = None,
     env: dict[str, str] | None = None,
+    require_credentials: bool = False,
 ) -> dict[str, Any]:
     """Return a zero-call, non-secret explain view of the effective planning workflow."""
     wf = resolve_effective_planning_workflow(
@@ -695,7 +700,7 @@ def explain_planner_workflow(
         method_pack=method_pack,
         persona_methods=persona_methods,
         env=env,
-        require_credentials=False,
+        require_credentials=require_credentials,
     )
     return {
         "schema": EFFECTIVE_PLANNING_WORKFLOW_SCHEMA,
@@ -706,6 +711,7 @@ def explain_planner_workflow(
         "stages": [s.public_summary() for s in wf.stages],
         "dependency_edges": {s.stage_id: list(s.dependencies) for s in wf.stages},
         "routes": {s.stage_id: s.route.public_summary() for s in wf.stages},
+        "credentials_checked": bool(require_credentials),
         "calls_made": 0,
         "delivery_authorized": False,
     }

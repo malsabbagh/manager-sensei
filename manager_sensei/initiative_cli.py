@@ -63,6 +63,7 @@ def register_initiative_parser(sub) -> None:
     p.add_argument("--persona-overlay", help="Optional path to a closed sensei.manager.persona-overlay/1 JSON file.")
     p.add_argument("--method-pack", help="Optional path to a reviewed method pack directory.")
     p.add_argument("--persona-methods", help="Optional JSON file declaring per-persona requested methods.")
+    p.add_argument("--check-credentials", action="store_true", help="Fail pre-call if any resolved stage route is missing credentials.")
 
     p = init_sub.add_parser("validate", help="Validate an initiative plan without mutating a journal.")
     _add_common_flags(p)
@@ -596,6 +597,7 @@ def _cmd_plan_explain(args) -> tuple[dict, int]:
         persona_overlay=args.persona_overlay,
         method_pack=args.method_pack,
         persona_methods=persona_methods,
+        require_credentials=bool(getattr(args, "check_credentials", False)),
     )
     return result, 0
 
