@@ -751,10 +751,13 @@ class WorkspacePlannerResumeTests(unittest.TestCase):
             self.assertEqual(json.loads(miss_cfg.stdout)["error"]["code"], "invalid_cli")
 
             # 2. --handoff-id combined with planner flags refused (stage_mismatch).
+            ov_neg_path = base / "neg-overlay.json"
+            ov_neg_path.write_text(json.dumps(_specialist_overlay(stage_id="neg_advisor", optional=True)), encoding="utf-8")
             for extra in (
                 ("--planner-config", str(cfg_path)),
                 ("--planner-request", str(req_path)),
                 ("--clarifications", str(clr_path)),
+                ("--persona-overlay", str(ov_neg_path)),
             ):
                 comb = _run_cli(
                     "workspace", "resume",
@@ -766,7 +769,7 @@ class WorkspacePlannerResumeTests(unittest.TestCase):
                 self.assertEqual(comb.returncode, 3, comb.stdout + comb.stderr)
                 self.assertEqual(json.loads(comb.stdout)["error"]["code"], "stage_mismatch")
 
-            # 3. --planner-config / --planner-request / --clarifications on sqlite_v2 initiative journal refused.
+            # 3. --planner-config / --planner-request / --clarifications / --persona-overlay on sqlite_v2 initiative journal refused.
             db_path = base / "init.sqlite"
             j, _seq, _eff = _ready_journal(db_path)
             j.close()
@@ -782,6 +785,7 @@ class WorkspacePlannerResumeTests(unittest.TestCase):
                 ("--planner-config", str(cfg_path)),
                 ("--planner-request", str(req_path)),
                 ("--clarifications", str(clr_path)),
+                ("--persona-overlay", str(ov_neg_path)),
             ):
                 bad_init = _run_cli(
                     "workspace", "resume",
@@ -1133,8 +1137,8 @@ class WorkspacePlannerResumeTests(unittest.TestCase):
                     )
             self.assertEqual(ctx_bad_src.exception.code, "stale_subject_ref")
 
-            # RS-3E26EA / RS-57E3D7: repeated/non-progressing hold with inline_prompts bound must NOT bump revision
-            # or rewrite manifest/events/exports.
+            # RS-3E26EA / RS-57E3D7 / RS-F91DC4: repeated/non-progressing hold with inline_prompts bound
+            # must NOT bump revision or rewrite manifest/events/exports (using real sync_manager_exports).
             adv_held = _advice_artifact(req, "sec_advisor", summary="Need clarification.")
             adv_held["questions"] = [
                 {
@@ -1166,25 +1170,23 @@ class WorkspacePlannerResumeTests(unittest.TestCase):
             ih_rev_before = json.loads((ih_rdir / "checkpoints" / PLANNER_REVISION_FILENAME).read_text(encoding="utf-8"))["revision"]
             ih_events_before = _file_sha256(ih_rdir / "events" / "events.jsonl")
             ih_man_before = _file_sha256(ih_rdir / RUN_MANIFEST_FILENAME)
-            with (
-                patch.object(
-                    workspace_adapter,
-                    "run_model_planner",
-                    return_value=(
-                        {
-                            "draft": copy.deepcopy(res_inl_hold["draft"]),
-                            "receipt": {
-                                "status": "needs_owner_clarification",
-                                "held_at_stage": "sec_advisor",
-                                "executed_stages": ["sec_advisor"],
-                                "reused_stages": ["product", "architect"],
-                                "calls_made": 1,
-                            },
+            ih_draft_before = _file_sha256(ih_rdir / "checkpoints" / PLANNER_DRAFT_FILENAME)
+            with patch.object(
+                workspace_adapter,
+                "run_model_planner",
+                return_value=(
+                    {
+                        "draft": copy.deepcopy(res_inl_hold["draft"]),
+                        "receipt": {
+                            "status": "needs_owner_clarification",
+                            "held_at_stage": "sec_advisor",
+                            "executed_stages": ["sec_advisor"],
+                            "reused_stages": ["product", "architect"],
+                            "calls_made": 1,
                         },
-                        3,
-                    ),
+                    },
+                    3,
                 ),
-                patch.object(workspace_adapter, "sync_manager_exports", side_effect=AssertionError("sync must not run")) as sync_hold_mock,
             ):
                 rep_hold = resume_manager_run(
                     ws_root,
@@ -1193,12 +1195,150 @@ class WorkspacePlannerResumeTests(unittest.TestCase):
                     persona_overlay=ov,
                     inline_prompts=inline_v1,
                 )
-            sync_hold_mock.assert_not_called()
             self.assertEqual(rep_hold["status"], "held")
             self.assertEqual(rep_hold["revision"], ih_rev_before)
             self.assertEqual(rep_hold["previous_revision"], ih_rev_before)
             self.assertEqual(_file_sha256(ih_rdir / "events" / "events.jsonl"), ih_events_before)
             self.assertEqual(_file_sha256(ih_rdir / RUN_MANIFEST_FILENAME), ih_man_before)
+            self.assertEqual(_file_sha256(ih_rdir / "checkpoints" / PLANNER_DRAFT_FILENAME), ih_draft_before)
+            # Real sync_manager_exports stays on the exact prior revision.
+            synced_ih = sync_manager_exports(ws_root, ih_ns)
+            self.assertEqual(synced_ih["manifest"]["admitted_revision"], ih_rev_before)
+
+            # RS-BB976E: artifact-less held stage transitioning pending -> held counts as progress and persists.
+            bound_p2h = bind_manager_run(
+                ws_root,
+                repository_id=req["repository"],
+                native_run_id="rs-bb976e-pending-to-held",
+                planner_draft=partial_only_product,
+                planner_source_request=req,
+            )
+            p2h_ns = bound_p2h["run_namespace"]
+            p2h_rdir = Path(bound_p2h["run_dir"])
+            with patch.object(
+                workspace_adapter,
+                "run_model_planner",
+                return_value=(
+                    {
+                        "draft": copy.deepcopy(partial_only_product),
+                        "receipt": {
+                            "status": "needs_owner_clarification",
+                            "held_at_stage": "architect",
+                            "executed_stages": ["architect"],
+                            "reused_stages": ["product"],
+                            "calls_made": 1,
+                            "stage_receipts": [],
+                        },
+                    },
+                    3,
+                ),
+            ):
+                prog_hold = resume_manager_run(
+                    ws_root,
+                    p2h_ns,
+                    planner_config=CFG,
+                )
+            self.assertEqual(prog_hold["status"], "held")
+            self.assertEqual(prog_hold["revision"], 2)
+            arch_rev2 = json.loads((p2h_rdir / "checkpoints" / "planner_architect.rev2.checkpoint.json").read_text(encoding="utf-8"))
+            self.assertEqual(arch_rev2["execution_state"], "unknown")
+            self.assertEqual(arch_rev2["next_safe_action"], "hold")
+
+            # RS-171239: corrupt/stale historical rev1 checkpoint does NOT abort read-only sync at rev2.
+            old_rev1_ckpt = p2h_rdir / "checkpoints" / "planner_product.rev1.checkpoint.json"
+            old_rev1_ckpt.write_bytes(b"{corrupt-historical-rev1")
+            synced_cur = sync_manager_exports(ws_root, p2h_ns)
+            self.assertTrue(all(".rev2." in name for name in synced_cur["effect_counts"]["checkpoint_files"]))
+
+            # RS-5A1455: rollback manifest, events, revision, and new checkpoint files when sync fails.
+            rb_rev_before = (p2h_rdir / "checkpoints" / PLANNER_REVISION_FILENAME).read_bytes()
+            rb_man_before = (p2h_rdir / RUN_MANIFEST_FILENAME).read_bytes()
+            rb_ev_before = (p2h_rdir / "events" / "events.jsonl").read_bytes()
+            with (
+                patch.object(workspace_adapter, "sync_manager_exports", side_effect=RuntimeError("boom")),
+                self.assertRaisesRegex(RuntimeError, "boom"),
+            ):
+                workspace_adapter._persist_planner_resume(
+                    ws_root,
+                    p2h_rdir,
+                    workspace_id=bound_p2h["workspace_id"],
+                    run_namespace=p2h_ns,
+                    manifest=copy.deepcopy(json.loads(rb_man_before.decode("utf-8"))),
+                    new_rev=3,
+                    prior_rev=2,
+                    draft=res_ok["draft"],
+                    receipt=res_ok["receipt"],
+                    planner_request=req,
+                    clarifications=None,
+                    configured_stages=None,
+                )
+            self.assertEqual((p2h_rdir / "checkpoints" / PLANNER_REVISION_FILENAME).read_bytes(), rb_rev_before)
+            self.assertEqual((p2h_rdir / RUN_MANIFEST_FILENAME).read_bytes(), rb_man_before)
+            self.assertEqual((p2h_rdir / "events" / "events.jsonl").read_bytes(), rb_ev_before)
+            self.assertEqual(list((p2h_rdir / "checkpoints").glob("planner_*.rev3.checkpoint.json")), [])
+
+            # RS-C60F52: bind_manager_run refuses draft carrying inline_prompts_sha256 / inline_prompts_used without inline_prompts.
+            flagged_draft = copy.deepcopy(res_inl["draft"])
+            flagged_draft["inline_prompts_used"] = True
+            with self.assertRaises(Refusal) as ctx_flag:
+                bind_manager_run(
+                    ws_root,
+                    repository_id=req["repository"],
+                    native_run_id="rs-c60f52-flag",
+                    planner_draft=flagged_draft,
+                    planner_source_request=req,
+                )
+            self.assertEqual(ctx_flag.exception.code, "invalid_cli")
+
+            dig_draft = copy.deepcopy(res_inl["draft"])
+            dig_draft["inline_prompts_sha256"] = "a" * 64
+            with self.assertRaises(Refusal) as ctx_dig_miss:
+                bind_manager_run(
+                    ws_root,
+                    repository_id=req["repository"],
+                    native_run_id="rs-c60f52-dig-miss",
+                    planner_draft=dig_draft,
+                    planner_source_request=req,
+                )
+            self.assertEqual(ctx_dig_miss.exception.code, "invalid_cli")
+            with self.assertRaises(Refusal) as ctx_dig_bad:
+                bind_manager_run(
+                    ws_root,
+                    repository_id=req["repository"],
+                    native_run_id="rs-c60f52-dig-bad",
+                    planner_draft=dig_draft,
+                    planner_source_request=req,
+                    inline_prompts=inline_v1,
+                )
+            self.assertEqual(ctx_dig_bad.exception.code, "stale_subject_ref")
+
+            # RS-5A59D3: effective_recipe.stages order wins when receipt.ordered_stages disagrees;
+            # configured_stages fills missing optional personas in topological position.
+            disagree_draft = {
+                "effective_recipe": {
+                    "stages": [
+                        {"stage_id": "product", "optional": False},
+                        {"stage_id": "alpha", "optional": False},
+                        {"stage_id": "architect", "optional": False},
+                        {"stage_id": "tech_lead", "optional": False},
+                    ]
+                },
+                "stages": {},
+            }
+            disagree_receipt = {"ordered_stages": ["product", "architect", "alpha", "tech_lead"]}
+            disagree_cfg = [
+                {"stage_id": "product", "optional": False},
+                {"stage_id": "architect", "optional": False},
+                {"stage_id": "beta_opt", "optional": True},
+                {"stage_id": "tech_lead", "optional": False},
+            ]
+            prec_order, prec_meta, _ = workspace_adapter._resolve_planner_stage_order(
+                disagree_draft,
+                receipt=disagree_receipt,
+                configured_stages=disagree_cfg,
+            )
+            self.assertEqual(prec_order, ["product", "alpha", "architect", "beta_opt", "tech_lead"])
+            self.assertIs(prec_meta["beta_opt"]["optional"], True)
 
 
 if __name__ == "__main__":

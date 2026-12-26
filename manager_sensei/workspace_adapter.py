@@ -577,8 +577,45 @@ def _planner_stage_artifact_digest(draft: dict[str, Any] | None, stage_id: str) 
     return None
 
 
-def _planner_draft_progressed(prior_draft: dict[str, Any], next_draft: dict[str, Any]) -> bool:
-    """Return True iff next_draft adds/changes a stage artifact digest or effective_plan_digest."""
+def _extract_inline_prompts_indicator(
+    planner_draft: dict[str, Any] | None,
+    planner_receipt: dict[str, Any] | None,
+) -> tuple[bool, str | None]:
+    """Detect whether a planner draft/receipt indicates inline_prompts were used and extract any digest."""
+    found_flag = False
+    found_sha: str | None = None
+    for doc in (planner_draft, planner_receipt):
+        if not isinstance(doc, dict):
+            continue
+        sha_val = doc.get("inline_prompts_sha256")
+        if isinstance(sha_val, str) and sha_val.strip():
+            found_flag = True
+            found_sha = sha_val.strip()
+        if doc.get("inline_prompts_used") is True:
+            found_flag = True
+        stages = doc.get("stages")
+        if isinstance(stages, dict):
+            for rec in stages.values():
+                if not isinstance(rec, dict):
+                    continue
+                if rec.get("inline_prompts_used") is True:
+                    found_flag = True
+                rec_sha = rec.get("inline_prompts_sha256")
+                if isinstance(rec_sha, str) and rec_sha.strip():
+                    found_flag = True
+                    if found_sha is None:
+                        found_sha = rec_sha.strip()
+    return found_flag, found_sha
+
+
+def _planner_draft_progressed(
+    prior_draft: dict[str, Any],
+    next_draft: dict[str, Any],
+    *,
+    prior_receipt: dict[str, Any] | None = None,
+    next_receipt: dict[str, Any] | None = None,
+) -> bool:
+    """Return True iff next_draft/next_receipt progressed in artifacts, plan digest, or hold/status state."""
     next_stages = next_draft.get("stages") if isinstance(next_draft.get("stages"), dict) else {}
     for sid in next_stages:
         next_dig = _planner_stage_artifact_digest(next_draft, sid)
@@ -587,6 +624,24 @@ def _planner_draft_progressed(prior_draft: dict[str, Any], next_draft: dict[str,
             return True
     if next_draft.get("effective_plan_digest") != prior_draft.get("effective_plan_digest"):
         return True
+    # Also treat receipt status / held_at_stage / non-ok stage_receipt transitions as progress
+    # (e.g., pending -> held without producing an artifact digest), while identical repeated
+    # holds stay non-progressing.
+    if isinstance(next_receipt, dict):
+        def _receipt_progress_key(rcpt: dict[str, Any] | None) -> tuple[Any, ...]:
+            if not isinstance(rcpt, dict):
+                return (None, None, ())
+            non_ok_states = tuple(
+                sorted(
+                    (str(sr.get("stage") or ""), str(sr.get("status") or ""), str(sr.get("reason") or ""))
+                    for sr in (rcpt.get("stage_receipts") or ())
+                    if isinstance(sr, dict) and sr.get("status") not in (None, "ok")
+                )
+            )
+            return (rcpt.get("status"), rcpt.get("held_at_stage"), non_ok_states)
+
+        if _receipt_progress_key(next_receipt) != _receipt_progress_key(prior_receipt):
+            return True
     return False
 
 
@@ -1023,32 +1078,58 @@ def _persist_planner_resume(
     configured_stages: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None,
     inline_prompts_sha256: str | None = None,
 ) -> dict[str, Any]:
-    """Single persistence helper for planner resume revisions (completed or held)."""
-    p_out = _write_planner_draft_artifacts(
-        rdir,
-        workspace_id=workspace_id,
-        run_namespace=run_namespace,
-        native_run_id=manifest["native_run_id"],
-        revision=new_rev,
-        draft=draft,
-        receipt=receipt,
-        source_request=planner_request,
-        clarifications=clarifications,
-        configured_stages=configured_stages,
-        repository_id=manifest["repository_id"],
-        inline_prompts_sha256=inline_prompts_sha256,
-        prior_revision=prior_rev,
+    """Failure-safe single persistence helper for planner resume revisions (completed or held)."""
+    ckpt_dir = rdir / "checkpoints"
+    manifest_path = rdir / RUN_MANIFEST_FILENAME
+    events_path = rdir / "events" / "events.jsonl"
+    tracked_paths = (
+        manifest_path,
+        events_path,
+        ckpt_dir / PLANNER_DRAFT_FILENAME,
+        ckpt_dir / PLANNER_RECEIPT_FILENAME,
+        ckpt_dir / PLANNER_REVISION_FILENAME,
     )
-    if p_out["events"]:
-        events_path = rdir / "events" / "events.jsonl"
-        existing_bytes = events_path.read_bytes() if events_path.exists() else b""
-        _atomic_write_bytes(events_path, existing_bytes + b"".join(canonical(e) + b"\n" for e in p_out["events"]))
-    manifest["subject_ref"] = p_out["subject_ref"]
-    manifest["admitted_revision"] = new_rev
-    manifest["updated_at"] = now()
-    validate_run_manifest(manifest)
-    _atomic_write_json(rdir / RUN_MANIFEST_FILENAME, manifest)
-    return sync_manager_exports(root, run_namespace)
+    snapshots: dict[Path, bytes | None] = {
+        p: (p.read_bytes() if (p.exists() and not p.is_symlink()) else None)
+        for p in tracked_paths
+    }
+    preexisting_new_ckpts = set(ckpt_dir.glob(f"planner_*.rev{new_rev}.checkpoint.json")) if ckpt_dir.exists() else set()
+    try:
+        p_out = _write_planner_draft_artifacts(
+            rdir,
+            workspace_id=workspace_id,
+            run_namespace=run_namespace,
+            native_run_id=manifest["native_run_id"],
+            revision=new_rev,
+            draft=draft,
+            receipt=receipt,
+            source_request=planner_request,
+            clarifications=clarifications,
+            configured_stages=configured_stages,
+            repository_id=manifest["repository_id"],
+            inline_prompts_sha256=inline_prompts_sha256,
+            prior_revision=prior_rev,
+        )
+        if p_out["events"]:
+            existing_bytes = snapshots[events_path] if snapshots[events_path] is not None else b""
+            _atomic_write_bytes(events_path, existing_bytes + b"".join(canonical(e) + b"\n" for e in p_out["events"]))
+        manifest["subject_ref"] = p_out["subject_ref"]
+        manifest["admitted_revision"] = new_rev
+        manifest["updated_at"] = now()
+        validate_run_manifest(manifest)
+        _atomic_write_json(manifest_path, manifest)
+        return sync_manager_exports(root, run_namespace)
+    except BaseException:
+        for path, old_bytes in snapshots.items():
+            if old_bytes is None:
+                path.unlink(missing_ok=True)
+            else:
+                _atomic_write_bytes(path, old_bytes)
+        if new_rev != prior_rev and ckpt_dir.exists():
+            for ckpt_file in ckpt_dir.glob(f"planner_*.rev{new_rev}.checkpoint.json"):
+                if ckpt_file not in preexisting_new_ckpts:
+                    ckpt_file.unlink(missing_ok=True)
+        raise
 
 
 def bind_manager_run(
@@ -1256,6 +1337,33 @@ def bind_manager_run(
         _atomic_write_json(manifest_path, manifest)
 
     if planner_draft is not None:
+        incoming_inline_sha = _inline_prompts_digest(inline_prompts)
+        needs_inline, declared_inline_sha = _extract_inline_prompts_indicator(planner_draft, planner_receipt)
+        if declared_inline_sha is not None:
+            require(
+                bool(HEX.fullmatch(declared_inline_sha)),
+                "invalid_workspace_contract",
+                "Declared inline_prompts_sha256 is not a valid SHA-256 digest.",
+                3,
+            )
+            require(
+                incoming_inline_sha is not None,
+                "invalid_cli",
+                "Planner draft declares inline_prompts_sha256; pass inline_prompts to bind.",
+                2,
+            )
+            require(
+                incoming_inline_sha == declared_inline_sha,
+                "stale_subject_ref",
+                "Supplied inline_prompts digest does not match declared inline_prompts_sha256.",
+                3,
+            )
+        elif needs_inline and incoming_inline_sha is None:
+            raise Refusal(
+                "invalid_cli",
+                "Planner draft indicates inline_prompts were used; pass inline_prompts to bind.",
+                2,
+            )
         p_out = _write_planner_draft_artifacts(
             rdir,
             workspace_id=ws_id,
@@ -1266,7 +1374,7 @@ def bind_manager_run(
             receipt=planner_receipt,
             source_request=planner_source_request,
             repository_id=repository_id,
-            inline_prompts_sha256=_inline_prompts_digest(inline_prompts),
+            inline_prompts_sha256=incoming_inline_sha,
         )
         events_path = rdir / "events" / "events.jsonl"
         _atomic_write_bytes(events_path, b"".join(canonical(e) + b"\n" for e in p_out["events"]))
@@ -1691,9 +1799,16 @@ def sync_manager_exports(
         if draft_path.exists():
             draft = _read_json(draft_path)
             receipt = _read_json(receipt_path) if receipt_path.exists() else None
+            rev_path = rdir / "checkpoints" / PLANNER_REVISION_FILENAME
+            current_rev = int(_read_json(rev_path).get("revision") or 1) if rev_path.exists() else None
             stage_order, _stage_meta, _sr = _resolve_planner_stage_order(draft, receipt=receipt)
             ckpt_dir = rdir / "checkpoints"
-            stage_ckpts = sorted(p.name for p in ckpt_dir.glob("planner_*.checkpoint.json"))
+            # Scope sync validation to the current revision so pruned/stale historical
+            # revision checkpoint files cannot abort read-only sync (RS-171239).
+            if current_rev is not None:
+                stage_ckpts = sorted(p.name for p in ckpt_dir.glob(f"planner_*.rev{current_rev}.checkpoint.json"))
+            else:
+                stage_ckpts = sorted(p.name for p in ckpt_dir.glob("planner_*.checkpoint.json"))
             checkpoints = [
                 validate_checkpoint(_read_json(ckpt_dir / name), run_dir=rdir, verify_bytes=False)
                 for name in stage_ckpts
@@ -2070,11 +2185,19 @@ def resume_manager_run(
             )
         if code != 0 or not isinstance(draft_out, dict):
             # Do NOT bump revision or rewrite manifest/events/exports on a repeated,
-            # non-progressing hold (RS-3E26EA); persist only when a stage artifact progressed.
+            # non-progressing hold (RS-3E26EA); persist only when a stage artifact,
+            # effective_plan_digest, or receipt hold/status state progressed (RS-BB976E).
+            prior_receipt_path = ckpt_dir / PLANNER_RECEIPT_FILENAME
+            prior_receipt = _read_json(prior_receipt_path) if prior_receipt_path.exists() else None
             should_persist = (
                 changed
                 and isinstance(draft_out, dict)
-                and _planner_draft_progressed(prior_draft, draft_out)
+                and _planner_draft_progressed(
+                    prior_draft,
+                    draft_out,
+                    prior_receipt=prior_receipt,
+                    next_receipt=rcpt,
+                )
             )
         else:
             should_persist = changed
