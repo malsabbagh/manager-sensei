@@ -1026,6 +1026,8 @@ def _collect_v2_exports(
         checkpoints.append(ckpt)
 
     # Export causal native-sequenced events.
+    bad_story_ids = {sid for (sid, _rev) in bad_children}
+    handoff_story_map = {hr["handoff_id"]: hr["story_id"] for hr in handoff_rows}
     events: list[dict[str, Any]] = []
     prev_ev_id: str | None = None
     for er in event_rows:
@@ -1039,7 +1041,10 @@ def _collect_v2_exports(
             rsha = payload["receipt_sha256"]
             if (rdir / "artifacts" / "sha256" / rsha).exists():
                 art_refs.append(rsha)
-        if kind == "initiative.receipt_recorded.v1":
+        ev_story = payload.get("story_id") or handoff_story_map.get(hid)
+        if ev_story in bad_story_ids:
+            ack, nxt = "unknown", "hold"
+        elif kind == "initiative.receipt_recorded.v1":
             ack, nxt = "acknowledged", "replay"
         elif kind == "initiative.child_receipt_staged.v1":
             ack, nxt = "receipt_staged", "resume"
@@ -1260,6 +1265,8 @@ def sync_manager_exports(
 
         ckpt_dir = rdir / "checkpoints"
         for old in list(ckpt_dir.glob("*.checkpoint.json")):
+            if old.name.startswith("planner_"):
+                continue
             old.unlink()
         for ckpt in checkpoints:
             sname = _safe_filename_token(ckpt["stage_id"])
@@ -1737,6 +1744,7 @@ def restore_manager_workspace_run(
         if main_dest is not None:
             new_info = _stat_journal(main_dest)
             # Rebind child paths ONLY inside isolated writer_qualified restore with no active writer lock.
+            restored_children_meta: list[dict[str, Any]] = []
             if mode == "writer_qualified" and not lock_held and child_rel_paths and new_info["user_version"] == 2:
                 j = InitiativeJournal(main_dest, create=False)
                 try:
@@ -1747,6 +1755,15 @@ def restore_manager_workspace_run(
                                 "UPDATE child_binding SET path=?, dev=?, ino=?, pinned_identity=? WHERE story_id=? AND story_revision=?",
                                 (ci["path"], ci["dev"], ci["ino"], ci["pinned_identity"], sid, srev),
                             )
+                    # Verify every rebound child BEFORE finalizing eligible_native_owner manifest (RS-1FD18E/RS-B5287C).
+                    rebound_rows = [dict(r) for r in j.db.execute("SELECT * FROM child_binding ORDER BY story_id, story_revision").fetchall()]
+                    for rrow in rebound_rows:
+                        verify_child_journal(rrow)
+                        restored_children_meta.append({
+                            "story_id": rrow["story_id"],
+                            "story_revision": int(rrow["story_revision"]),
+                            "pinned_identity": rrow["pinned_identity"],
+                        })
                 finally:
                     j.close()
                 new_info = _stat_journal(main_dest)
@@ -1756,6 +1773,8 @@ def restore_manager_workspace_run(
             locator["pinned_identity"] = new_info["pinned_identity"]
             locator["mode"] = auth_mode
             locator["restored_authority_ref"] = authority_ref
+            if restored_children_meta:
+                locator["restored_children"] = restored_children_meta
             _atomic_write_json(locator_path, locator)
 
         manifest_path = rdir / RUN_MANIFEST_FILENAME
@@ -1804,6 +1823,16 @@ def rollback_manager_adoption(sensei_root: str | Path, run_namespace: str) -> di
     manifest_path = rdir / RUN_MANIFEST_FILENAME
     locator_path = rdir / "checkpoints" / LOCATOR_FILENAME
     orig_check: dict[str, Any] | None = None
+
+    # Refuse rollback on a native_authoritative manifest even if .adoption-incomplete remains (RS-FD652D/RS-28924D).
+    if manifest_path.exists():
+        manifest = _read_json(manifest_path)
+        require(
+            manifest.get("authority_mode") != "native_authoritative",
+            "rollback_refused",
+            "Refusing rollback: manifest.authority_mode is 'native_authoritative'.",
+            3,
+        )
 
     if locator_path.exists():
         locator = _read_json(locator_path)

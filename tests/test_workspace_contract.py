@@ -316,6 +316,21 @@ class WorkspaceContractTests(unittest.TestCase):
             self.assertEqual(derived["products"]["manager-sensei"]["presence"], "corrupt")
             self.assertTrue(any(i["code"] == "corrupt_event_log" for i in derived["issues"]))
 
+        # RS-306676: invalid UTF-8 bytes in events/*.jsonl surface as corrupt_event_log without crashing.
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws_root = json.loads((FIXTURES_DIR / "valid" / "workspace-root-v1.json").read_text())
+            _write_json(root / WORKSPACE_ROOT_FILENAME, ws_root)
+            manifest = json.loads((FIXTURES_DIR / "valid" / "manager-run-manifest.json").read_text())
+            rdir = run_directory(root, "manager-sensei", manifest["run_namespace"])
+            _write_json(rdir / RUN_MANIFEST_FILENAME, manifest)
+            bad_ev = rdir / "events" / "bad.jsonl"
+            bad_ev.parent.mkdir(parents=True, exist_ok=True)
+            bad_ev.write_bytes(b"\xff\xfe\x00\n")
+            derived = rebuild_derived_status(root, verify_artifacts=True)
+            self.assertEqual(derived["products"]["manager-sensei"]["presence"], "corrupt")
+            self.assertTrue(any(i["code"] == "corrupt_event_log" for i in derived["issues"]))
+
     def test_rebuild_derived_status_absent_peers_and_incompatible_version(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

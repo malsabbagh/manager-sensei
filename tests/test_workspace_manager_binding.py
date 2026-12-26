@@ -432,6 +432,7 @@ class WorkspaceManagerBindingTests(unittest.TestCase):
 
             # 3. Corrupted artifact blob refused.
             blob = next((rdir / "artifacts" / "sha256").iterdir())
+            orig_blob = blob.read_bytes()
             blob.write_bytes(b"CORRUPTED")
             insp = inspect_manager_run(ws_root, run_ns)
             self.assertEqual(insp["next_safe_action"], "hold")
@@ -439,6 +440,20 @@ class WorkspaceManagerBindingTests(unittest.TestCase):
             with self.assertRaises(Refusal) as ctx:
                 resume_manager_run(ws_root, run_ns)
             self.assertIn(ctx.exception.code, {"artifact_digest_mismatch", "artifact_size_mismatch", "artifact_media_type_mismatch"})
+
+            # 4. RS-BAF4B7: sync propagates child hold to exported story events.
+            blob.write_bytes(orig_blob)
+            synced_bad = sync_manager_exports(ws_root, run_ns)
+            story_evs = [
+                json.loads(line)
+                for line in (rdir / "events" / "events.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip() and "H-neg" in line
+            ]
+            self.assertTrue(story_evs)
+            for ev in story_evs:
+                self.assertEqual(ev["acknowledgment_state"], "unknown")
+                self.assertEqual(ev["next_safe_action"], "hold")
+            self.assertEqual(synced_bad["manifest"]["writer_eligibility"], "held_requires_reconcile")
 
     def test_backup_wal_refusal_and_readonly_vs_writer_qualified_restore(self):
         with TemporaryDirectory() as tmp:
@@ -488,8 +503,18 @@ class WorkspaceManagerBindingTests(unittest.TestCase):
             wq_resume = resume_manager_run(wq_root, run_ns)
             self.assertEqual(wq_resume["effect_counts"]["handoff_count"], 2)
 
-            # RS-BCBFBC: rollback_manager_adoption refuses when journal_path is inside rdir.
+            # RS-BCBFBC & RS-FD652D: rollback_manager_adoption refuses native_authoritative even with marker,
+            # and refuses adopted_native when journal_path is inside rdir.
             with self.assertRaises(Refusal) as ctx:
+                (Path(wq_res["run_dir"]) / ".adoption-incomplete").write_text("leftover\n", encoding="utf-8")
+                rollback_manager_adoption(wq_root, run_ns)
+            self.assertEqual(ctx.exception.code, "rollback_refused")
+            (Path(wq_res["run_dir"]) / ".adoption-incomplete").unlink()
+            with self.assertRaises(Refusal) as ctx:
+                man_p = Path(wq_res["run_dir"]) / "manifest.json"
+                man = json.loads(man_p.read_text(encoding="utf-8"))
+                man["authority_mode"] = "adopted_native"
+                man_p.write_text(json.dumps(man), encoding="utf-8")
                 loc_p = Path(wq_res["run_dir"]) / "checkpoints" / "locator.json"
                 loc = json.loads(loc_p.read_text(encoding="utf-8"))
                 loc["mode"] = "adopted_native"
@@ -575,6 +600,21 @@ class WorkspaceManagerBindingTests(unittest.TestCase):
             empty_derived = rebuild_derived_status(ws_root, verify_artifacts=True)
             validate_derived_status(empty_derived)
             self.assertEqual(empty_derived["causal_order_status"], "empty")
+
+            # RS-D1CBC2: restore --mode read_only --authority-ref fails closed with exit 2.
+            rproc = subprocess.run(
+                [
+                    sys.executable, "-m", "manager_sensei", "workspace", "restore",
+                    "--archive-dir", str(ws_root), "--dest-sensei-dir", str(ws_root / "dst"),
+                    "--mode", "read_only", "--authority-ref", "auth:unused",
+                ],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(rproc.returncode, 2)
+            self.assertEqual(json.loads(rproc.stdout)["error"]["code"], "invalid_cli")
 
 
 if __name__ == "__main__":

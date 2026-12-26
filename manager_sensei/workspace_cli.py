@@ -202,6 +202,13 @@ def execute_workspace(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             archive_id=args.archive_id,
         ), 0
     if sub == "restore":
+        if args.mode == "read_only":
+            require(
+                not args.authority_ref,
+                "invalid_cli",
+                "--authority-ref is only valid with --mode writer_qualified.",
+                2,
+            )
         res = restore_manager_workspace_run(
             args.archive_dir,
             args.dest_sensei_dir,

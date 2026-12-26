@@ -1109,7 +1109,10 @@ def _read_jsonl_events(events_dir: Path) -> list[dict[str, Any]]:
             continue
         _require_regular_non_symlink_path(entry, allow_missing=False, expect_dir=False)
         if entry.suffix == ".jsonl":
-            raw_text = entry.read_text(encoding="utf-8")
+            try:
+                raw_text = entry.read_text(encoding="utf-8")
+            except UnicodeDecodeError as exc:
+                raise Refusal("corrupt_event_log", f"Event file {entry.name} contains invalid UTF-8.", 3) from exc
             for lineno, line in enumerate(raw_text.splitlines(), 1):
                 if not line.strip():
                     continue
@@ -1459,7 +1462,10 @@ def _validate_fixture_entry(entry: dict[str, Any], base_dir: Path) -> None:
             else:
                 validate_checkpoint(doc, run_dir=artifact_root, verify_bytes=True)
         elif kind == "events_jsonl":
-            raw_text = target.read_text(encoding="utf-8")
+            try:
+                raw_text = target.read_text(encoding="utf-8")
+            except UnicodeDecodeError as exc:
+                raise Refusal("corrupt_event_log", f"Event fixture {rel_path} contains invalid UTF-8.", 3) from exc
             evs = [parse(line.encode("utf-8")) for line in raw_text.splitlines() if line.strip()]
             order_events_causally(evs)
         elif kind == "capability_matrix":
