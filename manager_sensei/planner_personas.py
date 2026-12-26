@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from .core import Refusal, require, sha
+from .core import Refusal, canonical, require, sha
 from .planner_contracts import (
     ADVICE_INPUT_SCHEMA,
     ADVICE_OUTPUT_SCHEMA,
@@ -155,7 +155,12 @@ class ResolvedPersonaStage:
     optional: bool
     profile_sha256: str
     # Verified method text is for transport only. Public metadata contains references.
-    method_selection: dict[str, Any] | None = field(default=None, repr=False, compare=False)
+    _selection_bytes: bytes | None = field(default=None, repr=False, compare=False)
+
+    @property
+    def method_selection(self) -> dict[str, Any] | None:
+        """Give each consumer its own view of the frozen, verified selection."""
+        return json.loads(self._selection_bytes) if self._selection_bytes is not None else None
 
     def public_summary(self) -> dict[str, Any]:
         """Return redacted, non-secret stage metadata safe for receipts and explain output."""
@@ -178,14 +183,15 @@ class ResolvedPersonaStage:
             "optional": self.optional,
             "profile_sha256": self.profile_sha256,
         }
-        if self.method_selection:
+        selection = self.method_selection
+        if selection is not None:
             summary["method_guidance"] = {
                 "selected": [
                     {key: method[key] for key in ("skill_id", "version", "content_sha256")}
-                    for method in self.method_selection["selected"]
+                    for method in selection["selected"]
                 ],
                 "observed": [],
-                "omitted": [dict(item) for item in self.method_selection["omitted"]],
+                "omitted": [dict(item) for item in selection["omitted"]],
             }
         return summary
 
@@ -485,7 +491,7 @@ def resolve_effective_planning_workflow(
                 prompt_sha256=psha,
                 route=routes[sid],
                 qualified_skills=skills,
-                method_selection=selection,
+                _selection_bytes=canonical(selection) if selection is not None else None,
                 reads=reads,
                 deliver_to=None,
                 dependencies=deps,
@@ -623,7 +629,7 @@ def resolve_effective_planning_workflow(
                 prompt_sha256=psha,
                 route=routes[sid],
                 qualified_skills=skills,
-                method_selection=selection,
+                _selection_bytes=canonical(selection) if selection is not None else None,
                 reads=reads,
                 deliver_to=None,
                 dependencies=deps,

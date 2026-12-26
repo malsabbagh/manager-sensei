@@ -231,8 +231,32 @@ class TestPlannerPersonas(unittest.TestCase):
                     run_model_planner(_request(), planner_config=CFG, persona_overlay=overlay,
                                       persona_methods={"tech_lead": requests}, transport=transport)
                 self.assertEqual((error.exception.code, transport.calls), ("missing_required_method", []))
+                available = resolve_effective_planning_workflow(
+                    CFG, persona_overlay=overlay, persona_methods={"tech_lead": requests},
+                    method_pack=Path(__file__).resolve().parents[1] / "examples/skill-methods/pack",
+                ).stage_map()["tech_lead"]
+                self.assertEqual(available.qualified_skills, (skill,))
+                self.assertEqual([m["skill_id"] for m in available.method_selection["selected"]], [skill])
+                self.assertEqual(available.method_selection["omitted"], [])
         result = explain_planner_workflow(CFG, persona_overlay=overlay, persona_methods={"tech_lead": [optional]})
         self.assertEqual(result["stages"][-1]["method_guidance"]["omitted"][0]["reason"], "pack_not_provided")
+
+    def test_resolved_method_references_are_snapshots(self) -> None:
+        skill = "pstack.principle-prove-it-works"
+        pack = Path(__file__).resolve().parents[1] / "examples/skill-methods/pack"
+        workflow = resolve_effective_planning_workflow(
+            CFG, method_pack=pack, persona_methods={"product": [{"skill_id": skill}], "tech_lead": [{"skill_id": skill}]},
+        )
+        for stage_id, collection, key in (("product", "omitted", "reason"), ("tech_lead", "selected", "content_sha256")):
+            with self.subTest(stage_id=stage_id):
+                stage = workflow.stage_map()[stage_id]
+                before = stage.public_summary()
+                identity = _method_selection_digests(stage_id, stage.method_selection)
+                returned = stage.method_selection
+                returned[collection][0][key] = "changed outside the resolver"
+                returned[collection].clear()
+                self.assertEqual(stage.public_summary(), before)
+                self.assertEqual(_method_selection_digests(stage_id, stage.method_selection), identity)
 
     def test_equal_omissions_are_bound_to_each_receiving_persona(self) -> None:
         req = _request()
