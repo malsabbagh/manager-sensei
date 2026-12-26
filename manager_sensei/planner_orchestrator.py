@@ -132,20 +132,16 @@ _OPEN_ITEM_SPECS: dict[str, tuple[str, str]] = {
 
 
 def _method_selection_digest(selection: dict[str, Any] | None) -> str:
-    if not isinstance(selection, dict):
+    """Bind verified references in wire order and omission reasons in stable order."""
+    if selection is None:
         return sha({"selected": [], "omitted": []})
     return sha({
-        "persona": selection.get("persona"),
-        **({"omitted": selection["omitted"]} if selection.get("omitted") else {}),
+        "persona": selection["persona"],
         "selected": [
-            {
-                "skill_id": m.get("skill_id"),
-                "version": m.get("version"),
-                "content_sha256": m.get("content_sha256"),
-                "qualification_sha256": m.get("qualification_sha256"),
-            }
-            for m in (selection.get("selected") or ())
+            {key: method[key] for key in ("skill_id", "version", "content_sha256", "qualification_sha256")}
+            for method in selection["selected"]
         ],
+        "omitted": sorted((item["skill_id"], item["reason"]) for item in selection["omitted"]),
     })
 
 

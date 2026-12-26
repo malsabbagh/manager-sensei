@@ -14,7 +14,7 @@ from tempfile import TemporaryDirectory
 from manager_sensei.core import Refusal, sha
 from manager_sensei.initiative_schema import KNOWN_INITIATIVE_PROFILES
 from manager_sensei.planner_contracts import ADVICE_INPUT_SCHEMA, ADVICE_OUTPUT_SCHEMA
-from manager_sensei.planner_orchestrator import run_model_planner
+from manager_sensei.planner_orchestrator import _method_selection_digest, run_model_planner
 from manager_sensei.planner_personas import (
     DEFAULT_PLANNING_RECIPE_ID,
     EFFECTIVE_PLANNING_WORKFLOW_SCHEMA,
@@ -183,7 +183,22 @@ class TestPlannerPersonas(unittest.TestCase):
         methods = result["receipt"]["stage_receipts"][-1]["method_guidance"]
         self.assertEqual((methods["selected"], methods["observed"]), ([], []))
         self.assertEqual(methods["omitted"][0]["reason"], "pack_not_provided")
-        self.assertEqual(explain_planner_workflow(CFG, persona_overlay=overlay)["stages"][-1]["method_guidance"], methods)
+        explained = explain_planner_workflow(CFG, persona_overlay=overlay)["stages"][-1]
+        self.assertEqual(explained["method_guidance"], methods)
+        self.assertEqual(explained["qualified_skills"], [])
+        plain = explain_planner_workflow(CFG, persona_overlay=_specialist_overlay())["stages"][-1]
+        self.assertEqual(explained["profile_sha256"], plain["profile_sha256"])
+        replay, rc = run_model_planner(
+            req, planner_config=CFG, persona_overlay=overlay, prior_draft=result["draft"], transport=ScriptedTransport([]),
+        )
+        self.assertEqual((rc, replay["receipt"]["calls_made"]), (0, 0))
+        restored, rc = run_model_planner(
+            req, planner_config=CFG, persona_overlay=overlay, prior_draft=result["draft"],
+            method_pack=Path(__file__).resolve().parents[1] / "examples/skill-methods/pack",
+            transport=ScriptedTransport([_delivery(req, arch)]),
+        )
+        self.assertEqual((rc, restored["receipt"]["executed_stages"]), (0, ["tech_lead"]))
+        self.assertEqual(restored["receipt"]["stage_receipts"][0]["method_guidance"]["observed"][0]["skill_id"], skill)
         for alias in ("tech_lead", "planner_tech_lead"):
             named = {alias: [{"skill_id": skill, "required": True}]}
             for doc in (None, overlay, _specialist_overlay(tl_override={"qualified_skills": []})):
@@ -196,6 +211,23 @@ class TestPlannerPersonas(unittest.TestCase):
                 CFG, persona_methods=named, method_pack=Path(__file__).resolve().parents[1] / "examples/skill-methods/pack",
             )
             self.assertEqual(resolved["stages"][-1]["qualified_skills"], [skill])
+
+    def test_method_replay_identity_binds_references_and_reasons_only(self) -> None:
+        selected = {"skill_id": "approved", "version": "1", "content_sha256": "a" * 64,
+                    "qualification_sha256": "b" * 64, "text": "private body"}
+        omitted = [{"skill_id": "two", "reason": "unqualified_method", "detail": "unavailable"},
+                   {"skill_id": "one", "reason": "blocked_by_policy", "detail": "not available"}]
+        selection = {"persona": "planner_tech_lead", "selected": [selected], "omitted": omitted}
+        original = _method_selection_digest(selection)
+        selected["text"] = "changed body field with the same reference"
+        omitted[0]["detail"] = "different explanatory prose"
+        omitted.reverse()
+        self.assertEqual(_method_selection_digest(selection), original)
+        for key in ("content_sha256", "qualification_sha256"):
+            changed = {**selection, "selected": [{**selected, key: "c" * 64}]}
+            self.assertNotEqual(_method_selection_digest(changed), original)
+        omitted[0]["reason"] = "pack_not_provided"
+        self.assertNotEqual(_method_selection_digest(selection), original)
 
     def test_skills_cannot_borrow_a_different_receiver_or_hide_malformed_requests(self) -> None:
         skill = "pstack.principle-prove-it-works"

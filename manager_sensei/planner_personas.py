@@ -343,13 +343,12 @@ def _resolve_builtin_methods(
         require(required.issubset(skills), "missing_required_method",
                 f"Override for {stage_id!r} excludes a required method.", 3)
         requested = [{"skill_id": skill, "required": skill in required} for skill in skills]
-    else:
-        skills = tuple(r["skill_id"].strip() for r in requested)
     if not requested:
         return (), None
-    return skills, select_planner_persona_methods(
+    selection = select_planner_persona_methods(
         persona=persona, requested_methods=requested, pack_dir=method_pack,
     )
+    return tuple(m["skill_id"] for m in selection["selected"]), selection
 
 
 def load_persona_overlay(

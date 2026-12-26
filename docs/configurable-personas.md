@@ -91,8 +91,10 @@ An overlay's `qualified_skills` replaces the role's optional list, including
 `[]` to clear it. Omitting the field keeps the named list. A required request
 must remain present and pass verification before the first call. With no
 pack, optional requests report `pack_not_provided` and use the base prompt.
-For a requested method, inspect `method_guidance` in the explanation for
-selected references or omissions. Only a stage receipt can record guidance
+Only selected IDs appear in the effective profile's `qualified_skills`.
+Inspect `method_guidance` for selected references or omissions. Replay
+compares ordered method references and sorted omission IDs and reasons.
+It ignores explanatory prose. Only a stage receipt can record guidance
 observed in an outbound request. Neither output includes the method text.
 
 ## Zero-Call Inspection
