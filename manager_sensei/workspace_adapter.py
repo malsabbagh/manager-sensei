@@ -29,7 +29,7 @@ from .journal_evolution import (
     import_journal_archive,
 )
 from .planner_orchestrator import PLANNER_DRAFT_SCHEMA, run_model_planner
-from .planner_personas import load_persona_overlay
+from .planner_personas import load_persona_overlay, resolve_effective_planning_workflow
 from .review_exchange import journal_identity
 from .workspace_contract import (
     CONTRACT_VERSION,
@@ -392,11 +392,44 @@ _PLANNER_OPEN_ITEM_KEYS: dict[str, str] = {
 }
 
 
-def _extract_overlay_stage_metadata(persona_overlay: dict[str, Any] | Path | str | None) -> list[dict[str, Any]] | None:
+def _extract_overlay_stage_metadata(
+    persona_overlay: dict[str, Any] | Path | str | None,
+    *,
+    planner_config: dict[str, Any] | None = None,
+    inline_prompts: dict[str, str] | None = None,
+) -> tuple[list[dict[str, Any]], str] | None:
+    """Validate overlay, return (ordered stage metadata, overlay_sha256) using planner_personas."""
     if persona_overlay is None:
         return None
-    doc, _base_dir, _ov_sha = load_persona_overlay(persona_overlay)
+    doc, _base_dir, ov_sha = load_persona_overlay(persona_overlay)
+    if planner_config is not None:
+        wf = resolve_effective_planning_workflow(
+            planner_config,
+            persona_overlay=persona_overlay,
+            inline_prompts=inline_prompts,
+            require_credentials=False,
+        )
+        return (
+            [
+                {
+                    "stage_id": st.stage_id,
+                    "kind": st.kind,
+                    "optional": st.optional,
+                    "role": st.role,
+                    "deliver_to": st.deliver_to,
+                }
+                for st in wf.stages
+            ],
+            str(wf.overlay_sha256 or ov_sha),
+        )
     adds = doc.get("add") or []
+    for spec in adds:
+        if spec.get("before") not in ("architect", "tech_lead"):
+            raise Refusal(
+                "invalid_persona_graph",
+                f"Unsupported placement for specialist {spec.get('id')!r}: before must be 'architect' or 'tech_lead'.",
+                2,
+            )
     before_arch = [s for s in adds if s.get("before") == "architect"]
     before_tl = [s for s in adds if s.get("before") == "tech_lead"]
     meta: list[dict[str, Any]] = [
@@ -418,7 +451,7 @@ def _extract_overlay_stage_metadata(persona_overlay: dict[str, Any] | Path | str
             "role": str(s.get("role") or s["id"]),
         })
     meta.append({"stage_id": "tech_lead", "kind": "builtin", "optional": False, "role": "Tech Lead"})
-    return meta
+    return meta, ov_sha
 
 
 def _inline_prompts_digest(inline_prompts: dict[str, str] | None) -> str | None:
@@ -428,6 +461,12 @@ def _inline_prompts_digest(inline_prompts: dict[str, str] | None) -> str | None:
         isinstance(inline_prompts, dict),
         "invalid_persona_overlay",
         "inline_prompts must be a mapping of relative paths to text.",
+        2,
+    )
+    require(
+        bool(inline_prompts),
+        "invalid_cli",
+        "inline_prompts must not be empty when supplied.",
         2,
     )
     hashed: dict[str, str] = {}
@@ -448,7 +487,13 @@ def _resolve_planner_stage_order(
     receipt: dict[str, Any] | None = None,
     configured_stages: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
 ) -> tuple[list[str], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
-    """Resolve effective execution order, stage metadata, and receipt entries for all configured personas."""
+    """Resolve effective execution order, stage metadata, and receipt entries for all configured personas.
+
+    Precedence: ``draft["effective_recipe"]["stages"]`` is authoritative for ordering when
+    present; subsequent sources (``draft["ordered_stages"]``, ``draft["stage_order"]``,
+    ``receipt["ordered_stages"]``, ``configured_stages``) never reorder already-placed
+    stages and only insert missing stages before their next known successor.
+    """
     stage_meta: dict[str, dict[str, Any]] = {}
     stage_receipts_by_id: dict[str, dict[str, Any]] = {}
     if isinstance(receipt, dict):
@@ -615,13 +660,21 @@ def _planner_draft_progressed(
     prior_receipt: dict[str, Any] | None = None,
     next_receipt: dict[str, Any] | None = None,
 ) -> bool:
-    """Return True iff next_draft/next_receipt progressed in artifacts, plan digest, or hold/status state."""
+    """Return True iff next_draft/next_receipt progressed in artifacts, stage status/reason, plan digest, or hold state."""
+    prior_stages = prior_draft.get("stages") if isinstance(prior_draft.get("stages"), dict) else {}
     next_stages = next_draft.get("stages") if isinstance(next_draft.get("stages"), dict) else {}
     for sid in next_stages:
         next_dig = _planner_stage_artifact_digest(next_draft, sid)
         prior_dig = _planner_stage_artifact_digest(prior_draft, sid)
         if next_dig is not None and next_dig != prior_dig:
             return True
+        next_rec = next_stages.get(sid)
+        prior_rec = prior_stages.get(sid)
+        if isinstance(next_rec, dict):
+            next_meta = (next_rec.get("status"), next_rec.get("reason"))
+            prior_meta = (prior_rec.get("status"), prior_rec.get("reason")) if isinstance(prior_rec, dict) else (None, None)
+            if next_meta != (None, None) and next_meta != prior_meta:
+                return True
     if next_draft.get("effective_plan_digest") != prior_draft.get("effective_plan_digest"):
         return True
     # Also treat receipt status / held_at_stage / non-ok stage_receipt transitions as progress
@@ -1080,20 +1133,24 @@ def _persist_planner_resume(
 ) -> dict[str, Any]:
     """Failure-safe single persistence helper for planner resume revisions (completed or held)."""
     ckpt_dir = rdir / "checkpoints"
+    status_dir = rdir / "status"
     manifest_path = rdir / RUN_MANIFEST_FILENAME
     events_path = rdir / "events" / "events.jsonl"
-    tracked_paths = (
+    tracked_files: list[Path] = [
         manifest_path,
         events_path,
         ckpt_dir / PLANNER_DRAFT_FILENAME,
         ckpt_dir / PLANNER_RECEIPT_FILENAME,
         ckpt_dir / PLANNER_REVISION_FILENAME,
-    )
+    ]
+    if ckpt_dir.exists():
+        tracked_files.extend(sorted(ckpt_dir.glob(f"planner_*.rev{new_rev}.checkpoint.json")))
+    if status_dir.exists():
+        tracked_files.extend(sorted(p for p in status_dir.rglob("*") if p.is_file() and not p.is_symlink()))
     snapshots: dict[Path, bytes | None] = {
         p: (p.read_bytes() if (p.exists() and not p.is_symlink()) else None)
-        for p in tracked_paths
+        for p in tracked_files
     }
-    preexisting_new_ckpts = set(ckpt_dir.glob(f"planner_*.rev{new_rev}.checkpoint.json")) if ckpt_dir.exists() else set()
     try:
         p_out = _write_planner_draft_artifacts(
             rdir,
@@ -1125,10 +1182,14 @@ def _persist_planner_resume(
                 path.unlink(missing_ok=True)
             else:
                 _atomic_write_bytes(path, old_bytes)
-        if new_rev != prior_rev and ckpt_dir.exists():
+        if ckpt_dir.exists():
             for ckpt_file in ckpt_dir.glob(f"planner_*.rev{new_rev}.checkpoint.json"):
-                if ckpt_file not in preexisting_new_ckpts:
+                if ckpt_file not in snapshots:
                     ckpt_file.unlink(missing_ok=True)
+        if status_dir.exists():
+            for st_file in list(status_dir.rglob("*")):
+                if st_file.is_file() and not st_file.is_symlink() and st_file not in snapshots:
+                    st_file.unlink(missing_ok=True)
         raise
 
 
@@ -2126,12 +2187,14 @@ def resume_manager_run(
                 "Supplied planner_request source_requirement_sha256 does not match bound prior_draft.",
                 3,
             )
-        if isinstance(prior_draft.get("overlay_sha256"), str) and prior_draft["overlay_sha256"] and persona_overlay is None:
-            raise Refusal(
-                "invalid_cli",
-                "Bound planner draft uses a persona overlay; pass --persona-overlay to resume.",
-                2,
-            )
+        bound_overlay_sha = prior_draft.get("overlay_sha256")
+        if isinstance(bound_overlay_sha, str) and bound_overlay_sha:
+            if persona_overlay is None:
+                raise Refusal(
+                    "invalid_cli",
+                    "Bound planner draft uses a persona overlay; pass --persona-overlay to resume.",
+                    2,
+                )
         old_rev = int(rev_meta.get("revision") or 1)
         stored_inline_sha = rev_meta.get("inline_prompts_sha256")
         if stored_inline_sha is not None:
@@ -2160,7 +2223,28 @@ def resume_manager_run(
                 "Supplied inline_prompts digest does not match bound inline_prompts_sha256.",
                 3,
             )
-        configured_stages = _extract_overlay_stage_metadata(persona_overlay)
+        ov_info = _extract_overlay_stage_metadata(
+            persona_overlay,
+            planner_config=planner_config,
+            inline_prompts=inline_prompts,
+        )
+        configured_stages: list[dict[str, Any]] | None = None
+        actual_overlay_sha: str | None = None
+        if ov_info is not None:
+            configured_stages, actual_overlay_sha = ov_info
+        if isinstance(bound_overlay_sha, str) and bound_overlay_sha:
+            require(
+                actual_overlay_sha == bound_overlay_sha,
+                "stale_subject_ref",
+                f"Supplied persona_overlay digest {actual_overlay_sha} does not match bound overlay_sha256 {bound_overlay_sha}.",
+                3,
+            )
+        elif actual_overlay_sha is not None:
+            raise Refusal(
+                "stale_subject_ref",
+                f"Cannot supply persona_overlay ({actual_overlay_sha}) when bound planner draft has no overlay_sha256.",
+                3,
+            )
         res, code = run_model_planner(
             planner_request,
             planner_config=planner_config,
@@ -2221,7 +2305,7 @@ def resume_manager_run(
                 inline_prompts_sha256=incoming_inline_sha,
             )
         if code != 0 or not isinstance(draft_out, dict):
-            return {
+            held_resp = {
                 "mode": "planner_stage",
                 "status": "held",
                 "next_safe_action": "hold",
@@ -2234,9 +2318,12 @@ def resume_manager_run(
                 "exit_code": code,
                 "approvals_granted": 0,
             }
+            if actual_overlay_sha is not None:
+                held_resp["overlay_sha256"] = actual_overlay_sha
+            return held_resp
         if synced is None:
             synced = sync_manager_exports(root, run_namespace)
-        return {
+        ok_resp = {
             "mode": "planner_stage",
             "status": rcpt["status"],
             "revision": new_rev,
@@ -2249,6 +2336,9 @@ def resume_manager_run(
             "delivery_authorized": False,
             "derived_status": synced["derived_status"],
         }
+        if actual_overlay_sha is not None:
+            ok_resp["overlay_sha256"] = actual_overlay_sha
+        return ok_resp
 
     # Authoritative initiative v2 journal recovery.
     ok, err_code, _ = _verify_native_locator(locator, manifest)

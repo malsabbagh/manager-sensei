@@ -1340,6 +1340,111 @@ class WorkspacePlannerResumeTests(unittest.TestCase):
             self.assertEqual(prec_order, ["product", "alpha", "architect", "beta_opt", "tech_lead"])
             self.assertIs(prec_meta["beta_opt"]["optional"], True)
 
+            # RS-0CF520 & RS-08A94A: overlay A bound -> resume with overlay B (or overlay on non-overlay draft)
+            # fails closed with stale_subject_ref and 0 model calls.
+            ov_b = _specialist_overlay(stage_id="other_advisor", optional=True)
+            with patch.object(workspace_adapter, "run_model_planner", side_effect=AssertionError("must not call planner")):
+                with self.assertRaises(Refusal) as ctx_ov_swap:
+                    resume_manager_run(
+                        ws_root,
+                        inl_ns,
+                        planner_config=cfg_inline,
+                        persona_overlay=ov_b,
+                        inline_prompts=inline_v1,
+                    )
+            self.assertEqual(ctx_ov_swap.exception.code, "stale_subject_ref")
+            with patch.object(workspace_adapter, "run_model_planner", side_effect=AssertionError("must not call planner")):
+                with self.assertRaises(Refusal) as ctx_ov_intro:
+                    resume_manager_run(
+                        ws_root,
+                        ns,
+                        planner_config=CFG,
+                        persona_overlay=ov_b,
+                    )
+            self.assertEqual(ctx_ov_intro.exception.code, "stale_subject_ref")
+
+            # RS-7EC89C: empty inline_prompts={} rejected cleanly with invalid_cli.
+            with self.assertRaises(Refusal) as ctx_empty_inl:
+                resume_manager_run(
+                    ws_root,
+                    ns,
+                    planner_config=CFG,
+                    inline_prompts={},
+                )
+            self.assertEqual(ctx_empty_inl.exception.code, "invalid_cli")
+
+            # RS-0E00E5: _planner_draft_progressed detects stage status/reason change without artifact digest change.
+            base_d = {"stages": {"architect": {"status": "pending"}}, "effective_plan_digest": None}
+            held_d = {"stages": {"architect": {"status": "held", "reason": "needs_input"}}, "effective_plan_digest": None}
+            self.assertTrue(workspace_adapter._planner_draft_progressed(base_d, held_d))
+            self.assertFalse(workspace_adapter._planner_draft_progressed(held_d, copy.deepcopy(held_d)))
+
+            # RS-4CCE61 / RS-EF40B7: same-revision overwrite rollback restores existing revN checkpoint AND status/.
+            same_rev_ckpt = p2h_rdir / "checkpoints" / "planner_product.rev2.checkpoint.json"
+            same_rev_before = same_rev_ckpt.read_bytes()
+            status_file = p2h_rdir / "status" / "derived-status.json"
+            status_before = status_file.read_bytes()
+            with (
+                patch.object(workspace_adapter, "sync_manager_exports", side_effect=RuntimeError("sync-fail")),
+                self.assertRaisesRegex(RuntimeError, "sync-fail"),
+            ):
+                workspace_adapter._persist_planner_resume(
+                    ws_root,
+                    p2h_rdir,
+                    workspace_id=bound_p2h["workspace_id"],
+                    run_namespace=p2h_ns,
+                    manifest=copy.deepcopy(json.loads(rb_man_before.decode("utf-8"))),
+                    new_rev=2,
+                    prior_rev=2,
+                    draft=res_ok["draft"],
+                    receipt=res_ok["receipt"],
+                    planner_request=req,
+                    clarifications=None,
+                    configured_stages=None,
+                )
+            self.assertEqual(same_rev_ckpt.read_bytes(), same_rev_before)
+            self.assertEqual(status_file.read_bytes(), status_before)
+
+            # RS-17FC9B / RS-6B386B: real sync_manager_exports fails closed on a corrupt CURRENT-revision checkpoint.
+            orig_cur_bytes = same_rev_ckpt.read_bytes()
+            same_rev_ckpt.write_bytes(b"{corrupt-current-rev2")
+            with self.assertRaises(Refusal):
+                sync_manager_exports(ws_root, p2h_ns)
+            same_rev_ckpt.write_bytes(orig_cur_bytes)
+
+            # RS-CB942F: _write_planner_draft_artifacts is NEVER called when should_persist is False.
+            with patch.object(
+                workspace_adapter,
+                "run_model_planner",
+                return_value=(
+                    {
+                        "draft": copy.deepcopy(res_inl_hold["draft"]),
+                        "receipt": {
+                            "status": "needs_owner_clarification",
+                            "held_at_stage": "sec_advisor",
+                            "executed_stages": ["sec_advisor"],
+                            "reused_stages": ["product", "architect"],
+                            "calls_made": 1,
+                        },
+                    },
+                    3,
+                ),
+            ), patch.object(
+                workspace_adapter,
+                "_write_planner_draft_artifacts",
+                side_effect=AssertionError("must not write artifacts on repeated hold"),
+            ) as write_mock:
+                rep_no_write = resume_manager_run(
+                    ws_root,
+                    ih_ns,
+                    planner_config=cfg_inline,
+                    persona_overlay=ov,
+                    inline_prompts=inline_v1,
+                )
+            write_mock.assert_not_called()
+            self.assertEqual(rep_no_write["revision"], ih_rev_before)
+            self.assertEqual(rep_no_write["previous_revision"], ih_rev_before)
+
 
 if __name__ == "__main__":
     unittest.main()
