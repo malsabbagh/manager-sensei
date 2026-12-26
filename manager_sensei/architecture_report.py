@@ -1,6 +1,6 @@
 """Pure projection of retained native evidence, with no gate or write authority."""
-from collections import Counter
 import json
+from collections import Counter
 
 from .architecture import digest
 from .architecture_adapter import retained
@@ -50,12 +50,13 @@ def report(db, name, previous=None):
     pins = {p["repo_id"]: p for p in run["snapshot"]}
     repos, coverage, findings, gaps = [], [], [], list(run["gaps"])
     for rid, row in subjects(db, run).items():
+        tool = json.loads(row["tool"]) if row["tool"] else None
         native = retained(row)
         repos.append(dict(repo_id=rid, pin=pins.get(rid), state=row["state"],
                           request_sha256=digest(json.loads(row["request"])), receipt_sha256=row["raw_sha"],
                           report_digest=native and native["report_digest"],
                           analyzer_version=native and native["analyzer_version"],
-                          producer=json.loads(row["tool"]) if row["tool"] else None))
+                          producer={k: tool[k] for k in ("sha256", "source", "capability_sha256") if k in tool} if tool else None))
         if native:
             coverage.extend(native["coverage"])
             findings.extend(native["findings"])
@@ -98,8 +99,8 @@ def report(db, name, previous=None):
 
 def markdown(data):
     lines = [f"# {data['project_id']} · {data['run_id']} · {data['conclusion']}",
-             "", f"Advisory only. {data['assessed']}/{data['required']} scopes assessed. "
-             "Unassessed patterns count once when file coverage is unavailable. Severity unspecified.",
+             "", (f"Advisory only. {data['assessed']}/{data['required']} scopes assessed. "
+             "Unassessed patterns count once when file coverage is unavailable. Severity unspecified."),
              f"Baseline {data['baseline_revision']} `{data['baseline_digest']}`  ",
              f"{data['evaluated_at']} · {data['profile']} · {data['mode']}", "", "## Repositories"]
     for r in data["repositories"]:

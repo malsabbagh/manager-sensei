@@ -1,8 +1,8 @@
 """A dedicated local architecture journal. No initiative or delivery writes."""
-from contextlib import contextmanager
 import json
-from pathlib import Path
 import sqlite3
+from contextlib import contextmanager
+from pathlib import Path
 
 from .architecture import check, digest, identifier, request
 from .core import canonical, require, string

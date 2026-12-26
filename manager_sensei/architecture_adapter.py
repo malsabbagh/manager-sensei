@@ -1,14 +1,14 @@
 """Narrow ReviewSensei architecture-audit adapter, separate from PR review."""
 import json
-from pathlib import Path
 import shutil
 import tempfile
+from pathlib import Path
 
 from .architecture import check, digest, request
 from .architecture_cadence import qualify
 from .architecture_evidence import raw_hash, validate
 from .architecture_store import journal, read_run, subjects
-from .core import Refusal, canonical, parse, require
+from .core import Refusal, canonical, load_bytes, parse, require
 from .native import file_digest
 from .review_adapter import isolated_call
 
@@ -78,7 +78,7 @@ def capability(executable, cwd):
     code, help_text = isolated_call(tool, ["architecture-audit", "--help"], cwd, timeout=15)
     require(code == 0 and all(opt in help_text for opt in (b"--request", b"--repo", b"--approved-baseline")),
             "unsupported", "Installed ReviewSensei lacks the advisory architecture operation.", 3)
-    return tool | dict(capability_sha256=raw_hash(help_text))
+    return tool | dict(capability_sha256=raw_hash(help_text), receipt_file=b"--receipt" in help_text)
 
 
 def dispatch(path, name, executable, *, retry=False, cache=None):
@@ -87,6 +87,22 @@ def dispatch(path, name, executable, *, retry=False, cache=None):
     m = run["manifest"]
     allowed = {"ready", "unsupported"} | ({"partial", "invalid"} if retry else set())
     for rid in sorted(m["locations"]):
+        with journal(path, readonly=True) as db:
+            saved = subjects(db, run)[rid]
+        if saved["state"] == "reserved":
+            # Read only the producer's original output. A missing or unfinished
+            # file cannot release a reservation or authorize a second call.
+            receipt = json.loads(saved["tool"]).get("receipt")
+            if receipt:
+                try:
+                    raw = load_bytes(receipt)
+                    validate(raw, request(run, rid), m["locations"], parse(raw)["report_digest"])
+                except (OSError, Refusal, KeyError, TypeError, ValueError, AttributeError, RecursionError):
+                    continue
+                settle(path, name, rid, raw, None, native=True)
+            continue
+        if saved["state"] not in allowed:
+            continue
         with tempfile.TemporaryDirectory(prefix="manager-architecture-") as cwd:
             with journal(path) as db:
                 row = subjects(db, run)[rid]
@@ -104,6 +120,14 @@ def dispatch(path, name, executable, *, retry=False, cache=None):
                 for repo, root in sorted(m["locations"].items()):
                     if Path(root).is_dir():
                         args.extend(["--repo", f"{repo}={root}"])
+                if tool["receipt_file"]:
+                    parent = Path(str(Path(path).resolve()) + ".runs")
+                    parent.mkdir(mode=0o700, exist_ok=True)
+                    receipt = Path(tempfile.mkdtemp(dir=parent)) / "review.json"
+                    tool["receipt"] = str(receipt)
+                    args.extend(["--receipt", str(receipt)])
+                if run["mode"] == "full":
+                    args.append("--full")
                 if cache:
                     args.extend(["--cache", str(Path(cache).resolve())])
                 tool.update(profile=m["profile"], request_sha256=raw_hash(row["request"]), argv=args)
@@ -114,6 +138,11 @@ def dispatch(path, name, executable, *, retry=False, cache=None):
             except (OSError, Refusal):
                 continue  # A lost outcome is never relaunched by resume.
             if code == 0:
+                if tool.get("receipt"):
+                    try:
+                        raw = load_bytes(tool["receipt"])
+                    except (OSError, Refusal):
+                        continue
                 settle(path, name, rid, raw, None, native=True)
             else:
                 with journal(path) as db:

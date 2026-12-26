@@ -1,14 +1,14 @@
 """Public R1 exchange and two-real-repository controls, also run against wheels."""
-from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
-from pathlib import Path
 import runpy
 import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 FIX = ROOT / "examples/architecture"
@@ -56,7 +56,7 @@ class Project(unittest.TestCase):
         cmd = [MANAGER] if MANAGER else [sys.executable, "-m", "manager_sensei"]
         db = [] if action == "validate" else ["--db", self.db]
         p = subprocess.run([*cmd, "architecture", action, *db, *args],
-                           cwd=self.root if MANAGER else ROOT, capture_output=True, text=True)
+                           cwd=self.root if MANAGER else ROOT, capture_output=True, text=True, check=False)
         self.assertEqual(p.returncode, code, (action, args, p.stdout[:1800], p.stderr))
         envelope = json.loads(p.stdout)
         return envelope.get("data", envelope.get("error"))

@@ -5,7 +5,7 @@ import hashlib
 import os
 import re
 import subprocess
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from fnmatch import fnmatchcase
 from pathlib import Path
 
@@ -24,10 +24,10 @@ def check(ok, message):
 
 def instant(value=None):
     if value is None:
-        return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     string(value, "UTC timestamp")
     try:
-        parsed = datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+        parsed = datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
     except ValueError as exc:
         raise Refusal("invalid_timestamp", "Expected UTC YYYY-MM-DDTHH:MM:SSZ.") from exc
     check(parsed.strftime("%Y-%m-%dT%H:%M:%SZ") == value, "Noncanonical UTC instant.")
@@ -141,6 +141,7 @@ def validate_policy(b):
         check(rule and rule["repo_id"] == ex["repo_id"] and key not in scopes
               and any(matches(ex["path"], p) for p in rule["scope"]), "Invalid exception scope.")
         scopes.add(key)
+        string(ex["expires_at"], "expiry")
         instant(ex["expires_at"])
         string(ex["owner"], "exception owner")
         string(ex["rationale"], "exception rationale")
@@ -151,6 +152,8 @@ def manifest(path):
     from .architecture_cadence import validate_cadence
 
     m = load(path)
+    if isinstance(m, dict):
+        m.setdefault("cadence", {})
     closed(m, ("schema", "baseline", "locations", "profile", "cadence"), "project manifest")
     check(m["schema"] == MANIFEST and m["profile"] in PROFILES, "Unsupported manifest or profile.")
     repos = validate_policy(m["baseline"])

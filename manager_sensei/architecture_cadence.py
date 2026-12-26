@@ -1,8 +1,8 @@
 """External ticks, never a scheduler. Discovery and qualification are independent."""
 import calendar
-from datetime import datetime, timedelta
 import re
 import subprocess
+from datetime import datetime, timedelta
 
 from .architecture import OID, branch, check, epoch, git, instant, snapshot
 from .architecture_store import active, freeze, lookup, read_run, subjects
@@ -18,6 +18,7 @@ def validate_cadence(c, repos):
     if "every" in c:
         check(type(c["every"]) is int and c["every"] > 0, "Expected positive PR threshold.")
         check("since" in c, "Merge enrollment requires a UTC lower bound.")
+        check(c["since"] is not None, "Expected UTC enrollment instant.")
         instant(c["since"])
     else:
         check(not {"github", "since"}.intersection(c), "Merge enrollment requires every.")
@@ -71,6 +72,7 @@ def events(pages, default, since):
               and type(page["items"]) is list, "Incomplete merge page sequence.")
         for row in page["items"]:
             closed(row, ("number", "state", "base", "merged_at", "merge_commit_sha"), "pull request")
+            check(row["state"] in ("open", "closed") and isinstance(row["base"], str), "Invalid PR state.")
             if row["state"] != "closed" or row["merged_at"] is None or row["base"] != default:
                 continue
             if instant(row["merged_at"]) < since:
@@ -136,7 +138,8 @@ def included(db, run):
     heads = {r["repo_id"]: r["commit"] for r in run["snapshot"]}
     for row in db.execute("SELECT * FROM merge_event WHERE covered_by IS NULL ORDER BY repo,number"):
         rid = row["repo"]
-        if rid in heads and ancestor(m["locations"][rid], row["oid"], heads[rid]):
+        if (rid in heads and "every" in m["cadence"] and row["merged"] >= m["cadence"]["since"]
+                and ancestor(m["locations"][rid], row["oid"], heads[rid])):
             yield rid, row["number"]
 
 
