@@ -186,6 +186,64 @@ class Project(unittest.TestCase):
         self.assertIn("import_error", self.admit("gap", sign(native), code=3))
         self.assertIsNone(self.cli("ledger")["last_qualified"])
 
+    def test_unmatched_scope_requires_an_explicit_gap(self):
+        b = fixture("clean.request")["baseline"]
+        b["rules"][0]["scope"] = ["absent/*.py"]
+        self.enroll(policy=b)
+        self.freeze("unmatched")
+        source = self.export("unmatched")
+        if REVIEW:
+            native = json.loads(subprocess.check_output([
+                REVIEW, "architecture-audit", "--request", source, "--repo", f"app={self.app}",
+                "--approved-baseline", sha(b), "--format", "json", "--full"], cwd=self.root))
+        else:
+            native = fixture("clean.report")
+            native.update(request_digest=sha(json.loads(source.read_bytes())), baseline_digest=sha(b),
+                          execution="partial", conclusion="incomplete")
+            native["coverage"][0].update(scope="absent/*.py", status="unknown",
+                                         reason="unmatched_scope", evidence=[])
+            sign(native)
+        data = self.admit("unmatched", native, code=3)
+        self.assertEqual(data["repositories"][0]["state"], "partial")
+        self.assertEqual(data["coverage"][0]["reason"], "unmatched_scope")
+        native["coverage"][0].update(status="assessed", reason="",
+                                      evidence=fixture("clean.report")["coverage"][0]["evidence"])
+        native.update(execution="completed", conclusion="aligned")
+        self.assertIn("import_error", self.admit("unmatched", sign(native), code=3))
+        self.assertIsNone(self.cli("ledger")["last_qualified"])
+
+    def test_changed_enrollment_and_missing_receipt_digest_are_refused(self):
+        self.enroll()
+        self.freeze("audit")
+        self.admit("audit", "clean")
+        with closing(sqlite3.connect(self.db)) as db:
+            original = db.execute("SELECT manifest FROM approval").fetchone()[0]
+            for key, value in (("locations", {"app": str(self.peer)}), ("cadence", {"calendar": "weekly"})):
+                changed = dict(json.loads(original), **{key: value})
+                with db:
+                    db.execute("UPDATE approval SET manifest=?",
+                               (json.dumps(changed, sort_keys=True, separators=(",", ":")).encode(),))
+                self.assertEqual(self.cli("due", code=2)["message"], "Changed enrollment manifest.")
+                self.status("audit", code=2)
+            with db:
+                db.execute("UPDATE approval SET manifest=?", (original,))
+                db.execute("UPDATE subject SET raw_sha=NULL")
+            self.assertEqual(self.status("audit", code=2)["message"], "Corrupt retained receipt.")
+
+    def test_unknown_review_exit_cannot_authorize_retry(self):
+        self.enroll()
+        self.freeze("unknown")
+        tool = self.root / "review"
+        count = self.root / "count"
+        tool.write_text("#!/bin/sh\nif [ \"$2\" = --help ]; then echo '--request --repo --approved-baseline'; "
+                        "exit 0; fi\necho call >> '" + str(count) + "'\nexit 3\n")
+        tool.chmod(0o700)
+        for _ in range(2):
+            data = self.cli("resume", "--run-id", "unknown", "--review", tool, "--retry-incomplete", code=3)
+            self.assertEqual(data["gaps"][0]["reason"], "review_exit_3")
+        self.assertEqual(count.read_text(), "call\n")
+        self.assertTrue(self.admit("unknown", "clean")["complete"])
+
     def test_offline_discovery_diagnostics(self):
         self.two()
         def gaps():
@@ -498,13 +556,15 @@ raise SystemExit(cli.main())
         # read-only gh stand-in returning already projected GitHub pages.
         tool = self.root / "gh"
         tool.write_text("#!/bin/sh\n" +
+            "test -z \"$GIT_PREFIX\" && test -z \"$PYTHONUNBUFFERED\" || exit 1\n" +
             "test \"$1\" = api && test \"$3\" = --jq || exit 1\n" +
             "case \"$2\" in\n" +
             "  repos/team/demo/pulls*page=1) echo '" + json.dumps([event]*100) + "';;\n" +
             "  repos/team/demo/pulls*page=2) echo '" + json.dumps([other]) + "';;\n" +
             "  *) exit 1;;\nesac\n")
         tool.chmod(0o700)
-        with patch.dict(os.environ, {"PATH": str(self.root) + os.pathsep + os.environ["PATH"]}):
+        with patch.dict(os.environ, {"PATH": str(self.root) + os.pathsep + os.environ["PATH"],
+                                     "GIT_PREFIX": "unrelated", "PYTHONUNBUFFERED": "0"}):
             self.assertEqual(self.cli("due", "--at", AT)["reasons"], ["threshold"])
             tool.write_text("#!/bin/sh\nexit 1\n")
             held = self.cli("due", "--at", AT, code=3)

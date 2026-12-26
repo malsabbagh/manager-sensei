@@ -63,7 +63,10 @@ envelope. The optional Markdown output and exports require new file names.
 - Keep one private architecture SQLite journal per project, separate from all
   delivery and initiative state. Keep its sibling `.runs` directory and any
   Review cache outside the audited trees. No migration or sharing across
-  machines is implied. The journal stores immutable decisions and run snapshots,
+  machines is implied. Journal format 14102 binds the full enrollment manifest
+  as well as the baseline. Keep any earlier development journal with its original
+  build and approve a fresh journal for this version. R1 file exchange is unchanged.
+  The journal stores immutable decisions and run snapshots,
   per-repo reservations, original request/report bytes and execution history.
   Manager uses the existing 1 MiB transport limit for each JSON input or
   producer output. Oversize or unsupported evidence cannot establish alignment.
@@ -75,7 +78,8 @@ envelope. The optional Markdown output and exports require new file names.
   scopes, stable finding IDs and source/peer blobs and lines. Review alone
   evaluates rules. The report digest excludes only its own field. File hashes
   in the follow-up envelope instead bind the exact exported bytes.
-- Only fully covered runs qualify, including completed drift. Every missing
+- Only fully covered runs qualify, including completed drift. A scope with
+  zero matches remains a gap under its original pattern. It cannot be assessed. Every missing
   required boundary, unavailable repo, unreadable rule, incompatible analyzer
   or invalid receipt remains visible. R1 provides dispositions and no severity
   scale. Manager preserves observations and exceptions without inventing a

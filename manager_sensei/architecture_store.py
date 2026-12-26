@@ -8,10 +8,10 @@ from .architecture import check, digest, identifier, request
 from .core import canonical, require, string
 from .initiative_store import check_journal_path
 
-_VERSION = 14101
+_VERSION = 14102
 _TABLES = (
     """CREATE TABLE approval(revision TEXT PRIMARY KEY, policy TEXT UNIQUE, manifest BLOB,
-                               owner TEXT, authority_ref TEXT)""",
+                               owner TEXT, authority_ref TEXT, manifest_digest TEXT NOT NULL)""",
     """CREATE TABLE audit(run TEXT PRIMARY KEY, revision TEXT, evaluated TEXT,
                           snapshot BLOB, identity TEXT, qualified INTEGER DEFAULT 0)""",
     "CREATE TABLE alias(name TEXT PRIMARY KEY, run TEXT)",
@@ -48,12 +48,19 @@ def journal(path, *, create=False, readonly=False):
         db.close()
 
 
-def active(db):
-    row = db.execute("SELECT * FROM approval ORDER BY rowid DESC LIMIT 1").fetchone()
+def approved_manifest(row):
     require(row, "missing_approval", "Owner approval required.")
     m = json.loads(row["manifest"])
-    check(digest(m["baseline"]) == row["policy"], "Baseline digest mismatch.")
+    check(row["manifest"] == canonical(m) and digest(m) == row["manifest_digest"],
+          "Changed enrollment manifest.")
+    b = m["baseline"]
+    check(digest(b) == row["policy"] and b["revision"] == row["revision"]
+          and b["approved_by"] == row["owner"], "Baseline approval mismatch.")
     return m
+
+
+def active(db):
+    return approved_manifest(db.execute("SELECT * FROM approval ORDER BY rowid DESC LIMIT 1").fetchone())
 
 
 def approve(db, m, owner, authority, expected):
@@ -70,8 +77,8 @@ def approve(db, m, owner, authority, expected):
             return dict(revision=b["revision"], approved=expected)
         check(not db.execute("SELECT 1 FROM approval WHERE revision=?", (b["revision"],)).fetchone(),
               "Baseline revision already used.")
-    db.execute("INSERT INTO approval VALUES(?,?,?,?,?)",
-               (b["revision"], expected, canonical(m), owner, authority))
+    db.execute("INSERT INTO approval VALUES(?,?,?,?,?,?)",
+               (b["revision"], expected, canonical(m), owner, authority, digest(m)))
     return dict(revision=b["revision"], approved=expected)
 
 
@@ -82,8 +89,8 @@ def lookup(db, name):
         return None
     run = json.loads(row["snapshot"])
     check(row["identity"] == digest(run) and run["run_id"] == row["run"], "Snapshot digest mismatch.")
-    approved = db.execute("SELECT manifest FROM approval WHERE revision=?", (row["revision"],)).fetchone()
-    check(approved and approved[0] == canonical(run["manifest"]), "Unapproved snapshot.")
+    approved = db.execute("SELECT * FROM approval WHERE revision=?", (row["revision"],)).fetchone()
+    check(canonical(approved_manifest(approved)) == canonical(run["manifest"]), "Unapproved snapshot.")
     return run
 
 

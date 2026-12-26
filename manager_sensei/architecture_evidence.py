@@ -26,12 +26,15 @@ def inventory(root, subject):
 
 
 def expected_scopes(rules, files):
-    required = set()
+    required, unmatched = set(), set()
     for rule in rules.values():
         for pattern in rule["scope"]:
             paths = {p for p in files if matches(p, pattern)}
-            required.update((rule["rule_id"], path) for path in paths or {pattern})
-    return required
+            if not paths:
+                # R1 retains an unmatched pattern as an explicit unknown row.
+                unmatched.add((rule["rule_id"], pattern))
+            required.update((rule["rule_id"], path) for path in paths)
+    return required | unmatched, unmatched
 
 
 def validate(raw, req, locations, expected_digest):
@@ -80,7 +83,7 @@ def validate(raw, req, locations, expected_digest):
 
     inventory_hash = digest(sorted([path, *meta] for path, meta in files(rid).items()))
     rules = {r["rule_id"]: r for r in b["rules"] if r["repo_id"] == rid}
-    expected = expected_scopes(rules, files(rid))
+    expected, unmatched = expected_scopes(rules, files(rid))
     coverage = {}
     inventory_gaps = set()
     check(type(report["coverage"]) is list and type(report["findings"]) is list, "Invalid coverage.")
@@ -103,6 +106,9 @@ def validate(raw, req, locations, expected_digest):
         rule = rules[key[0]]
         kind = "boundary" if rule["kind"] in ("contract", "no_cycles") else "module"
         check(row["kind"] == kind, "Wrong coverage kind.")
+        if key in unmatched:
+            check(row["status"] != "assessed" and not row["evidence"],
+                  "An unmatched scope cannot be assessed.")
         if row["status"] == "assessed" or row["evidence"]:
             anchors(row["evidence"], key[1], rule)
         if row["status"] != "assessed":
@@ -133,7 +139,8 @@ def validate(raw, req, locations, expected_digest):
             check(disposition == "approved_exception" and f["exception_id"] == exception,
                   "Missing or incorrect active exception.")
         drift |= disposition == "confirmed_drift"
-    rules_complete = bool(expected) and all(coverage[key]["status"] == "assessed" for key in expected)
+    rules_complete = bool(expected) and not unmatched and all(
+        coverage[key]["status"] == "assessed" for key in expected)
     complete = rules_complete and not inventory_gaps
     check(report["execution"] == ("completed" if complete else "partial") and
           report["conclusion"] == (("drift" if drift else "aligned") if complete else "incomplete"),

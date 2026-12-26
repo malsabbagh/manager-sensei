@@ -1,5 +1,6 @@
 """External ticks, never a scheduler. Discovery and qualification are independent."""
 import calendar
+import os
 import re
 import subprocess
 from datetime import datetime, timedelta
@@ -49,11 +50,14 @@ def ancestor(path, oid, head):
 
 def github_pages(slug):
     """Rescan closed PRs, including delayed events older than the high water mark."""
+    # Keep gh's normal credentials and PATH, independent of the caller's
+    # Git repository or Python interpreter configuration.
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "PYTHON"))}
     pages = []
     for n in range(1, 10001):
         url = f"repos/{slug}/pulls?state=closed&sort=created&direction=asc&per_page=100&page={n}"
         query = "[.[] | {number,state,base:.base.ref,merged_at,merge_commit_sha}]"
-        raw = subprocess.check_output(["gh", "api", url, "--jq", query], timeout=60,
+        raw = subprocess.check_output(["gh", "api", url, "--jq", query], timeout=60, env=env,
                                       stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
         rows = parse(raw)
         check(type(rows) is list and len(rows) <= 100, "Invalid merge page.")
