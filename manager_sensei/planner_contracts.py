@@ -21,6 +21,8 @@ ARCHITECTURE_INPUT_SCHEMA = "sensei.manager.architecture-input/1.0"
 ARCHITECTURE_PROPOSAL_SCHEMA = "sensei.manager.architecture-proposal/1.0"
 DELIVERY_INPUT_SCHEMA = "sensei.manager.delivery-input/1.0"
 DELIVERY_PLAN_SCHEMA = "sensei.manager.delivery-plan/1.0"
+ADVICE_INPUT_SCHEMA = "sensei.manager.advice-input/1.0"
+ADVICE_OUTPUT_SCHEMA = "sensei.manager.advice/1.0"
 STAGE_RECEIPT_SCHEMA = "sensei.manager.stage-receipt/1.0"
 PLANNER_RUN_RECEIPT_SCHEMA = "sensei.manager.planner-run-receipt/1.0"
 
@@ -318,6 +320,8 @@ def resolve_stage_routes(
     *,
     env: dict[str, str] | None = None,
     require_credentials: bool = True,
+    extra_stages: tuple[str, ...] = (),
+    stage_route_overrides: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, ResolvedStageRoute]:
     """Resolve and validate one effective route per planning stage with zero hidden fallback."""
     inner = _unwrap_planner_config(config)
@@ -334,9 +338,10 @@ def resolve_stage_routes(
     extra_def = set(default_cfg.keys()) - _ROUTE_KEYS
     require(not extra_def, "invalid_planner_config", f"Unknown planner.default keys: {', '.join(sorted(extra_def))}.", 2)
 
+    all_stages: tuple[str, ...] = tuple(dict.fromkeys((*PLANNER_STAGES, *extra_stages)))
     stages_cfg = inner.get("stages") or {}
     require(isinstance(stages_cfg, dict), "invalid_planner_config", "planner.stages must be a JSON object.", 2)
-    unknown_stages = set(stages_cfg.keys()) - set(PLANNER_STAGES)
+    unknown_stages = set(stages_cfg.keys()) - set(all_stages)
     require(
         not unknown_stages,
         "unavailable_route",
@@ -344,33 +349,38 @@ def resolve_stage_routes(
         3,
     )
 
+    overlay_routes = stage_route_overrides or {}
     budget = build_planner_budget(config)
     active_env = os.environ if env is None else env
     resolved: dict[str, ResolvedStageRoute] = {}
 
-    for stage in PLANNER_STAGES:
-        override = stages_cfg.get(stage)
-        if override is not None:
-            require(isinstance(override, dict), "invalid_planner_config", f"planner.stages.{stage} must be a JSON object.", 2)
-            extra_ov = set(override.keys()) - _ROUTE_KEYS
+    for stage in all_stages:
+        effective = dict(default_cfg)
+        overridden = False
+        for layer_label, layer in (
+            (f"planner.stages.{stage}", stages_cfg.get(stage)),
+            (f"overlay.route.{stage}", overlay_routes.get(stage)),
+        ):
+            if layer is None:
+                continue
+            require(isinstance(layer, dict), "invalid_planner_config", f"{layer_label} must be a JSON object.", 2)
+            extra_ov = set(layer.keys()) - _ROUTE_KEYS
             require(
                 not extra_ov,
                 "invalid_planner_config",
-                f"Unknown planner.stages.{stage} keys: {', '.join(sorted(extra_ov))}.",
+                f"Unknown {layer_label} keys: {', '.join(sorted(extra_ov))}.",
                 2,
             )
-            effective = {**default_cfg, **override}
+            prev_provider = effective.get("provider")
+            effective = {**effective, **layer}
             # Changing provider without explicitly specifying endpoint/api_key_env must not inherit
-            # the default provider's endpoint or credential variable name.
-            if "provider" in override and override["provider"] != default_cfg.get("provider"):
-                if "endpoint" not in override:
+            # the previous layer's endpoint or credential variable name.
+            if "provider" in layer and layer["provider"] != prev_provider:
+                if "endpoint" not in layer:
                     effective.pop("endpoint", None)
-                if "api_key_env" not in override:
+                if "api_key_env" not in layer:
                     effective.pop("api_key_env", None)
             overridden = True
-        else:
-            effective = dict(default_cfg)
-            overridden = False
 
         provider = effective.get("provider")
         require(
@@ -441,17 +451,27 @@ def resolve_stage_routes(
     return resolved
 
 
-def validate_stage_input_envelope(envelope: dict[str, Any], *, expected_stage: str | None = None) -> dict[str, Any]:
+def validate_stage_input_envelope(
+    envelope: dict[str, Any],
+    *,
+    expected_stage: str | None = None,
+    expected_schema: str | None = None,
+    allow_custom_stage: bool = False,
+) -> dict[str, Any]:
     """Validate the closed common stage input envelope ``sensei.manager.<stage>-input/1.0``."""
     closed(envelope, ENVELOPE_FIELDS, "stage_input_envelope")
     stage = envelope["stage"]
-    require(stage in PLANNER_STAGES, "invalid_contract", f"Unknown planner stage: {stage!r}.", 2)
+    if not allow_custom_stage:
+        require(stage in PLANNER_STAGES, "invalid_contract", f"Unknown planner stage: {stage!r}.", 2)
+    else:
+        require(isinstance(stage, str) and bool(stage.strip()), "invalid_contract", "stage must be nonempty text.", 2)
     if expected_stage is not None:
         require(stage == expected_stage, "invalid_contract", f"Expected stage {expected_stage!r}, got {stage!r}.", 2)
+    req_schema = expected_schema if expected_schema is not None else STAGE_INPUT_SCHEMAS.get(stage)
     require(
-        envelope["schema"] == STAGE_INPUT_SCHEMAS[stage],
+        req_schema is not None and envelope["schema"] == req_schema,
         "unsupported_schema",
-        f"Stage {stage!r} requires schema {STAGE_INPUT_SCHEMAS[stage]!r}, got {envelope['schema']!r}.",
+        f"Stage {stage!r} requires schema {req_schema!r}, got {envelope['schema']!r}.",
         2,
     )
     subject = envelope["subject"]
@@ -482,6 +502,8 @@ def validate_stage_input_envelope(envelope: dict[str, Any], *, expected_stage: s
 
 
 __all__ = [
+    "ADVICE_INPUT_SCHEMA",
+    "ADVICE_OUTPUT_SCHEMA",
     "ARCHITECTURE_INPUT_SCHEMA",
     "ARCHITECTURE_PROPOSAL_SCHEMA",
     "DEFAULT_PLANNER_LIMITS",

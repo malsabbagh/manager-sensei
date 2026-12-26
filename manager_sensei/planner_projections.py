@@ -12,6 +12,7 @@ from typing import Any
 
 from .core import canonical, require, sha
 from .planner_contracts import (
+    ADVICE_INPUT_SCHEMA,
     ARCHITECTURE_INPUT_SCHEMA,
     DELIVERY_INPUT_SCHEMA,
     PRODUCT_INPUT_SCHEMA,
@@ -30,6 +31,8 @@ def _build_envelope(
     base_commit: str,
     upstream: list[dict[str, str]],
     payload: dict[str, Any],
+    expected_schema: str | None = None,
+    allow_custom_stage: bool = False,
 ) -> tuple[dict[str, Any], list[str], str]:
     subject = {"repo": repo, "base": base_commit, "head": None}
     request_digest = sha({
@@ -47,7 +50,12 @@ def _build_envelope(
         "upstream": upstream,
         "payload": payload,
     }
-    validate_stage_input_envelope(envelope, expected_stage=stage)
+    validate_stage_input_envelope(
+        envelope,
+        expected_stage=stage,
+        expected_schema=expected_schema,
+        allow_custom_stage=allow_custom_stage,
+    )
     projected_fields = sorted(payload.keys())
     projection_digest = sha(payload)
     return envelope, projected_fields, projection_digest
@@ -139,6 +147,7 @@ def project_architecture_input(
     *,
     pinned_evidence: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
     owner_decisions: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+    upstream_advice: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
     repair_diagnostics: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], list[str], str]:
     """Project selected PM outcomes/criteria + bounded evidence into ``architecture-input/1.0``.
@@ -213,6 +222,17 @@ def project_architecture_input(
         "artifact_digest": sha(product_brief),
         "projection_digest": pm_proj_digest,
     }]
+    if upstream_advice:
+        clean_adv = _clean_upstream_advice(upstream_advice)
+        if clean_adv:
+            payload["upstream_advice"] = clean_adv
+            for adv in upstream_advice:
+                if isinstance(adv, dict) and adv.get("stage_id"):
+                    upstream.append({
+                        "artifact_id": f"advice:{adv['stage_id']}",
+                        "artifact_digest": sha(adv),
+                        "projection_digest": sha(_advice_projection(adv)),
+                    })
     return _build_envelope(
         schema=ARCHITECTURE_INPUT_SCHEMA,
         stage="architect",
@@ -249,6 +269,7 @@ def project_delivery_input(
     available_profiles: dict[str, dict[str, Any]],
     policy_snapshot: dict[str, Any] | None = None,
     owner_decisions: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+    upstream_advice: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
     repair_diagnostics: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], list[str], str]:
     """Project selected PM criteria + selected Architecture contracts + profiles into ``delivery-input/1.0``.
@@ -338,6 +359,17 @@ def project_delivery_input(
             }),
         },
     ]
+    if upstream_advice:
+        clean_adv = _clean_upstream_advice(upstream_advice)
+        if clean_adv:
+            payload["upstream_advice"] = clean_adv
+            for adv in upstream_advice:
+                if isinstance(adv, dict) and adv.get("stage_id"):
+                    upstream.append({
+                        "artifact_id": f"advice:{adv['stage_id']}",
+                        "artifact_digest": sha(adv),
+                        "projection_digest": sha(_advice_projection(adv)),
+                    })
     return _build_envelope(
         schema=DELIVERY_INPUT_SCHEMA,
         stage="tech_lead",
@@ -348,9 +380,135 @@ def project_delivery_input(
     )
 
 
+def _advice_projection(adv: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "stage_id": str(adv.get("stage_id") or ""),
+        "summary": str(adv.get("summary") or ""),
+        "notes": [str(x) for x in (adv.get("notes") or ())],
+        "risks": [str(x) for x in (adv.get("risks") or ())],
+        "constraints": [str(x) for x in (adv.get("constraints") or ())],
+        "integration_considerations": [str(x) for x in (adv.get("integration_considerations") or ())],
+        "limitations": [str(x) for x in (adv.get("limitations") or ())],
+    }
+
+
+def _clean_upstream_advice(upstream_advice: list[dict[str, Any]] | tuple[dict[str, Any], ...]) -> list[dict[str, Any]]:
+    return [_advice_projection(adv) for adv in upstream_advice if isinstance(adv, dict) and adv.get("stage_id")]
+
+
+def project_advice_input(
+    stage_id: str,
+    reads: tuple[str, ...] | list[str],
+    norm_request: dict[str, Any],
+    upstream_artifacts: dict[str, dict[str, Any]],
+    *,
+    pinned_evidence: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+    owner_decisions: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+    repair_diagnostics: list[dict[str, Any]] | None = None,
+) -> tuple[dict[str, Any], list[str], str]:
+    """Project ONLY the declared named typed ports into ``sensei.manager.advice-input/1.0``.
+
+    Undeclared fields and upstream artifacts are strictly excluded from ``payload``.
+    """
+    repo = str(norm_request["repository"])
+    base_commit = str(norm_request["base_commit"])
+    brief = upstream_artifacts.get("product") or {}
+    arch = upstream_artifacts.get("architect") or {}
+
+    payload: dict[str, Any] = {}
+    product_proj: dict[str, Any] = {}
+    arch_proj: dict[str, Any] = {}
+
+    for port in reads:
+        if port == "request.requirements":
+            payload["requirements"] = _clean_requirements(norm_request)
+        elif port == "request.goal":
+            payload["goal"] = str(norm_request.get("goal") or "")
+        elif port == "request.constraints":
+            payload["constraints"] = [str(x) for x in (norm_request.get("constraints") or ())]
+        elif port == "request.non_goals":
+            payload["non_goals"] = [str(x) for x in (norm_request.get("non_goals") or ())]
+        elif port == "request.owner_decisions":
+            payload["owner_decisions"] = _clean_owner_decisions(owner_decisions)
+        elif port == "request.pinned_evidence":
+            payload["pinned_evidence"] = [copy.deepcopy(x) for x in pinned_evidence if isinstance(x, dict)]
+        elif port == "product.outcomes":
+            val = copy.deepcopy(list(brief.get("outcomes") or ()))
+            payload["outcomes"] = val
+            product_proj["outcomes"] = val
+        elif port == "product.criteria":
+            val = copy.deepcopy(list(brief.get("criteria") or ()))
+            payload["criteria"] = val
+            product_proj["criteria"] = val
+        elif port == "product.assumptions":
+            val = [str(x) for x in (brief.get("assumptions") or ())]
+            payload["assumptions"] = val
+            product_proj["assumptions"] = val
+        elif port == "product.questions":
+            val = copy.deepcopy(list(brief.get("unresolved_questions") or ()))
+            payload["product_questions"] = val
+            product_proj["unresolved_questions"] = val
+        elif port == "architect.modules":
+            val = copy.deepcopy(list(arch.get("modules") or ()))
+            payload["modules"] = val
+            arch_proj["modules"] = val
+        elif port == "architect.interfaces":
+            val = copy.deepcopy(list(arch.get("interfaces") or ()))
+            payload["interfaces"] = val
+            arch_proj["interfaces"] = val
+        elif port == "architect.dependencies":
+            val = copy.deepcopy(list(arch.get("dependencies") or ()))
+            payload["dependencies"] = val
+            arch_proj["dependencies"] = val
+        elif port == "architect.integration_obligations":
+            val = copy.deepcopy(list(arch.get("integration_obligations") or ()))
+            payload["integration_obligations"] = val
+            arch_proj["integration_obligations"] = val
+        elif port == "architect.tradeoffs":
+            val = [str(x) for x in (arch.get("trade_offs") or ())]
+            payload["tradeoffs"] = val
+            arch_proj["trade_offs"] = val
+        elif port == "architect.questions":
+            val = copy.deepcopy(list(arch.get("behavior_impact_questions") or ()))
+            payload["architect_questions"] = val
+            arch_proj["behavior_impact_questions"] = val
+
+    upstream_refs: list[dict[str, str]] = []
+    if product_proj:
+        upstream_refs.append({
+            "artifact_id": "product_brief",
+            "artifact_digest": sha(brief),
+            "projection_digest": sha(product_proj),
+        })
+    if arch_proj:
+        upstream_refs.append({
+            "artifact_id": "architecture_proposal",
+            "artifact_digest": sha(arch),
+            "projection_digest": sha(arch_proj),
+        })
+
+    if owner_decisions and "owner_decisions" not in payload:
+        payload["owner_decisions"] = _clean_owner_decisions(owner_decisions)
+    diag = _clean_repair_diagnostics(repair_diagnostics)
+    if diag is not None:
+        payload["repair_diagnostics"] = diag
+
+    return _build_envelope(
+        schema=ADVICE_INPUT_SCHEMA,
+        stage=stage_id,
+        repo=repo,
+        base_commit=base_commit,
+        upstream=upstream_refs,
+        payload=payload,
+        expected_schema=ADVICE_INPUT_SCHEMA,
+        allow_custom_stage=True,
+    )
+
+
 __all__ = [
     "MAX_PINNED_EVIDENCE_BYTES",
     "MAX_PINNED_EVIDENCE_ITEMS",
+    "project_advice_input",
     "project_architecture_input",
     "project_delivery_input",
     "project_product_input",
