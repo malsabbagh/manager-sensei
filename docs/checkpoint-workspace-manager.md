@@ -25,6 +25,28 @@ approval gates.
 - `restore` — `read_only` (`inspect_only`, default) or `writer_qualified` (explicit `--authority-ref`, fenced)
 - `rollback-adoption` — remove only the workspace projection for an adopted/incomplete adoption run
 
+## Select an initiative handoff
+
+Use `workspace inspect` to read the checkpoint’s `native_operation_id` and
+`subject_ref`. A story implementation has stage `initiative:story`. Review
+and QA obligations belong to `initiative:obligation` even when they share
+that story and revision. After upgrading, run `workspace sync` on the
+original owner to refresh older projections.
+
+```sh
+manager-sensei workspace inspect --sensei-dir "$ROOT" --run-namespace "$RUN" \
+  --stage-id initiative:obligation --story-id S1 --revision 1 --json
+manager-sensei workspace resume --sensei-dir "$ROOT" --run-namespace "$RUN" \
+  --stage-id initiative:obligation --story-id S1 --revision 1 \
+  --handoff-id "$HANDOFF" --expected-subject-ref "$SUBJECT" --json
+```
+
+Each supplied selector narrows recovery in the original journal. Select
+one pending operation with `--handoff-id` if several match. An unknown or
+mismatched selector stops before a probe. A settled handoff is a no-op.
+An unobserved effect stays on hold (exit 3). Omitting all stage, story,
+revision and handoff selectors keeps journal-wide reconciliation.
+
 ## Unsupported Lanes
 - Mid-provider-call resume
 - Cross-tool peer dispatch

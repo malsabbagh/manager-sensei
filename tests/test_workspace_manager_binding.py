@@ -306,6 +306,97 @@ class WorkspaceManagerBindingTests(unittest.TestCase):
             self.assertEqual(replan["approvals_granted"], 0)
             self.assertIs(replan["delivery_authorized"], False)
 
+    def test_exact_recovery_scope_for_two_pending_story_obligations(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp) / "ws"
+            db = Path(tmp) / "initiative.sqlite"
+            journal, seq, _ = _ready_journal(db)
+            try:
+                advanced = advance_initiative(
+                    journal, command_id="advance", expected_seq=seq, handoff_id="H-story",
+                    step="story", story_id="S1", resolved_base_commit=COMMIT_O,
+                )
+                ack = record_initiative_receipt(
+                    journal, command_id="settle", expected_seq=advanced["seq"],
+                    handoff_id="H-story", receipt=_story_rcpt("H-story"),
+                )
+                for role in ("review", "qa"):
+                    ack = advance_initiative(
+                        journal, command_id=f"start-{role}", expected_seq=ack["seq"],
+                        handoff_id=f"H-{role}", step="obligation", obligation_id=f"OB-S1-{role}",
+                        resolved_base_commit=COMMIT_O,
+                    )
+            finally:
+                journal.close()
+            bound = bind_manager_run(
+                root, repository_id="github:malsabbagh/notes-demo", native_run_id="two-pending",
+                journal_path=db, adopt=True,
+            )
+            ns = bound["run_namespace"]
+            observed = []
+            counts = _db_counts(db)
+
+            def resume(**selector):
+                return resume_manager_run(root, ns, probe_fn=lambda row: observed.append(row["handoff_id"]), **selector)
+
+            def native_states():
+                owner = InitiativeJournal(db, create=False)
+                try:
+                    return {r["handoff_id"]: (r["dispatch_state"], r["updated_seq"])
+                            for r in owner.db.execute("SELECT handoff_id, dispatch_state, updated_seq FROM handoff")}
+                finally:
+                    owner.close()
+
+            prior = native_states()
+            for stage in ("initiative:baseline", "initiative:story"):
+                selected = resume(stage_id=stage)
+                self.assertEqual(selected["native_resume"]["held_unknown"], [])
+                self.assertEqual((observed, native_states()), ([], prior))
+            selector = {"stage_id": "initiative:obligation", "story_id": "S1", "revision": 1}
+            projection = inspect_manager_run(root, ns, **selector)
+            self.assertEqual({c["native_operation_id"] for c in projection["checkpoints"]}, {"H-review", "H-qa"})
+
+            for fields, code in (
+                (selector, "ambiguous_handoff"),
+                ({"stage_id": "initiative:missing"}, "stage_mismatch"),
+                ({"stage_id": "initiative:gate"}, "stage_mismatch"),
+                ({"stage_id": "planner:compile"}, "stage_mismatch"),
+                ({"story_id": "unknown"}, "stale_subject_ref"),
+                ({"revision": 999}, "stale_subject_ref"),
+                ({**selector, "revision": 2}, "stale_subject_ref"),
+                ({**selector, "handoff_id": "H-story"}, "stale_subject_ref"),
+            ):
+                with self.subTest(selector=fields):
+                    with self.assertRaises(Refusal) as error:
+                        resume(**fields)
+                    self.assertEqual(error.exception.code, code)
+                    self.assertEqual((observed, native_states()), ([], prior))
+
+            selected = resume(**selector, handoff_id="H-review")
+            self.assertEqual(selected["native_resume"]["held_unknown"], ["H-review"])
+            self.assertEqual(observed, ["H-review"])
+            after = native_states()
+            self.assertEqual(after["H-review"][0], "unknown")
+            self.assertEqual(after["H-qa"], prior["H-qa"])
+            for _ in range(2):
+                again = resume_manager_run(root, ns, **selector, handoff_id="H-review")
+                self.assertEqual(again["native_resume"]["held_unknown"], ["H-review"])
+                self.assertEqual((native_states(), _db_counts(db)), (after, counts))
+            proc = subprocess.run(
+                [sys.executable, "-m", "manager_sensei", "workspace", "resume", "--json",
+                 "--sensei-dir", str(root), "--run-namespace", ns, "--stage-id", "initiative:obligation",
+                 "--story-id", "S1", "--revision", "1", "--handoff-id", "H-review",
+                 "--expected-subject-ref", bound["manifest"]["subject_ref"]],
+                cwd=REPO_ROOT, capture_output=True, text=True, timeout=15, check=False,
+            )
+            self.assertEqual(proc.returncode, 3, proc.stderr + proc.stdout)
+            self.assertEqual(json.loads(proc.stdout)["data"]["native_resume"]["held_unknown"], ["H-review"])
+            self.assertEqual((native_states(), _db_counts(db)), (after, counts))
+            # Preserve the journal-wide, explicit reconciliation when no selector is supplied.
+            all_pending = resume_manager_run(root, ns)
+            self.assertEqual(all_pending["native_resume"]["held_unknown"], ["H-review", "H-qa"])
+            self.assertEqual(_db_counts(db), counts)
+
     def test_crash_windows_replay_twice_zero_duplicates(self):
         for window in ("1a", "1b", "2", "3", "4", "5"):
             with self.subTest(window=window), TemporaryDirectory() as tmp:

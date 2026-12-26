@@ -741,20 +741,65 @@ def handoff_action(journal: InitiativeJournal, *, command_id: str, expected_seq:
         return result, 3 if action == "cancel" else 0
 
 
-def resume_initiative(journal: InitiativeJournal, *, probe_fn: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None) -> dict[str, Any]:
-    """Reconcile pending, unknown, and unpromoted handoffs idempotently without relaunching."""
+_PENDING_STATES = ("intent_committed", "child_reserved", "launch_claimed", "unknown", "child_receipt_recorded")
+
+
+def handoff_step(row: dict[str, Any] | sqlite3.Row) -> str:
+    """A review or QA obligation can belong to a story without being its Code step."""
+    try:
+        request = json.loads(row["request_json"])
+    except (TypeError, ValueError) as exc:
+        raise Refusal("invalid_handoff", "Cannot read the original handoff request.", 3) from exc
+    step = request.get("step") if isinstance(request, dict) else None
+    require(isinstance(step, str) and step in _VALID_STEPS, "invalid_handoff", "Missing native step.", 3)
+    return step
+
+
+def resume_initiative(
+    journal: InitiativeJournal, *,
+    probe_fn: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
+    step: str | None = None,
+    story_id: str | None = None,
+    revision: int | None = None,
+    handoff_id: str | None = None,
+    expected_subject_ref: str | None = None,
+) -> dict[str, Any]:
+    """Reconcile the selected native handoff, or all pending work when unfiltered."""
     promoted: list[str] = []
     held_unknown: list[str] = []
     already_settled: list[str] = []
+    scoped = any(v is not None for v in (step, story_id, revision, handoff_id))
+    require(step is None or step in _VALID_STEPS, "stage_mismatch", "Select a native handoff stage.", 3)
     with journal._read_transaction():
-        candidates = [dict(r) for r in journal.db.execute(
-            "SELECT * FROM handoff WHERE dispatch_state IN ('intent_committed', 'child_reserved', 'launch_claimed', 'unknown', 'child_receipt_recorded') "
-            "ORDER BY created_seq ASC"
-        ).fetchall()]
+        if scoped or expected_subject_ref is not None:
+            _, meta = journal._active_plan_locked()
+            require(expected_subject_ref is None or meta["active_effective_digest"] == expected_subject_ref,
+                    "stale_subject_ref", "Native plan changed since workspace inspection.", 3)
+        if scoped:
+            rows = [
+                dict(row) for row in journal.db.execute("SELECT * FROM handoff ORDER BY created_seq")
+                if (handoff_id is None or row["handoff_id"] == handoff_id)
+                and (story_id is None or row["story_id"] == story_id)
+                and (revision is None or (row["story_revision"] or meta["active_revision"]) == revision)
+                and (step is None or handoff_step(row) == step)
+            ]
+            require(rows, "stale_subject_ref", "No native handoff matches all supplied selectors.", 3)
+            candidates = [row for row in rows if row["dispatch_state"] in _PENDING_STATES]
+            require(len(candidates) <= 1, "ambiguous_handoff",
+                    "Several pending handoffs match. Use --handoff-id from workspace inspect.", 3)
+        else:
+            candidates = [dict(row) for row in journal.db.execute(
+                "SELECT * FROM handoff WHERE dispatch_state IN (?, ?, ?, ?, ?) ORDER BY created_seq", _PENDING_STATES,
+            )]
 
     for cand in candidates:
         hid = cand["handoff_id"]
         with journal._write_transaction():
+            if scoped or expected_subject_ref is not None:
+                _, current = journal._active_plan_locked()
+                require(current["active_effective_digest"] == meta["active_effective_digest"]
+                        and current["active_revision"] == meta["active_revision"],
+                        "stale_subject_ref", "Native plan changed before handoff reconciliation.", 3)
             hrow = journal.db.execute("SELECT * FROM handoff WHERE handoff_id=?", (hid,)).fetchone()
             if hrow is None or hrow["dispatch_state"] in ("confirmed", "not_sent"):
                 already_settled.append(hid)

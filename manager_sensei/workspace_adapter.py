@@ -20,7 +20,7 @@ from typing import Any, Callable
 
 from . import __version__
 from .core import Refusal, canonical, ident, now, parse, require, sha
-from .initiative_exec import resume_initiative, verify_child_journal
+from .initiative_exec import handoff_step, resume_initiative, verify_child_journal
 from .initiative_store import InitiativeJournal, check_journal_path, journal_user_version
 from .journal_evolution import (
     export_journal_archive,
@@ -905,7 +905,7 @@ def _collect_v2_exports(
         hid = hr["handoff_id"]
         st_id = hr["story_id"]
         st_rev = int(hr["story_revision"]) if hr["story_revision"] is not None else active_rev
-        step_kind = "story" if st_id else ("baseline" if hr["purpose"] == "qualify_route" else "obligation")
+        step_kind = handoff_step(hr)
         stage_id = f"initiative:{step_kind}"
         ds = hr["dispatch_state"]
         state = hr["state"]
@@ -1397,6 +1397,7 @@ def resume_manager_run(
     story_id: str | None = None,
     stage_id: str | None = None,
     revision: int | None = None,
+    handoff_id: str | None = None,
     expected_subject_ref: str | None = None,
     probe_fn: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
     planner_request: dict[str, Any] | None = None,
@@ -1456,6 +1457,9 @@ def resume_manager_run(
             raise Refusal("stage_mismatch", f"Stage {stage_id!r} requires a planner_draft run, not {store_kind!r}.", 3)
         if stage_id.startswith("initiative:") and store_kind == "planner_draft":
             raise Refusal("stage_mismatch", f"Stage {stage_id!r} is incompatible with a planner_draft run.", 3)
+
+    require(store_kind != "planner_draft" or handoff_id is None, "stage_mismatch",
+            "A planner draft has no native initiative handoff.", 3)
 
     # Planner draft recovery / partial replan lane (#118 / #140).
     if store_kind == "planner_draft":
@@ -1538,15 +1542,14 @@ def resume_manager_run(
         child_rows = [dict(r) for r in journal.db.execute("SELECT * FROM child_binding ORDER BY story_id, story_revision").fetchall()]
         for ch in child_rows:
             verify_child_journal(ch)
-        if story_id is not None:
-            # Verify optional expected revision matches bound story before resuming.
-            if revision is not None:
-                st_match = journal.db.execute(
-                    "SELECT 1 FROM handoff WHERE story_id=? AND story_revision=? LIMIT 1",
-                    (story_id, revision),
-                ).fetchone()
-                require(st_match is not None, "stale_subject_ref", f"No handoff for story {story_id} rev{revision}.", 3)
-        rec = resume_initiative(journal, probe_fn=probe_fn)
+        require(stage_id is None or stage_id.startswith("initiative:"), "stage_mismatch",
+                "A journal handoff needs an initiative stage.", 3)
+        scoped = any(v is not None for v in (stage_id, story_id, revision, handoff_id))
+        rec = resume_initiative(
+            journal, probe_fn=probe_fn, step=stage_id.removeprefix("initiative:") if stage_id is not None else None,
+            story_id=story_id, revision=revision, handoff_id=handoff_id,
+            expected_subject_ref=manifest["subject_ref"] if scoped else expected_subject_ref,
+        )
     finally:
         journal.close()
 
