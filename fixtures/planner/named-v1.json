@@ -1,0 +1,1055 @@
+{
+  "compiled_plan": {
+    "approvals": {
+      "baseline": null,
+      "behavior": null,
+      "child_approvals": {},
+      "implementation": null
+    },
+    "assumptions": [
+      "Synthetic test fixture."
+    ],
+    "baseline_plan": {
+      "budget_handoffs": 1,
+      "capability": "qualify_route",
+      "check_id": "CHK-baseline",
+      "expected_observation": "Baseline route qualification passes against the clean base commit.",
+      "obligation_id": "OB-baseline",
+      "oracle_ref": "tests/oracles/review-244.json",
+      "oracle_sha256": "a2feab8e4e24ea5c9e7796cf5ad04f727ed6048e9c6fa99698412d1aa5fc079c",
+      "permitted_effects": [
+        "read_source",
+        "local_test"
+      ],
+      "profile_id": "cli:qa-sensei",
+      "profile_sha256": "8e0e6d49d66d17e8d80639452d4fde28375e317d859ad7c16bf4448148b21615",
+      "role": "qa",
+      "write_paths": []
+    },
+    "capability_snapshot": {
+      "limits": {
+        "artifact_bytes": 1048576,
+        "artifacts_per_receipt": 16,
+        "input_bytes": 1048576,
+        "max_criteria": 64,
+        "max_features": 16,
+        "max_obligations": 64,
+        "max_phases": 8,
+        "max_profiles": 16,
+        "max_stories": 16
+      },
+      "qualified_profiles": [
+        "cli:code-sensei",
+        "cli:manager-sensei",
+        "cli:qa-sensei",
+        "cli:review-sensei:fixture"
+      ],
+      "schema_versions": {
+        "initiative": "sensei.manager.initiative.plan/1.0",
+        "native_plan": "sensei.manager.plan/1.0"
+      },
+      "starts_enabled": true
+    },
+    "constraints": [
+      "Read-only analysis."
+    ],
+    "criterion_changes": [],
+    "decision_owner": "owner",
+    "decision_references": [],
+    "deferred_criteria": [],
+    "design_decisions": [
+      {
+        "decision_id": "DD-planner-arch",
+        "feature_ids": [
+          "F1"
+        ],
+        "interface_ids": [
+          "I-anchors"
+        ],
+        "module_ids": [
+          "M-anchors",
+          "M-renames"
+        ],
+        "rationale": "Isolates repeated-line anchoring from rename/delete reporting.",
+        "title": "Separate anchor builder and rename reporter modules.",
+        "trade_offs": [
+          "Upfront contract boundary."
+        ]
+      }
+    ],
+    "examples": [
+      "Repeated lines keep distinct hunk offsets."
+    ],
+    "features": [
+      {
+        "criterion_ids": [
+          "C-R1",
+          "C-R2"
+        ],
+        "decision_ids": [
+          "DD-planner-arch"
+        ],
+        "feature_id": "F1",
+        "integrated_check_required": true,
+        "interface_ids": [
+          "I-anchors"
+        ],
+        "module_ids": [
+          "M-anchors",
+          "M-renames"
+        ],
+        "name": "Exact evidence",
+        "outcome": "Accurate evidence."
+      }
+    ],
+    "goals": [
+      "Materialize changed-line, rename, and deletion evidence accurately."
+    ],
+    "history": {
+      "carried_obligations": [],
+      "change_summary": "Initial draft compiled by deterministic Manager orchestrator from 3 persona stages.",
+      "effective_plan_digest": "48de99e83b7a64d5ad39b73c03003fb4ddb5839a1f639a92f4830e619956d38f",
+      "invalidated_evidence": [],
+      "recorded_at": "1970-01-01T00:00:00Z",
+      "revision_digest": "be80b38c7624e8f7edc4bd173ed65d4e425693e60b86e072e3037f102afdf072"
+    },
+    "initiative_id": "review-244-orch",
+    "interfaces": [
+      {
+        "consumer_module_ids": [
+          "M-renames"
+        ],
+        "failure_behavior": "Hold downstream consumers until anchors.json is verified.",
+        "feature_ids": [
+          "F1"
+        ],
+        "inputs": [
+          "Compute exact changed-line anchors."
+        ],
+        "interface_id": "I-anchors",
+        "outputs": [
+          "anchors.json"
+        ],
+        "producer_module_id": "M-anchors"
+      }
+    ],
+    "limits": {
+      "artifact_bytes": 1048576,
+      "artifacts_per_receipt": 16,
+      "input_bytes": 1048576,
+      "max_criteria": 64,
+      "max_features": 16,
+      "max_handoffs": 16,
+      "max_obligations": 64,
+      "max_phases": 8,
+      "max_profiles": 16,
+      "max_stories": 16,
+      "per_task_attempts": 1,
+      "provider_cost": null,
+      "provider_time": null,
+      "tokens": null
+    },
+    "modules": [
+      {
+        "feature_ids": [
+          "F1"
+        ],
+        "interface_ids": [
+          "I-anchors"
+        ],
+        "module_id": "M-anchors",
+        "owned_paths": [
+          "src/evidence/anchors.py"
+        ],
+        "responsibility": "Compute exact changed-line anchors."
+      },
+      {
+        "feature_ids": [
+          "F1"
+        ],
+        "interface_ids": [
+          "I-anchors"
+        ],
+        "module_id": "M-renames",
+        "owned_paths": [
+          "src/evidence/renames.py"
+        ],
+        "responsibility": "Report renames and deletions."
+      }
+    ],
+    "non_goals": [
+      "No automatic approval."
+    ],
+    "obligations": [
+      {
+        "check_id": "CHK-R1",
+        "criterion_id": "C-R1",
+        "expected_observation": "Distinct offsets on repeated lines.",
+        "gate_stage": "story",
+        "handoff_charge": 1,
+        "mandatory_evidence": [
+          "native_receipt",
+          "qa_export",
+          "qa_gate",
+          "qa_bundle_manifest"
+        ],
+        "obligation_id": "OB-S1-CHK-R1",
+        "oracle_ref": "tests/oracles/review-244.json",
+        "oracle_sha256": "a2feab8e4e24ea5c9e7796cf5ad04f727ed6048e9c6fa99698412d1aa5fc079c",
+        "owning_scope": "S1",
+        "producer": "qa-sensei",
+        "profile_id": "cli:qa-sensei",
+        "profile_sha256": "8e0e6d49d66d17e8d80639452d4fde28375e317d859ad7c16bf4448148b21615",
+        "purpose": "verify_candidate",
+        "role": "qa",
+        "settlement_target": "journal:S1:verify_candidate",
+        "shared_scopes": [],
+        "subject_selection": "story_candidate"
+      },
+      {
+        "check_id": "CHK-S1-review",
+        "criterion_id": "C-R1",
+        "expected_observation": "Independently assess S1 against C-R1.",
+        "gate_stage": "story",
+        "handoff_charge": 1,
+        "mandatory_evidence": [
+          "native_receipt",
+          "assessment"
+        ],
+        "obligation_id": "OB-S1-review",
+        "oracle_ref": "tests/oracles/review-244.json",
+        "oracle_sha256": "a2feab8e4e24ea5c9e7796cf5ad04f727ed6048e9c6fa99698412d1aa5fc079c",
+        "owning_scope": "S1",
+        "producer": "review-sensei",
+        "profile_id": "cli:review-sensei:fixture",
+        "profile_sha256": "ff566d7eada2b9ff6b05ba1268913540e7e7a3e8611ea5366bfdc81cd8e1141f",
+        "purpose": "review_candidate",
+        "role": "review",
+        "settlement_target": "journal:S1:review_candidate",
+        "shared_scopes": [],
+        "subject_selection": "story_candidate"
+      },
+      {
+        "check_id": "CHK-S1-continuity",
+        "criterion_id": "C-R1",
+        "expected_observation": "Verify input/output identity continuity for S1.",
+        "gate_stage": "story",
+        "handoff_charge": 1,
+        "mandatory_evidence": [
+          "resume_receipt"
+        ],
+        "obligation_id": "OB-S1-continuity",
+        "oracle_ref": "tests/oracles/review-244.json",
+        "oracle_sha256": "a2feab8e4e24ea5c9e7796cf5ad04f727ed6048e9c6fa99698412d1aa5fc079c",
+        "owning_scope": "S1",
+        "producer": "manager-sensei",
+        "profile_id": "cli:manager-sensei",
+        "profile_sha256": "84f33c444694235a99862b78cd7ca44a9b515f58c1468fe85dc62a01521183d4",
+        "purpose": "prove_continuity",
+        "role": "manager",
+        "settlement_target": "journal:S1:prove_continuity",
+        "shared_scopes": [],
+        "subject_selection": "story_candidate"
+      },
+      {
+        "check_id": "CHK-R2",
+        "criterion_id": "C-R2",
+        "expected_observation": "No guessed fragments on rename/delete.",
+        "gate_stage": "story",
+        "handoff_charge": 1,
+        "mandatory_evidence": [
+          "native_receipt",
+          "qa_export",
+          "qa_gate",
+          "qa_bundle_manifest"
+        ],
+        "obligation_id": "OB-S2-CHK-R2",
+        "oracle_ref": "tests/oracles/review-244.json",
+        "oracle_sha256": "a2feab8e4e24ea5c9e7796cf5ad04f727ed6048e9c6fa99698412d1aa5fc079c",
+        "owning_scope": "S2",
+        "producer": "qa-sensei",
+        "profile_id": "cli:qa-sensei",
+        "profile_sha256": "8e0e6d49d66d17e8d80639452d4fde28375e317d859ad7c16bf4448148b21615",
+        "purpose": "verify_candidate",
+        "role": "qa",
+        "settlement_target": "journal:S2:verify_candidate",
+        "shared_scopes": [],
+        "subject_selection": "story_candidate"
+      },
+      {
+        "check_id": "CHK-S2-review",
+        "criterion_id": "C-R2",
+        "expected_observation": "Independently assess S2 against C-R2.",
+        "gate_stage": "story",
+        "handoff_charge": 1,
+        "mandatory_evidence": [
+          "native_receipt",
+          "assessment"
+        ],
+        "obligation_id": "OB-S2-review",
+        "oracle_ref": "tests/oracles/review-244.json",
+        "oracle_sha256": "a2feab8e4e24ea5c9e7796cf5ad04f727ed6048e9c6fa99698412d1aa5fc079c",
+        "owning_scope": "S2",
+        "producer": "review-sensei",
+        "profile_id": "cli:review-sensei:fixture",
+        "profile_sha256": "ff566d7eada2b9ff6b05ba1268913540e7e7a3e8611ea5366bfdc81cd8e1141f",
+        "purpose": "review_candidate",
+        "role": "review",
+        "settlement_target": "journal:S2:review_candidate",
+        "shared_scopes": [],
+        "subject_selection": "story_candidate"
+      },
+      {
+        "check_id": "CHK-S2-continuity",
+        "criterion_id": "C-R2",
+        "expected_observation": "Verify input/output identity continuity for S2.",
+        "gate_stage": "story",
+        "handoff_charge": 1,
+        "mandatory_evidence": [
+          "resume_receipt"
+        ],
+        "obligation_id": "OB-S2-continuity",
+        "oracle_ref": "tests/oracles/review-244.json",
+        "oracle_sha256": "a2feab8e4e24ea5c9e7796cf5ad04f727ed6048e9c6fa99698412d1aa5fc079c",
+        "owning_scope": "S2",
+        "producer": "manager-sensei",
+        "profile_id": "cli:manager-sensei",
+        "profile_sha256": "84f33c444694235a99862b78cd7ca44a9b515f58c1468fe85dc62a01521183d4",
+        "purpose": "prove_continuity",
+        "role": "manager",
+        "settlement_target": "journal:S2:prove_continuity",
+        "shared_scopes": [],
+        "subject_selection": "story_candidate"
+      },
+      {
+        "check_id": "CHK-INT",
+        "criterion_id": "C-R1",
+        "expected_observation": "Combined evidence matches head.",
+        "gate_stage": "integration",
+        "handoff_charge": 1,
+        "mandatory_evidence": [
+          "native_receipt",
+          "qa_export",
+          "qa_gate",
+          "qa_bundle_manifest"
+        ],
+        "obligation_id": "OB-CHK-INT",
+        "oracle_ref": "tests/oracles/review-244.json",
+        "oracle_sha256": "a2feab8e4e24ea5c9e7796cf5ad04f727ed6048e9c6fa99698412d1aa5fc079c",
+        "owning_scope": "F1",
+        "producer": "qa-sensei",
+        "profile_id": "cli:qa-sensei",
+        "profile_sha256": "8e0e6d49d66d17e8d80639452d4fde28375e317d859ad7c16bf4448148b21615",
+        "purpose": "verify_candidate",
+        "role": "qa",
+        "settlement_target": "journal:F1:verify_candidate",
+        "shared_scopes": [],
+        "subject_selection": "integrated_candidate"
+      },
+      {
+        "check_id": "CHK-int-F1-C-R2",
+        "criterion_id": "C-R2",
+        "expected_observation": "Verify cross-story criterion C-R2 on the integrated candidate.",
+        "gate_stage": "integration",
+        "handoff_charge": 1,
+        "mandatory_evidence": [
+          "native_receipt",
+          "qa_export",
+          "qa_gate",
+          "qa_bundle_manifest"
+        ],
+        "obligation_id": "OB-int-F1-C-R2",
+        "oracle_ref": "tests/oracles/review-244.json",
+        "oracle_sha256": "a2feab8e4e24ea5c9e7796cf5ad04f727ed6048e9c6fa99698412d1aa5fc079c",
+        "owning_scope": "F1",
+        "producer": "qa-sensei",
+        "profile_id": "cli:qa-sensei",
+        "profile_sha256": "8e0e6d49d66d17e8d80639452d4fde28375e317d859ad7c16bf4448148b21615",
+        "purpose": "verify_candidate",
+        "role": "qa",
+        "settlement_target": "journal:F1:verify_candidate",
+        "shared_scopes": [],
+        "subject_selection": "integrated_candidate"
+      }
+    ],
+    "original_criteria": [
+      {
+        "criterion_id": "C-R1",
+        "description": "Repeated lines preserve exact changed-line anchors across reassessment views.",
+        "non_waivable": true,
+        "observable_outcome": "Repeated lines preserve exact changed-line anchors across reassessment views.",
+        "origin": "supplied",
+        "priority": "must",
+        "scope_kind": "story"
+      },
+      {
+        "criterion_id": "C-R2",
+        "description": "Rename and deletion evidence is reported without guessing fragments.",
+        "non_waivable": true,
+        "observable_outcome": "Rename and deletion evidence is reported without guessing fragments.",
+        "origin": "supplied",
+        "priority": "must",
+        "scope_kind": "story"
+      }
+    ],
+    "parent_revision_digest": null,
+    "phases": [
+      {
+        "entry_checks": [
+          "Check qualified baseline and approvals."
+        ],
+        "exit_checks": [
+          "All mandatory checks pass for phase P1."
+        ],
+        "feature_ids": [
+          "F1"
+        ],
+        "order": 1,
+        "outcome": "Deliver exact evidence.",
+        "phase_id": "P1",
+        "predecessor_phase_ids": [],
+        "story_ids": [
+          "S1",
+          "S2"
+        ],
+        "title": "Evidence pipeline"
+      }
+    ],
+    "plan_revision": 1,
+    "policy_snapshot": {
+      "allow_shared_single_story_check": false,
+      "baseline_exemption_reason": null,
+      "baseline_required": true,
+      "hosted_review_required": false,
+      "non_waivable_gates": [
+        "independent_review",
+        "independent_qa",
+        "continuity"
+      ],
+      "policy_id": "policy-default-v1",
+      "policy_sha256": "f5fdb03fe698265f25a63c3cdd1a379c68aa46ba9fa4b2cb2c54aa7cdddc6253",
+      "release_check_required": false,
+      "require_continuity": true,
+      "require_independent_qa": true,
+      "require_independent_review": true
+    },
+    "profiles": {
+      "cli:code-sensei": {
+        "allowed_effects": [
+          "read_source",
+          "workspace_write",
+          "local_test"
+        ],
+        "budget_enforcement": {
+          "max_handoffs": "enforced",
+          "provider_cost": "unenforced",
+          "provider_time": "unenforced",
+          "tokens": "unenforced"
+        },
+        "capabilities": [
+          "propose_patch"
+        ],
+        "disclosure_scope": "local_only",
+        "evidence_policy": {
+          "required_evidence": [
+            "native_receipt",
+            "candidate_manifest",
+            "patch",
+            "developer_tests",
+            "code_sensei_status",
+            "code_sensei_registration",
+            "code_sensei_events"
+          ],
+          "retention": "journal_content_addressed"
+        },
+        "executable_or_build": "code-sensei-cli",
+        "implementation": "code-sensei",
+        "model": null,
+        "profile_id": "cli:code-sensei",
+        "profile_sha256": "9f42f02646d5e6e6f79d20786ba81370fa2707cad07d2094696b32679a729927",
+        "qa_stage": "none",
+        "qualified": true,
+        "role": "code",
+        "write_scope": [
+          "src",
+          "tests",
+          "docs",
+          "app",
+          "lib",
+          "packages",
+          "manager_sensei",
+          "schemas"
+        ]
+      },
+      "cli:manager-sensei": {
+        "allowed_effects": [
+          "read_source"
+        ],
+        "budget_enforcement": {
+          "max_handoffs": "enforced",
+          "provider_cost": "unenforced",
+          "provider_time": "unenforced",
+          "tokens": "unenforced"
+        },
+        "capabilities": [
+          "prove_continuity",
+          "build_provenance"
+        ],
+        "disclosure_scope": "local_only",
+        "evidence_policy": {
+          "required_evidence": [
+            "resume_receipt"
+          ],
+          "retention": "journal_content_addressed"
+        },
+        "executable_or_build": "manager-sensei-cli",
+        "implementation": "manager-sensei",
+        "model": null,
+        "profile_id": "cli:manager-sensei",
+        "profile_sha256": "84f33c444694235a99862b78cd7ca44a9b515f58c1468fe85dc62a01521183d4",
+        "qa_stage": "none",
+        "qualified": true,
+        "role": "manager",
+        "write_scope": []
+      },
+      "cli:qa-sensei": {
+        "allowed_effects": [
+          "read_source",
+          "local_test"
+        ],
+        "budget_enforcement": {
+          "max_handoffs": "enforced",
+          "provider_cost": "unenforced",
+          "provider_time": "unenforced",
+          "tokens": "unenforced"
+        },
+        "capabilities": [
+          "qualify_route",
+          "verify_candidate",
+          "verify_release"
+        ],
+        "disclosure_scope": "local_only",
+        "evidence_policy": {
+          "required_evidence": [
+            "native_receipt",
+            "qa_export",
+            "qa_gate",
+            "qa_bundle_manifest"
+          ],
+          "retention": "journal_content_addressed"
+        },
+        "executable_or_build": "qa-sensei-cli",
+        "implementation": "qa-sensei",
+        "model": null,
+        "profile_id": "cli:qa-sensei",
+        "profile_sha256": "8e0e6d49d66d17e8d80639452d4fde28375e317d859ad7c16bf4448148b21615",
+        "qa_stage": "local",
+        "qualified": true,
+        "role": "qa",
+        "write_scope": []
+      },
+      "cli:review-sensei:fixture": {
+        "allowed_effects": [
+          "read_source"
+        ],
+        "budget_enforcement": {
+          "max_handoffs": "enforced",
+          "provider_cost": "unenforced",
+          "provider_time": "unenforced",
+          "tokens": "unenforced"
+        },
+        "capabilities": [
+          "review_candidate"
+        ],
+        "disclosure_scope": "local_fixture",
+        "evidence_policy": {
+          "required_evidence": [
+            "native_receipt",
+            "assessment"
+          ],
+          "retention": "journal_content_addressed"
+        },
+        "executable_or_build": "review-sensei-fixture",
+        "implementation": "review-sensei",
+        "model": "fixture",
+        "profile_id": "cli:review-sensei:fixture",
+        "profile_sha256": "ff566d7eada2b9ff6b05ba1268913540e7e7a3e8611ea5366bfdc81cd8e1141f",
+        "qa_stage": "none",
+        "qualified": true,
+        "role": "review",
+        "write_scope": []
+      }
+    },
+    "role_decisions": {
+      "architect": {
+        "decision_owner": "owner",
+        "rationale": "Isolates repeated-line anchoring from rename/delete reporting.",
+        "risks": [],
+        "role": "architect",
+        "summary": "Separate anchor builder and rename reporter modules.",
+        "trade_offs": [
+          "Upfront contract boundary."
+        ]
+      },
+      "product": {
+        "decision_owner": "owner",
+        "rationale": "Preserve verbatim requirements.",
+        "risks": [],
+        "role": "product",
+        "summary": "Exact changed-line, rename, and deletion evidence matches the head.",
+        "trade_offs": [
+          "Synthetic test fixture."
+        ]
+      },
+      "tech_lead": {
+        "decision_owner": "owner",
+        "rationale": "Anchor builder precedes rename reporter.",
+        "risks": [],
+        "role": "tech_lead",
+        "summary": "Two ordered stories with independent checks.",
+        "trade_offs": []
+      }
+    },
+    "schema": "sensei.manager.initiative.plan/1.0",
+    "selected_criterion_ids": [
+      "C-R1",
+      "C-R2"
+    ],
+    "selected_proposal": {
+      "alternatives": [],
+      "first_slice_rationale": "Anchor builder precedes rename reporter.",
+      "proposal_id": "model-review-244-orch",
+      "source_id": "product:pm-model;architect:arch-model;tech_lead:tl-model",
+      "source_kind": "model_persona_planner",
+      "summary": "Two ordered stories with independent checks."
+    },
+    "source": {
+      "base_commit": "1111111111111111111111111111111111111111",
+      "input_digests": {
+        "architecture_proposal": "c677c673ec75eeb6dc16938f55d46d2ab66b01cf9735a7b02696d7a2f4feec00",
+        "delivery_plan": "04bc89a60ed18ffb2a6a72f5daed1e10d818e9a1f171f334f863190c4bcf2fcb",
+        "product_brief": "d6a9af86a809ba5d7fa6b87a0533b6b1da5fe00217957f396f205fda131d52cc",
+        "requirement": "12ef1216b610ac0cb0aeeb5df6067fba49392915ee1ce37cc453e08a4c0d4fac"
+      },
+      "input_kind": "prd",
+      "repository": "malsabbagh/review-sensei",
+      "requirement_ref": "docs/review-244.md",
+      "requirement_sha256": "12ef1216b610ac0cb0aeeb5df6067fba49392915ee1ce37cc453e08a4c0d4fac"
+    },
+    "stop_conditions": [
+      "Stop on missing approvals, failed checks, uncertain effects, or exhausted limits."
+    ],
+    "stories": [
+      {
+        "criterion_ids": [
+          "C-R1"
+        ],
+        "derivation_rule": {
+          "mode": "base_commit",
+          "output_name": null,
+          "predecessor_story_id": null,
+          "require_explicit_child_approval": false
+        },
+        "entry_checks": [
+          "Verify prerequisites for S1."
+        ],
+        "excluded_scope": [
+          "No automatic approval."
+        ],
+        "exit_checks": [
+          "Independent Review, QA, and continuity checks pass for S1."
+        ],
+        "expected_outputs": [
+          "anchors.json"
+        ],
+        "feature_ids": [
+          "F1"
+        ],
+        "handoff_charge_plan": [
+          {
+            "capability": "propose_patch",
+            "charged_handoffs": 1,
+            "operation": "implement-S1",
+            "profile_id": "cli:code-sensei",
+            "role": "code"
+          }
+        ],
+        "inputs": [
+          {
+            "kind": "baseline",
+            "output_name": null,
+            "predecessor_story_id": null,
+            "ref": "docs/review-244.md"
+          }
+        ],
+        "interface_ids": [
+          "I-anchors"
+        ],
+        "max_attempts": 1,
+        "module_ids": [
+          "M-anchors"
+        ],
+        "outcome": "Repeated lines keep exact anchors.",
+        "owner": "owner",
+        "permitted_effects": [
+          "read_source",
+          "workspace_write",
+          "local_test"
+        ],
+        "phase_id": "P1",
+        "predecessor_story_ids": [],
+        "route_profile_id": "cli:code-sensei",
+        "route_profile_sha256": "9f42f02646d5e6e6f79d20786ba81370fa2707cad07d2094696b32679a729927",
+        "stop_conditions": [
+          "Hold on failed evidence, unavailable input, or uncertain effects."
+        ],
+        "story_id": "S1",
+        "story_revision": 1,
+        "write_paths": [
+          "src/evidence/anchors.py"
+        ]
+      },
+      {
+        "criterion_ids": [
+          "C-R2"
+        ],
+        "derivation_rule": {
+          "mode": "deterministic_predecessor_output",
+          "output_name": "anchors.json",
+          "predecessor_story_id": "S1",
+          "require_explicit_child_approval": true
+        },
+        "entry_checks": [
+          "Verify prerequisites for S2."
+        ],
+        "excluded_scope": [
+          "No automatic approval."
+        ],
+        "exit_checks": [
+          "Independent Review, QA, and continuity checks pass for S2."
+        ],
+        "expected_outputs": [
+          "rename-report.json"
+        ],
+        "feature_ids": [
+          "F1"
+        ],
+        "handoff_charge_plan": [
+          {
+            "capability": "propose_patch",
+            "charged_handoffs": 1,
+            "operation": "implement-S2",
+            "profile_id": "cli:code-sensei",
+            "role": "code"
+          }
+        ],
+        "inputs": [
+          {
+            "kind": "predecessor_output",
+            "output_name": "anchors.json",
+            "predecessor_story_id": "S1",
+            "ref": "S1:anchors.json"
+          }
+        ],
+        "interface_ids": [
+          "I-anchors"
+        ],
+        "max_attempts": 1,
+        "module_ids": [
+          "M-renames"
+        ],
+        "outcome": "Report renames and deletions verbatim.",
+        "owner": "owner",
+        "permitted_effects": [
+          "read_source",
+          "workspace_write",
+          "local_test"
+        ],
+        "phase_id": "P1",
+        "predecessor_story_ids": [
+          "S1"
+        ],
+        "route_profile_id": "cli:code-sensei",
+        "route_profile_sha256": "9f42f02646d5e6e6f79d20786ba81370fa2707cad07d2094696b32679a729927",
+        "stop_conditions": [
+          "Hold on failed evidence, unavailable input, or uncertain effects."
+        ],
+        "story_id": "S2",
+        "story_revision": 1,
+        "write_paths": [
+          "src/evidence/renames.py"
+        ]
+      }
+    ],
+    "suggested_additions": [],
+    "supplied_requirements": [
+      "Preserve exact changed-line anchors on repeated lines across reassessment views.",
+      "Report rename and deletion evidence without guessing missing fragments."
+    ],
+    "unresolved_questions": []
+  },
+  "effective_plan_digest": "48de99e83b7a64d5ad39b73c03003fb4ddb5839a1f639a92f4830e619956d38f",
+  "schema": "sensei.manager.planner-draft/1.0",
+  "source_requirement_sha256": "f8695bea4e1b8964dfb3eb5e5470ed4ad924be708aa12eeab00d5eea595c6b40",
+  "stages": {
+    "architect": {
+      "artifact": {
+        "behavior_impact_questions": [],
+        "dependencies": [
+          {
+            "from_module_id": "M-renames",
+            "reason": "Uses anchors.",
+            "to_module_id": "M-anchors"
+          }
+        ],
+        "integration_obligations": [
+          {
+            "criterion_ids": [
+              "C-R1",
+              "C-R2"
+            ],
+            "description": "Combined check.",
+            "obligation_id": "IO-1"
+          }
+        ],
+        "interfaces": [
+          {
+            "artifact_name": "anchors.json",
+            "consumer_module_ids": [
+              "M-renames"
+            ],
+            "interface_id": "I-anchors",
+            "producer_module_id": "M-anchors"
+          }
+        ],
+        "modules": [
+          {
+            "allowed_paths": [
+              "src/evidence/anchors.py"
+            ],
+            "criterion_ids": [
+              "C-R1"
+            ],
+            "module_id": "M-anchors",
+            "name": "anchor-builder",
+            "responsibility": "Compute exact changed-line anchors."
+          },
+          {
+            "allowed_paths": [
+              "src/evidence/renames.py"
+            ],
+            "criterion_ids": [
+              "C-R2"
+            ],
+            "module_id": "M-renames",
+            "name": "rename-reporter",
+            "responsibility": "Report renames and deletions."
+          }
+        ],
+        "product_brief_digest": "d6a9af86a809ba5d7fa6b87a0533b6b1da5fe00217957f396f205fda131d52cc",
+        "rationale": "Isolates repeated-line anchoring from rename/delete reporting.",
+        "risks": [],
+        "schema": "sensei.manager.architecture-proposal/1.0",
+        "source_requirement_sha256": "f8695bea4e1b8964dfb3eb5e5470ed4ad924be708aa12eeab00d5eea595c6b40",
+        "summary": "Separate anchor builder and rename reporter modules.",
+        "trade_offs": [
+          "Upfront contract boundary."
+        ]
+      },
+      "artifact_sha256": "c677c673ec75eeb6dc16938f55d46d2ab66b01cf9735a7b02696d7a2f4feec00",
+      "input_digest": "e315310b12496a5108c653213504f575bc09d6d5648a59afb2c6e76cb81f5b92",
+      "method_selection_sha256": "e018939a32fc5a89390e71b941fa1d05262e5a1471705455b98ac80bd4c6693a",
+      "route": {
+        "model": "arch-model",
+        "provider": "local-ollama"
+      }
+    },
+    "product": {
+      "artifact": {
+        "assumptions": [
+          "Synthetic test fixture."
+        ],
+        "criteria": [
+          {
+            "criterion_id": "C-R1",
+            "observable_outcome": "Repeated lines preserve exact changed-line anchors across reassessment views.",
+            "origin": "supplied",
+            "priority": "must",
+            "requirement_id": "R1"
+          },
+          {
+            "criterion_id": "C-R2",
+            "observable_outcome": "Rename and deletion evidence is reported without guessing fragments.",
+            "origin": "supplied",
+            "priority": "must",
+            "requirement_id": "R2"
+          }
+        ],
+        "decision_summary": "Preserve verbatim requirements.",
+        "desired_outcome": "Exact changed-line, rename, and deletion evidence matches the head.",
+        "non_goals": [
+          "No automatic approval."
+        ],
+        "outcomes": [
+          {
+            "outcome_id": "O1",
+            "requirement_ids": [
+              "R1"
+            ],
+            "statement": "Exact changed-line anchors."
+          },
+          {
+            "outcome_id": "O2",
+            "requirement_ids": [
+              "R2"
+            ],
+            "statement": "Exact rename and deletion evidence."
+          }
+        ],
+        "problem_statement": "Repeated lines lose exact changed-line anchors.",
+        "requirements_echo": [
+          {
+            "requirement_id": "R1",
+            "text": "Preserve exact changed-line anchors on repeated lines across reassessment views."
+          },
+          {
+            "requirement_id": "R2",
+            "text": "Report rename and deletion evidence without guessing missing fragments."
+          }
+        ],
+        "schema": "sensei.manager.product-brief/1.0",
+        "source_requirement_sha256": "f8695bea4e1b8964dfb3eb5e5470ed4ad924be708aa12eeab00d5eea595c6b40",
+        "unresolved_questions": []
+      },
+      "artifact_sha256": "d6a9af86a809ba5d7fa6b87a0533b6b1da5fe00217957f396f205fda131d52cc",
+      "input_digest": "216bd439d4e110ec04e8804d5675803559d8e5e8514726e1f219238f65d50571",
+      "method_selection_sha256": "29be2fc5da88bbf8aff320329c2cba342abb5f044160d65535d7fe7ec47fc8a7",
+      "route": {
+        "model": "pm-model",
+        "provider": "local-ollama"
+      }
+    },
+    "tech_lead": {
+      "artifact": {
+        "architecture_proposal_digest": "c677c673ec75eeb6dc16938f55d46d2ab66b01cf9735a7b02696d7a2f4feec00",
+        "features": [
+          {
+            "criterion_ids": [
+              "C-R1",
+              "C-R2"
+            ],
+            "feature_id": "F1",
+            "name": "Exact evidence",
+            "outcome": "Accurate evidence."
+          }
+        ],
+        "integration_checks": [
+          {
+            "check_id": "CHK-INT",
+            "criterion_ids": [
+              "C-R1",
+              "C-R2"
+            ],
+            "expected_observation": "Combined evidence matches head.",
+            "profile_id": "cli:qa-sensei",
+            "role": "qa"
+          }
+        ],
+        "integration_conflicts": [],
+        "phases": [
+          {
+            "goal": "Deliver exact evidence.",
+            "phase_id": "P1",
+            "title": "Evidence pipeline"
+          }
+        ],
+        "rationale": "Anchor builder precedes rename reporter.",
+        "release_checks": [],
+        "risks": [],
+        "schema": "sensei.manager.delivery-plan/1.0",
+        "source_requirement_sha256": "f8695bea4e1b8964dfb3eb5e5470ed4ad924be708aa12eeab00d5eea595c6b40",
+        "stories": [
+          {
+            "criterion_ids": [
+              "C-R1"
+            ],
+            "feature_ids": [
+              "F1"
+            ],
+            "independent_checks": [
+              {
+                "check_id": "CHK-R1",
+                "criterion_id": "C-R1",
+                "expected_observation": "Distinct offsets on repeated lines.",
+                "profile_id": "cli:qa-sensei",
+                "role": "qa"
+              }
+            ],
+            "module_ids": [
+              "M-anchors"
+            ],
+            "named_outputs": [
+              "anchors.json"
+            ],
+            "outcome": "Repeated lines keep exact anchors.",
+            "phase_id": "P1",
+            "predecessor_outputs": [],
+            "predecessor_story_ids": [],
+            "route_profile_id": "cli:code-sensei",
+            "story_id": "S1",
+            "title": "Exact anchors",
+            "write_paths": [
+              "src/evidence/anchors.py"
+            ]
+          },
+          {
+            "criterion_ids": [
+              "C-R2"
+            ],
+            "feature_ids": [
+              "F1"
+            ],
+            "independent_checks": [
+              {
+                "check_id": "CHK-R2",
+                "criterion_id": "C-R2",
+                "expected_observation": "No guessed fragments on rename/delete.",
+                "profile_id": "cli:qa-sensei",
+                "role": "qa"
+              }
+            ],
+            "module_ids": [
+              "M-renames"
+            ],
+            "named_outputs": [
+              "rename-report.json"
+            ],
+            "outcome": "Report renames and deletions verbatim.",
+            "phase_id": "P1",
+            "predecessor_outputs": [
+              "anchors.json"
+            ],
+            "predecessor_story_ids": [
+              "S1"
+            ],
+            "route_profile_id": "cli:code-sensei",
+            "story_id": "S2",
+            "title": "Rename/delete reporter",
+            "write_paths": [
+              "src/evidence/renames.py"
+            ]
+          }
+        ],
+        "summary": "Two ordered stories with independent checks.",
+        "trade_offs": []
+      },
+      "artifact_sha256": "04bc89a60ed18ffb2a6a72f5daed1e10d818e9a1f171f334f863190c4bcf2fcb",
+      "input_digest": "cde43c2994150dd83dde215d66e36d0c479388ae6c97b834e4d7840058db4f94",
+      "method_selection_sha256": "70c7e58799355b3f416ce523a9893ec615e722ebfec853792960f7eabfebde50",
+      "route": {
+        "model": "tl-model",
+        "provider": "local-ollama"
+      }
+    }
+  }
+}

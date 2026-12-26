@@ -66,6 +66,52 @@ Undeclared upstream fields are omitted from the outbound envelope.
   invalidates only that stage and downstream dependents; unaffected upstream
   and sibling stages replay with zero calls.
 
+### Optional guidance for a planning role
+
+Use `--method-pack examples/skill-methods/pack` with this overlay on either
+`initiative plan-explain` or `initiative plan --proposal-source model`.
+
+```json
+{
+  "schema": "sensei.manager.persona-overlay/1",
+  "recipe": "manager.planning/1",
+  "overrides": {
+    "tech_lead": {"qualified_skills": ["pstack.principle-prove-it-works"]}
+  }
+}
+```
+
+Only Tech Lead has this [reviewed method](planner-methods.md). Product,
+Architect and advice specialists cannot inherit it. The optional
+`--persona-methods` JSON object accepts a built-in stage or its persona name
+(for example `tech_lead` or `planner_tech_lead`) once per role. Each value
+is a list of objects with `skill_id` and an optional boolean `required`.
+Unknown keys, including specialist names and debug fields, are rejected
+before transport. If an overlay retains a skill named as both required and
+optional, the required request takes precedence in either order.
+
+An overlay's `qualified_skills` replaces the role's optional list, including
+`[]` to clear it. Omitting the field keeps the named list. A required request
+must remain present and pass verification before the first call. With no
+pack, optional requests report `pack_not_provided` and use the base prompt.
+Only selected IDs appear in the effective profile's `qualified_skills`.
+Inspect `method_guidance` for selected references or omissions. Replay
+compares ordered method references and sorted omission IDs and reasons.
+It ignores explanatory prose. Only a stage receipt can record guidance
+observed in an outbound request. Neither output includes the method text.
+
+Frozen drafts store a digest per role. The planner validates the current
+selection against that role and compares the stored digest with its stable
+references. A historical v1 digest can be reused with matching references
+and no current omissions. A missing qualification digest or a newly omitted
+request requires fresh evidence. The [compatibility fixture](../fixtures/planner/default-v1.json)
+pins the default and named-method draft, messages and receipt from the
+previous implementation, excluding elapsed time from receipt comparison.
+The [complete named draft](../fixtures/planner/named-v1.json) is scripted
+test data captured from that pinned commit. Its canonical digest is checked
+before and after replay. The historical selector included a qualification
+digest even though the public stage receipt omits it.
+
 ## Zero-Call Inspection
 
 ```sh

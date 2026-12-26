@@ -2,6 +2,13 @@
 
 December 16, 2026. The native pilot and the original operator workflow are alpha source capabilities.
 
+## Planner guidance (#139)
+
+The planning overlay and named requests now share one method selection
+before planning. [Persona controls](docs/configurable-personas.md) check
+role-specific guidance, omissions, required requests and selective replay
+using scripted responses. New live model qualification remains separate.
+
 ## Project architecture alignment (#141–146)
 
 The [advisory architecture flow](docs/architecture-alignment.md) has local
