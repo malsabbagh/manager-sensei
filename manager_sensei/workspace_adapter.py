@@ -20,7 +20,9 @@ from typing import Any, Callable
 
 from . import __version__
 from .core import Refusal, canonical, ident, now, parse, require, sha
-from .initiative_exec import event_plan_bindings, handoff_plan, handoff_step, resume_initiative, verify_child_journal
+from .initiative_exec import (
+    event_plan_bindings, handoff_step, initiative_event_payload, resume_initiative, verify_child_journal,
+)
 from .initiative_store import InitiativeJournal, check_journal_path, journal_user_version
 from .journal_evolution import (
     export_journal_archive,
@@ -862,7 +864,6 @@ def _collect_v2_exports(
     subject_ref, active_rev, init_id, active_plan = _subject_ref_from_v2(conn)
     issues: list[dict[str, Any]] = []
 
-    origins = event_plan_bindings(conn)
     plan_refs: dict[int, dict] = {}
 
     def export_plan(revision: int, subject: str) -> dict:
@@ -905,10 +906,11 @@ def _collect_v2_exports(
 
     ev_by_handoff = {e["handoff_id"]: e for e in evidence_rows if e.get("handoff_id")}
     checkpoints: list[dict[str, Any]] = []
+    origins = event_plan_bindings(conn, {row["created_seq"] for row in handoff_rows}) if handoff_rows else {}
     for hr in handoff_rows:
         hid = hr["handoff_id"]
         st_id = hr["story_id"]
-        plan_rev, original_subject = handoff_plan(hr, origins)
+        plan_rev, original_subject = origins[hr["created_seq"]]
         st_rev = int(hr["story_revision"]) if hr["story_revision"] is not None else plan_rev
         step_kind = handoff_step(hr)
         stage_id = f"initiative:{step_kind}"
@@ -1038,7 +1040,7 @@ def _collect_v2_exports(
     for er in event_rows:
         seq = int(er["seq"])
         kind = str(er["kind"])
-        payload = json.loads(er["payload_json"])
+        payload = initiative_event_payload(er["payload_json"])
         ev_id = f"ev-m-{seq}"
         hid = payload.get("handoff_id") or er["operation_id"]
         art_refs: list[str] = []
@@ -1381,6 +1383,7 @@ def inspect_manager_run(
         "workspace_id": ws_manifest["workspace_id"],
         "run_namespace": run_namespace,
         "native_run_id": manifest["native_run_id"],
+        "subject_ref": manifest["subject_ref"],
         "authority_mode": manifest["authority_mode"],
         "writer_eligibility": manifest["writer_eligibility"] if (ok and not artifact_errors) else ("inspect_only" if manifest["authority_mode"] == "read_only_replica" else "held_requires_reconcile"),
         "freshness": manifest["freshness"] if ok else {"mode": "last_seen_export", "observed_at": manifest["freshness"]["observed_at"]},
@@ -1550,10 +1553,15 @@ def resume_manager_run(
         require(stage_id is None or stage_id.startswith("initiative:"), "stage_mismatch",
                 "A journal handoff needs an initiative stage.", 3)
         scoped = any(v is not None for v in (stage_id, story_id, revision, handoff_id))
+        # The caller must match the manifest above and the journal inside
+        # resume_initiative. Use the inspected binding only when omitted.
+        guard = expected_subject_ref
+        if scoped and guard is None:
+            guard = manifest["subject_ref"]
         rec = resume_initiative(
             journal, probe_fn=probe_fn, step=stage_id.removeprefix("initiative:") if stage_id is not None else None,
             story_id=story_id, revision=revision, handoff_id=handoff_id,
-            expected_subject_ref=manifest["subject_ref"] if scoped else expected_subject_ref,
+            expected_subject_ref=guard,
         )
     finally:
         journal.close()

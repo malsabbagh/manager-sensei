@@ -1,0 +1,141 @@
+"""Exact selection across approval changes and historical checkpoint exports."""
+from __future__ import annotations
+
+from pathlib import Path
+import sqlite3
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from manager_sensei import workspace_adapter
+from manager_sensei.core import Refusal
+from manager_sensei.initiative_exec import (
+    advance_initiative, commit_supersede, handoff_step, record_initiative_receipt, resume_initiative,
+)
+from manager_sensei.initiative_plan import derive_story_native_plan
+from manager_sensei.initiative_store import InitiativeJournal
+from manager_sensei.workspace_adapter import (
+    bind_manager_run, inspect_manager_run, resume_manager_run, sync_manager_exports,
+)
+from test_workspace_manager_binding import COMMIT_O, _ready_journal, _story_rcpt
+
+
+class HandoffSelectionTests(unittest.TestCase):
+    def setUp(self):
+        tmp = self.enterContext(TemporaryDirectory())
+        self.db = Path(tmp) / "native.sqlite"
+        self.root = Path(tmp) / "exports"
+
+    def bind(self):
+        result = bind_manager_run(
+            self.root, repository_id="github:malsabbagh/notes-demo",
+            native_run_id="select", journal_path=self.db, adopt=True,
+        )
+        self.ns = result["run_namespace"]
+
+    def story(self):
+        journal, seq, _ = _ready_journal(self.db)
+        self.addCleanup(journal.close)
+        s = advance_initiative(journal, command_id="story", expected_seq=seq,
+                               handoff_id="H-story", step="story", story_id="S1", resolved_base_commit=COMMIT_O)
+        receipt = record_initiative_receipt(journal, command_id="settle", expected_seq=s["seq"],
+                                             handoff_id="H-story", receipt=_story_rcpt("H-story"))
+        return journal, receipt["seq"]
+
+    def test_pending_obligation_retains_original_plan_after_another_approval(self):
+        journal, seq = self.story()
+        ack = advance_initiative(
+            journal, command_id="review", expected_seq=seq, handoff_id="H-review",
+            step="obligation", obligation_id="OB-S1-review", resolved_base_commit=COMMIT_O,
+        )
+        self.bind()
+        select = dict(stage_id="initiative:obligation", story_id="S1")
+        before = inspect_manager_run(self.root, self.ns, **select)["checkpoints"][0]
+        plan, meta = journal._active_plan_locked()
+        digest = derive_story_native_plan(plan, "S2", COMMIT_O)["child_behavior_digest"]
+        journal.approve("other", ack["seq"], "child_behavior", "auth:child:2", "product-owner", digest,
+                        story_id="S2", resolved_base_commit=COMMIT_O)
+        self.assertEqual(journal._active_plan_locked()[1]["active_revision"], meta["active_revision"] + 1)
+        sync_manager_exports(self.root, self.ns)
+        seen = []
+        result = resume_manager_run(self.root, self.ns, **select, probe_fn=lambda row: seen.append(row["handoff_id"]))
+        self.assertEqual((result["native_resume"]["held_unknown"], seen), (["H-review"], ["H-review"]))
+        after = inspect_manager_run(self.root, self.ns, **select)["checkpoints"][0]
+        for field in ("revision", "subject_ref", "input_refs"):
+            self.assertEqual(after[field], before[field], field)
+
+    def test_original_checkpoint_is_distinct_from_current_run_subject(self):
+        journal, seq = self.story()
+        self.bind()
+        select = dict(stage_id="initiative:story", handoff_id="H-story")
+        old = inspect_manager_run(self.root, self.ns, stage_id=select["stage_id"])["checkpoints"][0]
+        change = commit_supersede(journal, command_id="change", expected_seq=seq,
+                                  change_request={"story_ids": ["S1"]}, decision_digest="2" * 64,
+                                  reason="Fixture change after completion")
+        self.assertTrue(change["committed"])
+        with self.assertRaises(Refusal) as stale:
+            resume_manager_run(self.root, self.ns, **select, expected_subject_ref=old["subject_ref"])
+        self.assertEqual(stale.exception.code, "stale_subject_ref")
+        sync_manager_exports(self.root, self.ns)
+        view = inspect_manager_run(self.root, self.ns, stage_id=select["stage_id"])
+        self.assertNotEqual(old["subject_ref"], view["subject_ref"])
+        self.assertEqual(view["checkpoints"][0]["subject_ref"], old["subject_ref"])
+        with self.assertRaises(Refusal) as stale:
+            resume_manager_run(self.root, self.ns, **select, expected_subject_ref=old["subject_ref"])
+        self.assertEqual(stale.exception.code, "stale_subject_ref")
+        ack = resume_manager_run(self.root, self.ns, **select, expected_subject_ref=view["subject_ref"])
+        self.assertEqual(ack["native_resume"]["held_unknown"], [])
+
+    def test_malformed_history_refuses_sync_and_recovery_but_keeps_saved_export(self):
+        journal, _, _ = _ready_journal(self.db)
+        journal.close()
+        self.bind()
+        original = inspect_manager_run(self.root, self.ns)["checkpoints"]
+        for raw in ("{", "[]", "null", "{}", '{"plan_revision":1,"effective_plan_digest":"other"}'):
+            with self.subTest(payload=raw):
+                # Inject a read fault in a disposable connection. The native
+                # append-only event table stays unchanged for every case.
+                def broken_row(cursor, values):
+                    row = sqlite3.Row(cursor, values)
+                    if "payload_json" in row.keys() and row["kind"] == "initiative.admit.v1":
+                        return dict(row, payload_json=raw)
+                    return row
+
+                open_reader = workspace_adapter._open_ro_sqlite
+
+                def faulty_reader(path):
+                    conn = open_reader(path)
+                    conn.row_factory = broken_row
+                    return conn
+
+                with patch.object(workspace_adapter, "_open_ro_sqlite", faulty_reader):
+                    with self.assertRaises(Refusal) as refused:
+                        sync_manager_exports(self.root, self.ns)
+                    self.assertEqual(refused.exception.code, "stale_subject_ref")
+                owner = InitiativeJournal(self.db, create=False)
+                try:
+                    owner.db.row_factory = broken_row
+                    with self.assertRaises(Refusal) as refused:
+                        resume_initiative(owner, handoff_id="H-base", probe_fn=self.fail)
+                    self.assertEqual(refused.exception.code, "stale_subject_ref")
+                finally:
+                    owner.close()
+                self.assertEqual(inspect_manager_run(self.root, self.ns)["checkpoints"], original)
+
+    def test_no_handoff_needs_no_plan_history_lookup(self):
+        j = InitiativeJournal(self.db, create=True)
+        j.close()
+        with patch("manager_sensei.workspace_adapter.event_plan_bindings",
+                   side_effect=AssertionError("no handoff bindings needed")):
+            self.bind()
+            self.assertEqual(inspect_manager_run(self.root, self.ns)["checkpoints"], [])
+
+    def test_missing_original_request_is_a_domain_refusal(self):
+        con = sqlite3.connect(":memory:")
+        self.addCleanup(con.close)
+        con.row_factory = sqlite3.Row
+        missing_column = con.execute("SELECT 1 AS unrelated").fetchone()
+        for row in ({}, missing_column, {"request_json": "["}, {"request_json": "null"}):
+            with self.assertRaises(Refusal) as held:
+                handoff_step(row)
+            self.assertEqual(held.exception.code, "invalid_handoff")

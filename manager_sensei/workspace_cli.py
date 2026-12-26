@@ -97,8 +97,8 @@ def register_workspace_parser(sub) -> None:
     p.add_argument("--story-id", default=None)
     p.add_argument("--stage-id", default=None)
     p.add_argument("--revision", type=int, default=None)
-    p.add_argument("--expected-subject-ref", default=None)
-    p.add_argument("--handoff-id", help="Exact initiative native_operation_id from workspace inspect.")
+    p.add_argument("--expected-subject-ref", help="Current run subject_ref from workspace inspect.")
+    p.add_argument("--handoff-id", help="Exact native_operation_id from workspace inspect for initiative:* stages only.")
 
     p = ws_sub.add_parser("timeline", help="Rebuild and render read-only causal timeline across all products.")
     _add_root_flags(p)

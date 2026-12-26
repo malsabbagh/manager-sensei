@@ -27,8 +27,9 @@ approval gates.
 
 ## Select an initiative handoff
 
-Use `workspace inspect` to read the checkpoint’s `native_operation_id` and
-`subject_ref`. A story implementation has stage `initiative:story`. Review
+Use the top-level `subject_ref` from `workspace inspect` as the expected
+run subject. Select the checkpoint’s `native_operation_id` as the
+`--handoff-id` for initiative stages only. A story implementation has stage `initiative:story`. Review
 and QA obligations belong to `initiative:obligation` even when they share
 that story and revision. After upgrading, run `workspace sync` on the
 original owner to refresh older projections.
@@ -44,8 +45,10 @@ manager-sensei workspace resume --sensei-dir "$ROOT" --run-namespace "$RUN" \
 A story uses its story revision. A handoff without one uses the plan
 revision at the time of its original request. Later approvals cannot
 move a baseline to a new revision. The checkpoint retains the original
-plan input and subject. Supply the current run manifest's subject to
-guard against changes since inspection.
+plan input and subject. The top-level subject describes the last sync.
+If supplied, the expected subject must match both that manifest and
+the active native plan. Without an explicit expected subject, a scoped
+resume checks the manifest against the native plan.
 
 Each supplied selector narrows recovery in the original journal. Select
 one pending operation with `--handoff-id` if several match. An unknown or
@@ -60,3 +63,18 @@ revision and handoff selectors keeps journal-wide reconciliation.
 - GitHub Actions cache or writable shared network SQLite as authority
 - Relocated/copied child DB replacing a bound live child journal
 - Unobservable hosted job resume without a qualified private durable backend
+
+### Existing initiative journals
+
+No migration rewrites native history. On the original owner, sync an
+older export to refresh the projection. A journal without handoffs
+needs no historical plan lookup. For a handoff, the original creation
+event and its admitted plan revision must be available. Superseded
+plans remain usable for historical inspection. A later approval cannot
+supply an earlier missing binding.
+
+Malformed history, a missing original request, or a mismatched plan
+digest stops the affected sync or recovery with exit 3. The last synced
+checkpoints remain available for inspection. Retain the native journal
+and reconcile it with the original owner before attempting recovery.
+Do not substitute the active revision or edit past events.
