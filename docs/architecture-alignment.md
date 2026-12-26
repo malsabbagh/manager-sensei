@@ -76,7 +76,10 @@ envelope. The optional Markdown output and exports require new file names.
   required boundary, unavailable repo, unreadable rule, incompatible analyzer
   or invalid receipt remains visible. R1 provides dispositions and no severity
   scale. Manager preserves observations and exceptions without inventing a
-  severity. Without file coverage, the denominator counts each required pattern
+  severity. Review emits an `_inventory` row only for a gap such as an
+  incomplete snapshot. A partial report can retain every assessed rule while
+  that gap keeps the run unqualified. The comparison's `incompatible_fields`
+  lists the project, policy or profile fields that changed. Without file coverage, the denominator counts each required pattern
   once. Comparisons require the same baseline digest, profile, analyzer and
   assessed rule/path on both sides. Renames and gaps are excluded. A changed
   exception disposition does not count as a fix. At exact UTC expiry a fresh

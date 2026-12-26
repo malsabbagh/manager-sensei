@@ -82,6 +82,7 @@ def validate(raw, req, locations, expected_digest):
     rules = {r["rule_id"]: r for r in b["rules"] if r["repo_id"] == rid}
     expected = expected_scopes(rules, files(rid))
     coverage = {}
+    inventory_gaps = set()
     check(type(report["coverage"]) is list and type(report["findings"]) is list, "Invalid coverage.")
     for row in report["coverage"]:
         closed(row, ("rule_id", "repo_id", "scope", "kind", "status", "reason", "evidence"), "coverage")
@@ -91,8 +92,12 @@ def validate(raw, req, locations, expected_digest):
               and isinstance(row["reason"], str) and type(row["evidence"]) is list, "Invalid coverage row.")
         coverage[key] = row
         if key[0] == "_inventory":
-            check(row["status"] != "assessed" and row["kind"] == "module" and not row["evidence"],
-                  "Inventory is not alignment.")
+            # R1 emits these only for explicit inventory gaps. They are not
+            # rule obligations and cannot coexist with completed execution.
+            check(row["status"] == "unknown" and row["kind"] == "module"
+                  and row["scope"] == row["reason"] and not row["evidence"],
+                  "Malformed Review inventory gap.")
+            inventory_gaps.add(key)
             continue
         check(key in expected, "Unexpected scope.")
         rule = rules[key[0]]
@@ -125,7 +130,8 @@ def validate(raw, req, locations, expected_digest):
               (disposition == "approved_exception") == (exception is not None)
               and f["exception_id"] == exception, "Invalid exception disposition.")
         drift |= disposition == "confirmed_drift"
-    complete = bool(expected) and all(item["status"] == "assessed" for item in coverage.values())
+    rules_complete = bool(expected) and all(coverage[key]["status"] == "assessed" for key in expected)
+    complete = rules_complete and not inventory_gaps
     check(report["execution"] == ("completed" if complete else "partial") and
           report["conclusion"] == (("drift" if drift else "aligned") if complete else "incomplete"),
           "Contradictory coverage or conclusion.")

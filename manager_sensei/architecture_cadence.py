@@ -91,14 +91,18 @@ def discover(db, m, vector, file):
         check(not file, "Merge discovery requires opt-in.")
         return []
     feed = None
+    feed_error = None
     if file:
         try:
             feed = load(file)
             closed(feed, ("schema", "repositories"), "merge discovery")
             check(feed["schema"] == "sensei.manager.merges/1.0", "Unknown merge format.")
             feed = feed["repositories"]
-        except (OSError, Refusal, TypeError, KeyError):
-            feed = {}
+            check(type(feed) is dict, "Expected a per-repository merge export.")
+        except OSError:
+            feed_error = "merge_export_unreadable"
+        except Refusal:
+            feed_error = "merge_export_malformed"
     heads = {r["repo_id"]: r["commit"] for r in vector}
     gaps = []
     for repo in m["baseline"]["repositories"]:
@@ -109,7 +113,13 @@ def discover(db, m, vector, file):
         head = heads.get(rid)
         problem = None
         try:
-            pages = feed[rid] if file else github_pages(c["github"][rid])
+            if feed_error:
+                raise Refusal(feed_error, "Cannot use the supplied merge export.")
+            if file:
+                require(rid in feed, "merge_export_missing_repository", "Missing enrolled repository.")
+                pages = feed[rid]
+            else:
+                pages = github_pages(c["github"][rid])
             rows = events(pages, branch(repo["default_ref"]), c["since"])
             for number, (oid, merged) in rows.items():
                 db.execute("INSERT OR IGNORE INTO merge_event VALUES(?,?,?,?,NULL)", (rid, number, oid, merged))
@@ -119,7 +129,9 @@ def discover(db, m, vector, file):
             cursor = max([cursor or c["since"]] + [v[1] for v in rows.values()])
             if not head or previous and not ancestor(m["locations"][rid], previous, head):
                 problem = "history_reconciliation"
-        except (OSError, subprocess.SubprocessError, KeyError, TypeError, Refusal, ValueError):
+        except Refusal as exc:
+            problem = exc.code if exc.code.startswith("merge_export_") else "merge_discovery_incomplete"
+        except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError):
             problem = "merge_discovery_incomplete"
         if problem:
             gaps.append(dict(repo_id=rid, reason=problem))

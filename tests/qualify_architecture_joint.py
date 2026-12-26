@@ -30,6 +30,16 @@ def pinned(file, expected):
     return json.loads(file.read_bytes())
 
 
+def selected_finding(findings, finding_id):
+    selected = [f for f in findings if f["finding_id"] == finding_id]
+    require(len(selected) == 1, "Expected one finding matching the approved ID")
+    return selected[0]
+
+
+def same_paths(actual, approved):
+    return len(set(approved)) == len(approved) and sorted(actual) == sorted(approved)
+
+
 def verify(args, workspace):
     d = args.evidence
     wrapper = pinned(args.approved, args.approved_sha256)
@@ -45,7 +55,7 @@ def verify(args, workspace):
     policy = before["baseline"]
     require(proposal["baseline_sha256"] == digest(policy) and proposal["vector_sha256"] == digest(before["snapshot"])
             and policy["project_id"] == proposal["project_id"], "Policy or vector mismatch")
-    finding, = original["findings"]
+    finding = selected_finding(original["findings"], proposal["finding_id"])
     require(finding["finding_id"] == proposal["finding_id"] and finding["rule_id"] == proposal["rule_id"]
             and finding["disposition"] == "confirmed_drift" and [finding["scope"]] == proposal["paths"],
             "Finding mismatch")
@@ -59,7 +69,7 @@ def verify(args, workspace):
                 and transfer["baseline_digest"] == digest(policy)
                 and transfer["approval_sha256"] == code["approval_sha256"]
                 and transfer["diff_sha256"] == subject["diff_sha256"]
-                and [item["path"] for item in transfer["scope"]] == proposal["paths"]
+                and same_paths([item["path"] for item in transfer["scope"]], proposal["paths"])
                 and handoff["delivery_authorized"] is False
                 and handoff["digest"] == digest({k: v for k, v in handoff.items() if k != "digest"})
                 and handoff["subject"] == dict(repo=rid, base=subject["base_commit"],
@@ -81,7 +91,7 @@ def verify(args, workspace):
     require(hashlib.sha256(diff).hexdigest() == subject["diff_sha256"], "Code diff mismatch")
     changed = run("git", "-C", repo, "diff", "--name-only", "-z", subject["base_commit"],
                   subject["candidate_commit"], "--").decode().rstrip("\0").split("\0")
-    require(changed == proposal["paths"], "Candidate outside authorized path")
+    require(same_paths(changed, proposal["paths"]), "Candidate outside authorized path")
     manifest = workspace / "project.json"
     manifest.write_text(json.dumps(dict(schema="sensei.manager.architecture/1.0", baseline=policy,
                                         locations={rid: str(repo)}, profile=before["profile"])))

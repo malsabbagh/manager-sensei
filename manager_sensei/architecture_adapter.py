@@ -34,20 +34,27 @@ def record(db, run, rid, state, tool, raw=None, reason=None):
                 run["run_id"], rid))
 
 
-def settle(path, name, rid, raw, expected, *, native=False):
+def owns_reservation(row, reservation):
+    return row["state"] == "reserved" and row["tool"] == reservation
+
+
+def settle(path, name, rid, raw, expected, *, reservation=None):
     with journal(path) as db:
         run = read_run(db, name)
         rows = subjects(db, run)
         check(rid in rows, "Unknown subject.")
         row = rows[rid]
+        # Check under the same writer lock as settlement. Another process may
+        # have imported the receipt or reserved a new attempt in the meantime.
+        native = reservation is not None
+        if native and not owns_reservation(row, reservation):
+            return
         tool = json.loads(row["tool"]) if row["tool"] else None
         if row["state"] == "complete":
-            check(row["raw"] == raw and (native or retained(row)["report_digest"] == expected),
+            check(row["raw"] == raw and retained(row)["report_digest"] == expected,
                   "Conflicting completed receipt.")
             return
-        if native:
-            check(row["state"] == "reserved", "Reservation was already reconciled.")
-        else:
+        if not native:
             tool = dict(source="operator_import", expected=expected, reservation=tool if
                         row["state"] == "reserved" else None)
         check(row["state"] != "unavailable", "Cannot assess an unpinned repository or missing ADR.")
@@ -108,7 +115,7 @@ def dispatch(path, name, executable, *, retry=False, cache=None):
                     validate(raw, request(run, rid), m["locations"], parse(raw)["report_digest"])
                 except (OSError, Refusal, KeyError, TypeError, ValueError, AttributeError, RecursionError):
                     continue
-                settle(path, name, rid, raw, None, native=True)
+                settle(path, name, rid, raw, None, reservation=saved["tool"])
             continue
         if saved["state"] not in allowed:
             continue
@@ -157,9 +164,9 @@ def dispatch(path, name, executable, *, retry=False, cache=None):
                 tmp = directory / "stdout.tmp"
                 tmp.write_bytes(raw)
                 os.replace(tmp, tool["receipt"])
-                settle(path, name, rid, raw, None, native=True)
+                settle(path, name, rid, raw, None, reservation=canonical(tool))
             else:
                 with journal(path) as db:
-                    if subjects(db, run)[rid]["state"] == "reserved":
+                    if owns_reservation(subjects(db, run)[rid], canonical(tool)):
                         state = "invalid" if code == 2 else "reserved"
                         record(db, run, rid, state, tool, raw, f"review_exit_{code}")

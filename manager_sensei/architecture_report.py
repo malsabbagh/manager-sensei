@@ -14,7 +14,10 @@ def scope(row):
 def compare(old, new):
     result = dict(previous=old["run_id"], comparable=[], excluded=[], new=[], persistent=[],
                   resolved=[], changed_disposition=[], changed_evidence=[])
-    compatible = all(old[k] == new[k] for k in ("project_id", "baseline_digest", "profile"))
+    result["incompatible_fields"] = [
+        key for key in ("project_id", "baseline_digest", "profile") if old[key] != new[key]
+    ]
+    compatible = not result["incompatible_fields"]
 
     def index(data):
         versions = {r["repo_id"]: r["analyzer_version"] for r in data["repositories"]}

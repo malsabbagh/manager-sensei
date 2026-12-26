@@ -142,8 +142,94 @@ class Project(unittest.TestCase):
         self.assertFalse(self.status("renamed", "--previous", "drift")["comparison"]["resolved"])
         self.enroll("boundary")
         self.freeze("rebaseline")
-        self.assertEqual(self.status("rebaseline", "--previous", "drift", code=3)["comparison"]["status"],
-                         "incompatible_baseline_or_profile")
+        delta = self.status("rebaseline", "--previous", "drift", code=3)["comparison"]
+        self.assertEqual(delta["status"], "incompatible_baseline_or_profile")
+        self.assertEqual(delta["incompatible_fields"], ["baseline_digest"])
+
+
+    def test_assessed_rule_with_inventory_gap_stays_partial(self):
+        b = fixture("boundary.request")["baseline"]
+        b["rules"] = b["rules"][:1]
+        self.enroll(policy=b)
+        self.peer.rename(self.root / "missing-peer")
+        self.freeze("gap", AT, code=3)
+        source = self.export("gap")
+        request = json.loads(source.read_bytes())
+        if REVIEW:
+            native = json.loads(subprocess.check_output([
+                REVIEW, "architecture-audit", "--request", source, "--repo", f"app={self.app}",
+                "--approved-baseline", sha(b), "--format", "json", "--full"], cwd=self.root))
+        else:
+            native = fixture("clean.report")
+            native.update(request_digest=sha(request), baseline_digest=sha(b), baseline_revision=b["revision"],
+                          execution="partial", conclusion="incomplete")
+            native["coverage"].insert(0, dict(rule_id="_inventory", repo_id="app", kind="module",
+                scope="incomplete_snapshot", status="unknown", reason="incomplete_snapshot", evidence=[]))
+            sign(native)
+        self.assertEqual({r["rule_id"]: r["status"] for r in native["coverage"]},
+                         {"core": "assessed", "_inventory": "unknown"})
+        self.assertEqual((native["execution"], native["conclusion"]), ("partial", "incomplete"))
+        result = self.admit("gap", native, code=3)
+        self.assertEqual(result["repositories"][0]["state"], "partial")
+        self.assertEqual(result["assessed"], 1)
+        self.assertNotIn("import_error", result)
+        native.update(execution="completed", conclusion="aligned")
+        self.assertIn("import_error", self.admit("gap", sign(native), code=3))
+        self.assertIsNone(self.cli("ledger")["last_qualified"])
+
+    def test_offline_discovery_diagnostics(self):
+        self.two()
+        def gaps():
+            data = self.cli("due", "--events", self.feed, "--at", AT, code=3)
+            return {r["repo_id"]: r["reason"] for r in data["discovery_gaps"]}
+        self.assertEqual(set(gaps().values()), {"merge_export_unreadable"})
+        write(self.feed, {"schema": "unknown", "repositories": {}})
+        self.assertEqual(set(gaps().values()), {"merge_export_malformed"})
+        feed = json.loads(self.pages([self.event(1, self.clean)], []).read_bytes())
+        del feed["repositories"]["peer"]
+        write(self.feed, feed)
+        self.assertEqual(gaps(), {"peer": "merge_export_missing_repository"})
+        self.assertEqual(self.cli("ledger")["merges"][0]["number"], 1)
+
+    def test_late_native_settlement_preserves_partial_and_new_reservation(self):
+        self.enroll("boundary")
+        self.freeze("race")
+        self.admit("race", "partial", code=3)
+        # A stale worker already read the old reservation. Settle once after
+        # an intervening import and once after a new attempt took ownership.
+        script = """
+import sys
+from manager_sensei.architecture_adapter import record, settle
+from manager_sensei.architecture_store import journal, read_run
+db, receipt = sys.argv[1:]
+with open(receipt, "rb") as stream:
+    raw = stream.read()
+settle(db, 'race', 'app', raw, None, reservation=b'{"receipt":"old"}')
+"""
+        python = Path(MANAGER).with_name("python") if MANAGER else sys.executable
+        def stale(extra=""):
+            subprocess.run([python, "-c", script + extra, self.db, FIX/"boundary.report.json"],
+                           cwd=self.root if MANAGER else ROOT, check=True)
+        stale()
+        self.assertEqual(self.status("race", code=3)["repositories"][0]["state"], "partial")
+        stale("""
+with journal(db) as conn:
+    record(conn, read_run(conn, 'race'), 'app', 'reserved', {'receipt':'new'})
+settle(db, 'race', 'app', raw, None, reservation=b'{"receipt":"old"}')
+""")
+        self.assertEqual(self.status("race", code=3)["repositories"][0]["state"], "reserved")
+
+    def test_joint_replay_selects_exact_finding_and_unique_paths(self):
+        helpers = runpy.run_path(str(ROOT / "tests/qualify_architecture_joint.py"))
+        selected, same = helpers["selected_finding"], helpers["same_paths"]
+        rows = [{"finding_id": "a"}, {"finding_id": "b"}]
+        self.assertEqual(selected(rows, "b"), rows[1])
+        for invalid in ([], rows * 2):
+            with self.assertRaisesRegex(ValueError, "approved ID"):
+                selected(invalid, "a")
+        self.assertTrue(same(["a", "b"], ["b", "a"]))
+        self.assertFalse(same(["a", "a"], ["a", "a"]))
+        self.assertFalse(same(["a"], ["a", "b"]))
 
     def test_time_replay(self):
         self.enroll("before", cadence={"calendar": "weekly"})
