@@ -1098,6 +1098,108 @@ class WorkspacePlannerResumeTests(unittest.TestCase):
                 )
             self.assertEqual(ctx_intro_inl.exception.code, "stale_subject_ref")
 
+            # RS-6D8BC1 / RS-4032A1: explicit mismatched planner_request refused BEFORE calling run_model_planner.
+            bad_req = copy.deepcopy(req)
+            bad_req["goal"] = "DIFFERENT_GOAL_MUST_NOT_PASS"
+            with patch.object(workspace_adapter, "run_model_planner", side_effect=AssertionError("must not call planner")):
+                with self.assertRaises(Refusal) as ctx_bad_req:
+                    resume_manager_run(
+                        ws_root,
+                        ns,
+                        planner_request=bad_req,
+                        planner_config=CFG,
+                        transport=ScriptedTransport([]),
+                    )
+            self.assertEqual(ctx_bad_req.exception.code, "stale_subject_ref")
+            self.assertEqual(ctx_bad_req.exception.exit_code, 3)
+
+            # RS-6D8BC1 fallback when source_request_ref is absent: check source_requirement_sha256 against prior_draft.
+            bound_no_ref = bind_manager_run(
+                ws_root,
+                repository_id=req["repository"],
+                native_run_id="rs-6d8bc1-noref",
+                planner_draft=res_ok["draft"],
+            )
+            bad_req_src = copy.deepcopy(req)
+            bad_req_src["requirements"] = ["Totally different requirement text."]
+            with patch.object(workspace_adapter, "run_model_planner", side_effect=AssertionError("must not call planner")):
+                with self.assertRaises(Refusal) as ctx_bad_src:
+                    resume_manager_run(
+                        ws_root,
+                        bound_no_ref["run_namespace"],
+                        planner_request=bad_req_src,
+                        planner_config=CFG,
+                        transport=ScriptedTransport([]),
+                    )
+            self.assertEqual(ctx_bad_src.exception.code, "stale_subject_ref")
+
+            # RS-3E26EA / RS-57E3D7: repeated/non-progressing hold with inline_prompts bound must NOT bump revision
+            # or rewrite manifest/events/exports.
+            adv_held = _advice_artifact(req, "sec_advisor", summary="Need clarification.")
+            adv_held["questions"] = [
+                {
+                    "question_id": "Q-SEC-HOLD",
+                    "question": "Allow unsigned fallback?",
+                    "impact": "Security boundary.",
+                }
+            ]
+            res_inl_hold, code_ih = run_model_planner(
+                req,
+                planner_config=cfg_inline,
+                trusted_profiles=KNOWN_INITIATIVE_PROFILES,
+                persona_overlay=ov,
+                inline_prompts=inline_v1,
+                transport=ScriptedTransport([brief, arch, adv_held]),
+            )
+            self.assertEqual(code_ih, 3)
+            bound_ih = bind_manager_run(
+                ws_root,
+                repository_id=req["repository"],
+                native_run_id="rs-3e26ea-inl-hold",
+                planner_draft=res_inl_hold["draft"],
+                planner_receipt=res_inl_hold["receipt"],
+                planner_source_request=req,
+                inline_prompts=inline_v1,
+            )
+            ih_ns = bound_ih["run_namespace"]
+            ih_rdir = Path(bound_ih["run_dir"])
+            ih_rev_before = json.loads((ih_rdir / "checkpoints" / PLANNER_REVISION_FILENAME).read_text(encoding="utf-8"))["revision"]
+            ih_events_before = _file_sha256(ih_rdir / "events" / "events.jsonl")
+            ih_man_before = _file_sha256(ih_rdir / RUN_MANIFEST_FILENAME)
+            with (
+                patch.object(
+                    workspace_adapter,
+                    "run_model_planner",
+                    return_value=(
+                        {
+                            "draft": copy.deepcopy(res_inl_hold["draft"]),
+                            "receipt": {
+                                "status": "needs_owner_clarification",
+                                "held_at_stage": "sec_advisor",
+                                "executed_stages": ["sec_advisor"],
+                                "reused_stages": ["product", "architect"],
+                                "calls_made": 1,
+                            },
+                        },
+                        3,
+                    ),
+                ),
+                patch.object(workspace_adapter, "sync_manager_exports", side_effect=AssertionError("sync must not run")) as sync_hold_mock,
+            ):
+                rep_hold = resume_manager_run(
+                    ws_root,
+                    ih_ns,
+                    planner_config=cfg_inline,
+                    persona_overlay=ov,
+                    inline_prompts=inline_v1,
+                )
+            sync_hold_mock.assert_not_called()
+            self.assertEqual(rep_hold["status"], "held")
+            self.assertEqual(rep_hold["revision"], ih_rev_before)
+            self.assertEqual(rep_hold["previous_revision"], ih_rev_before)
+            self.assertEqual(_file_sha256(ih_rdir / "events" / "events.jsonl"), ih_events_before)
+            self.assertEqual(_file_sha256(ih_rdir / RUN_MANIFEST_FILENAME), ih_man_before)
+
 
 if __name__ == "__main__":
     unittest.main()

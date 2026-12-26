@@ -559,6 +559,37 @@ def _has_open_clarifications(stage_name: str, artifact: dict[str, Any]) -> bool:
     return isinstance(items, list) and len(items) > 0
 
 
+def _planner_stage_artifact_digest(draft: dict[str, Any] | None, stage_id: str) -> str | None:
+    if not isinstance(draft, dict):
+        return None
+    stages = draft.get("stages")
+    if not isinstance(stages, dict):
+        return None
+    rec = stages.get(stage_id)
+    if not isinstance(rec, dict):
+        return None
+    dig = rec.get("artifact_sha256")
+    if isinstance(dig, str) and len(dig) == 64:
+        return dig
+    art = rec.get("artifact")
+    if isinstance(art, dict):
+        return sha(art)
+    return None
+
+
+def _planner_draft_progressed(prior_draft: dict[str, Any], next_draft: dict[str, Any]) -> bool:
+    """Return True iff next_draft adds/changes a stage artifact digest or effective_plan_digest."""
+    next_stages = next_draft.get("stages") if isinstance(next_draft.get("stages"), dict) else {}
+    for sid in next_stages:
+        next_dig = _planner_stage_artifact_digest(next_draft, sid)
+        prior_dig = _planner_stage_artifact_digest(prior_draft, sid)
+        if next_dig is not None and next_dig != prior_dig:
+            return True
+    if next_draft.get("effective_plan_digest") != prior_draft.get("effective_plan_digest"):
+        return True
+    return False
+
+
 def _planner_checkpoint_state_key(ckpt: dict[str, Any]) -> tuple[Any, ...]:
     out_shas = tuple(
         str(ref.get("sha256") or "")
@@ -825,6 +856,9 @@ def _write_planner_draft_artifacts(
             "recorded_at": now(),
         }
         validate_checkpoint(ckpt, run_dir=rdir, verify_bytes=True)
+        # Always retain a complete per-revision checkpoint snapshot so
+        # `workspace inspect --stage-id planner:<id> --revision <N>` stays accurate,
+        # while suppressing duplicate skipped/pending event log entries across revisions.
         _atomic_write_json(ckpt_dir / f"planner_{safe_stage}.rev{revision}.checkpoint.json", ckpt)
         skip_duplicate_event = False
         if prior_revision is not None and ev_kind.endswith((".skipped.v1", ".pending.v1")):
@@ -1928,8 +1962,23 @@ def resume_manager_run(
     # Planner draft recovery / partial replan lane (#118 / #140 / #149).
     if store_kind == "planner_draft":
         rev_meta = _read_json(ckpt_dir / PLANNER_REVISION_FILENAME) if (ckpt_dir / PLANNER_REVISION_FILENAME).exists() else {"revision": 1}
+        stored_req_sha = rev_meta.get("source_request_ref")
         if planner_request is None:
             planner_request = _load_stored_planner_request(rdir, rev_meta)
+        elif stored_req_sha is not None:
+            require(
+                type(stored_req_sha) is str and bool(HEX.fullmatch(stored_req_sha)),
+                "invalid_workspace_contract",
+                "Stored source_request_ref in planner-revision.json is not a valid SHA-256 digest.",
+                3,
+            )
+            supplied_req_sha = hashlib.sha256(canonical(planner_request) + b"\n").hexdigest()
+            require(
+                supplied_req_sha == stored_req_sha,
+                "stale_subject_ref",
+                f"Supplied planner_request digest {supplied_req_sha} does not match stored source_request_ref {stored_req_sha}.",
+                3,
+            )
         require(
             planner_request is not None,
             "invalid_cli",
@@ -1946,6 +1995,22 @@ def resume_manager_run(
         draft_path = ckpt_dir / PLANNER_DRAFT_FILENAME
         require(draft_path.exists(), "planner_draft_missing", "Prior planner draft missing from checkpoints/.", 3)
         prior_draft = _read_json(draft_path)
+        if stored_req_sha is None and isinstance(prior_draft.get("source_requirement_sha256"), str):
+            from .initiative_plan import _normalize_request
+            from .planner_stages import source_requirement_digest
+
+            try:
+                norm_req = _normalize_request(planner_request, mapped=True)
+                norm_req["requirements"] = list(norm_req["supplied_requirements"])
+                supplied_src_sha = source_requirement_digest(norm_req)
+            except Refusal:
+                supplied_src_sha = None
+            require(
+                supplied_src_sha == prior_draft["source_requirement_sha256"],
+                "stale_subject_ref",
+                "Supplied planner_request source_requirement_sha256 does not match bound prior_draft.",
+                3,
+            )
         if isinstance(prior_draft.get("overlay_sha256"), str) and prior_draft["overlay_sha256"] and persona_overlay is None:
             raise Refusal(
                 "invalid_cli",
@@ -2003,9 +2068,19 @@ def resume_manager_run(
                 "Planner executed stage(s) without returning a persistable draft.",
                 3,
             )
-        new_rev = old_rev + 1 if changed else old_rev
+        if code != 0 or not isinstance(draft_out, dict):
+            # Do NOT bump revision or rewrite manifest/events/exports on a repeated,
+            # non-progressing hold (RS-3E26EA); persist only when a stage artifact progressed.
+            should_persist = (
+                changed
+                and isinstance(draft_out, dict)
+                and _planner_draft_progressed(prior_draft, draft_out)
+            )
+        else:
+            should_persist = changed
+        new_rev = old_rev + 1 if should_persist else old_rev
         synced: dict[str, Any] | None = None
-        if changed:
+        if should_persist:
             assert isinstance(draft_out, dict)
             synced = _persist_planner_resume(
                 root,
