@@ -1,5 +1,6 @@
 """Narrow ReviewSensei architecture-audit adapter, separate from PR review."""
 import json
+import os
 import shutil
 import tempfile
 from pathlib import Path
@@ -41,7 +42,7 @@ def settle(path, name, rid, raw, expected, *, native=False):
         row = rows[rid]
         tool = json.loads(row["tool"]) if row["tool"] else None
         if row["state"] == "complete":
-            check(row["raw"] == raw and retained(row)["report_digest"] == expected,
+            check(row["raw"] == raw and (native or retained(row)["report_digest"] == expected),
                   "Conflicting completed receipt.")
             return
         if native:
@@ -54,7 +55,15 @@ def settle(path, name, rid, raw, expected, *, native=False):
             if native:
                 expected = parse(raw).get("report_digest")
             report = validate(raw, request(run, rid), run["manifest"]["locations"], expected)
-        except (Refusal, TypeError, ValueError, KeyError, AttributeError, RecursionError) as exc:
+            if native and tool.get("execution"):
+                execution = load_bytes(tool["execution"])
+                detail = parse(execution)
+                check(detail["schema"] == "architecture-execution/v1" and
+                      all(digest(detail[k]) == digest(report[k]) for k in (
+                          "report_digest", "request_digest", "snapshot", "baseline_digest",
+                          "evaluated_at", "coverage")), "Mismatched native execution evidence.")
+                tool.update(execution_sha256=raw_hash(execution), execution_detail=detail)
+        except (OSError, Refusal, TypeError, ValueError, KeyError, AttributeError, RecursionError) as exc:
             reason = exc.code if isinstance(exc, Refusal) else "malformed_report"
             # An invalid reconciliation cannot release an in-flight reservation.
             if not native and row["state"] in ("reserved", "partial"):
@@ -120,12 +129,13 @@ def dispatch(path, name, executable, *, retry=False, cache=None):
                 for repo, root in sorted(m["locations"].items()):
                     if Path(root).is_dir():
                         args.extend(["--repo", f"{repo}={root}"])
+                parent = Path(str(Path(path).resolve()) + ".runs")
+                parent.mkdir(mode=0o700, exist_ok=True)
+                directory = Path(tempfile.mkdtemp(dir=parent))
+                tool["receipt"] = str(directory / "report.json")
                 if tool["receipt_file"]:
-                    parent = Path(str(Path(path).resolve()) + ".runs")
-                    parent.mkdir(mode=0o700, exist_ok=True)
-                    receipt = Path(tempfile.mkdtemp(dir=parent)) / "review.json"
-                    tool["receipt"] = str(receipt)
-                    args.extend(["--receipt", str(receipt)])
+                    tool["execution"] = str(directory / "execution.json")
+                    args.extend(["--receipt", tool["execution"]])
                 if run["mode"] == "full":
                     args.append("--full")
                 if cache:
@@ -138,11 +148,10 @@ def dispatch(path, name, executable, *, retry=False, cache=None):
             except (OSError, Refusal):
                 continue  # A lost outcome is never relaunched by resume.
             if code == 0:
-                if tool.get("receipt"):
-                    try:
-                        raw = load_bytes(tool["receipt"])
-                    except (OSError, Refusal):
-                        continue
+                # --receipt is the execution sidecar. Only stdout is an R1 report.
+                tmp = directory / "stdout.tmp"
+                tmp.write_bytes(raw)
+                os.replace(tmp, tool["receipt"])
                 settle(path, name, rid, raw, None, native=True)
             else:
                 with journal(path) as db:

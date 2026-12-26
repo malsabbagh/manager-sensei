@@ -56,7 +56,7 @@ def report(db, name, previous=None):
                           request_sha256=digest(json.loads(row["request"])), receipt_sha256=row["raw_sha"],
                           report_digest=native and native["report_digest"],
                           analyzer_version=native and native["analyzer_version"],
-                          producer={k: tool[k] for k in ("sha256", "source", "capability_sha256") if k in tool} if tool else None))
+                          producer={k: tool[k] for k in ("sha256", "source", "capability_sha256", "execution_sha256") if k in tool} if tool else None))
         if native:
             coverage.extend(native["coverage"])
             findings.extend(native["findings"])
