@@ -66,12 +66,12 @@
       "sha256": "745b1753b33e574982a7237880683dcb46e450d9d64e6277791cca18cb0894fe"
     },
     {
-      "bytes": 14297,
+      "bytes": 14326,
       "expected": "valid",
       "kind": "document",
       "path": "docs/checkpoint-workspace-v1.md",
       "root_relative": true,
-      "sha256": "dbc32616ea5ee0c018923ff21e306c13d6c9f79be1f6ffefd39470edd85a4a8b"
+      "sha256": "54131c113e822e464e023dcafe02285462059e18d5ea5accb8af4323afeed0dc"
     },
     {
       "bytes": 103,
@@ -304,7 +304,7 @@
       "expected": "invalid",
       "expected_error_code": "run_namespace_collision",
       "kind": "checkpoint",
-      "path": "invalid/checkpoint-stale-subject-revision.json",
+      "path": "invalid/checkpoint-namespace-collision.json",
       "sha256": "c02402ede770062b21fdb50961fd6ce28997ceba009623b799e58ad14c1df83e"
     },
     {

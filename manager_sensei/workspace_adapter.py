@@ -366,7 +366,12 @@ def _subject_ref_from_v1(conn: sqlite3.Connection) -> tuple[str, int, str, dict[
     tbl = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('native_workflow', 'workflow')").fetchone()
     if tbl is None:
         return sha({"empty": True}), 0, "workflow-empty", None
-    row = conn.execute(f"SELECT plan, revision FROM {tbl[0]} WHERE id=1").fetchone()
+    if tbl[0] == "native_workflow":
+        row = conn.execute("SELECT plan, revision FROM native_workflow WHERE id=1").fetchone()
+    elif tbl[0] == "workflow":
+        row = conn.execute("SELECT plan, revision FROM workflow WHERE id=1").fetchone()
+    else:
+        return sha({"empty": True}), 0, "workflow-empty", None
     if row is None:
         return sha({"empty": True}), 0, "workflow-empty", None
     plan = json.loads(row["plan"])
@@ -1324,7 +1329,13 @@ def inspect_manager_run(
             try:
                 validate_artifact_ref(ref, run_dir=rdir, verify_bytes=True)
             except Refusal as exc:
-                artifact_errors.append({"code": exc.code, "sha256": ref["sha256"], "message": exc.message})
+                artifact_errors.append({
+                    "code": exc.code,
+                    "sha256": ref["sha256"],
+                    "checkpoint_file": cfile.name,
+                    "stage_id": ckpt.get("stage_id"),
+                    "message": exc.message,
+                })
         matched_ckpts.append(ckpt)
 
     effect_counts: dict[str, Any] = {}
@@ -1431,8 +1442,16 @@ def resume_manager_run(
         for ref in (*ckpt["input_refs"], *ckpt["output_refs"]):
             validate_artifact_ref(ref, run_dir=rdir, verify_bytes=True)
 
+    # Reject stage_id that does not match the bound store kind (RS-FF5B2B).
+    store_kind = locator.get("store_kind")
+    if stage_id is not None:
+        if stage_id.startswith("planner:") and store_kind != "planner_draft":
+            raise Refusal("stage_mismatch", f"Stage {stage_id!r} requires a planner_draft run, not {store_kind!r}.", 3)
+        if stage_id.startswith("initiative:") and store_kind == "planner_draft":
+            raise Refusal("stage_mismatch", f"Stage {stage_id!r} is incompatible with a planner_draft run.", 3)
+
     # Planner draft recovery / partial replan lane (#118 / #140).
-    if locator.get("store_kind") == "planner_draft" or (stage_id and stage_id.startswith("planner:")):
+    if store_kind == "planner_draft":
         require(
             planner_request is not None and planner_config is not None,
             "invalid_cli",
@@ -1644,33 +1663,6 @@ def restore_manager_workspace_run(
     run_ns = bman["run_namespace"]
     rdir = run_directory(dest_root, MANAGER_PRODUCT, run_ns)
     require(not rdir.exists(), "destination_exists", f"Restore destination already exists: {rdir}.", 3)
-    for sub in RUN_SUBDIRS:
-        (rdir / sub).mkdir(parents=True, exist_ok=True)
-
-    # Restore verified export files.
-    exp_root = adir / "run_exports"
-    for ef in bman["export_files"]:
-        src = exp_root / ef["rel_path"]
-        raw = src.read_bytes()
-        require(len(raw) == ef["bytes"] and hashlib.sha256(raw).hexdigest() == ef["sha256"], "artifact_digest_mismatch", f"Corrupt export file in backup: {ef['rel_path']}.", 3)
-        dst = rdir / ef["rel_path"]
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        dst.write_bytes(raw)
-
-    # Restore native SQLite journals into isolated run checkpoints/ directory.
-    main_dest: Path | None = None
-    restored_children: dict[tuple[str, int], Path] = {}
-    for jentry in bman["journal_archives"]:
-        j_adir = adir / jentry["rel_dir"]
-        if jentry["role"] == "main":
-            main_dest = rdir / "checkpoints" / "initiative.sqlite"
-            import_journal_archive(j_adir, main_dest, expected_archive_sha256=jentry["archive_sha256"])
-        else:
-            cdir = rdir / "checkpoints" / "children"
-            cdir.mkdir(parents=True, exist_ok=True)
-            cdest = cdir / f"{jentry['story_id']}.rev{jentry['story_revision']}.sqlite"
-            import_journal_archive(j_adir, cdest, expected_archive_sha256=jentry["archive_sha256"])
-            restored_children[(jentry["story_id"], int(jentry["story_revision"]))] = cdest
 
     # Determine authority & writer eligibility strictly without escalating read-only copies.
     lock_held = bool(bman.get("writer_lock_held_at_backup"))
@@ -1689,58 +1681,117 @@ def restore_manager_workspace_run(
             writer_elig = "eligible_native_owner"
             fresh_mode = "fresh_readback"
 
-    locator_path = rdir / "checkpoints" / LOCATOR_FILENAME
-    locator = _read_json(locator_path)
-    if main_dest is not None:
-        new_info = _stat_journal(main_dest)
-        # Rebind child paths ONLY inside isolated writer_qualified restore with no active writer lock.
-        if mode == "writer_qualified" and not lock_held and restored_children and new_info["user_version"] == 2:
-            j = InitiativeJournal(main_dest, create=False)
-            try:
-                with j._write_transaction():
-                    for (sid, srev), cpath in restored_children.items():
-                        ci = _stat_journal(cpath)
-                        j.db.execute(
-                            "UPDATE child_binding SET path=?, dev=?, ino=?, pinned_identity=? WHERE story_id=? AND story_revision=?",
-                            (ci["path"], ci["dev"], ci["ino"], ci["pinned_identity"], sid, srev),
-                        )
-            finally:
-                j.close()
+    # Stage restore inside a sibling temp dir so interrupted/failed restores never leave half-populated rdir (RS-F15F5F).
+    rdir.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dir = rdir.parent / f".restore-tmp-{os.getpid()}-{run_ns}"
+    if tmp_dir.exists():
+        shutil.rmtree(tmp_dir)
+    moved = False
+    try:
+        for sub in RUN_SUBDIRS:
+            (tmp_dir / sub).mkdir(parents=True, exist_ok=True)
+
+        # Restore verified export files.
+        exp_root = adir / "run_exports"
+        for ef in bman["export_files"]:
+            src = exp_root / ef["rel_path"]
+            raw = src.read_bytes()
+            require(len(raw) == ef["bytes"] and hashlib.sha256(raw).hexdigest() == ef["sha256"], "artifact_digest_mismatch", f"Corrupt export file in backup: {ef['rel_path']}.", 3)
+            dst = tmp_dir / ef["rel_path"]
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(raw)
+
+        # Restore native SQLite journals into isolated run checkpoints/ directory.
+        has_main = False
+        child_rel_paths: list[tuple[str, int, str]] = []
+        for jentry in bman["journal_archives"]:
+            j_adir = adir / jentry["rel_dir"]
+            if jentry["role"] == "main":
+                main_tmp = tmp_dir / "checkpoints" / "initiative.sqlite"
+                import_journal_archive(j_adir, main_tmp, expected_archive_sha256=jentry["archive_sha256"])
+                has_main = True
+            else:
+                cdir = tmp_dir / "checkpoints" / "children"
+                cdir.mkdir(parents=True, exist_ok=True)
+                crel = f"checkpoints/children/{jentry['story_id']}.rev{jentry['story_revision']}.sqlite"
+                import_journal_archive(j_adir, tmp_dir / crel, expected_archive_sha256=jentry["archive_sha256"])
+                child_rel_paths.append((jentry["story_id"], int(jentry["story_revision"]), crel))
+
+        # Pre-validate manifest schema inside tmp_dir before renaming into place.
+        tmp_manifest = _read_json(tmp_dir / RUN_MANIFEST_FILENAME)
+        tmp_manifest["authority_mode"] = auth_mode
+        tmp_manifest["writer_eligibility"] = writer_elig
+        tmp_manifest["freshness"] = {"mode": fresh_mode, "observed_at": now()}
+        tmp_manifest["updated_at"] = now()
+        if mode == "writer_qualified":
+            tmp_manifest["native_store"]["adopted_from"] = None
+        validate_run_manifest(tmp_manifest)
+        _atomic_write_json(tmp_dir / RUN_MANIFEST_FILENAME, tmp_manifest)
+
+        tmp_dir.rename(rdir)
+        moved = True
+
+        locator_path = rdir / "checkpoints" / LOCATOR_FILENAME
+        locator = _read_json(locator_path)
+        main_dest = (rdir / "checkpoints" / "initiative.sqlite") if has_main else None
+        if main_dest is not None:
             new_info = _stat_journal(main_dest)
-        locator["journal_path"] = new_info["path"]
-        locator["dev"] = new_info["dev"]
-        locator["ino"] = new_info["ino"]
-        locator["pinned_identity"] = new_info["pinned_identity"]
-        locator["mode"] = auth_mode
-        locator["restored_authority_ref"] = authority_ref
-        _atomic_write_json(locator_path, locator)
+            # Rebind child paths ONLY inside isolated writer_qualified restore with no active writer lock.
+            if mode == "writer_qualified" and not lock_held and child_rel_paths and new_info["user_version"] == 2:
+                j = InitiativeJournal(main_dest, create=False)
+                try:
+                    with j._write_transaction():
+                        for sid, srev, crel in child_rel_paths:
+                            ci = _stat_journal(rdir / crel)
+                            j.db.execute(
+                                "UPDATE child_binding SET path=?, dev=?, ino=?, pinned_identity=? WHERE story_id=? AND story_revision=?",
+                                (ci["path"], ci["dev"], ci["ino"], ci["pinned_identity"], sid, srev),
+                            )
+                finally:
+                    j.close()
+                new_info = _stat_journal(main_dest)
+            locator["journal_path"] = new_info["path"]
+            locator["dev"] = new_info["dev"]
+            locator["ino"] = new_info["ino"]
+            locator["pinned_identity"] = new_info["pinned_identity"]
+            locator["mode"] = auth_mode
+            locator["restored_authority_ref"] = authority_ref
+            _atomic_write_json(locator_path, locator)
 
-    manifest_path = rdir / RUN_MANIFEST_FILENAME
-    manifest = _read_json(manifest_path)
-    manifest["authority_mode"] = auth_mode
-    manifest["writer_eligibility"] = writer_elig
-    manifest["freshness"] = {"mode": fresh_mode, "observed_at": now()}
-    manifest["updated_at"] = now()
-    if main_dest is not None:
-        manifest["native_store"]["locator"] = "checkpoints/initiative.sqlite"
-        manifest["native_store"]["inode"] = locator["ino"]
-        manifest["native_store"]["device"] = locator["dev"]
-        manifest["native_store"]["identity_sha256"] = hashlib.sha256(locator["pinned_identity"].encode("utf-8")).hexdigest()
-    validate_run_manifest(manifest)
-    _atomic_write_json(manifest_path, manifest)
+        manifest_path = rdir / RUN_MANIFEST_FILENAME
+        manifest = _read_json(manifest_path)
+        manifest["authority_mode"] = auth_mode
+        manifest["writer_eligibility"] = writer_elig
+        manifest["freshness"] = {"mode": fresh_mode, "observed_at": now()}
+        manifest["updated_at"] = now()
+        if main_dest is not None:
+            manifest["native_store"]["locator"] = "checkpoints/initiative.sqlite"
+            manifest["native_store"]["inode"] = locator["ino"]
+            manifest["native_store"]["device"] = locator["dev"]
+            manifest["native_store"]["identity_sha256"] = hashlib.sha256(locator["pinned_identity"].encode("utf-8")).hexdigest()
+        if mode == "writer_qualified":
+            manifest["native_store"]["adopted_from"] = None
+        validate_run_manifest(manifest)
+        _atomic_write_json(manifest_path, manifest)
 
-    derived = rebuild_derived_status(dest_root, expected_workspace_id=bman["workspace_id"], verify_artifacts=True)
-    _atomic_write_json(rdir / "status" / DERIVED_STATUS_FILENAME, derived)
-    _atomic_write_bytes(rdir / "status" / TIMELINE_MARKDOWN_FILENAME, render_timeline_markdown(derived).encode("utf-8"))
-    return {
-        "run_namespace": run_ns,
-        "run_dir": str(rdir),
-        "authority_mode": auth_mode,
-        "writer_eligibility": writer_elig,
-        "writer_lock_held_at_backup": lock_held,
-        "manifest": manifest,
-        "derived_status": derived,
-    }
+        derived = rebuild_derived_status(dest_root, expected_workspace_id=bman["workspace_id"], verify_artifacts=True)
+        _atomic_write_json(rdir / "status" / DERIVED_STATUS_FILENAME, derived)
+        _atomic_write_bytes(rdir / "status" / TIMELINE_MARKDOWN_FILENAME, render_timeline_markdown(derived).encode("utf-8"))
+        return {
+            "run_namespace": run_ns,
+            "run_dir": str(rdir),
+            "authority_mode": auth_mode,
+            "writer_eligibility": writer_elig,
+            "writer_lock_held_at_backup": lock_held,
+            "manifest": manifest,
+            "derived_status": derived,
+        }
+    except BaseException:
+        if moved and rdir.exists():
+            shutil.rmtree(rdir, ignore_errors=True)
+        elif tmp_dir.exists():
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
 
 
 def rollback_manager_adoption(sensei_root: str | Path, run_namespace: str) -> dict[str, Any]:
@@ -1763,8 +1814,16 @@ def rollback_manager_adoption(sensei_root: str | Path, run_namespace: str) -> di
             3,
         )
         jp = locator.get("journal_path")
-        if isinstance(jp, str) and Path(jp).exists():
-            orig_check = _stat_journal(Path(jp))
+        if isinstance(jp, str) and jp:
+            jp_resolved = Path(jp).resolve(strict=False)
+            require(
+                not jp_resolved.is_relative_to(rdir.resolve(strict=False)),
+                "rollback_refused",
+                "Refusing rollback: locator.journal_path resides inside the run projection directory.",
+                3,
+            )
+            if jp_resolved.exists():
+                orig_check = _stat_journal(jp_resolved)
     elif manifest_path.exists():
         manifest = _read_json(manifest_path)
         require(

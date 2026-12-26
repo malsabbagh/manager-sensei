@@ -16,7 +16,7 @@ When configured, all four CLIs resolve the private workspace root in strict prec
 
 1. Explicit CLI flag: `--sensei-dir PATH`
 2. Environment variable: `SENSEI_DIR`
-3. Project configuration field: `workspace.root` (relative paths **must** resolve against the **configuration file's parent directory**, never the shell `cwd`)
+3. Project configuration field: `workspace.root` supplied via `--config PATH` (relative paths **must** resolve against the **configuration file's parent directory**, never the shell `cwd`)
 4. Unset: standalone legacy default (`configured: false`, `source: "unset"`)
 
 ### Validation and Fail-Closed Rules

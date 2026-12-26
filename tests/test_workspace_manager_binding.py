@@ -221,6 +221,9 @@ class WorkspaceManagerBindingTests(unittest.TestCase):
             )
             self.assertEqual(bound["manifest"]["native_store"]["kind"], "sqlite_v1")
             self.assertEqual(_file_sha(child_db), orig_sha)
+            # RS-FA7E5D: confirm v1 sync writes on-disk *.checkpoint.json files.
+            v1_ckpts = list((Path(bound["run_dir"]) / "checkpoints").glob("*.checkpoint.json"))
+            self.assertTrue(v1_ckpts, "Expected v1 sync to write on-disk checkpoint files.")
             with self.assertRaises(Refusal) as ctx:
                 resume_manager_run(ws_root, bound["run_namespace"])
             self.assertEqual(ctx.exception.code, "unsupported_journal")
@@ -251,6 +254,10 @@ class WorkspaceManagerBindingTests(unittest.TestCase):
                 planner_source_request=req,
             )
             run_ns = bound["run_namespace"]
+            # RS-C947E7: confirm sync preserves planner_*.checkpoint.json files.
+            sync_manager_exports(ws_root, run_ns)
+            planner_ckpts = list((Path(bound["run_dir"]) / "checkpoints").glob("planner_*.checkpoint.json"))
+            self.assertGreaterEqual(len(planner_ckpts), 3)
 
             # Replay twice with zero model calls.
             for _ in range(2):
@@ -476,8 +483,35 @@ class WorkspaceManagerBindingTests(unittest.TestCase):
                 restore_manager_workspace_run(arch_dir, base / "no-auth-ws", mode="writer_qualified")
             wq_res = restore_manager_workspace_run(arch_dir, wq_root, mode="writer_qualified", authority_ref="owner:restore:1")
             self.assertEqual(wq_res["writer_eligibility"], "eligible_native_owner")
+            # RS-6C299B: adopted_from cleared on writer_qualified restore.
+            self.assertIsNone(wq_res["manifest"]["native_store"]["adopted_from"])
             wq_resume = resume_manager_run(wq_root, run_ns)
             self.assertEqual(wq_resume["effect_counts"]["handoff_count"], 2)
+
+            # RS-BCBFBC: rollback_manager_adoption refuses when journal_path is inside rdir.
+            with self.assertRaises(Refusal) as ctx:
+                loc_p = Path(wq_res["run_dir"]) / "checkpoints" / "locator.json"
+                loc = json.loads(loc_p.read_text(encoding="utf-8"))
+                loc["mode"] = "adopted_native"
+                loc_p.write_text(json.dumps(loc), encoding="utf-8")
+                rollback_manager_adoption(wq_root, run_ns)
+            self.assertEqual(ctx.exception.code, "rollback_refused")
+            self.assertTrue((Path(wq_res["run_dir"]) / "checkpoints" / "initiative.sqlite").exists())
+
+            # RS-F15F5F: failed restore leaves no half-populated destination directory.
+            tampered_arch = base / "tampered-arch"
+            shutil.copytree(arch_dir, tampered_arch)
+            bman_p = tampered_arch / "backup-manifest.json"
+            bm_obj = json.loads(bman_p.read_text(encoding="utf-8"))
+            bm_obj["export_files"][0]["sha256"] = "0" * 64
+            bm_obj["backup_sha256"] = sha({k: v for k, v in bm_obj.items() if k != "backup_sha256"})
+            bman_p.write_text(json.dumps(bm_obj), encoding="utf-8")
+            (tampered_arch / "COMPLETE").write_text(json.dumps({"state": "complete", "backup_sha256": bm_obj["backup_sha256"]}), encoding="utf-8")
+            fail_root = base / "fail-restore-ws"
+            with self.assertRaises(Refusal) as ctx:
+                restore_manager_workspace_run(tampered_arch, fail_root, mode="read_only")
+            self.assertEqual(ctx.exception.code, "artifact_digest_mismatch")
+            self.assertFalse(run_directory(fail_root, "manager-sensei", run_ns).exists())
 
             # Backup while writer_lock is held -> writer_qualified restore MUST be held_requires_reconcile.
             lock_db = base / "locked" / "initiative.sqlite"
@@ -536,6 +570,11 @@ class WorkspaceManagerBindingTests(unittest.TestCase):
             )
             self.assertEqual(iproc.returncode, 0, iproc.stderr + iproc.stdout)
             self.assertTrue((ws_root / "workspace.v1.json").exists())
+            from manager_sensei.workspace_contract import validate_workspace_root_manifest
+            validate_workspace_root_manifest(json.loads((ws_root / "workspace.v1.json").read_text(encoding="utf-8")))
+            empty_derived = rebuild_derived_status(ws_root, verify_artifacts=True)
+            validate_derived_status(empty_derived)
+            self.assertEqual(empty_derived["causal_order_status"], "empty")
 
 
 if __name__ == "__main__":
