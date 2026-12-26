@@ -1,0 +1,28 @@
+{
+  "authority_model": "per_product_native_owner",
+  "contract_version": "1.0.0",
+  "created_at": "2026-12-25T21:00:00Z",
+  "layout_version": 1,
+  "privacy_policy": {
+    "allow_private_logs": false,
+    "forbid_raw_prompts": true,
+    "forbid_secrets": true,
+    "shared_exports_redacted": true
+  },
+  "retention_policy": {
+    "keep_all_originals": true,
+    "min_retention_days": 30,
+    "retain_allowances": true,
+    "retain_pending_operations": true,
+    "retain_unknown_effects": true
+  },
+  "schema": "sensei.workspace.root/1.0",
+  "storage_backend": {
+    "authoritative_eligible": true,
+    "backend_ref": "local:private-dir",
+    "durable_across_job_loss": false,
+    "kind": "local_private_fs",
+    "single_writer_fenced": true
+  },
+  "workspace_id": "ws-sensei-golden-001"
+}

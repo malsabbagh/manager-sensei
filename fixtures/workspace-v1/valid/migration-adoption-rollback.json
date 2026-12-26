@@ -1,0 +1,9 @@
+{
+  "destructive_migration": false,
+  "mode": "adopt_in_place",
+  "note": "Illustrative non-destructive adoption and rollback record.",
+  "original_store_modified": false,
+  "read_only_restore_writer_eligible": false,
+  "rollback_removes_only_projection": true,
+  "schema": "sensei.workspace.migration-example/1.0"
+}

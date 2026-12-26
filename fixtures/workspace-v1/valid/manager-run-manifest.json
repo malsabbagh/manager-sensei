@@ -1,0 +1,50 @@
+{
+  "admitted_revision": 1,
+  "authority_mode": "native_authoritative",
+  "contains_raw_prompt": false,
+  "contains_secrets": false,
+  "contract_version": "1.0.0",
+  "created_at": "2026-12-25T21:00:00Z",
+  "freshness": {
+    "mode": "fresh_readback",
+    "observed_at": "2026-12-25T21:00:00Z"
+  },
+  "initiative_id": "INIT-notes-001",
+  "layout_version": 1,
+  "native_run_id": "run-001",
+  "native_store": {
+    "adopted_from": null,
+    "device": null,
+    "identity_sha256": "d24ae150bafa88771baf62073ef38622bc322004deeaec1c8cca2a62590ea4df",
+    "inode": null,
+    "kind": "sqlite_v2",
+    "locator": "checkpoints/initiative.sqlite",
+    "native_schema_version": "sqlite_user_version:2"
+  },
+  "product": "manager-sensei",
+  "record_authority": "immutable_export",
+  "repository_id": "github:malsabbagh/notes-demo",
+  "run_namespace": "run-001--1bf4237869bf",
+  "schema": "sensei.workspace.run-manifest/1.0",
+  "schema_versions": {
+    "artifact_ref": "sensei.workspace.artifact-ref/1.0",
+    "checkpoint": "sensei.workspace.checkpoint/1.0",
+    "event": "sensei.workspace.event/1.0",
+    "native_receipt": "native/1.0"
+  },
+  "storage_backend": {
+    "authoritative_eligible": true,
+    "backend_ref": "local:private-dir",
+    "durable_across_job_loss": false,
+    "kind": "local_private_fs",
+    "single_writer_fenced": true
+  },
+  "story_id": "S1",
+  "subject_ref": "5c90b1c66efb6dbf9f3b0074a17dab336b5c0aef0213a1eb95cc1d420741f213",
+  "ticket_refs": [
+    "github:malsabbagh/notes-demo#42"
+  ],
+  "updated_at": "2026-12-25T21:00:00Z",
+  "workspace_id": "ws-sensei-golden-001",
+  "writer_eligibility": "eligible_native_owner"
+}

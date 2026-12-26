@@ -1,0 +1,27 @@
+[
+  {
+    "expected_namespace": "run-001--1bf4237869bf",
+    "native_run_id": "run-001",
+    "repository_id": "github:malsabbagh/notes-demo"
+  },
+  {
+    "expected_namespace": "run-001--28be89e6518f",
+    "native_run_id": "run-001",
+    "repository_id": "github:malsabbagh/other-demo"
+  },
+  {
+    "expected_namespace": "code-run-001--d07fb21c8730",
+    "native_run_id": "code-run-001",
+    "repository_id": "github:malsabbagh/notes-demo"
+  },
+  {
+    "expected_namespace": "review-run-001--ec3d5bfd3099",
+    "native_run_id": "review-run-001",
+    "repository_id": "github:malsabbagh/notes-demo"
+  },
+  {
+    "expected_namespace": "qa-run-001--b7c66a7fd24c",
+    "native_run_id": "qa-run-001",
+    "repository_id": "github:malsabbagh/notes-demo"
+  }
+]

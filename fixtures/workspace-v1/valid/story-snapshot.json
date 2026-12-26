@@ -1,0 +1,32 @@
+{
+  "artifact_ref": {
+    "bytes": 103,
+    "classification": "immutable_snapshot",
+    "contains_raw_prompt": false,
+    "contains_secrets": false,
+    "kind": "story_def",
+    "media_type": "application/json",
+    "producer": "manager-sensei",
+    "producer_run_id": "run-001",
+    "provenance": "manager_planner",
+    "relative_path": "artifacts/sha256/2b3b1949bde2036e65194d1f8cbba9c5eef8876c1d41b5448ab4bb27255a7d19",
+    "schema": "sensei.workspace.artifact-ref/1.0",
+    "schema_version": "sensei.workspace.story/1.0",
+    "sha256": "2b3b1949bde2036e65194d1f8cbba9c5eef8876c1d41b5448ab4bb27255a7d19",
+    "subject_ref": "5c90b1c66efb6dbf9f3b0074a17dab336b5c0aef0213a1eb95cc1d420741f213"
+  },
+  "contract_version": "1.0.0",
+  "external_ref": null,
+  "mutates_native_authority": false,
+  "product": "manager-sensei",
+  "provenance": "manager_planner",
+  "record_id": "S1",
+  "recorded_at": "2026-12-25T21:00:00Z",
+  "redacted": true,
+  "revision": 1,
+  "run_namespace": "run-001--1bf4237869bf",
+  "schema": "sensei.workspace.story/1.0",
+  "subject_ref": "5c90b1c66efb6dbf9f3b0074a17dab336b5c0aef0213a1eb95cc1d420741f213",
+  "title": "Edit note by ID",
+  "workspace_id": "ws-sensei-golden-001"
+}

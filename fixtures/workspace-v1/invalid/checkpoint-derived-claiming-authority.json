@@ -1,0 +1,115 @@
+{
+  "authoritative": true,
+  "causal_order_status": "partial_order_unknown_concurrent",
+  "contract_version": "1.0.0",
+  "dispatch_authority": false,
+  "disposable": true,
+  "issues": [],
+  "products": {
+    "code-sensei": {
+      "failed_gate": false,
+      "presence": "absent",
+      "run_count": 0,
+      "runs": []
+    },
+    "manager-sensei": {
+      "failed_gate": false,
+      "presence": "present",
+      "run_count": 1,
+      "runs": [
+        {
+          "admitted_revision": 1,
+          "authority_mode": "native_authoritative",
+          "event_count": 2,
+          "freshness_mode": "fresh_readback",
+          "last_safe_action": "replay",
+          "last_stage_id": "initiative:story",
+          "missing_or_corrupt_artifacts": 0,
+          "native_run_id": "run-001",
+          "presence": "present",
+          "repository_id": "github:malsabbagh/notes-demo",
+          "run_namespace": "run-001--1bf4237869bf",
+          "subject_ref": "5c90b1c66efb6dbf9f3b0074a17dab336b5c0aef0213a1eb95cc1d420741f213",
+          "verified_artifact_count": 2,
+          "writer_eligibility": "eligible_native_owner"
+        }
+      ]
+    },
+    "qa-sensei": {
+      "failed_gate": false,
+      "presence": "absent",
+      "run_count": 0,
+      "runs": []
+    },
+    "review-sensei": {
+      "failed_gate": false,
+      "presence": "absent",
+      "run_count": 0,
+      "runs": []
+    }
+  },
+  "schema": "sensei.workspace.derived-status/1.0",
+  "timeline": [
+    {
+      "acknowledgment_state": "acknowledged",
+      "causal_parent_event_ids": [],
+      "correlation_id": "CORR-notes-001",
+      "event_id": "ev-m-1",
+      "event_kind": "initiative.admitted.v1",
+      "native_sequence": 1,
+      "next_safe_action": "inspect",
+      "product": "manager-sensei",
+      "revision": 1,
+      "run_id": "run-001",
+      "run_namespace": "run-001--1bf4237869bf",
+      "stage_id": "initiative:admit",
+      "subject_ref": "5c90b1c66efb6dbf9f3b0074a17dab336b5c0aef0213a1eb95cc1d420741f213",
+      "summary": "Initiative admitted."
+    },
+    {
+      "acknowledgment_state": "intent_committed",
+      "causal_parent_event_ids": [
+        "ev-m-1"
+      ],
+      "correlation_id": "CORR-notes-001",
+      "event_id": "ev-m-2",
+      "event_kind": "initiative.advance.intent.v1",
+      "native_sequence": 2,
+      "next_safe_action": "reconcile",
+      "product": "manager-sensei",
+      "revision": 1,
+      "run_id": "run-001",
+      "run_namespace": "run-001--1bf4237869bf",
+      "stage_id": "initiative:story",
+      "subject_ref": "5c90b1c66efb6dbf9f3b0074a17dab336b5c0aef0213a1eb95cc1d420741f213",
+      "summary": "Story handoff intent committed."
+    },
+    {
+      "acknowledgment_state": "acknowledged",
+      "causal_parent_event_ids": [],
+      "correlation_id": "CORR-notes-001",
+      "event_id": "ev-q-1",
+      "event_kind": "qa.oracle.frozen.v1",
+      "native_sequence": 1,
+      "next_safe_action": "inspect",
+      "product": "qa-sensei",
+      "revision": 1,
+      "run_id": "qa-run-001",
+      "run_namespace": "qa-run-001--b7c66a7fd24c",
+      "stage_id": "qa:freeze",
+      "subject_ref": "5c90b1c66efb6dbf9f3b0074a17dab336b5c0aef0213a1eb95cc1d420741f213",
+      "summary": "QA oracle frozen independently (concurrent with manager admit)."
+    }
+  ],
+  "unrelated_pairs": [
+    [
+      "manager-sensei/run-001/ev-m-1",
+      "qa-sensei/qa-run-001/ev-q-1"
+    ],
+    [
+      "manager-sensei/run-001/ev-m-2",
+      "qa-sensei/qa-run-001/ev-q-1"
+    ]
+  ],
+  "workspace_id": "ws-sensei-golden-001"
+}

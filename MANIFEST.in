@@ -2,6 +2,9 @@ include LICENSE README.md CONTRIBUTING.md SECURITY.md PROGRESS.md ROADMAP.md
 recursive-include docs *.md
 recursive-include .agents/skills *.md *.json
 recursive-include schemas *.json
+recursive-include fixtures *.json *.jsonl *.md *.txt
+recursive-include fixtures/workspace-v1/artifacts *
+recursive-include fixtures/workspace-v1/invalid/corrupt-root *
 recursive-include examples *.json
 recursive-include examples *.py
 recursive-include tests *.py

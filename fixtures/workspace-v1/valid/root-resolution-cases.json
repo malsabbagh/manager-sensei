@@ -1,0 +1,58 @@
+[
+  {
+    "cli_sensei_dir": "/opt/sensei-cli",
+    "config_data": {
+      "workspace": {
+        "root": "./ws"
+      }
+    },
+    "config_path": "/repo/sensei.json",
+    "env": {
+      "SENSEI_DIR": "/opt/sensei-env"
+    },
+    "expect_configured": true,
+    "expect_root": "/opt/sensei-cli",
+    "expect_source": "cli",
+    "expected": "valid",
+    "name": "cli_overrides_env_and_config"
+  },
+  {
+    "config_data": {
+      "workspace": {
+        "root": "./ws"
+      }
+    },
+    "config_path": "/repo/sensei.json",
+    "env": {
+      "SENSEI_DIR": "/opt/sensei-env"
+    },
+    "expect_configured": true,
+    "expect_root": "/opt/sensei-env",
+    "expect_source": "env",
+    "expected": "valid",
+    "name": "env_overrides_config"
+  },
+  {
+    "config_data": {
+      "workspace": {
+        "root": "../private-ws"
+      }
+    },
+    "config_path": "/repo/configs/sensei.json",
+    "env": {},
+    "expect_configured": true,
+    "expect_root": "/repo/private-ws",
+    "expect_source": "config",
+    "expected": "valid",
+    "name": "config_relative_anchored_to_config_dir"
+  },
+  {
+    "config_data": {},
+    "env": {},
+    "expect_configured": false,
+    "expect_root": null,
+    "expect_source": "unset",
+    "expected": "valid",
+    "name": "unset_retains_standalone_default"
+  }
+]

@@ -1,0 +1,35 @@
+[
+  {
+    "cli_sensei_dir": "   ",
+    "expected": "invalid",
+    "expected_error_code": "invalid_workspace_root",
+    "name": "empty_cli_root"
+  },
+  {
+    "env": {
+      "SENSEI_DIR": ""
+    },
+    "expected": "invalid",
+    "expected_error_code": "invalid_workspace_root",
+    "name": "empty_env_root"
+  },
+  {
+    "expected": "invalid",
+    "expected_error_code": "conflicting_workspace_root",
+    "explicit_roots": [
+      "/tmp/a",
+      "/tmp/b"
+    ],
+    "name": "conflicting_explicit_roots"
+  },
+  {
+    "config_data": {
+      "workspace": {
+        "root": "./rel"
+      }
+    },
+    "expected": "invalid",
+    "expected_error_code": "invalid_workspace_root",
+    "name": "relative_config_without_anchor"
+  }
+]

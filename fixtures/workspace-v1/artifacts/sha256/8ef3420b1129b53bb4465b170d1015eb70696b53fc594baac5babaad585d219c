@@ -1,0 +1,5 @@
+{
+  "revision": 1,
+  "summary": "Add edit command with atomic save.",
+  "title": "Notes Edit Design"
+}
