@@ -671,6 +671,17 @@ replay, and `#119` installed-wheel live qualification):
   [docs/native-four-cli-acceptance.md](docs/native-four-cli-acceptance.md) for
   exact digests, wheel SHA-256s, and scope limits.
 
+## Bound planner selectors and attempt recovery (#125)
+
+Scoped planner resume now validates the bound revision, subject and recipe
+before dispatch. A single local Manager writer records the potential provider
+send and retains the validated stage decision before advancing. Unknown
+effects hold; committed results drive replay and projection repair without
+duplicating the original call. The baseline's wrong-selector and repeated-call
+controls are covered with a public CLI and an independent local counting
+transport. Cross-host joint #126 and the live Notes #106 acceptance are
+separate and are not established by these controls.
+
 ## Recording future progress
 
 Use a milestone issue for each bounded roadmap item. Record its acceptance

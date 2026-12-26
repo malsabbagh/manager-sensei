@@ -72,6 +72,48 @@ Without selectors or an explicit expected subject, that operation uses
 the native journal directly. Add `--expected-subject-ref` to check
 the inspected subject and guard each write against plan changes.
 
+## Select or recover a bound planner stage
+
+Use the bound draft's current revision and subject from `workspace inspect`.
+`planner:<persona_id>` runs only that persona, including its already approved
+bounded repair path. Other stages can only supply verified saved artifacts.
+Missing predecessors hold without dispatch. A completed stage is reused and
+does not dispatch a sibling or a downstream role. `planner:compile` only
+compiles retained, eligible stages and makes no provider calls. A planner
+draft has no admitted story or initiative handoff; those selectors and
+nonexistent stages or stale revisions are refused. Omit the stage selector to
+continue the normal ordered planner run.
+
+```sh
+manager-sensei workspace resume --sensei-dir "$ROOT" --run-namespace "$RUN" \
+  --stage-id planner:architect --revision 2 --expected-subject-ref "$SUBJECT" \
+  --planner-config "$CONFIG" --json
+```
+
+Bound planner resume fences one Manager writer on its original local
+filesystem. The Manager-owned attempt journal is separate from derived
+workspace status. It records an attempt as prepared before local work, then
+durably records the potential send before calling the transport. It saves
+only a validated stage result and receipt, or a received stage rejection,
+before moving to a dependent call or a repair. A fresh process can continue
+the same attempt when definitely unsent and reuse a committed result.
+A possibly sent attempt with no durable result holds, even on repeated resume;
+a timeout is not evidence of non-delivery. A separately approved provider
+readback must establish the original effect before it can be reconciled.
+There is no generic provider resubmission or provider idempotency assumption.
+
+Resume an interrupted run on its original owner with the same approved
+subject, selectors, configuration, overlay and answers. Keep the attempt
+journal intact; do not delete it, rebind over it, or turn a read-only backup
+into a writer. A projection interrupted after terminal commit can be
+reconstructed from the retained result without any provider calls.
+`calls_made` counts new local transport calls in this resume;
+`total_attempt_calls` and `recovered_attempts` distinguish the retained
+operation's evidence from new work. These are local adapter counters, not
+counts of upstream provider retries. None of these records grant an approval
+or authorize delivery. This does not claim cross-host ownership transfer or
+recovery of effects created before the native attempt journal existed.
+
 ## Unsupported Lanes
 - Mid-provider-call resume
 - Cross-tool peer dispatch

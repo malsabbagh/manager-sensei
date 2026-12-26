@@ -157,6 +157,9 @@ class PlannerBudget:
     bytes_sent: int = 0
     bytes_received: int = 0
     _started_at: float = field(default_factory=time.monotonic, repr=False)
+    restored_elapsed_seconds: float = field(default=0.0, repr=False)
+    before_dispatch: Any = field(default=None, repr=False)
+    response_returned: Any = field(default=None, repr=False)
 
     @property
     def total_bytes(self) -> int:
@@ -164,7 +167,7 @@ class PlannerBudget:
 
     @property
     def elapsed_seconds(self) -> float:
-        return max(0.0, time.monotonic() - self._started_at)
+        return self.restored_elapsed_seconds + max(0.0, time.monotonic() - self._started_at)
 
     def check_before_call(self, *, request_bytes: int) -> None:
         if self.calls_used >= self.max_calls:
