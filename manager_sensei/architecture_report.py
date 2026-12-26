@@ -11,6 +11,163 @@ def scope(row):
     return row["repo_id"], row["rule_id"], row["scope"]
 
 
+def retry_key(row):
+    return row["repo_id"], row["rule_id"], row["operation"], row["dependency"]
+
+
+def _delta_percent(previous, current):
+    """Integer percentage change (round-half-away-from-zero) between Review bounds."""
+    if previous is None or current is None or previous <= 0:
+        return None
+    diff = current - previous
+    sign = -1 if diff < 0 else 1
+    numerator = abs(diff) * 100
+    return sign * ((numerator * 2 + previous) // (2 * previous))
+
+
+def _all_obligations_pass(assessment):
+    return all(v in ("pass", "not_applicable") for v in assessment["obligations"].values())
+
+
+def _any_obligation_fail(assessment):
+    return any(v == "fail" for v in assessment["obligations"].values())
+
+
+def _any_obligation_unknown(assessment):
+    return any(v == "unknown" for v in assessment["obligations"].values())
+
+
+def _introducing_layers(prev, curr):
+    review_cmp = curr.get("comparison")
+    if (isinstance(review_cmp, dict)
+            and review_cmp.get("previous_bound") == prev["proven_bound"]
+            and review_cmp.get("current_bound") == curr["proven_bound"]):
+        return list(review_cmp["introducing_layers"])
+    before = {f["layer"]: f["normalized_attempts"] for f in prev["ordered_factors"]}
+    introduced = []
+    for factor in curr["ordered_factors"]:
+        layer = factor["layer"]
+        after_attempts = factor["normalized_attempts"]
+        before_attempts = before.get(layer)
+        if (type(after_attempts) is int and after_attempts > 1
+                and (before_attempts is None or (type(before_attempts) is int and before_attempts <= 1))):
+            introduced.append(layer)
+    return introduced
+
+
+def _path_repos(data, rule_id):
+    rule = next((r for r in data["rules"] if r["rule_id"] == rule_id), None)
+    if not rule or rule["kind"] != "retry_amplification":
+        return []
+    repos = {step["repo_id"] for step in rule["retry_policy"]["path"]}
+    if rule["peer"]:
+        repos.add(rule["peer"])
+    return sorted(repos)
+
+
+def _rule_coverage_complete(data, assessment):
+    rid, rule_id = assessment["repo_id"], assessment["rule_id"]
+    states = {r["repo_id"]: r["state"] for r in data["repositories"]}
+    if states.get(rid) != "complete":
+        return False, "incomplete_subject"
+    missing_peers = [repo for repo in _path_repos(data, rule_id) if states.get(repo) != "complete"]
+    if missing_peers:
+        return False, "missing_peer:" + ",".join(missing_peers)
+    rows = [c for c in data["coverage"] if c["repo_id"] == rid and c["rule_id"] == rule_id]
+    if not rows or any(c["status"] != "assessed" for c in rows):
+        return False, "incomplete_coverage"
+    inv_gaps = [g for g in data["gaps"] if g.get("repo_id") == rid and g.get("rule_id") in (None, "_inventory")]
+    if inv_gaps:
+        return False, "incomplete_inventory"
+    return True, None
+
+
+def compare_retry_assessments(old, new, compatible, incompatible_fields):
+    before = {retry_key(a): a for a in old.get("retry_assessments", [])}
+    after = {retry_key(a): a for a in new.get("retry_assessments", [])}
+    trends = []
+    for key in sorted(before.keys() | after.keys()):
+        prev, curr = before.get(key), after.get(key)
+        repo_id, rule_id, operation, dependency = key
+        sample = curr or prev
+        entry = dict(
+            repo_id=repo_id,
+            rule_id=rule_id,
+            operation=operation,
+            dependency=dependency,
+            unit=sample["unit"],
+            basis="static_worst_case_bound",
+            previous_bound=prev["proven_bound"] if prev else None,
+            current_bound=curr["proven_bound"] if curr else None,
+            limit=curr["limit"] if curr else prev["limit"],
+            delta_percent=None,
+            introducing_layers=[],
+            review_comparison=curr.get("comparison") if curr else None,
+        )
+        if not compatible:
+            entry.update(status="unknown_delta", trend="coverage_gap",
+                         reason="incompatible_policy:" + ",".join(incompatible_fields))
+            trends.append(entry)
+            continue
+        if prev is None or curr is None:
+            side = new if curr is None else old
+            states = {r["repo_id"]: r["state"] for r in side["repositories"]}
+            missing_peers = [r for r in _path_repos(side, rule_id) if states.get(r) != "complete"]
+            reason = ("missing_peer:" + ",".join(missing_peers)) if missing_peers else (
+                "missing_current_assessment" if curr is None else "missing_previous_assessment")
+            entry.update(status="unknown_delta", trend="coverage_gap", reason=reason)
+            trends.append(entry)
+            continue
+        if prev["unit"] != curr["unit"]:
+            entry.update(status="unknown_delta", trend="coverage_gap", reason="incompatible_unit")
+            trends.append(entry)
+            continue
+        if (prev["limit"] != curr["limit"] or prev["max_retry_layers"] != curr["max_retry_layers"]
+                or prev["retry_owner"] != curr["retry_owner"]):
+            entry.update(status="unknown_delta", trend="coverage_gap", reason="incompatible_policy")
+            trends.append(entry)
+            continue
+        prev_ok, prev_gap = _rule_coverage_complete(old, prev)
+        curr_ok, curr_gap = _rule_coverage_complete(new, curr)
+        if (prev["bound_status"] != "proven" or curr["bound_status"] != "proven"
+                or prev["proven_bound"] is None or curr["proven_bound"] is None
+                or _any_obligation_unknown(prev) or _any_obligation_unknown(curr)):
+            entry.update(status="unknown_delta", trend="coverage_gap", reason="unknown_bound",
+                         introducing_layers=_introducing_layers(prev, curr))
+            trends.append(entry)
+            continue
+        if not prev_ok or not curr_ok:
+            entry.update(status="unknown_delta", trend="coverage_gap",
+                         reason=curr_gap or prev_gap,
+                         introducing_layers=_introducing_layers(prev, curr))
+            trends.append(entry)
+            continue
+        prev_b, curr_b = prev["proven_bound"], curr["proven_bound"]
+        entry["delta_percent"] = _delta_percent(prev_b, curr_b)
+        entry["introducing_layers"] = _introducing_layers(prev, curr)
+        prev_violating = _any_obligation_fail(prev)
+        curr_violating = _any_obligation_fail(curr)
+        if not prev_violating and curr_violating:
+            entry.update(status="introduced", trend="new_drift")
+        elif prev_violating and curr_violating:
+            if curr_b > prev_b:
+                entry.update(status="worsened", trend="worsened_persistent_drift")
+            elif curr_b < prev_b:
+                entry.update(status="unchanged", trend="still_violating", reason="still_violating")
+            else:
+                entry.update(status="unchanged", trend="persistent_drift")
+        elif prev_violating and not curr_violating:
+            if _all_obligations_pass(curr):
+                entry.update(status="resolved", trend="resolved")
+            else:
+                entry.update(status="unknown_delta", trend="coverage_gap",
+                             reason="incomplete_resolution_evidence")
+        else:
+            entry.update(status="unchanged", trend="compliant")
+        trends.append(entry)
+    return trends
+
+
 def compare(old, new):
     result = dict(previous=old["run_id"], comparable=[], excluded=[], new=[], persistent=[],
                   resolved=[], changed_disposition=[], changed_evidence=[])
@@ -21,41 +178,52 @@ def compare(old, new):
 
     def index(data):
         versions = {r["repo_id"]: r["analyzer_version"] for r in data["repositories"]}
-        return ({scope(r): versions[r["repo_id"]] if r["status"] == "assessed" else None
-                 for r in data["coverage"]}, {scope(f): f for f in data["findings"]})
+        cov = {scope(r): versions[r["repo_id"]] if r["status"] == "assessed" else None
+               for r in data["coverage"]}
+        grouped = {}
+        for f in data["findings"]:
+            grouped.setdefault(scope(f), {})[f.get("obligation")] = f
+        return cov, grouped
 
     a, before = index(old)
     b, after = index(new)
+    retry_trends = compare_retry_assessments(old, new, compatible, result["incompatible_fields"])
+    retry_gap_keys = {(t["repo_id"], t["rule_id"]) for t in retry_trends if t["status"] == "unknown_delta"}
     for key in sorted(a.keys() | b.keys()):
-        if not compatible or not a.get(key) or a.get(key) != b.get(key):
+        if (not compatible or not a.get(key) or a.get(key) != b.get(key)
+                or (key[0], key[1]) in retry_gap_keys):
             result["excluded"].append(key)
             continue
         result["comparable"].append(key)
-        previous, current = before.get(key), after.get(key)
-        if previous and current:
-            if (previous["finding_id"], previous["disposition"]) == (current["finding_id"], current["disposition"]):
-                result["persistent"].append(current["finding_id"])
-            elif previous["disposition"] == current["disposition"]:
-                result["changed_evidence"].append(dict(scope=key, prior_id=previous["finding_id"],
-                                                       finding_id=current["finding_id"]))
-            else:
-                result["changed_disposition"].append(dict(scope=key, before=previous["disposition"],
-                    after=current["disposition"], prior_id=previous["finding_id"], finding_id=current["finding_id"]))
-        elif current and current["disposition"] == "confirmed_drift":
-            result["new"].append(current["finding_id"])
-        elif previous and previous["disposition"] == "confirmed_drift":
-            result["resolved"].append(previous["finding_id"])
+        prev_group, curr_group = before.get(key, {}), after.get(key, {})
+        for obligation in sorted(prev_group.keys() | curr_group.keys(), key=lambda x: x or ""):
+            previous, current = prev_group.get(obligation), curr_group.get(obligation)
+            if previous and current:
+                if (previous["finding_id"], previous["disposition"]) == (current["finding_id"], current["disposition"]):
+                    result["persistent"].append(current["finding_id"])
+                elif previous["disposition"] == current["disposition"]:
+                    result["changed_evidence"].append(dict(scope=key, prior_id=previous["finding_id"],
+                                                           finding_id=current["finding_id"]))
+                else:
+                    result["changed_disposition"].append(dict(scope=key, before=previous["disposition"],
+                        after=current["disposition"], prior_id=previous["finding_id"], finding_id=current["finding_id"]))
+            elif current and current["disposition"] == "confirmed_drift":
+                result["new"].append(current["finding_id"])
+            elif previous and previous["disposition"] == "confirmed_drift":
+                result["resolved"].append(previous["finding_id"])
+    if retry_trends:
+        result["retry_trends"] = retry_trends
     result["status"] = ("incompatible_baseline_or_profile" if not compatible else
-                        "partial" if result["excluded"] else "comparable")
+                        "partial" if (result["excluded"] or retry_gap_keys) else "comparable")
     return result
 
 
-def report(db, name, previous=None):
+def report(db, name, previous=None, *, qa_observations=None):
     run = read_run(db, name)
     m = run["manifest"]
     b = m["baseline"]
     pins = {p["repo_id"]: p for p in run["snapshot"]}
-    repos, coverage, findings, gaps = [], [], [], list(run["gaps"])
+    repos, coverage, findings, retry_assessments, gaps = [], [], [], [], list(run["gaps"])
     for rid, row in subjects(db, run).items():
         tool = json.loads(row["tool"]) if row["tool"] else None
         native = retained(row)
@@ -67,6 +235,7 @@ def report(db, name, previous=None):
         if native:
             coverage.extend(native["coverage"])
             findings.extend(native["findings"])
+            retry_assessments.extend(native.get("retry_assessments", []))
         else:
             reason = row["details"] and json.loads(row["details"]) or row["state"]
             gaps.append(dict(repo_id=rid, reason=reason))
@@ -74,10 +243,11 @@ def report(db, name, previous=None):
                 if rule["repo_id"] == rid:
                     for pattern in sorted(rule["scope"]):
                         coverage.append(dict(rule_id=rule["rule_id"], repo_id=rid, scope=pattern,
-                            kind="boundary" if rule["kind"] in ("contract", "no_cycles") else "module",
+                            kind="boundary" if rule["kind"] in ("contract", "no_cycles", "retry_amplification") else "module",
                             status="unknown", reason=reason, evidence=[]))
     coverage.sort(key=scope)
-    findings.sort(key=scope)
+    findings.sort(key=lambda row: (*scope(row), row.get("obligation") or ""))
+    retry_assessments.sort(key=retry_key)
     for item in coverage:
         if item["status"] != "assessed":
             gaps.append({k: item[k] for k in ("repo_id", "rule_id", "scope", "reason")})
@@ -97,8 +267,15 @@ def report(db, name, previous=None):
                 evaluated_at=run["evaluated_at"], expired=run["expired"], profile=m["profile"],
                 mode=run["mode"], triggers=run["reasons"], repositories=repos, coverage=coverage,
                 assessed=sum(c["status"] == "assessed" for c in coverage), required=len(coverage),
-                findings=findings, counts=dict(counts), gaps=gaps, complete=complete, conclusion=conclusion,
+                findings=findings, retry_assessments=retry_assessments,
+                counts=dict(counts), gaps=gaps, complete=complete, conclusion=conclusion,
                 severity="unspecified_by_review_v1", next_actions=actions, advisory_only=True)
+    if qa_observations is not None:
+        data["qa_runtime_observations"] = dict(
+            basis="qa_runtime_observation",
+            separate_from_static_bounds=True,
+            observations=qa_observations,
+        )
     if previous:
         data["comparison"] = compare(report(db, previous), data)
     return data
@@ -127,6 +304,28 @@ def markdown(data):
                             for a in c["evidence"])
         lines.append(f"- {c['repo_id']} · {c['rule_id']} · {c['kind']} · {c['scope']} · "
                      f"{c['status']} {c['reason']} {anchors}")
+    if data.get("retry_assessments"):
+        lines.extend(["", "## Retry amplification assessments (static worst-case bounds)"])
+        for ra in data["retry_assessments"]:
+            factors = ", ".join(
+                f"{f['layer']}={f['normalized_attempts']}({f['raw_value']} {f['raw_unit']})"
+                for f in ra["ordered_factors"]
+            )
+            lines.append(
+                f"- {ra['rule_id']} · {ra['repo_id']} · {ra['operation']} -> {ra['dependency']} · "
+                f"bound={ra['proven_bound']} / limit={ra['limit']} {ra['unit']} · "
+                f"status={ra['bound_status']} · basis={ra['basis']} · "
+                f"layers={ra['active_retry_layers']}/{ra['max_retry_layers']} · "
+                f"owner={ra['retry_owner']} · factors=[{factors}] · "
+                f"obligations={json.dumps(ra['obligations'], sort_keys=True)}"
+            )
+            if ra["unknown_reasons"]:
+                lines.append(f"  - unknown_reasons: {', '.join(ra['unknown_reasons'])}")
+    if data.get("qa_runtime_observations"):
+        obs = data["qa_runtime_observations"]
+        lines.extend(["", "## QA runtime attempt observations (separate from static bounds)",
+                      f"basis={obs['basis']} · separate_from_static_bounds=true",
+                      "```json", json.dumps(obs["observations"], sort_keys=True, indent=2), "```"])
     for title, key in (("Findings", "findings"), ("Gaps", "gaps"), ("Comparison", "comparison")):
         if data.get(key):
             lines.extend(["", "## " + title, "", "```json", json.dumps(data[key], sort_keys=True, indent=2), "```"])

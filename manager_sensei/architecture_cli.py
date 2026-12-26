@@ -9,7 +9,7 @@ from .architecture_cadence import checkpoints, evaluate, ledger
 from .architecture_evidence import raw_hash, validate
 from .architecture_report import markdown, report
 from .architecture_store import active, approve, journal, read_run, subjects
-from .core import canonical, load_bytes, path_scope, require, string, strings
+from .core import canonical, load, load_bytes, path_scope, require, string, strings
 
 
 def register(sub):
@@ -52,6 +52,8 @@ def register(sub):
         if action == "report":
             p.add_argument("--previous")
             p.add_argument("--markdown", metavar="NEW_FILE")
+            p.add_argument("--qa-observations", metavar="FILE",
+                           help="Optional QA runtime attempt observations JSON (strictly separate from static bounds)")
         if action == "follow-up":
             p.add_argument("--finding", required=True)
             p.add_argument("--role", choices=("qa", "code"), required=True)
@@ -154,8 +156,11 @@ def execute(args):
                           cache=args.cache)
         if errors:
             diagnostics["settlement_errors"] = errors
+    qa_obs = None
+    if action == "report" and getattr(args, "qa_observations", None):
+        qa_obs = load(args.qa_observations)
     with journal(args.db, readonly=True) as db:
-        data = report(db, args.run_id, getattr(args, "previous", None))
+        data = report(db, args.run_id, getattr(args, "previous", None), qa_observations=qa_obs)
     if action == "report" and args.markdown:
         write_new(args.markdown, markdown(data).encode())
     if action == "run-if-due":
