@@ -1,0 +1,327 @@
+"""Public R1 exchange and two-real-repository controls, also run against wheels."""
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+FIX = ROOT / "examples/architecture"
+HISTORY = runpy.run_path(str(FIX / "repositories.py"))
+git, commit = HISTORY["run"], HISTORY["commit"]
+MANAGER = os.environ.get("ARCHITECTURE_MANAGER")
+REVIEW = os.environ.get("ARCHITECTURE_REVIEW")
+AT = "2026-01-01T00:00:00Z"
+
+
+def sha(obj):
+    return hashlib.sha256(json.dumps(obj, sort_keys=True, separators=(",", ":"),
+                                     ensure_ascii=False).encode()).hexdigest()
+
+
+def fixture(name):
+    return json.loads((FIX / (name + ".json")).read_bytes())
+
+
+def sign(body):
+    body.pop("report_digest", None)
+    body["report_digest"] = sha(body)
+    return body
+
+
+def write(file, data):
+    file.write_text(json.dumps(data))
+    return file
+
+
+class Project(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.db = self.root / "project.sqlite"
+        self.app = self.root / "app"
+        self.peer = self.root / "peer"
+        self.clean = commit(self.app, HISTORY["CLEAN"], "clean")
+        self.producer = commit(self.peer, {"public/api.txt": b"v2\n"}, "peer")
+        self.file = self.root / "manifest.json"
+        self.feed = self.root / "events.json"
+
+    def cli(self, action, *args, code=0):
+        cmd = [MANAGER] if MANAGER else [sys.executable, "-m", "manager_sensei"]
+        db = [] if action == "validate" else ["--db", self.db]
+        p = subprocess.run([*cmd, "architecture", action, *db, *args],
+                           cwd=self.root if MANAGER else ROOT, capture_output=True, text=True)
+        self.assertEqual(p.returncode, code, (action, args, p.stdout[:1800], p.stderr))
+        envelope = json.loads(p.stdout)
+        return envelope.get("data", envelope.get("error"))
+
+    def enroll(self, name="clean", *, cadence=None, policy=None):
+        b = policy or fixture(name + ".request")["baseline"]
+        m = dict(schema="sensei.manager.architecture/1.0", baseline=b, profile="static-v1",
+                 locations={r["repo_id"]: r["repo_id"] for r in b["repositories"]}, cadence=cadence or {})
+        write(self.file, m)
+        self.cli("approve", "--manifest", self.file, "--owner", "Owner", "--authority-ref", "owner:42",
+                 "--approved-baseline", sha(b))
+        return m
+
+    def freeze(self, name, at=AT, *args, code=0):
+        return self.cli("freeze", "--run-id", name, "--at", at, "--full", *args, code=code)["run"]
+
+    def export(self, name, rid="app", kind="request"):
+        path = self.root / (name + "-" + rid + "-" + kind)
+        self.cli("export", "--run-id", name, "--repo-id", rid, "--kind", kind, "--output", path)
+        return path
+
+    def admit(self, name, receipt, rid="app", code=0, expected=None):
+        if isinstance(receipt, str):
+            path = FIX / (receipt + ".report.json")
+            receipt = json.loads(path.read_bytes())
+        else:
+            path = write(self.root / "receipt.json", receipt)
+        return self.cli("import", "--run-id", name, "--repo-id", rid, "--receipt", path,
+                        "--report-digest", expected or receipt.get("report_digest", "0"*64), code=code)
+
+    def status(self, name, *args, code=0):
+        return self.cli("report", "--run-id", name, *args, code=code)
+
+    def test_owner_revision_and_unresolved_source(self):
+        m = self.enroll()
+        self.assertFalse(self.cli("due")["due"])
+        b = m["baseline"]
+        b["rules"][0]["expected"] = "proposal"
+        write(self.file, m)
+        self.cli("approve", "--manifest", self.file, "--owner", "Owner", "--authority-ref", "new",
+                 "--approved-baseline", sha(b), code=2)
+        self.cli("approve", "--manifest", self.file, "--owner", "Owner", "--authority-ref", "new",
+                 "--approved-baseline", "0"*64, code=2)
+        b["rules"] *= 2
+        self.cli("validate", "--manifest", write(self.file, m), code=2)
+        b["rules"].pop()
+        b["revision"] = "r4"
+        b["rules"][0]["document"]["sha256"] = "0"*64
+        self.enroll(policy=b)
+        self.assertEqual(self.freeze("bad", AT, code=3)["gaps"][0]["reason"], "unreadable_adr")
+        self.assertFalse(self.status("bad", code=3)["complete"])
+        self.app.rename(self.root / "gone")
+        self.assertEqual(self.cli("validate", "--manifest", self.file, code=3)["snapshot"], [])
+
+    def test_exact_golden_replay_comparison_and_explicit_approval(self):
+        self.enroll()
+        self.freeze("clean")
+        commit(self.app, {"core/service.py": b"import sdk\n"}, "drift")
+        self.assertEqual(json.loads(self.export("clean").read_bytes()), fixture("clean.request"))
+        self.assertEqual(self.admit("clean", "clean")["conclusion"], "aligned")
+        self.freeze("drift")
+        self.admit("drift", "drift")
+        self.assertEqual(self.export("drift", kind="report").read_bytes(), (FIX / "drift.report.json").read_bytes())
+        md = self.root / "report.md"
+        data = self.status("drift", "--previous", "clean", "--markdown", md)
+        fid = data["findings"][0]["finding_id"]
+        self.assertIn(fid, md.read_text())
+        self.assertEqual(data["comparison"]["new"], [fid])
+        args = ["--run-id", "drift", "--repo-id", "app", "--role", "code", "--finding", fid,
+                "--path", "core/service.py", "--objective", "Remove core SDK dependency"]
+        out = self.root / "proposed.json"
+        proposal = self.cli("follow-up", *args, "--output", out)
+        self.assertIsNone(proposal["approval"])
+        self.assertEqual(sha(json.loads(out.read_bytes())["proposal"]), proposal["proposal_sha256"])
+        approval = ["--owner", "Owner", "--authority-ref", "explicit-42", "--approve-sha256",
+                    proposal["proposal_sha256"]]
+        self.cli("follow-up", *args, *approval, "--output", self.root / "approved.json")
+        commit(self.app, {"core/service.py": None, "core/new.py": b"import sdk\n"}, "rename")
+        self.cli("follow-up", *args, *approval, "--output", self.root / "stale.json", code=2)
+        self.freeze("renamed")
+        self.admit("renamed", "renamed")
+        self.assertFalse(self.status("renamed", "--previous", "drift")["comparison"]["resolved"])
+        self.enroll("boundary")
+        self.freeze("rebaseline")
+        self.assertEqual(self.status("rebaseline", "--previous", "drift", code=3)["comparison"]["status"],
+                         "incompatible_baseline_or_profile")
+
+    def test_time_replay(self):
+        self.enroll("before", cadence={"calendar": "weekly"})
+        commit(self.app, {"core/service.py": b"import sdk\n"}, "drift")
+        self.freeze("before", "2025-12-31T23:59:59Z")
+        first = self.admit("before", "before")
+        self.assertEqual(first["counts"], {"approved_exception": 1})
+        self.assertEqual(self.cli("due", "--at", AT)["reasons"], ["exception_expiry"])
+        self.freeze("expiry")
+        self.admit("expiry", "expiry")
+        later = self.status("expiry", "--previous", "before")
+        self.assertEqual(later["counts"], {"confirmed_drift": 1})
+        self.assertFalse(later["comparison"]["resolved"])
+        self.assertTrue(later["comparison"]["changed_disposition"])
+        self.assertEqual(self.status("before"), first)
+        self.assertEqual(self.freeze("before")["evaluated_at"], first["evaluated_at"])
+
+    def test_missing_peer_stale_tampered_and_unsupported(self):
+        self.enroll("boundary")
+        self.freeze("partial")
+        self.admit("partial", "partial", code=3)
+        self.assertIsNone(self.cli("ledger")["last_qualified"])
+        self.freeze("wrong")
+        for key in ("tree", "blob", "missing", "tamper", "old"):
+            bad = fixture("boundary.report")
+            if key == "tree":
+                bad["snapshot"][1]["tree"] = "a"*40
+            elif key == "blob":
+                bad["coverage"][1]["evidence"][1]["blob"] = "b"*40
+            elif key == "missing":
+                bad["coverage"].pop()
+            elif key == "old":
+                bad = {"version": "0.9.1", "base": "1"*40, "head": "2"*40, "diff_sha256": "0"*64}
+            else:
+                bad["report_digest"] = "0"*64
+            data = self.admit("wrong", bad if key == "tamper" else sign(bad), code=3)
+            self.assertIn("import_error", data)
+            self.assertEqual(data["conclusion"], "incomplete")
+        self.assertEqual(data["import_error"], "unsupported_report")
+        data = self.admit("wrong", "boundary", code=3)
+        self.assertEqual(data["counts"], {"confirmed_drift": 1})
+        self.assertEqual(data["assessed"], 2)
+        self.assertIsNone(self.cli("ledger")["last_qualified"])
+
+    def test_interrupted_reservation_held_and_reconciled(self):
+        self.enroll()
+        self.freeze("lost")
+        args = ["--run-id", "lost", "--review"]
+        self.assertEqual(self.cli("resume", *args, self.root / "missing", code=3)
+                         ["repositories"][0]["state"], "unsupported")
+        tool = self.root / "review"
+        count = self.root / "count"
+        tool.write_text("#!/bin/sh\nif [ \"$2\" = --help ]; then echo '--request --repo --approved-baseline'; "
+                        "exit 0; fi\necho attempt >> '" + str(count) + "'\nexit 1\n")
+        tool.chmod(0o700)
+        for _ in range(2):
+            data = self.cli("resume", *args, tool, "--retry-incomplete", code=3)
+            self.assertEqual(data["repositories"][0]["state"], "reserved")
+        self.admit("lost", "drift", code=3)
+        self.admit("lost", "clean")
+        self.cli("resume", *args, tool)
+        self.assertEqual(count.read_text(), "attempt\n")
+
+    def event(self, n, pin):
+        return dict(number=n, state="closed", base="main", merged_at=AT, merge_commit_sha=pin["commit"])
+
+    def pages(self, app, peer):
+        def pages(rows):
+            return [dict(page=1, more=True, items=rows[:1]), dict(page=2, more=False, items=rows[1:])]
+        return write(self.feed, dict(schema="sensei.manager.merges/1.0",
+                    repositories={"app": pages(app), "peer": pages(peer)}))
+
+    def two(self):
+        b = fixture("boundary.request")["baseline"]
+        b["rules"].append(dict(b["rules"][1], repo_id="peer", peer="app", scope=["public/api.txt"],
+                               rule_id="reverse", target="api.txt"))
+        self.enroll(policy=b, cadence=dict(every=2, since="2025-01-01T00:00:00Z", full="monthly"))
+
+    def test_pagination_month_end_and_concurrent_ticks(self):
+        self.two()
+        a, b = self.event(1, self.clean), self.event(1, self.producer)
+        self.pages([a, a, dict(a, number=2, state="open"), dict(a, number=3, merged_at=None)],
+                   [dict(b, base="other")])
+        tick = ["--events", self.feed, "--at", AT]
+        self.assertEqual(self.cli("due", *tick)["reasons"], ["full"])
+        self.pages([a], [b])
+        def freeze_one(n):
+            return self.cli("freeze", *tick, "--run-id", f"concurrent{n}")["run"]
+        with ThreadPoolExecutor(2) as executor:
+            first, second = executor.map(freeze_one, range(2))
+        self.assertEqual(first["run_id"], second["run_id"])
+        self.assertEqual(first["reasons"], ["manual", "full", "threshold"])
+        data = json.loads(self.feed.read_bytes())
+        data["repositories"]["peer"].pop()
+        write(self.feed, data)
+        self.assertTrue(self.cli("due", *tick, code=3)["discovery_gaps"])
+        self.assertEqual(len(self.cli("ledger")["merges"]), 2)
+
+    def response(self, name, rid, *, partial=False):
+        source = self.export(name, rid)
+        req = json.loads(source.read_bytes())
+        if REVIEW:
+            args = [REVIEW, "architecture-audit", "--request", source, "--approved-baseline",
+                    req["baseline_digest"], "--repo", f"{rid}={self.root / rid}", "--format", "json"]
+            if not partial:
+                other = "peer" if rid == "app" else "app"
+                args += ["--repo", f"{other}={self.root / other}"]
+            return json.loads(subprocess.check_output(args, cwd=self.root))
+        # Explicit test double for exact-vector accounting. No production inference.
+        body = fixture("boundary.report")
+        pins = {p["repo_id"]: p["commit"] for p in req["snapshot"]}
+        entries = []
+        for line in git(self.root/rid, "ls-tree", "-r", pins[rid]).splitlines():
+            meta, path = line.split("\t")
+            mode, _, blob = meta.split()
+            entries.append([path, mode, blob])
+        body.update({k: req[k] for k in ("repo_id", "mode", "evaluated_at", "baseline_digest", "snapshot")})
+        body.update(inventory_digest=sha(sorted(entries)), request_digest=sha(req), findings=[],
+                    execution="partial" if partial else "completed", conclusion="incomplete" if partial else "aligned")
+        boundary = body["coverage"][1]
+        if rid == "peer":
+            body["coverage"] = [boundary]
+            boundary.update(repo_id="peer", scope="public/api.txt", rule_id="reverse")
+            boundary["evidence"].reverse()
+        for row in body["coverage"]:
+            for anchor in row["evidence"]:
+                repo = anchor["repo_id"]
+                anchor["blob"] = git(self.root/repo, "rev-parse", pins[repo]+":"+anchor["path"])
+        if partial:
+            boundary.update(evidence=[], status="unknown", reason="missing_peer")
+        elif name == "bc":
+            f = fixture("boundary.report")["findings"][0]
+            f.update(repo_id=rid, scope=boundary["scope"], rule_id=boundary["rule_id"], evidence=boundary["evidence"])
+            f["finding_id"] = sha(["demo", rid, f["rule_id"], f["scope"],
+                                   [[a["repo_id"], a["path"], 1] for a in f["evidence"]]])
+            body.update(findings=[f], conclusion="drift")
+        return sign(body)
+
+    def test_late_merge_exact_vector_and_restart(self):
+        self.two()
+        a = self.event(1, commit(self.app, {"api.txt": b"v2\n"}, "A"))
+        self.pages([a], [])
+        tick = ["--events", self.feed]
+        calendar_run = self.freeze("calendar", AT, *tick)
+        self.assertEqual(calendar_run["reasons"], ["manual", "full"])
+        b = self.event(1, commit(self.peer, {"public/api.txt": b"v3\n"}, "B"))
+        self.pages([a], [b])
+        self.assertEqual(len(self.cli("due", "--at", AT, *tick)["eligible"]), 2)
+        self.admit("calendar", self.response("calendar", "app"), code=3)
+        self.assertEqual(self.admit("calendar", self.response("calendar", "peer"), "peer")["conclusion"], "aligned")
+        ledger = self.cli("ledger")
+        self.assertEqual([m["covered_by"] for m in ledger["merges"]], ["calendar", None])
+        self.assertEqual(ledger["discovery"][1]["head"], b["merge_commit_sha"])
+        c = self.event(2, commit(self.app, {"notes.txt": b"C\n"}, "C"))
+        self.pages([a, c, c], [b])
+        tick += ["--at", "2026-01-02T00:00:00Z"]
+        self.assertEqual(self.cli("due", *tick)["reasons"], ["threshold"])
+        self.cli("run-if-due", "--run-id", "bc", *tick, "--review", self.root/"absent", code=3)
+        self.admit("bc", self.response("bc", "app", partial=True), code=3)
+        self.admit("bc", self.response("bc", "peer"), "peer", code=3)
+        self.assertEqual([m["covered_by"] for m in self.cli("ledger")["merges"]], ["calendar", None, None])
+        if REVIEW:
+            self.cli("resume", "--run-id", "bc", "--review", REVIEW, "--retry-incomplete")
+        else:
+            req_path = self.root/"bc-app-request"
+            req_path.rename(self.root/"saved-request")
+            self.admit("bc", self.response("bc", "app"))
+        after = self.status("bc", "--previous", "calendar")
+        self.assertEqual(after["conclusion"], "drift")
+        self.assertEqual(len(after["comparison"]["new"]), 2)
+        self.assertEqual([m["covered_by"] for m in self.cli("ledger")["merges"]], ["calendar", "bc", "bc"])
+        self.assertFalse(self.cli("due", *tick)["due"])
+        self.cli("run-if-due", "--run-id", "bc", *tick, "--review", self.root/"absent")
+        self.assertFalse(self.cli("run-if-due", "--run-id", "duplicate", *tick)["due"])
+        later = self.cli("due", "--at", "2026-01-31T00:00:00Z", "--events", self.feed)
+        self.assertEqual(later["reasons"], ["full"])
+        self.assertEqual(later["last_full"], "calendar")
+        self.assertEqual(later["last_qualified"], "bc")
+
+
+if __name__ == "__main__":
+    unittest.main()
