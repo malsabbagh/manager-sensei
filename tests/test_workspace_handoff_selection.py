@@ -222,7 +222,8 @@ class HandoffSelectionTests(unittest.TestCase):
                 self.assertEqual(inspect_manager_run(self.root, self.ns)["checkpoints"], original)
 
     def test_missing_or_misdirected_creation_event_returns_cli_hold(self):
-        self.story()
+        journal, _ = self.story()
+        journal.close()
         self.bind()
         previous = inspect_manager_run(self.root, self.ns)["checkpoints"]
         self.assertEqual({r["native_operation_id"] for r in previous}, {"H-story", "H-base"})
@@ -246,14 +247,135 @@ class HandoffSelectionTests(unittest.TestCase):
                     self.assertEqual(error["code"], "stale_subject_ref")
                     detail = "Creation event does not match" if sequence == 1 else "no recorded creation event"
                     self.assertIn(detail, error["message"])
+                    self.assertEqual(error["message"].startswith("Workspace export held."), method == "sync")
+                    self.assertNotIn("Native resume promoted", error["message"])
                     self.assertEqual(inspect_manager_run(self.root, self.ns)["checkpoints"], previous)
+
+    def test_export_failure_after_native_promotion_reports_the_committed_result(self):
+        def stop(window):
+            if window == "4":
+                raise RuntimeError("staged")
+
+        journal, seq, _ = _ready_journal(self.db)
+        with closing(journal):
+            advanced = advance_initiative(journal, command_id="story", expected_seq=seq, handoff_id="H-story",
+                                          step="story", story_id="S1", resolved_base_commit=COMMIT_O)
+            with self.assertRaisesRegex(RuntimeError, "staged"):
+                record_initiative_receipt(journal, command_id="settle", expected_seq=advanced["seq"],
+                                          handoff_id="H-story", receipt=_story_rcpt("H-story"), fault_hook=stop)
+        self.bind()
+        previous = inspect_manager_run(self.root, self.ns)["checkpoints"]
+        # Only the sibling is damaged. The selected staged receipt can still be promoted.
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE handoff SET created_seq=9999 WHERE handoff_id='H-base'")
+
+        def state():
+            with closing(sqlite3.connect(self.db)) as conn:
+                return conn.execute(
+                    "SELECT dispatch_state, (SELECT COUNT(*) FROM evidence WHERE handoff_id='H-story'),"
+                    " (SELECT COUNT(*) FROM event) FROM handoff WHERE handoff_id='H-story'"
+                ).fetchone()
+
+        self.assertEqual(state()[:2], ("child_receipt_recorded", 0))
+        promoted = None
+        for count in (1, 0):
+            with self.assertRaises(Refusal) as held:
+                resume_manager_run(self.root, self.ns, handoff_id="H-story", probe_fn=self.fail)
+            self.assertEqual((held.exception.code, held.exception.exit_code), ("stale_subject_ref", 3))
+            self.assertIn(f"Native resume promoted {count} ", held.exception.message)
+            self.assertIn("Workspace export held", held.exception.message)
+            self.assertIn("no recorded creation event", held.exception.message)
+            self.assertEqual(inspect_manager_run(self.root, self.ns)["checkpoints"], previous)
+            if count:
+                promoted = state()
+                self.assertEqual(promoted[:2], ("confirmed", 1))
+            else:
+                self.assertEqual(state(), promoted)
+
+    def test_post_resume_io_error_preserves_local_failure_class_and_omits_raw_detail(self):
+        journal, _, _ = _ready_journal(self.db)
+        journal.close()
+        self.bind()
+        for failure in (OSError("fixture detail"), sqlite3.OperationalError("fixture detail")):
+            with self.subTest(failure=type(failure)), patch.object(workspace_adapter, "sync_manager_exports",
+                                                                   side_effect=failure):
+                with self.assertRaises(Refusal) as held:
+                    resume_manager_run(self.root, self.ns, handoff_id="H-base", probe_fn=self.fail)
+                self.assertEqual((held.exception.code, held.exception.exit_code), ("local_operation_failed", 4))
+                self.assertIn("Native resume promoted 0 receipts", held.exception.message)
+                self.assertNotIn("fixture detail", held.exception.message)
+
+    def test_post_resume_sync_issue_or_held_writer_holds_instead_of_replay(self):
+        journal, _, _ = _ready_journal(self.db)
+        journal.close()
+        self.bind()
+        real_sync = workspace_adapter.sync_manager_exports
+        baseline = real_sync(self.root, self.ns)
+        for label, issues, eligibility in (
+            ("non_empty_issues", [{"code": "child_identity_mismatch", "message": "fixture issue"}], "eligible_native_owner"),
+            ("held_writer", [], "held_requires_reconcile"),
+        ):
+            with self.subTest(case=label):
+                fake_synced = dict(
+                    baseline,
+                    issues=issues,
+                    manifest=dict(baseline["manifest"], writer_eligibility=eligibility),
+                )
+                with patch.object(workspace_adapter, "sync_manager_exports", return_value=fake_synced):
+                    result = resume_manager_run(self.root, self.ns, handoff_id="H-base", probe_fn=self.fail)
+                    self.assertEqual(result["next_safe_action"], "hold")
+                    out = io.StringIO()
+                    with redirect_stdout(out):
+                        code = main([
+                            "workspace", "resume", "--sensei-dir", str(self.root),
+                            "--run-namespace", self.ns, "--handoff-id", "H-base", "--json",
+                        ])
+                    self.assertEqual(code, 3)
+                    self.assertEqual(json.loads(out.getvalue())["data"]["next_safe_action"], "hold")
+
+        moved = self.db.with_suffix(".moved")
+
+        def sync_after_move(*args, **kwargs):
+            self.db.rename(moved)
+            return real_sync(*args, **kwargs)
+
+        with patch.object(workspace_adapter, "sync_manager_exports", sync_after_move):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = main([
+                    "workspace", "resume", "--sensei-dir", str(self.root),
+                    "--run-namespace", self.ns, "--handoff-id", "H-base", "--json",
+                ])
+        self.assertEqual(code, 3)
+        payload = json.loads(out.getvalue())["data"]
+        self.assertEqual(payload["next_safe_action"], "hold")
+        self.assertEqual(payload["manifest"]["writer_eligibility"], "held_requires_reconcile")
+        self.assertTrue(payload["issues"])
+        self.assertEqual(payload["native_resume"]["already_settled"], ["H-base"])
+
+    def test_unavailable_journal_keeps_prior_export_inspectable_without_claiming_freshness(self):
+        journal, _, _ = _ready_journal(self.db)
+        journal.close()
+        self.bind()
+        before = inspect_manager_run(self.root, self.ns)
+        self.assertIs(before["subject_stale"], False)
+        self.db.rename(self.db.with_suffix(".offline"))
+        offline = inspect_manager_run(self.root, self.ns)
+        self.assertFalse(offline["native_locator_ok"])
+        self.assertIsNone(offline["subject_stale"])
+        self.assertEqual(offline["freshness"]["mode"], "last_seen_export")
+        self.assertEqual(offline["writer_eligibility"], "held_requires_reconcile")
+        self.assertEqual(offline["next_safe_action"], "hold")
+        self.assertEqual(offline["checkpoints"], before["checkpoints"])
 
     def test_no_handoff_needs_no_plan_history_lookup(self):
         j = InitiativeJournal(self.db, create=True)
         j.close()
-        with patch("manager_sensei.workspace_adapter.event_plan_bindings",
-                   side_effect=AssertionError("no handoff bindings needed")):
+        with patch.object(workspace_adapter, "event_plan_bindings",
+                          side_effect=AssertionError("no handoff bindings needed")), patch.object(
+                workspace_adapter, "_collect_v2_exports", wraps=workspace_adapter._collect_v2_exports) as collect:
             self.bind()
+            collect.assert_called_once()
             self.assertEqual(inspect_manager_run(self.root, self.ns)["checkpoints"], [])
 
     def test_missing_original_request_is_a_domain_refusal(self):

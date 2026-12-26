@@ -6,8 +6,9 @@ December 16, 2026. The native pilot and the original operator workflow are alpha
 
 [Workspace recovery](docs/checkpoint-workspace-manager.md#select-an-initiative-handoff)
 keeps story and obligation stages distinct, binds handoffs to their
-original revision and accepts an explicit handoff ID. Joint hosted
-recovery remains a separate qualification.
+original revision and accepts an explicit handoff ID. A failed sync
+after native recovery reports how many receipts the call promoted.
+Joint hosted recovery remains a separate qualification.
 
 ## Project architecture alignment (#141–146)
 

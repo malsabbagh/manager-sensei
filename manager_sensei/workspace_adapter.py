@@ -1258,7 +1258,13 @@ def sync_manager_exports(
         conn = _open_ro_sqlite(Path(locator["journal_path"]))
         try:
             if locator["user_version"] == 2:
-                checkpoints, events, effect_counts, child_issues = _collect_v2_exports(conn, rdir, ws_id=ws_id, manifest=manifest)
+                try:
+                    checkpoints, events, effect_counts, child_issues = _collect_v2_exports(
+                        conn, rdir, ws_id=ws_id, manifest=manifest,
+                    )
+                except Refusal as exc:
+                    # The prior projection is still available. Never guess its replacement.
+                    raise Refusal(exc.code, f"Workspace export held. {exc.message}", exc.exit_code) from exc
                 issues.extend(child_issues)
                 subject_ref, active_rev, init_id, _ = _subject_ref_from_v2(conn)
             else:
@@ -1576,14 +1582,25 @@ def resume_manager_run(
     finally:
         journal.close()
 
-    synced = sync_manager_exports(root, run_namespace)
-    next_action = "hold" if rec.get("held_unknown") else "replay"
+    try:
+        synced = sync_manager_exports(root, run_namespace)
+    except (Refusal, OSError, sqlite3.Error) as exc:
+        # Recovery committed before this readback. A failed export cannot undo it.
+        count = len(rec["promoted"])
+        summary = f"Native resume promoted {count} {'receipt' if count == 1 else 'receipts'} before sync failed."
+        if isinstance(exc, Refusal):
+            raise Refusal(exc.code, f"{summary} {exc.message}", exc.exit_code) from exc
+        raise Refusal("local_operation_failed", f"{summary} Inspect the native journal before retrying.", 4) from exc
+    sync_issues = list(synced.get("issues") or ())
+    writer_held = synced["manifest"].get("writer_eligibility") != "eligible_native_owner"
+    next_action = "hold" if (rec.get("held_unknown") or sync_issues or writer_held) else "replay"
     return {
         "mode": "initiative_v2",
         "native_resume": rec,
         "next_safe_action": next_action,
         "effect_counts": synced["effect_counts"],
         "manifest": synced["manifest"],
+        "issues": sync_issues,
         "derived_status": synced["derived_status"],
     }
 

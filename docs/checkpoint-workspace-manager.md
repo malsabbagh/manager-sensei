@@ -102,3 +102,13 @@ digest stops the affected sync or recovery with exit 3. The last synced
 checkpoints remain available for inspection. Retain the native journal
 and reconcile it with the original owner before attempting recovery.
 Do not substitute the active revision or edit past events.
+
+An origin error during export says `Workspace export held`. During
+`workspace resume`, native recovery can commit before the subsequent
+sync encounters a problem, including a missing event for another
+handoff. In that case the error also reports the number of receipts
+promoted by this call. A later count of zero does not undo earlier
+promotions. Check the native journal and refresh the export after
+reconciliation. Do not dispatch the work again based on an old checkpoint.
+If post-resume sync returns issues or holds the writer, `workspace resume`
+returns `next_safe_action: "hold"` and exit 3 rather than recommending replay.
