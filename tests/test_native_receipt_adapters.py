@@ -333,6 +333,156 @@ class TestNativeQAAdapter(unittest.TestCase):
         self.assertIn("missing_or_invalid_export_sha256", miss_sha["reasons"])
         self.assertIsNone(miss_sha["native_evidence"]["export_sha256"])
 
+    def test_real_qa_v2_export_shape_with_external_pin_and_build_receipt(self) -> None:
+        exp_v2 = {
+            "schema": "sensei.qa/2.0",
+            "plan_sha256": PLAN_SHA,
+            "oracle_sha256": ORACLE_SHA,
+            "observed_artifact_sha256": ART_SHA,
+            "artifact_match": True,
+            "lineage_status": "verified",
+            "lineage_verified": True,
+            "source_qualified": True,
+            "cleanup_status": "clean",
+            "verdict": "passed",
+        }
+        rep_v2 = {
+            "schema": "sensei.qa.report/2.0",
+            "criteria": [
+                {"criterion_id": "C-1", "result": "passed", "check_ids": ["CHK-1"]},
+            ],
+            "checks": [
+                {"id": "CHK-1", "required": True, "status": "passed", "criterion_ids": ["C-1"], "reason": None},
+            ],
+        }
+        br = {
+            "schema": "sensei.code.build-receipt/1.0",
+            "repository": REPO_ID,
+            "base_commit": BASE,
+            "commit": CAND,
+            "tree": TREE,
+            "output_sha256": ART_SHA,
+        }
+        res = import_native_qa_export(
+            export_doc=exp_v2,
+            report_doc=rep_v2,
+            build_receipt_doc=br,
+            expected_export_sha256=EXPORT_SHA,
+            verify_export_result={"verified": True, "export_sha256": EXPORT_SHA},
+            expected_subject={"repository": REPO_ID, "base_commit": BASE, "candidate_commit": CAND, "tree": TREE, "artifact_sha256": ART_SHA},
+            expected_criterion_ids=["C-1"],
+            producer_version="0.1.0a2",
+        )
+        self.assertEqual(res["outcome"], "passed", res["reasons"])
+        self.assertEqual(res["criteria_results"], {"C-1": "passed"})
+        self.assertEqual(res["subject"]["candidate_commit"], CAND)
+        self.assertEqual(res["receipt_digests"]["export_sha256"], EXPORT_SHA)
+
+        # Unverified lineage must NOT trust build_receipt_doc to supply subject identity.
+        exp_unver = dict(exp_v2, lineage_verified=False)
+        res_unver = import_native_qa_export(
+            export_doc=exp_unver,
+            report_doc=rep_v2,
+            build_receipt_doc=br,
+            expected_export_sha256=EXPORT_SHA,
+            verify_export_result={"verified": True, "export_sha256": EXPORT_SHA},
+            expected_subject={"repository": REPO_ID, "base_commit": BASE, "candidate_commit": CAND, "tree": TREE, "artifact_sha256": ART_SHA},
+            expected_criterion_ids=["C-1"],
+        )
+        self.assertEqual(res_unver["outcome"], "incomplete")
+        self.assertIn("missing_subject_candidate_commit", res_unver["reasons"])
+
+        # Mismatched build_receipt output_sha256 must fail closed.
+        br_bad = dict(br, output_sha256="9" * 64)
+        res_bad = import_native_qa_export(
+            export_doc=exp_v2,
+            report_doc=rep_v2,
+            build_receipt_doc=br_bad,
+            expected_export_sha256=EXPORT_SHA,
+            verify_export_result={"verified": True, "export_sha256": EXPORT_SHA},
+            expected_subject={"repository": REPO_ID, "base_commit": BASE, "candidate_commit": CAND, "tree": TREE, "artifact_sha256": ART_SHA},
+            expected_criterion_ids=["C-1"],
+        )
+        self.assertEqual(res_bad["outcome"], "incomplete")
+        self.assertIn("qa_build_receipt_artifact_mismatch", res_bad["reasons"])
+
+        # Missing build_receipt output_sha256 must fail closed rather than binding identity.
+        br_missing_sha = dict(br)
+        del br_missing_sha["output_sha256"]
+        res_miss_sha = import_native_qa_export(
+            export_doc=exp_v2,
+            report_doc=rep_v2,
+            build_receipt_doc=br_missing_sha,
+            expected_export_sha256=EXPORT_SHA,
+            verify_export_result={"verified": True, "export_sha256": EXPORT_SHA},
+            expected_subject={"repository": REPO_ID, "base_commit": BASE, "candidate_commit": CAND, "tree": TREE, "artifact_sha256": ART_SHA},
+            expected_criterion_ids=["C-1"],
+        )
+        self.assertEqual(res_miss_sha["outcome"], "incomplete")
+        self.assertIn("qa_build_receipt_artifact_mismatch", res_miss_sha["reasons"])
+        self.assertIn("missing_subject_candidate_commit", res_miss_sha["reasons"])
+
+        # Non-dict truthy artifact field must not raise AttributeError.
+        exp_nondict_art = dict(exp_v2, artifact="not-a-dict")
+        res_nondict = import_native_qa_export(
+            export_doc=exp_nondict_art,
+            report_doc=rep_v2,
+            build_receipt_doc=br,
+            expected_export_sha256=EXPORT_SHA,
+            verify_export_result={"verified": True, "export_sha256": EXPORT_SHA},
+            expected_subject={"repository": REPO_ID, "base_commit": BASE, "candidate_commit": CAND, "tree": TREE, "artifact_sha256": ART_SHA},
+            expected_criterion_ids=["C-1"],
+        )
+        self.assertEqual(res_nondict["outcome"], "passed", res_nondict["reasons"])
+
+        # Omitted in-export export_sha256 MUST be bound to verify_export_result["export_sha256"].
+        res_unbound_pin = import_native_qa_export(
+            export_doc=exp_v2,
+            report_doc=rep_v2,
+            build_receipt_doc=br,
+            expected_export_sha256=EXPORT_SHA,
+            verify_export_result={"verified": True},
+            expected_subject={"repository": REPO_ID, "base_commit": BASE, "candidate_commit": CAND, "tree": TREE, "artifact_sha256": ART_SHA},
+            expected_criterion_ids=["C-1"],
+        )
+        self.assertEqual(res_unbound_pin["outcome"], "incomplete")
+        self.assertIn("qa_export_sha256_mismatch", res_unbound_pin["reasons"])
+
+        # Conflicting criterion status across report criteria list and checks must fail closed.
+        rep_conflict = copy.deepcopy(rep_v2)
+        rep_conflict["criteria"] = [{"criterion_id": "C-1", "result": "failed"}]
+        rep_conflict["checks"] = [{"id": "CHK-1", "required": True, "status": "passed", "criterion_ids": ["C-1"]}]
+        res_conflict = import_native_qa_export(
+            export_doc=exp_v2,
+            report_doc=rep_conflict,
+            build_receipt_doc=br,
+            expected_export_sha256=EXPORT_SHA,
+            verify_export_result={"verified": True, "export_sha256": EXPORT_SHA},
+            expected_subject={"repository": REPO_ID, "base_commit": BASE, "candidate_commit": CAND, "tree": TREE, "artifact_sha256": ART_SHA},
+            expected_criterion_ids=["C-1"],
+        )
+        self.assertIn("criteria_status_conflict:C-1", res_conflict["reasons"])
+        self.assertNotEqual(res_conflict["outcome"], "passed")
+
+        # Export-level criteria_results conflict with report criteria list fails closed too.
+        exp_conflict = dict(exp_v2, criteria_results={"C-1": "passed"})
+        rep_fail = copy.deepcopy(rep_v2)
+        rep_fail["criteria"] = [{"criterion_id": "C-1", "result": "failed"}]
+        rep_fail["checks"] = []
+        res_exp_conflict = import_native_qa_export(
+            export_doc=exp_conflict,
+            report_doc=rep_fail,
+            build_receipt_doc=br,
+            expected_export_sha256=EXPORT_SHA,
+            verify_export_result={"verified": True, "export_sha256": EXPORT_SHA},
+            expected_subject={"repository": REPO_ID, "base_commit": BASE, "candidate_commit": CAND, "tree": TREE, "artifact_sha256": ART_SHA},
+            expected_criterion_ids=["C-1"],
+        )
+        self.assertIn("criteria_status_conflict:C-1", res_exp_conflict["reasons"])
+        self.assertEqual(res_exp_conflict["criteria_results"]["C-1"], "failed")
+        self.assertNotEqual(res_exp_conflict["outcome"], "passed")
+
+
         swap = import_native_qa_export(
             export_doc=_qa_export(commit="9" * 40),
             verify_export_result={"verified": True, "export_sha256": EXPORT_SHA},
@@ -373,6 +523,102 @@ class TestNativeCodeAdapter(unittest.TestCase):
             build_verification_doc=bad_ver,
         )
         self.assertIn("build_lineage_not_verified:mismatch", unver_br["reasons"])
+
+    def test_real_code_sensei_integrity_and_handoff_shape(self) -> None:
+        real_rec = {
+            "schema": "sensei.code.integrity-receipt/1.0",
+            "status": "verified_pass",
+            "subject": {
+                "repository_id": REPO_ID,
+                "base_commit": BASE,
+                "commit": CAND,
+                "tree": TREE,
+                "diff_sha256": DIFF_SHA,
+            },
+            "git_inventory": {
+                "touched_paths": ["manager_sensei/initiative_cli.py"],
+                "entries": [
+                    {
+                        "old_path": "manager_sensei/initiative_cli.py",
+                        "new_path": "manager_sensei/initiative_cli.py",
+                        "status": "M",
+                    }
+                ],
+            },
+            "working_inventory": {
+                "untracked_product_files": [],
+            },
+        }
+        real_handoff = {
+            "schema": "sensei.code.candidate-handoff/1.0",
+            "integrity_status": "verified_pass",
+            "subject": {
+                "repo": REPO_ID,
+                "base": BASE,
+                "head": CAND,
+                "tree": TREE,
+                "diff_sha256": DIFF_SHA,
+            },
+        }
+        res = import_native_code_receipt(
+            integrity_receipt_doc=real_rec,
+            handoff_doc=real_handoff,
+            expected_subject={
+                "repository": REPO_ID,
+                "base_commit": BASE,
+                "candidate_commit": CAND,
+                "tree": TREE,
+                "diff_sha256": DIFF_SHA,
+            },
+            allowed_paths=["manager_sensei/initiative_cli.py"],
+            producer_version="0.1.0a1",
+        )
+        self.assertEqual(res["outcome"], "passed", res["reasons"])
+        self.assertEqual(res["changed_paths"], ["manager_sensei/initiative_cli.py"])
+        self.assertEqual(res["subject"]["candidate_commit"], CAND)
+
+        # Handoff-only subject binding (repo/base/head) also works cleanly.
+        rec_no_subj = dict(real_rec)
+        del rec_no_subj["subject"]
+        res_ho = import_native_code_receipt(
+            integrity_receipt_doc=rec_no_subj,
+            handoff_doc=real_handoff,
+            expected_subject={
+                "repository": REPO_ID,
+                "base_commit": BASE,
+                "candidate_commit": CAND,
+                "tree": TREE,
+                "diff_sha256": DIFF_SHA,
+            },
+            allowed_paths=["manager_sensei/initiative_cli.py"],
+        )
+        self.assertEqual(res_ho["outcome"], "passed", res_ho["reasons"])
+
+        # Out-of-scope rename old_path, uncommitted_tracked_changes, and untracked_product_files must fail closed.
+        rec_bad = copy.deepcopy(real_rec)
+        rec_bad["git_inventory"]["entries"][0]["old_path"] = "secret/other.py"
+        rec_bad["working_inventory"]["untracked_product_files"] = ["evil.py"]
+        rec_bad["working_inventory"]["uncommitted_tracked_changes"] = ["dirty.py"]
+        res_bad = import_native_code_receipt(
+            integrity_receipt_doc=rec_bad,
+            handoff_doc=real_handoff,
+            allowed_paths=["manager_sensei/initiative_cli.py"],
+        )
+        self.assertEqual(res_bad["outcome"], "incomplete")
+        self.assertIn("out_of_scope_path:secret/other.py", res_bad["reasons"])
+        self.assertIn("out_of_scope_path:evil.py", res_bad["reasons"])
+        self.assertIn("out_of_scope_path:dirty.py", res_bad["reasons"])
+
+        # Cross-document subject mismatch between integrity_receipt and handoff must fail closed.
+        handoff_mismatch = copy.deepcopy(real_handoff)
+        handoff_mismatch["subject"]["head"] = "9" * 40
+        res_mismatch = import_native_code_receipt(
+            integrity_receipt_doc=real_rec,
+            handoff_doc=handoff_mismatch,
+            allowed_paths=["manager_sensei/initiative_cli.py"],
+        )
+        self.assertEqual(res_mismatch["outcome"], "incomplete")
+        self.assertEqual(res_mismatch["reasons"].count("subject_mismatch_candidate_commit"), 1)
 
 
 class TestStrictNativeDeliveryLedger(unittest.TestCase):
