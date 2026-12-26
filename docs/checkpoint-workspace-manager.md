@@ -91,7 +91,12 @@ manager-sensei workspace resume --sensei-dir "$ROOT" --run-namespace "$RUN" \
 ```
 
 Bound planner resume fences one Manager writer on its original local
-filesystem. The Manager-owned attempt journal is separate from derived
+filesystem. Use a v1 workspace whose bound backend declares
+`single_writer_fenced: true` (the default for a local private workspace).
+Unknown or unfenced backends are inspect-only for this recovery lane.
+An exact repeat of a completed bind can read back the existing draft;
+bind cannot replace the draft, receipt or input from a prior revision.
+The Manager-owned attempt journal is separate from derived
 workspace status. It records an attempt as prepared before local work, then
 durably records the potential send before calling the transport. It saves
 only a validated stage result and receipt, or a received stage rejection,

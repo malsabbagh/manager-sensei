@@ -249,6 +249,50 @@ class PlannerAttemptCrashTest(unittest.TestCase):
                 self.assertEqual(json.loads(retry.stdout)["error"]["code"], "budget_exceeded")
                 self.assertEqual(server.counts, {"product": 1, "architect": 1})
 
+    def test_terminal_acknowledged_rejection_does_not_retry(self):
+        responses = _responses()
+        responses["product"]["source_requirement_sha256"] = "0" * 64
+        with TemporaryDirectory() as tmp, _LoopbackPlannerServer(responses) as server:
+            base = Path(tmp)
+            _, _, args = _fixture(base, server.endpoint)
+            first = _cli(*args, base=base, mode="after_durable_rejection")
+            self.assertEqual(first.returncode, 73, first.stdout + first.stderr)
+            for _ in range(2):
+                proc = _cli(*args, base=base)
+                self.assertEqual(proc.returncode, 3, proc.stdout + proc.stderr)
+                self.assertEqual(json.loads(proc.stdout)["error"]["code"], "cross_prd_artifact")
+                self.assertEqual(server.counts, {"product": 1})
+
+    def test_budget_is_exhausted_before_first_new_stage(self):
+        with TemporaryDirectory() as tmp, _LoopbackPlannerServer(_responses()) as server:
+            base = Path(tmp)
+            _, _, args = _fixture(base, server.endpoint, max_calls=1)
+            self.assertEqual(_cli(*args, base=base, mode="after_durable_result").returncode, 73)
+            for _ in range(2):
+                proc = _cli(*args, base=base)
+                self.assertEqual(proc.returncode, 3, proc.stdout + proc.stderr)
+                self.assertEqual(json.loads(proc.stdout)["error"]["code"], "budget_exceeded")
+                self.assertEqual(server.counts, {"product": 1})
+
+    def test_invalid_event_suffix_is_not_erased_by_reprojection(self):
+        with TemporaryDirectory() as tmp, _LoopbackPlannerServer(_responses()) as server:
+            base = Path(tmp)
+            _, bound, args = _fixture(base, server.endpoint)
+            self.assertEqual(_cli(*args, base=base, mode="after_event_export").returncode, 73)
+            events = Path(bound["run_dir"]) / "events" / "events.jsonl"
+            bad = {
+                "revision": 2, "run_namespace": bound["run_namespace"],
+                "event_kind": "planner.product.completed.v1",
+            }
+            with events.open("a") as stream:
+                stream.write(json.dumps(bad) + "\n")
+            original = events.read_bytes()
+            proc = _cli(*args, base=base)
+            self.assertEqual(proc.returncode, 3, proc.stdout + proc.stderr)
+            self.assertEqual(json.loads(proc.stdout)["error"]["code"], "planner_revision_unsettled")
+            self.assertEqual(events.read_bytes(), original)
+            self.assertEqual(server.counts, {"product": 1, "architect": 1, "tech_lead": 1})
+
     def test_competing_resume_cannot_dispatch(self):
         accepted, release = Event(), Event()
         responses = _responses()

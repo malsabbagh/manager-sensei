@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from manager_sensei.core import Refusal
 from manager_sensei.planner_orchestrator import run_model_planner
 from manager_sensei.workspace_adapter import bind_manager_run, resume_manager_run
 from test_planner_orchestrator import CFG, ScriptedTransport, _arch, _delivery, _pm_brief, _request
@@ -70,6 +71,66 @@ class PlannerExactResumeTest(unittest.TestCase):
                         self.assertEqual(json.loads(proc.stdout)["error"]["code"], code)
                         self.assertEqual(_snapshot(root), before)
                         self.assertEqual(server.calls, [])
+
+    def test_exact_bind_repeat_cannot_replace_the_existing_draft(self):
+        req = _request()
+        brief = _pm_brief(req)
+        arch = _arch(req, brief)
+        draft, code = run_model_planner(
+            req, planner_config=CFG,
+            transport=ScriptedTransport([brief, arch, _delivery(req, arch)]),
+        )
+        self.assertEqual(code, 0)
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp) / "ws"
+            args = dict(repository_id=req["repository"], native_run_id="bind-replay",
+                        planner_draft=draft["draft"], planner_receipt=draft["receipt"],
+                        planner_source_request=req)
+            bound = bind_manager_run(root, **args)
+            repeated = bind_manager_run(root, **args)
+            self.assertEqual(repeated["run_namespace"], bound["run_namespace"])
+            self.assertEqual(repeated["manifest"]["admitted_revision"], 1)
+            changed = copy.deepcopy(draft["draft"])
+            changed["compiled_plan"] = None
+            before = _snapshot(root)
+            with self.assertRaises(Refusal) as caught:
+                bind_manager_run(root, **{**args, "planner_draft": changed})
+            self.assertEqual(caught.exception.code, "planner_already_bound")
+            self.assertEqual(_snapshot(root), before)
+
+    def test_selected_revision_drops_unvisited_advisory_on_stale_route(self):
+        req = _request()
+        brief = _pm_brief(req)
+        arch = _arch(req, brief)
+        overlay = _specialist_overlay(stage_id="first_advisor", optional=False)
+        overlay["add"].extend(_specialist_overlay(stage_id="second_advisor", optional=False)["add"])
+        a1 = _advice_artifact(req, "first_advisor")
+        a2 = _advice_artifact(req, "second_advisor")
+        cfg = copy.deepcopy(CFG)
+        cfg["stages"]["product"] = {"model": "pm-model"}
+        draft, code = run_model_planner(
+            req, planner_config=cfg, persona_overlay=overlay,
+            transport=ScriptedTransport([brief, arch, a1, a2, _delivery(req, arch)]),
+        )
+        self.assertEqual(code, 0)
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp) / "ws"
+            bound = bind_manager_run(
+                root, repository_id=req["repository"], native_run_id="stale-sibling",
+                planner_draft=draft["draft"], planner_receipt=draft["receipt"], planner_source_request=req,
+            )
+            changed = copy.deepcopy(cfg)
+            changed["default"]["model"] = "changed-advisory-model"
+            runner = ScriptedTransport([a1])
+            out = resume_manager_run(
+                root, bound["run_namespace"], planner_config=changed, persona_overlay=overlay,
+                stage_id="planner:first_advisor", transport=runner,
+            )
+            self.assertEqual(out["revision"], 2)
+            self.assertEqual([c["route"].stage for c in runner.calls], ["first_advisor"])
+            saved = json.loads((Path(bound["run_dir"]) / "checkpoints" / "planner-draft.json").read_text())
+            self.assertEqual(set(saved["stages"]), {"product", "architect", "first_advisor"})
+            self.assertIsNone(saved["compiled_plan"])
 
     def test_selected_persona_does_not_run_siblings_or_compile(self):
         req = _request()

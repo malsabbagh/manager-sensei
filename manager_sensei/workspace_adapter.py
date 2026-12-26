@@ -112,8 +112,44 @@ def _serialize_planner_bind(func):
             init_workspace_root(sensei_root)
             rdir.mkdir(parents=True, exist_ok=True)
             with planner_writer(rdir):
-                require(not (rdir / "checkpoints" / PLANNER_JOURNAL).exists(),
+                ckpt = rdir / "checkpoints"
+                require(not (ckpt / PLANNER_JOURNAL).exists(),
                         "planner_attempt_unsettled", "Cannot rebind an unfinished planner operation.", 3)
+                if (rdir / RUN_MANIFEST_FILENAME).exists():
+                    manifest = validate_run_manifest(_read_json(rdir / RUN_MANIFEST_FILENAME))
+                    require(
+                        manifest["native_store"]["kind"] == "planner_draft"
+                        and manifest["authority_mode"] == "native_authoritative"
+                        and manifest["repository_id"] == repository_id
+                        and manifest["native_run_id"] == native_run_id
+                        and kwargs.get("planner_draft") == _read_json(ckpt / PLANNER_DRAFT_FILENAME)
+                        and not any(kwargs.get(arg) for arg in (
+                            "journal_path", "adopt", "design_snapshot", "story_snapshots", "ticket_snapshots"
+                        )),
+                        "planner_already_bound", "Use resume for a different draft or inputs on an existing planner run.", 3,
+                    )
+                    receipt = kwargs.get("planner_receipt")
+                    require(
+                        receipt is None or (
+                            (ckpt / PLANNER_RECEIPT_FILENAME).exists()
+                            and receipt == _read_json(ckpt / PLANNER_RECEIPT_FILENAME)
+                        ),
+                        "planner_already_bound", "Cannot replace the retained receipt on an existing planner run.", 3,
+                    )
+                    rev_meta = _read_json(ckpt / PLANNER_REVISION_FILENAME)
+                    request = kwargs.get("planner_source_request")
+                    inline = kwargs.get("inline_prompts")
+                    require(
+                        (request is None or request == _load_stored_planner_request(rdir, rev_meta))
+                        and (inline is None or _inline_prompts_digest(inline) == rev_meta.get("inline_prompts_sha256")),
+                        "planner_already_bound", "Cannot replace retained planner inputs by rebinding.", 3,
+                    )
+                    synced = sync_manager_exports(sensei_root, manifest["run_namespace"])
+                    return {
+                        "workspace_id": manifest["workspace_id"], "run_namespace": manifest["run_namespace"],
+                        "run_dir": str(rdir), "manifest": synced["manifest"],
+                        "effect_counts": synced["effect_counts"],
+                    }
                 return func(sensei_root, repository_id=repository_id, native_run_id=native_run_id, **kwargs)
         return func(sensei_root, repository_id=repository_id, native_run_id=native_run_id, **kwargs)
     return locked
@@ -1279,12 +1315,32 @@ def _recover_planner_projection(
             "planner_revision_unsettled", "Original planner event history changed during interrupted projection.", 3)
     # A projection writes this single revision's events atomically after its
     # checkpoints. Never erase or duplicate unrelated events during replay.
-    suffix = [parse(line) for line in existing[len(prefix):].splitlines()]
-    require(all(isinstance(event, dict) and event.get("revision") == next_rev
-                and event.get("run_namespace") == manifest["run_namespace"]
-                and str(event.get("event_kind", "")).startswith("planner.")
-                for event in suffix),
-            "planner_revision_unsettled", "Unrelated events follow the sealed planner history.", 3)
+    tail = existing[len(prefix):]
+    require(not tail or tail.endswith(b"\n"), "planner_revision_unsettled",
+            "A partial event follows the sealed planner history.", 3)
+    try:
+        suffix = [validate_event(parse(line)) for line in tail.splitlines()]
+        for event in suffix:
+            stage = event["stage_id"].removeprefix("planner:")
+            seq = event["native_sequence"]
+            expected_id = f"ev-planner-{_safe_filename_token(stage)}-r{next_rev}-s{seq}"[:128]
+            require(
+                event["revision"] == next_rev
+                and event["workspace_id"] == manifest["workspace_id"]
+                and event["run_namespace"] == manifest["run_namespace"]
+                and event["run_id"] == manifest["native_run_id"]
+                and event["product"] == MANAGER_PRODUCT
+                and event["stage_id"].startswith("planner:")
+                and event["event_kind"].startswith("planner.")
+                and event["event_id"] == expected_id,
+                "planner_revision_unsettled", "Unrelated events follow the sealed planner history.", 3,
+            )
+        seqs = [event["native_sequence"] for event in suffix]
+        require(seqs == sorted(set(seqs)), "planner_revision_unsettled",
+                "The interrupted projection has out-of-order or duplicate events.", 3)
+    except Refusal as exc:
+        raise Refusal("planner_revision_unsettled",
+                      "The interrupted projection has invalid or unrelated events; holding.", 3) from exc
     if current == next_rev:
         ckpt = rdir / "checkpoints"
         revision = _read_json(ckpt / PLANNER_REVISION_FILENAME)
@@ -2281,7 +2337,7 @@ def resume_manager_run(
         publication = (existing_attempts or {}).get("publication")
         require(
             manifest["workspace_id"] == ws_id and manifest["storage_backend"] == ws_manifest["storage_backend"]
-            and manifest["storage_backend"]["single_writer_fenced"],
+            and manifest["storage_backend"].get("single_writer_fenced", False),
             "planner_writer_unsupported", "This planner resume needs the original single-writer workspace.", 3,
         )
         require(

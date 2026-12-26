@@ -112,7 +112,8 @@ class PlannerAttemptJournal:
         )
         self.new_sends = 0
         self.recovered = []
-        self._consumed = set()
+        self._retained_order = []
+        self._replayed_count = 0
 
     def bind_workflow(self, workflow_sha: str, budget) -> None:
         prior = self.doc.get("workflow_sha")
@@ -121,35 +122,64 @@ class PlannerAttemptJournal:
             "An unfinished planner operation binds a different effective recipe or route.", 3,
         )
         self.doc["workflow_sha"] = workflow_sha
-        # Charge prior elapsed time as well as the time spent in this process.
-        # Completed-attempt budget is restored in execution order below.
+        # Reserve the original operation's whole recorded budget before any
+        # stage can attempt a new call. Historical replay is not another charge.
         if self.path.exists():
             budget.restored_elapsed_seconds = max(0.0, time.time() - self.doc["started_at"])
+        entries = self.doc["attempts"]
+        sent = []
+        prepared = []
+        for key, record in entries.items():
+            state = record.get("state")
+            if state == "prepared":
+                prepared.append(key)
+                continue
+            require(
+                state in ("possibly_sent", "completed", "rejected")
+                and type(record.get("call_index")) is int
+                and type(record.get("request_bytes")) is int and record["request_bytes"] >= 0
+                and type(record.get("response_bytes", 0)) is int and record.get("response_bytes", 0) >= 0,
+                "planner_attempt_journal_invalid", "Retained planner accounting is invalid.", 3,
+            )
+            sent.append((record["call_index"], key, record))
+        sent.sort(key=lambda occurrence: occurrence[0])
+        require(
+            [index for index, _, _ in sent] == list(range(1, len(sent) + 1))
+            and len(prepared) <= 1,
+            "planner_attempt_journal_invalid", "Retained planner accounting has an invalid order.", 3,
+        )
+        self._retained_order = [key for _, key, _ in sent] + prepared
+        budget.calls_used = len(sent)
+        budget.bytes_sent = sum(row["request_bytes"] for _, _, row in sent)
+        budget.bytes_received = sum(row.get("response_bytes", 0) for _, _, row in sent)
 
     def _persist(self) -> None:
         _write(self.path, self.doc)
 
     def invoke(self, stage, number, budget, call):
         key = f"{stage}:{number}"
-        self._consumed.add(key)
         entries = self.doc["attempts"]
+        if self._replayed_count < len(self._retained_order):
+            require(
+                self._retained_order[self._replayed_count] == key,
+                "planner_attempt_context_mismatch",
+                "A retained attempt no longer matches the next planner stage; no new request sent.",
+                3,
+            )
+            self._replayed_count += 1
+        else:
+            require(key not in entries, "planner_attempt_context_mismatch",
+                    "The planner tried to use a settled attempt twice.", 3)
         saved = entries.get(key)
         if saved is not None:
             state = saved["state"]
             require(
-                state not in ("possibly_sent",),
+                state != "possibly_sent",
                 "planner_attempt_uncertain",
                 f"Planner stage {stage!r}, attempt {number}, may have been sent without a durable outcome; holding.",
                 3,
             )
             if state in ("completed", "rejected"):
-                require(
-                    saved["call_index"] == budget.calls_used + 1,
-                    "planner_attempt_context_mismatch", "Retained planner attempts do not match execution order.", 3,
-                )
-                budget.calls_used += 1
-                budget.bytes_sent += saved["request_bytes"]
-                budget.bytes_received += saved["response_bytes"]
                 self.recovered.append({"stage": stage, "attempt": number, "state": state})
                 if state == "rejected":
                     raise Refusal(**saved["refusal"])
@@ -177,7 +207,6 @@ class PlannerAttemptJournal:
             if entries[key]["state"] == "prepared":
                 # A local refusal happened before the transport boundary.
                 del entries[key]
-                self._consumed.discard(key)
                 if entries:
                     self._persist()
                 else:
@@ -236,9 +265,17 @@ class PlannerAttemptJournal:
             for key, saved in self.doc["attempts"].items()
         )
 
+    def assert_terminal_stage(self, stage: str) -> None:
+        require(
+            not any(key.rsplit(":", 1)[0] == stage for key in self._retained_order[self._replayed_count:]),
+            "planner_attempt_context_mismatch",
+            "A terminal stage refusal conflicts with a later retained attempt for that stage; holding.",
+            3,
+        )
+
     def assert_recovered(self) -> None:
         require(
-            self._consumed == self.doc["attempts"].keys(),
+            self._replayed_count == len(self._retained_order),
             "planner_attempt_context_mismatch", "Some retained attempts no longer match the effective execution path.", 3,
         )
 

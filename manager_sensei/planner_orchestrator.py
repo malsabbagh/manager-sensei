@@ -989,11 +989,16 @@ def run_model_planner(
     if attempt_journal is not None:
         require("compile" not in workflow.stage_ids, "invalid_persona_graph",
                 "The planner workspace reserves 'compile' for deterministic compilation.", 3)
-        attempt_journal.bind_workflow(sha([
-            [st.stage_id, st.profile_sha256, st.route.protocol, st.route.endpoint,
-             st.route.timeout_seconds, st.route.api_key_env]
-            for st in workflow.stages
-        ]), budget)
+        attempt_journal.bind_workflow(sha({
+            "stages": [
+                [st.stage_id, st.profile_sha256, st.route.protocol, st.route.endpoint,
+                 st.route.timeout_seconds, st.route.api_key_env]
+                for st in workflow.stages
+            ],
+            "max_repairs_per_stage": max_repairs_per_stage,
+            "non_repairable_refusals": sorted(_NON_REPAIRABLE_CODES),
+            "non_skippable_advice_refusals": sorted(_OPTIONAL_ADVICE_NON_SKIPPABLE_CODES),
+        }), budget)
     norm = _normalize_request(request, mapped=True)
     # Normalize requirements to strings list if dict form was supplied.
     norm_reqs = list(norm["supplied_requirements"])
@@ -1067,6 +1072,8 @@ def run_model_planner(
             except Refusal as exc:
                 last_exc = exc
                 if exc.code in _NON_REPAIRABLE_CODES or attempt > max_repairs_per_stage:
+                    if attempt_journal is not None:
+                        attempt_journal.assert_terminal_stage(stage)
                     raise
                 diagnostics = [{
                     "code": exc.code,
@@ -1519,12 +1526,22 @@ def run_model_planner(
     if selected_persona:
         # Keep other retained artifacts as candidates for later validation. The
         # ordinary resume rechecks their exact input/route/profile before reuse.
-        retained = dict((prior_draft or {}).get("stages") or {})
+        retained = {}
+        prior_stages = (prior_draft or {}).get("stages") or {}
         invalidated = set(invalidated_stages)
         for st in workflow.stages:
-            if any(dep in invalidated for dep in st.dependencies):
+            if st.stage_id in stage_records:
+                continue
+            prior = prior_stages.get(st.stage_id)
+            if (
+                not isinstance(prior, dict)
+                or prior.get("route") != st.route.public_summary()
+                or prior.get("profile_sha256") != (st.profile_sha256 if workflow.overlay_used else None)
+                or any(dep in invalidated for dep in st.dependencies)
+            ):
                 invalidated.add(st.stage_id)
-                retained.pop(st.stage_id, None)
+                continue
+            retained[st.stage_id] = prior
         draft = {
             "schema": PLANNER_DRAFT_SCHEMA,
             "source_requirement_sha256": src_sha,
