@@ -956,6 +956,7 @@ def run_model_planner(
     trusted_profiles: dict[str, dict[str, Any]] | None = None,
     transport: StageTransport | None = None,
     env: dict[str, str] | None = None,
+    invocation_route: dict[str, str] | None = None,
     persona_overlay: dict[str, Any] | Path | str | None = None,
     inline_prompts: dict[str, str] | None = None,
     method_pack: Path | str | None = None,
@@ -977,6 +978,7 @@ def run_model_planner(
         persona_methods=persona_methods,
         env=env,
         require_credentials=(transport is None),
+        invocation_route=invocation_route,
     )
     require(
         resume_stage is None or resume_stage == "compile" or resume_stage in workflow.stage_ids,
@@ -1083,6 +1085,15 @@ def run_model_planner(
         assert last_exc is not None
         raise last_exc
 
+    def _executed_routes() -> dict[str, Any]:
+        # One selected route per actual stage; existing stage receipts retain
+        # normalized usage and requested/observed identity for every attempt.
+        return {
+            st.stage_id: {"stage": st.route.routing_stage or st.stage_id,
+                          **st.route.public_summary(), "sources": dict(st.route.route_sources)}
+            for st in workflow.stages if st.stage_id in executed_stages
+        }
+
     def _hold_for_clarification(
         stage: str,
         questions: list[dict[str, Any]],
@@ -1115,6 +1126,7 @@ def run_model_planner(
             "calls_made": budget.calls_used,
             "budget": budget.snapshot(),
             "stage_receipts": stage_receipts,
+            "executed_routes": _executed_routes(),
             "delivery_authorized": False,
         }
         if workflow.overlay_used:
@@ -1572,6 +1584,7 @@ def run_model_planner(
             "calls_made": budget.calls_used,
             "budget": budget.snapshot(),
             "stage_receipts": stage_receipts,
+            "executed_routes": _executed_routes(),
             "delivery_authorized": False,
         }
         if workflow.overlay_used:
@@ -1654,6 +1667,7 @@ def run_model_planner(
         "calls_made": budget.calls_used,
         "budget": budget.snapshot(),
         "stage_receipts": stage_receipts,
+        "executed_routes": _executed_routes(),
         "effective_plan_digest": eff_digest if valid else None,
         "delivery_authorized": False,
     }

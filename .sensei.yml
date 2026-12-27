@@ -1,0 +1,12 @@
+schema: 1
+llm:
+  tools:
+    manager:
+      stages:
+        # Explicit migration of the previous rehearsal routes out of Python.
+        stage2-coder:
+          provider: cloud-ollama
+          model: glm-5.3-flash:cloud
+        pilot-106-coder:
+          provider: cloud-ollama
+          model: deepseek-v4.1-flash:1214-cloud

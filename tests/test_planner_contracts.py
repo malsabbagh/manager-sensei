@@ -359,24 +359,25 @@ class TestPlannerProjectionsAndTransport(unittest.TestCase):
             self.assertEqual(plan["schema"], "sensei.manager.initiative.plan/1.0")
             mock_url.assert_not_called()
 
-    def test_cli_model_flag_requires_config_and_validates_routes(self) -> None:
+    def test_cli_model_flag_requires_explicit_route_and_validates_credentials(self) -> None:
         repo_root = Path(__file__).resolve().parents[1]
         req_path = repo_root / "examples/initiative/small-fix-request.json"
-        # Missing --planner-config -> exit 2
+        # No env or config route -> typed launch refusal before dispatch.
         proc1 = subprocess.run(
             [sys.executable, "-m", "manager_sensei", "initiative", "plan",
              "--input", str(req_path), "--proposal-source", "model", "--json"],
             cwd=str(repo_root),
+            env={k: v for k, v in os.environ.items() if not k.startswith("SENSEI_")},
             capture_output=True, text=True, timeout=20,
         )
-        self.assertEqual(proc1.returncode, 2)
-        self.assertEqual(json.loads(proc1.stdout)["error"]["code"], "missing_planner_config")
+        self.assertEqual(proc1.returncode, 3)
+        self.assertEqual(json.loads(proc1.stdout)["error"]["code"], "unavailable_route")
 
         # Valid cloud config without credentials -> refuses with missing_credentials (exit 3, zero fallback).
         with TemporaryDirectory() as tmp:
             cfg = Path(tmp) / "planner.json"
             cfg.write_text(json.dumps({"default": {"provider": "cloud-ollama", "model": "deepseek-v4.1-flash:1214-cloud"}}))
-            env = {k: v for k, v in os.environ.items() if k != "OLLAMA_API_KEY"}
+            env = {k: v for k, v in os.environ.items() if k != "OLLAMA_API_KEY" and not k.startswith("SENSEI_")}
             proc2 = subprocess.run(
                 [sys.executable, "-m", "manager_sensei", "initiative", "plan",
                  "--input", str(req_path), "--proposal-source", "model",

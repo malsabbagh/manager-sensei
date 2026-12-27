@@ -406,11 +406,13 @@ def resolve_effective_planning_workflow(
     method_pack: Path | str | None = None,
     persona_methods: dict[str, list[dict[str, Any]]] | None = None,
     env: dict[str, str] | None = None,
+    invocation_route: dict[str, str] | None = None,
     require_credentials: bool = True,
 ) -> EffectivePlanningWorkflow:
     """Build and strictly validate the ordered effective planning workflow before any model call."""
     if persona_overlay is None:
-        routes = resolve_stage_routes(planner_config, env=env, require_credentials=require_credentials)
+        routes = resolve_stage_routes(planner_config, env=env, require_credentials=require_credentials,
+                                      invocation_route=invocation_route)
         stages_out: list[ResolvedPersonaStage] = []
         for idx, sid in enumerate(PLANNER_STAGES):
             pver, ptxt = _BUILTIN_PROMPTS[sid]
@@ -523,7 +525,7 @@ def resolve_effective_planning_workflow(
                 2,
             )
 
-    # Resolve routes with explicit precedence: default -> planner.stages -> overlay
+    # Native overlay is the top native layer; shared YAML and OS env still win.
     extra_stages = tuple(s["id"] for s in before_arch + before_tl)
     stage_route_overrides: dict[str, dict[str, Any]] = {}
     for sid, ov in overrides.items():
@@ -541,6 +543,7 @@ def resolve_effective_planning_workflow(
         require_credentials=require_credentials,
         extra_stages=extra_stages,
         stage_route_overrides=stage_route_overrides or None,
+        invocation_route=invocation_route,
     )
 
     # Build resolved stage profiles with prompt/skill provenance.
@@ -690,6 +693,7 @@ def explain_planner_workflow(
     method_pack: Path | str | None = None,
     persona_methods: dict[str, list[dict[str, Any]]] | None = None,
     env: dict[str, str] | None = None,
+    invocation_route: dict[str, str] | None = None,
     require_credentials: bool = False,
 ) -> dict[str, Any]:
     """Return a zero-call, non-secret explain view of the effective planning workflow."""
@@ -700,6 +704,7 @@ def explain_planner_workflow(
         method_pack=method_pack,
         persona_methods=persona_methods,
         env=env,
+        invocation_route=invocation_route,
         require_credentials=require_credentials,
     )
     return {
@@ -711,6 +716,7 @@ def explain_planner_workflow(
         "stages": [s.public_summary() for s in wf.stages],
         "dependency_edges": {s.stage_id: list(s.dependencies) for s in wf.stages},
         "routes": {s.stage_id: s.route.public_summary() for s in wf.stages},
+        "route_sources": {s.stage_id: dict(s.route.route_sources) for s in wf.stages},
         "credentials_checked": bool(require_credentials),
         "calls_made": 0,
         "delivery_authorized": False,

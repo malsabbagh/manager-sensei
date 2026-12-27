@@ -3,7 +3,7 @@
 
 Coordinates the four installed peer CLIs without modifying ``manager_sensei/``:
 - ``code-sensei`` (#100 build receipts, #101 requirement-driven handoff without preselected hashes)
-- ``review-sensei`` (#681 closed envelopes + live ``cloud-ollama`` CLI review when ``OLLAMA_API_KEY`` is set)
+- ``review-sensei`` (#681 closed envelopes + an independently selected live CLI route)
 - ``qa-sensei`` v2 (#19-#23 real ``DockerEngine`` + ``PlaywrightChromiumDriver`` on ``linux/amd64``)
 - ``manager-sensei`` (#79/#80 initiative journal, approvals, supersede, gates, offline readback)
 
@@ -20,13 +20,10 @@ import os
 import platform
 import re
 import shutil
-import ssl
 import subprocess
 import sys
 import tempfile
 import time
-import urllib.error
-import urllib.request
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -37,8 +34,12 @@ REPO_ROOT = HERE.parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-OLLAMA_CHAT_URL = "https://ollama.com/api/chat"
-DEFAULT_OLLAMA_MODEL = "glm-5.3-flash:cloud"
+from manager_sensei.core import Refusal
+from manager_sensei.planner_contracts import ResolvedStageRoute
+from manager_sensei.rehearsal_routing import (
+    RehearsalCoder, resolve_rehearsal_routes, review_cli_route_args, route_evidence,
+)
+
 DEFAULT_MAX_PROVIDER_CALLS = 64
 QUALIFICATION_PLATFORM = "linux/amd64"
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
@@ -200,66 +201,6 @@ def _extract_json_files(text: str, allowed_paths: list[str]) -> dict[str, str]:
     return files
 
 
-def _call_ollama_cloud(
-    *,
-    model: str,
-    system_prompt: str,
-    user_prompt: str,
-    budget: ProviderBudget,
-    label: str,
-    timeout_seconds: int = 180,
-) -> tuple[str, dict[str, Any]]:
-    api_key = os.environ.get("OLLAMA_API_KEY", "").strip()
-    if not api_key:
-        raise RuntimeError("OLLAMA_API_KEY is not configured")
-    budget.consume(label)
-    payload = {
-        "model": model,
-        "stream": False,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-        "options": {"temperature": 0},
-    }
-    req = urllib.request.Request(
-        OLLAMA_CHAT_URL,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}",
-        },
-        method="POST",
-    )
-    t0 = time.monotonic()
-    ssl_ctx = None
-    try:
-        import certifi
-
-        ssl_ctx = ssl.create_default_context(cafile=certifi.where())
-    except ImportError:
-        pass
-    try:
-        with urllib.request.urlopen(req, timeout=timeout_seconds, context=ssl_ctx) as resp:
-            raw = resp.read().decode("utf-8")
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")[:400]
-        raise RuntimeError(f"Ollama Cloud HTTP {exc.code} for {label}: {_redact(body)}") from exc
-    elapsed_ms = round((time.monotonic() - t0) * 1000)
-    data = json.loads(raw)
-    msg = data.get("message") or {}
-    content = msg.get("content") or ""
-    if not isinstance(content, str) or not content.strip():
-        raise RuntimeError(f"Ollama Cloud returned empty content for {label}")
-    meta = {
-        "model": data.get("model") or model,
-        "elapsed_ms": elapsed_ms,
-        "prompt_eval_count": data.get("prompt_eval_count"),
-        "eval_count": data.get("eval_count"),
-    }
-    return content, meta
-
-
 def _run_dev_check_s1(repo: Path) -> tuple[bool, str]:
     script = (
         "import sys, tempfile\n"
@@ -412,14 +353,14 @@ def _implement_story_files(
     repo: Path,
     allowed_paths: list[str],
     live_llm: bool,
-    model: str,
+    coder: RehearsalCoder | None,
     budget: ProviderBudget,
     notes_app: Any,
     review_feedback: list[str] | None = None,
     round_idx: int = 1,
     max_review_rounds: int = 3,
 ) -> tuple[dict[str, str], str, list[dict[str, Any]]]:
-    """Generate story files via live Ollama Cloud (when enabled) or local deterministic impl."""
+    """Generate story files via the configured live route (when enabled) or local deterministic impl."""
     attempts: list[dict[str, Any]] = []
     if not live_llm:
         if story_id == "S1":
@@ -431,6 +372,7 @@ def _implement_story_files(
             }
         return files, "fixture", attempts
 
+    assert coder is not None
     check_fn = _run_dev_check_s1 if story_id == "S1" else _run_dev_check_s2
     context_rel = "src/storage/store.py" if story_id == "S1" else "src/storage/sqlite_store.py"
     context_src = (repo / context_rel).read_text(encoding="utf-8")
@@ -448,12 +390,10 @@ def _implement_story_files(
         prompt = base_user if not last_err else (
             f"{base_user}\nPrevious attempt failed verification with:\n{last_err}\nFix it."
         )
-        content, meta = _call_ollama_cloud(
-            model=model,
-            system_prompt=sys_prompt,
-            user_prompt=prompt,
-            budget=budget,
-            label=f"code-{story_id}-attempt-{attempt_idx}",
+        label = f"code-{story_id}-attempt-{attempt_idx}"
+        content, meta = coder.call(
+            system_prompt=sys_prompt, user_prompt=prompt,
+            before_send=lambda: budget.consume(label), label=label,
         )
         try:
             files = _extract_json_files(content, allowed_paths)
@@ -529,10 +469,12 @@ def _build_and_validate_review(
     work_dir: Path,
     review_id: str,
     live_llm: bool,
-    model: str,
+    review_route: ResolvedStageRoute | None,
     budget: ProviderBudget,
 ) -> dict[str, Any]:
-    """Run ReviewSensei inventory, optional live cloud-ollama CLI review, and closed envelope validation."""
+    """Run ReviewSensei inventory, live CLI review when selected, and closed envelope validation."""
+    if live_llm:
+        assert review_route is not None
     work_dir.mkdir(parents=True, exist_ok=True)
     patch_bytes = _git(
         repo, "diff", "--no-ext-diff", "--no-textconv", "--binary", base_sha, head_sha, "--",
@@ -564,12 +506,12 @@ def _build_and_validate_review(
             "head_sha": head_sha,
             "diff_sha256": diff_sha256,
         },
-        "generation_profile": "stage2-cloud-ollama" if live_llm else "stage2-fixture",
+        "generation_profile": f"stage2-{review_route.provider}" if review_route else "stage2-fixture",
         "inventory": inventory,
         "requested_categories": ["correctness", "security"],
         "qualified_route": {
-            "provider": "cloud-ollama" if live_llm else "fixture",
-            "model": model if live_llm else "fixture-v1",
+            "provider": review_route.provider if review_route else "fixture",
+            "model": review_route.model if review_route else "fixture-v1",
             "stage": "primary",
             "mode": "live" if live_llm else "fixture",
         },
@@ -592,6 +534,7 @@ def _build_and_validate_review(
     mode = "fixture"
     cli_calls = 0
     raw_review_summary = "deterministic offline review envelope"
+    child_result_present = False
     if live_llm:
         mode = "actual"
         budget.consume(f"review-{review_id}")
@@ -601,9 +544,7 @@ def _build_and_validate_review(
             [
                 review_bin,
                 "--diff", str(patch_path),
-                "--provider", "cloud-ollama",
-                "--model", model,
-                "--api-key-env", "OLLAMA_API_KEY",
+                *review_cli_route_args(review_route),
                 "--base-sha", base_sha,
                 "--head-sha", head_sha,
                 "--format", "json",
@@ -617,6 +558,7 @@ def _build_and_validate_review(
         exit_code = rev_proc.returncode
         if out_json.is_file():
             cli_doc = _parse_json_obj(out_json.read_text(encoding="utf-8"))
+            child_result_present = True
             raw_review_summary = str(cli_doc.get("summary") or "")[:300]
             if exit_code != 0 and not raw_review_summary:
                 raw_review_summary = _redact((rev_proc.stderr or rev_proc.stdout)[:300])
@@ -665,7 +607,7 @@ def _build_and_validate_review(
     result_bytes = _canonical_bytes(result_obj)
     outcome_bytes = _canonical_bytes(outcome_obj)
     unresolved_blocking = sum(1 for f in findings if f["blocking"] and f["status"] == "open")
-    if exit_code != 0:
+    if exit_code != 0 or (live_llm and not child_result_present):
         coverage_complete = False
         covered_paths: list[str] = []
         covered_hunks = 0
@@ -725,6 +667,7 @@ def _build_and_validate_review(
         )
     return {
         "review_id": review_id,
+        **({"llm_route": route_evidence(review_route, "review")} if review_route else {}),
         "mode": mode,
         "verdict": verdict,
         "exit_code": exit_code,
@@ -998,11 +941,21 @@ def run_stage_2_live(
     max_provider_calls: int = DEFAULT_MAX_PROVIDER_CALLS,
     live_llm: bool = True,
 ) -> tuple[dict[str, Any], int]:
-    """Execute full Stage 2 rehearsal with real peer CLIs, Docker, Playwright, and optional live Ollama Cloud."""
+    """Execute Stage 2 with real peers and an explicitly live or fixture route."""
     t_wall = time.monotonic()
     budget = ProviderBudget(max_calls=max_provider_calls)
-    use_live = bool(live_llm and os.environ.get("OLLAMA_API_KEY", "").strip())
-    model = os.environ.get("REVIEWSENSEI_CLOUD_MODEL", "").strip() or DEFAULT_OLLAMA_MODEL
+    use_live = live_llm
+    try:
+        routes = resolve_rehearsal_routes("stage2-coder", REPO_ROOT) if use_live else None
+    except Refusal as exc:
+        return {
+            "stage": 2, "stage2_status": "held_invalid_live_route", "recorded_at": _now_iso(),
+            "delivery_authorized": False, "fabricated_passes": 0,
+            "error": {"code": exc.code, "message": exc.message},
+            "metrics": {"provider_calls": 0, "max_provider_calls": max_provider_calls},
+        }, 3
+    coder = RehearsalCoder(routes.coder) if routes else None
+    review_route = routes.review if routes else None
     code_bin = shutil.which("code-sensei")
     review_bin = shutil.which("review-sensei")
     qa_bin = shutil.which("qa-sensei")
@@ -1064,8 +1017,8 @@ def run_stage_2_live(
         prev_commit = c_o
         commits: dict[str, str] = {"O": c_o}
         model_profile = {
-            "provider": "cloud-ollama" if use_live else "local-fixture",
-            "model": model if use_live else "fixture-v1",
+            "provider": routes.coder.provider if routes else "local-fixture",
+            "model": routes.coder.model if routes else "fixture-v1",
             "tool_profile": "stage2-editor/1",
             "route_mode": "live_provider" if use_live else "deterministic_local",
         }
@@ -1120,7 +1073,7 @@ def run_stage_2_live(
                     repo=repo,
                     allowed_paths=allowed_paths,
                     live_llm=use_live,
-                    model=model,
+                    coder=coder,
                     budget=budget,
                     notes_app=notes_app,
                     review_feedback=review_feedback,
@@ -1181,7 +1134,7 @@ def run_stage_2_live(
                     work_dir=root / "reviews",
                     review_id=f"R-{story_id}-r{round_idx}" if round_idx > 1 else f"R-{story_id}",
                     live_llm=use_live,
-                    model=model,
+                    review_route=review_route,
                     budget=budget,
                 )
                 settled_state = "unsettled_review_not_approved"
@@ -1260,7 +1213,7 @@ def run_stage_2_live(
             work_dir=root / "reviews",
             review_id="R-int-OB",
             live_llm=use_live,
-            model=model,
+            review_route=review_route,
             budget=budget,
         )
         reviews["R-int-OB"] = {
@@ -1336,12 +1289,13 @@ def run_stage_2_live(
                 "datastore_archive_sha256": ds_sha,
             },
             "producer_profiles": {
-                "code": {"mode": ev_mode, "provider": model_profile["provider"], "model": model_profile["model"]},
-                "review": {"mode": ev_mode, "provider": model_profile["provider"], "model": model_profile["model"]},
+                "code": {"mode": ev_mode, **(route_evidence(routes.coder, "manager") if routes else {"provider": "local-fixture", "model": "fixture-v1"})},
+                "review": {"mode": ev_mode, **(route_evidence(review_route, "review") if review_route else {"provider": "fixture", "model": "fixture-v1"})},
                 "qa": {"mode": "actual", "container_profile": "container-service/1", "browser_profile": "browser-journey/1"},
                 "build": {"mode": "actual", "profile": "sensei.code.build-receipt/1.0"},
                 "manager": {"mode": "actual", "profile": "cli:manager-sensei"},
             },
+            **({"coder_invocations": coder.attempts} if coder else {}),
             "stories": story_results,
             "reviews": reviews,
             "build_receipts": {
@@ -1370,6 +1324,7 @@ def run_stage_2_live(
             "delivery_authorized": False,
             "fabricated_passes": 0,
             "error": f"{type(exc).__name__}: {exc}",
+            **({"coder_invocations": coder.attempts} if coder else {}),
             "metrics": {
                 "provider_calls": budget.used,
                 "max_provider_calls": budget.max_calls,

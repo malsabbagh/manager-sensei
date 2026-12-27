@@ -36,7 +36,6 @@ import os
 import platform
 import re
 import shutil
-import ssl
 import subprocess
 import sys
 import tempfile
@@ -57,8 +56,12 @@ except ImportError:
     if str(REPO_ROOT) not in sys.path:
         sys.path.insert(0, str(REPO_ROOT))
 
-OLLAMA_CHAT_URL = "https://ollama.com/api/chat"
-DEFAULT_PILOT_MODEL = "deepseek-v4.1-flash:1214-cloud"
+from manager_sensei.core import Refusal
+from manager_sensei.planner_contracts import ResolvedStageRoute
+from manager_sensei.rehearsal_routing import (
+    RehearsalCoder, resolve_rehearsal_routes, review_cli_route_args, route_evidence,
+)
+
 DEFAULT_MAX_PROVIDER_CALLS = 64
 QUALIFICATION_PLATFORM = "linux/amd64"
 INITIAL_NOTE_TEXT = "Initial note for pilot 106"
@@ -177,14 +180,6 @@ class ProviderBudget:
         self.by_role[role] = self.by_role.get(role, 0) + 1
 
 
-def _ssl_context() -> ssl.SSLContext:
-    try:
-        import certifi  # type: ignore[import-not-found]
-        return ssl.create_default_context(cafile=certifi.where())
-    except ImportError:
-        return ssl.create_default_context()
-
-
 def _parse_json_obj(raw: str) -> dict[str, Any]:
     text = raw.strip()
     if text.startswith("```"):
@@ -202,59 +197,6 @@ def _parse_json_obj(raw: str) -> dict[str, Any]:
     if not isinstance(obj, dict):
         raise ValueError("Parsed model output must be a JSON object")
     return obj
-
-
-def _call_ollama_cloud(
-    *,
-    model: str,
-    system_prompt: str,
-    user_prompt: str,
-    budget: ProviderBudget,
-    label: str,
-    timeout: int = 180,
-) -> tuple[str, dict[str, Any]]:
-    api_key = os.environ.get("OLLAMA_API_KEY", "").strip()
-    if not api_key:
-        raise RuntimeError("OLLAMA_API_KEY is required for live provider calls")
-    budget.consume("code", label)
-    payload = {
-        "model": model,
-        "stream": False,
-        "format": "json",
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-        "options": {"temperature": 0},
-    }
-    req = urllib.request.Request(
-        OLLAMA_CHAT_URL,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}",
-        },
-        method="POST",
-    )
-    t0 = time.monotonic()
-    try:
-        with urllib.request.urlopen(req, timeout=timeout, context=_ssl_context()) as resp:
-            raw = resp.read().decode("utf-8")
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")[:400]
-        raise RuntimeError(f"Ollama Cloud HTTP {exc.code} for {label}: {_redact(body)}") from exc
-    elapsed = round(time.monotonic() - t0, 3)
-    doc = json.loads(raw)
-    content = str(((doc.get("message") or {}).get("content")) or "")
-    meta = {
-        "label": label,
-        "requested_model": model,
-        "observed_model": doc.get("model") or "unknown",
-        "elapsed_seconds": elapsed,
-        "prompt_tokens": doc.get("prompt_eval_count"),
-        "completion_tokens": doc.get("eval_count"),
-    }
-    return content, meta
 
 
 # ---------------------------------------------------------------------------
@@ -1373,7 +1315,7 @@ def _implement_story(
     repo: Path,
     allowed_paths: list[str],
     live_llm: bool,
-    model: str,
+    coder: RehearsalCoder | None,
     budget: ProviderBudget,
     review_feedback: list[str] | None,
     round_idx: int,
@@ -1384,6 +1326,7 @@ def _implement_story(
             return {"src/storage/store.py": TARGET_STORE_PY}, "deterministic_local", []
         return {"src/service/app.py": TARGET_APP_PY}, "deterministic_local", []
 
+    assert coder is not None
     if story_id == "S1":
         spec = (
             "Implement durable SQLite persistence in `src/storage/store.py` ONLY using Python stdlib `sqlite3`.\n"
@@ -1455,12 +1398,11 @@ def _implement_story(
     attempts: list[dict[str, Any]] = []
     last_err = ""
     for try_idx in range(1, 3):
-        raw, meta = _call_ollama_cloud(
-            model=model,
+        label = f"code-{story_id}-r{round_idx}-a{try_idx}"
+        raw, meta = coder.call(
             system_prompt=sys_prompt,
             user_prompt=user_prompt if not last_err else user_prompt + f"\n\nPrevious attempt failed: {last_err}",
-            budget=budget,
-            label=f"code-{story_id}-r{round_idx}-a{try_idx}",
+            before_send=lambda: budget.consume("code", label), label=label,
         )
         attempts.append(meta)
         try:
@@ -1491,9 +1433,11 @@ def _run_review(
     work_dir: Path,
     review_id: str,
     live_llm: bool,
-    model: str,
+    review_route: ResolvedStageRoute | None,
     budget: ProviderBudget,
 ) -> dict[str, Any]:
+    if live_llm:
+        assert review_route is not None
     work_dir.mkdir(parents=True, exist_ok=True)
     patch_bytes = _git(repo, "diff", "--no-ext-diff", "--no-textconv", "--binary", base_sha, head_sha, "--", binary=True)
     patch_path = work_dir / f"{review_id}.patch"
@@ -1536,12 +1480,12 @@ def _run_review(
             "head_sha": head_sha,
             "diff_sha256": diff_sha256,
         },
-        "generation_profile": "pilot-106-cloud-ollama" if live_llm else "pilot-106-offline",
+        "generation_profile": f"pilot-106-{review_route.provider}" if review_route else "pilot-106-offline",
         "inventory": inventory,
         "requested_categories": ["correctness", "security"],
         "qualified_route": {
-            "provider": "cloud-ollama" if live_llm else "fixture",
-            "model": model if live_llm else "fixture-v1",
+            "provider": review_route.provider if review_route else "fixture",
+            "model": review_route.model if review_route else "fixture-v1",
             "stage": "primary",
             "mode": "live" if live_llm else "fixture",
         },
@@ -1591,9 +1535,7 @@ def _run_review(
             [
                 review_bin,
                 "--diff", str(patch_path),
-                "--provider", "cloud-ollama",
-                "--model", model,
-                "--api-key-env", "OLLAMA_API_KEY",
+                *review_cli_route_args(review_route),
                 "--base-sha", base_sha,
                 "--head-sha", head_sha,
                 "--context-root", str(repo),
@@ -1690,6 +1632,7 @@ def _run_review(
             raise RuntimeError(f"review-sensei envelope result failed: {val_res.stderr or val_res.stdout}")
     return {
         "review_id": review_id,
+        **({"llm_route": route_evidence(review_route, "review")} if review_route else {}),
         **({"s2_upstream_status": relay_observation} if relay_observation is not None else {}),
         "mode": mode,
         "verdict": verdict,
@@ -2385,8 +2328,6 @@ def _check_live_prerequisites() -> tuple[bool, list[str], dict[str, Any]]:
         details[tool] = bool(found)
         if not found:
             missing.append(f"missing_cli:{tool}")
-    if not os.environ.get("OLLAMA_API_KEY", "").strip():
-        missing.append("missing_env:OLLAMA_API_KEY")
     qa_bin = shutil.which("qa-sensei")
     if qa_bin:
         proc = _run_cmd([qa_bin, "capabilities", "--profiles", "--json"], timeout=30)
@@ -2427,7 +2368,22 @@ def run_pilot(*, live: bool, work_dir: Path | None, max_provider_calls: int, man
     mgr_cmd = manager_cmd or ([shutil.which("manager-sensei")] if shutil.which("manager-sensei") else [sys.executable, "-m", "manager_sensei"])
     code_bin = shutil.which("code-sensei") if live else None
     review_bin = shutil.which("review-sensei") if live else None
-    model = os.environ.get("PILOT_106_MODEL", "").strip() or DEFAULT_PILOT_MODEL
+    try:
+        routes = resolve_rehearsal_routes("pilot-106-coder", REPO_ROOT) if live else None
+    except Refusal as exc:
+        return {
+            "schema": "sensei.manager.pilot-106-report/1.0",
+            "pilot_status": "held_invalid_live_route", "mode": "live", "recorded_at": _now_iso(),
+            "delivery_authorized": False, "fabricated_passes": 0,
+            "error": {"code": exc.code, "message": exc.message},
+            "metrics": {"provider_calls": 0, "max_provider_calls": max_provider_calls},
+        }, 3
+    coder = RehearsalCoder(routes.coder) if routes else None
+    review_route = routes.review if routes else None
+    model_profile = {
+        "provider": routes.coder.provider, "model": routes.coder.model,
+        "tool_profile": "pilot-106-editor/1", "route_mode": "live_provider",
+    } if routes else None
     budget = ProviderBudget(max_calls=max_provider_calls)
     owned = tempfile.TemporaryDirectory(prefix="ms-pilot-106-") if work_dir is None else None
     root = Path(owned.name) if owned is not None else Path(work_dir).resolve()
@@ -2515,7 +2471,7 @@ def run_pilot(*, live: bool, work_dir: Path | None, max_provider_calls: int, man
                         "developer_checks": [check_id],
                         "policy_sha256": policy_sha,
                         "authority_refs": ["auth:behavior:pilot106", "auth:impl:pilot106"],
-                        "model_profile": {"provider": "cloud-ollama", "model": model, "tool_profile": "pilot-106-editor/1", "route_mode": "live_provider"},
+                        "model_profile": model_profile,
                         "limits": {"max_submissions": 1},
                         "evidence_mode": "actual",
                     })), "--json"], timeout=60)
@@ -2524,7 +2480,7 @@ def run_pilot(*, live: bool, work_dir: Path | None, max_provider_calls: int, man
 
                 files, code_mode, llm_meta = _implement_story(
                     story_id=sid, repo=repo, allowed_paths=allowed_paths, live_llm=live,
-                    model=model, budget=budget, review_feedback=review_feedback, round_idx=round_idx,
+                    coder=coder, budget=budget, review_feedback=review_feedback, round_idx=round_idx,
                     current_files_override=prev_round_files,
                 )
                 attempts_meta.extend(llm_meta)
@@ -2551,7 +2507,7 @@ def run_pilot(*, live: bool, work_dir: Path | None, max_provider_calls: int, man
                         "operation_key": op_key,
                         "commit": curr_commit,
                         "proposal_sha256": _sha256_bytes(f"proposal:{run_id}:{curr_commit}".encode()),
-                        "model_profile": {"provider": "cloud-ollama", "model": model, "tool_profile": "pilot-106-editor/1", "route_mode": "live_provider"},
+                        "model_profile": model_profile,
                         "developer_check_results": [{"check_id": check_id, "passed": True, "evidence_sha256": _sha256_bytes(chk_out.encode()), "run_id": run_id, "commit": curr_commit, "tree": curr_tree}],
                     })), "--json"], timeout=60)
                     if frz.returncode != 0:
@@ -2624,7 +2580,7 @@ def run_pilot(*, live: bool, work_dir: Path | None, max_provider_calls: int, man
                     review_bin=review_bin, repo=repo, base_sha=prev_commit, head_sha=curr_commit,
                     diff_sha256=diff_sha, policy_sha256=policy_sha, work_dir=root / "reviews",
                     review_id=f"R-{sid}-r{round_idx}" if round_idx > 1 else f"R-{sid}",
-                    live_llm=live, model=model, budget=budget,
+                    live_llm=live, review_route=review_route, budget=budget,
                 )
                 final_rev, final_commit, final_tree = rev, curr_commit, curr_tree
                 if rev["verdict"] == "approved" and rev["exit_code"] == 0:
@@ -2661,7 +2617,7 @@ def run_pilot(*, live: bool, work_dir: Path | None, max_provider_calls: int, man
         rev_int = _run_review(
             review_bin=review_bin, repo=repo, base_sha=commits["O"], head_sha=commits["B"],
             diff_sha256=ob_diff_sha, policy_sha256=policy_sha, work_dir=root / "reviews",
-            review_id="R-int-OB", live_llm=live, model=model, budget=budget,
+            review_id="R-int-OB", live_llm=live, review_route=review_route, budget=budget,
         )
         def _read_commit_files(commit_sha: str, rel_paths: list[str]) -> dict[str, str]:
             return {p: _git(repo, "show", f"{commit_sha}:{p}") for p in rel_paths}
@@ -2698,7 +2654,7 @@ def run_pilot(*, live: bool, work_dir: Path | None, max_provider_calls: int, man
                 "developer_checks": [rw_check_id],
                 "policy_sha256": policy_sha,
                 "authority_refs": ["auth:behavior:pilot106", "auth:impl:pilot106"],
-                "model_profile": {"provider": "cloud-ollama", "model": model, "tool_profile": "pilot-106-editor/1", "route_mode": "live_provider"},
+                "model_profile": model_profile,
                 "limits": {"max_submissions": 1},
                 "evidence_mode": "actual",
             })), "--json"], timeout=60)
@@ -2708,7 +2664,7 @@ def run_pilot(*, live: bool, work_dir: Path | None, max_provider_calls: int, man
             if rw_feedback:
                 rw_files, rw_code_mode, rw_llm_meta = _implement_story(
                     story_id=rw_sid, repo=repo, allowed_paths=rw_paths, live_llm=True,
-                    model=model, budget=budget, review_feedback=rw_feedback, round_idx=rw_rev_num,
+                    coder=coder, budget=budget, review_feedback=rw_feedback, round_idx=rw_rev_num,
                     current_files_override=rw_override,
                 )
             else:
@@ -2731,7 +2687,7 @@ def run_pilot(*, live: bool, work_dir: Path | None, max_provider_calls: int, man
                 "operation_key": rw_op_key,
                 "commit": rw_commit,
                 "proposal_sha256": _sha256_bytes(f"proposal:{rw_run_id}:{rw_commit}".encode()),
-                "model_profile": {"provider": "cloud-ollama", "model": model, "tool_profile": "pilot-106-editor/1", "route_mode": "live_provider"},
+                "model_profile": model_profile,
                 "developer_check_results": [{"check_id": rw_check_id, "passed": True, "evidence_sha256": _sha256_bytes(rw_chk_out.encode()), "run_id": rw_run_id, "commit": rw_commit, "tree": rw_tree}],
             })), "--json"], timeout=60)
             if rw_frz.returncode != 0:
@@ -2801,7 +2757,7 @@ def run_pilot(*, live: bool, work_dir: Path | None, max_provider_calls: int, man
             rw_rev = _run_review(
                 review_bin=review_bin, repo=repo, base_sha=rw_base, head_sha=rw_commit,
                 diff_sha256=rw_diff_sha, policy_sha256=policy_sha, work_dir=root / "reviews",
-                review_id=f"R-{rw_sid}-{rw_tag}", live_llm=True, model=model, budget=budget,
+                review_id=f"R-{rw_sid}-{rw_tag}", live_llm=True, review_route=review_route, budget=budget,
             )
             rw_verified = bool(
                 rw_int_status == "verified_pass"
@@ -2867,7 +2823,7 @@ def run_pilot(*, live: bool, work_dir: Path | None, max_provider_calls: int, man
             rev_int = _run_review(
                 review_bin=review_bin, repo=repo, base_sha=commits["O"], head_sha=commits["B"],
                 diff_sha256=ob_diff_sha, policy_sha256=policy_sha, work_dir=root / "reviews",
-                review_id=f"R-int-OB-r{rw_round + 1}", live_llm=True, model=model, budget=budget,
+                review_id=f"R-int-OB-r{rw_round + 1}", live_llm=True, review_route=review_route, budget=budget,
             )
 
         reviews_out["R-int-OB"] = {**{k: v for k, v in rev_int.items() if not k.endswith("_bytes")}, "settlement_target": None}
@@ -3012,6 +2968,9 @@ def run_pilot(*, live: bool, work_dir: Path | None, max_provider_calls: int, man
                 "commits": commits,
                 "trees": trees,
             },
+            **({"llm_routes": {"code": route_evidence(routes.coder, "manager"),
+                               "review": route_evidence(routes.review, "review")}} if routes else {}),
+            **({"coder_invocations": coder.attempts} if coder else {}),
             "stories": stories_out,
             "reviews": reviews_out,
             "build_receipts": build_receipts,
@@ -3041,6 +3000,7 @@ def run_pilot(*, live: bool, work_dir: Path | None, max_provider_calls: int, man
             "delivery_authorized": False,
             "fabricated_passes": 0,
             "error": f"{type(exc).__name__}: {exc}",
+            **({"coder_invocations": coder.attempts} if coder else {}),
             "metrics": {"provider_calls": budget.used, "max_provider_calls": budget.max_calls, "wall_seconds": round(time.monotonic() - t_wall, 3)},
         }), 1
     finally:

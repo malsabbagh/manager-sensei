@@ -18,14 +18,16 @@ jobs:
       - name: Test merge-approval readback policy (source only)
         run: python -I -m unittest discover -s tools -p test_verify_merge_approvals.py -v
       - name: Bootstrap controls
-        run: python -m unittest discover -s tests -v
+        run: |
+          python -m pip install .
+          python -m unittest discover -s tests -v
       - name: Build MIT source and wheel distributions
         run: |
           python -m pip install "build>=1.2,<2" "setuptools>=77,<85" wheel
           python -m build --no-isolation --sdist --wheel
       - name: Installed CLI smoke check
         run: |
-          python -m pip install --no-deps dist/*.whl
+          python -m pip install dist/*.whl
           cd "$RUNNER_TEMP"
           manager-sensei capabilities --json
           MANAGER_SKILL_TEST_INSTALLED=1 python -I -m unittest discover -s "$GITHUB_WORKSPACE/tests" -p "test_skills_isolation.py" -v
@@ -278,18 +280,27 @@ jobs:
           code-sensei build-receipt --help >/dev/null
           review-sensei envelope --help >/dev/null
           qa-sensei capabilities --profiles --json
-      - name: Run Stage 2 end-to-end rehearsal (real Docker + Playwright + Ollama Cloud when configured)
+      - name: Run Stage 2 end-to-end rehearsal (real Docker + Playwright + configured live routes)
         shell: bash
         env:
           QA_SENSEI_FIXTURE_SOURCE: ${{ github.workspace }}/stage2-src/qa
           OLLAMA_API_KEY: ${{ secrets.OLLAMA_API_KEY }}
-          REVIEWSENSEI_CLOUD_MODEL: glm-5.3-flash:cloud
+          SENSEI_STAGE_ROUTES: ${{ vars.SENSEI_STAGE_ROUTES }}
+          SENSEI_PROVIDER: ${{ vars.SENSEI_PROVIDER }}
+          SENSEI_MODEL: ${{ vars.SENSEI_MODEL }}
+          SENSEI_MANAGER_PROVIDER: ${{ vars.SENSEI_MANAGER_PROVIDER }}
+          SENSEI_MANAGER_MODEL: ${{ vars.SENSEI_MANAGER_MODEL }}
+          SENSEI_MANAGER_STAGE2_CODER_PROVIDER: ${{ vars.SENSEI_MANAGER_STAGE2_CODER_PROVIDER }}
+          SENSEI_MANAGER_STAGE2_CODER_MODEL: ${{ vars.SENSEI_MANAGER_STAGE2_CODER_MODEL }}
+          SENSEI_REVIEW_PROVIDER: ${{ vars.SENSEI_REVIEW_PROVIDER }}
+          SENSEI_REVIEW_MODEL: ${{ vars.SENSEI_REVIEW_MODEL }}
+          SENSEI_REVIEW_PRIMARY_PROVIDER: ${{ vars.SENSEI_REVIEW_PRIMARY_PROVIDER }}
+          SENSEI_REVIEW_PRIMARY_MODEL: ${{ vars.SENSEI_REVIEW_PRIMARY_MODEL }}
+          REVIEWSENSEI_PROVIDER: ${{ vars.REVIEWSENSEI_PROVIDER }}
+          REVIEWSENSEI_MODEL: ${{ vars.REVIEWSENSEI_MODEL }}
         run: |
           set -euo pipefail
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-          if [ -n "${OLLAMA_API_KEY:-}" ]; then
-            export REVIEWSENSEI_PROVIDER_MODE=cloud
-          fi
           rc=0
           python examples/notes-rehearsal/run_rehearsal.py \
             --stage 2 \
@@ -391,7 +402,19 @@ jobs:
         shell: bash
         env:
           OLLAMA_API_KEY: ${{ secrets.OLLAMA_API_KEY }}
-          PILOT_106_MODEL: deepseek-v4.1-flash:1214-cloud
+          SENSEI_STAGE_ROUTES: ${{ vars.SENSEI_STAGE_ROUTES }}
+          SENSEI_PROVIDER: ${{ vars.SENSEI_PROVIDER }}
+          SENSEI_MODEL: ${{ vars.SENSEI_MODEL }}
+          SENSEI_MANAGER_PROVIDER: ${{ vars.SENSEI_MANAGER_PROVIDER }}
+          SENSEI_MANAGER_MODEL: ${{ vars.SENSEI_MANAGER_MODEL }}
+          SENSEI_MANAGER_PILOT_106_CODER_PROVIDER: ${{ vars.SENSEI_MANAGER_PILOT_106_CODER_PROVIDER }}
+          SENSEI_MANAGER_PILOT_106_CODER_MODEL: ${{ vars.SENSEI_MANAGER_PILOT_106_CODER_MODEL }}
+          SENSEI_REVIEW_PROVIDER: ${{ vars.SENSEI_REVIEW_PROVIDER }}
+          SENSEI_REVIEW_MODEL: ${{ vars.SENSEI_REVIEW_MODEL }}
+          SENSEI_REVIEW_PRIMARY_PROVIDER: ${{ vars.SENSEI_REVIEW_PRIMARY_PROVIDER }}
+          SENSEI_REVIEW_PRIMARY_MODEL: ${{ vars.SENSEI_REVIEW_PRIMARY_MODEL }}
+          REVIEWSENSEI_PROVIDER: ${{ vars.REVIEWSENSEI_PROVIDER }}
+          REVIEWSENSEI_MODEL: ${{ vars.REVIEWSENSEI_MODEL }}
         run: |
           set -euo pipefail
           # Allow unprivileged user namespaces for Playwright Chromium on Ubuntu 24.04 runners.

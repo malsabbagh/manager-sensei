@@ -28,9 +28,11 @@ Install the [published ReviewSensei 0.9.5 wheel](docs/native-pilot.md#qualificat
 once for Code and Manager. Ordinary, typed and keyed controls share that
 installation. Typed evidence remains fixture-only.
 
-## Run without installation
+Model-backed planning and the live rehearsals use [explicit LLM routing](docs/llm-routing.md).
 
-From this directory:
+## Run from the source checkout
+
+From this directory, install the declared dependencies once with `python3 -m pip install .` if you use repository YAML routing:
 
 ```sh
 python3 -m manager_sensei capabilities --json
