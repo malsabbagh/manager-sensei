@@ -244,6 +244,39 @@ class ScriptedTransport:
 
 
 class TestPlannerOrchestrator(NativePlannerFixtureCase):
+    def test_single_story_model_intake_and_authored_plan_limits(self) -> None:
+        req = _request(slice_mode="single_story", limits={"artifact_bytes": 256, "artifacts_per_receipt": 2})
+        del req["max_handoffs"]
+        brief = _pm_brief(req)
+        arch = _arch(req, brief)
+        delivery = _delivery(req, arch)
+        first, second = delivery["stories"]
+        for field in ("criterion_ids", "module_ids", "independent_checks", "write_paths", "named_outputs"):
+            first[field].extend(second[field])
+        delivery["stories"] = [first]
+        tx = ScriptedTransport([brief, arch, delivery])
+        result, rc = run_model_planner(req, planner_config=CFG, transport=tx)
+        self.assertEqual(rc, 0, result.get("diagnostics"))
+        self.assertEqual(len(result["plan"]["stories"]), 1)
+        limits = result["plan"]["limits"]
+        self.assertEqual((limits["artifact_bytes"], limits["artifacts_per_receipt"]), (256, 2))
+        self.assertEqual(limits["max_stories"], 1)
+        self.assertEqual(result["receipt"]["plan_limits"]["sources"]["max_handoffs"], "native_default")
+        self.assertIn('"max_handoffs":16', tx.calls[-1]["messages"][-1]["content"].replace(" ", ""))
+        self.assertIn('"max_stories":1', tx.calls[-1]["messages"][-1]["content"].replace(" ", ""))
+
+    def test_impossible_plan_or_inconsistent_limits_refuse_before_dispatch(self) -> None:
+        for req, reason in (
+            (_request(max_handoffs=4), "budget_exceeded"),
+            (_request(limits={"max_handoffs": 6}), "invalid_budget"),
+            (_request(limits={"artifact_bytes": 1048577}), "invalid_budget"),
+            (_request(limits={"max_features": False}), "invalid_budget"),
+        ):
+            with self.subTest(req=req):
+                with self.assertRaises(Refusal) as caught:
+                    run_model_planner(req, planner_config=CFG, transport=ScriptedTransport([]))
+                self.assertEqual(caught.exception.code, reason)
+
     def test_clean_three_call_run_and_zero_call_frozen_replay(self) -> None:
         req = _request()
         brief = _pm_brief(req)
@@ -530,7 +563,7 @@ class TestPlannerOrchestrator(NativePlannerFixtureCase):
 
         # Invalid compiled plan (e.g. tight max_handoffs) must NOT report status="replayed".
         tight = copy.deepcopy(req)
-        tight["max_handoffs"] = 1
+        tight["max_handoffs"] = 7  # One story could fit, the returned two-story plan cannot.
         res_bad, rc_bad = run_model_planner(
             tight,
             planner_config=CFG,

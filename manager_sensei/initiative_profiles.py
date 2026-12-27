@@ -247,26 +247,34 @@ def qualify_qa_adapter(
             "hold_reason": f"missing_capabilities:{','.join(missing)}" if missing else None}
 
 
-def validate_evidence_bounds(receipt: dict[str, Any]) -> dict[str, Any]:
+def validate_evidence_bounds(
+    receipt: dict[str, Any], *, limits: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Enforce mandatory artifact count/size bounds separately from optional captures."""
     require(type(receipt) is dict, "invalid_contract", "receipt must be an object.")
+    limits = {} if limits is None else limits
+    count_limit = limits.get("artifacts_per_receipt", MAX_ARTIFACTS)
+    byte_limit = limits.get("artifact_bytes", MAX_BYTES)
+    require(type(count_limit) is int and 1 <= count_limit <= MAX_ARTIFACTS
+            and type(byte_limit) is int and 1 <= byte_limit <= MAX_BYTES,
+            "invalid_budget", "Receipt limits must be within the protocol bounds.", 3)
     mandatory = receipt.get("mandatory_artifacts") if receipt.get("mandatory_artifacts") is not None else receipt.get("artifacts")
-    require(type(mandatory) is list and len(mandatory) <= MAX_ARTIFACTS, "evidence_bound_exceeded",
-            f"mandatory_artifacts must be a list of at most {MAX_ARTIFACTS} items.", 3)
+    require(type(mandatory) is list and len(mandatory) <= count_limit, "evidence_bound_exceeded",
+            f"mandatory_artifacts must be a list of at most {count_limit} items.", 3)
     total_bytes = 0
     for idx, item in enumerate(mandatory):
         require(type(item) is dict and not item.get("missing", False), "evidence_bound_exceeded",
                 f"Mandatory artifact {idx} is missing or malformed.", 3)
         size = item.get("bytes")
-        require(type(size) is int and 0 <= size <= MAX_BYTES and _hex64(item.get("sha256")),
-                "evidence_bound_exceeded", f"Mandatory artifact {item.get('kind', idx)} exceeds size bound or lacks SHA-256.", 3)
+        require(type(size) is int and 0 <= size <= byte_limit and _hex64(item.get("sha256")),
+                "evidence_bound_exceeded", f"Mandatory artifact {item.get('kind', idx)} exceeds {byte_limit} bytes or lacks SHA-256.", 3)
         total_bytes += size
     optional = receipt.get("optional_captures", [])
     require(type(optional) is list, "invalid_contract", "optional_captures must be a list.")
     dropped = [
         str(c.get("kind", i) if type(c) is dict else i)
         for i, c in enumerate(optional)
-        if type(c) is not dict or c.get("missing") or (type(c.get("bytes")) is int and c["bytes"] > MAX_BYTES)
+        if type(c) is not dict or c.get("missing") or (type(c.get("bytes")) is int and c["bytes"] > byte_limit)
     ]
     return {"valid": True, "mandatory_count": len(mandatory), "optional_count": len(optional),
             "total_mandatory_bytes": total_bytes, "optional_captures": optional, "dropped_optional": dropped}

@@ -674,8 +674,8 @@ def resolve_effective_planning_workflow(
         for st in stages_out:
             if st.qualified_skills and st.builtin:
                 select_planner_persona_methods(
-                    STAGE_TO_PERSONA[st.stage_id],
-                    method_pack=method_pack,
+                    persona=STAGE_TO_PERSONA[st.stage_id],
+                    pack_dir=method_pack,
                     requested_methods=[{"skill_id": s} for s in st.qualified_skills],
                     max_context_bytes=DEFAULT_MAX_CONTEXT_BYTES,
                 )
@@ -691,6 +691,7 @@ def resolve_effective_planning_workflow(
 def explain_planner_workflow(
     planner_config: dict[str, Any],
     *,
+    request: dict[str, Any] | None = None,
     persona_overlay: dict[str, Any] | Path | str | None = None,
     inline_prompts: dict[str, str] | None = None,
     method_pack: Path | str | None = None,
@@ -710,8 +711,12 @@ def explain_planner_workflow(
         invocation_route=invocation_route,
         require_credentials=require_credentials,
     )
+    from .initiative_plan import _normalize_request, planning_limits
+
+    bounds = planning_limits({}) if request is None else _normalize_request(request, model_plan=True)["plan_limits"]
     return {
         "schema": EFFECTIVE_PLANNING_WORKFLOW_SCHEMA,
+        "plan_limits": bounds,
         "recipe_id": wf.recipe_id,
         "overlay_used": wf.overlay_used,
         "overlay_sha256": wf.overlay_sha256,

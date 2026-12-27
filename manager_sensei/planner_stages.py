@@ -936,7 +936,8 @@ def run_tech_lead_stage(
     max_h = norm_request.get("max_handoffs")
     budget_note = (
         f"\nBudget ceiling: total planned handoffs must stay <= {max_h} "
-        "(~4 handoffs per story + 1 per feature + baseline/release); keep story and feature counts compact to fit."
+        "(at least 4 per story + 1 per feature + baseline/release; additional checks can cost more). "
+        "Respect payload.plan_limits and keep all mandatory criteria and evidence."
         if isinstance(max_h, int) and max_h > 0
         else ""
     )

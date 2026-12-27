@@ -2421,7 +2421,7 @@ def resume_manager_run(
             from .planner_stages import source_requirement_digest
 
             try:
-                norm_req = _normalize_request(planner_request, mapped=True)
+                norm_req = _normalize_request(planner_request, model_plan=True)
                 norm_req["requirements"] = list(norm_req["supplied_requirements"])
                 supplied_src_sha = source_requirement_digest(norm_req)
             except Refusal:

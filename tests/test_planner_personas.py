@@ -105,6 +105,27 @@ def _wire_payload(call: dict) -> dict:
 
 
 class TestPlannerPersonas(NativePlannerFixtureCase):
+    def test_qualified_overlay_skill_uses_real_selector_and_receipt(self) -> None:
+        skill = "pstack.principle-prove-it-works"
+        pack = Path(__file__).resolve().parents[1] / "examples" / "skill-methods" / "pack"
+        overlay = {
+            "schema": PERSONA_OVERLAY_SCHEMA,
+            "recipe": DEFAULT_PLANNING_RECIPE_ID,
+            "overrides": {"tech_lead": {"qualified_skills": [skill]}},
+        }
+        explanation = explain_planner_workflow(CFG, persona_overlay=overlay, method_pack=pack)
+        self.assertEqual(explanation["calls_made"], 0)
+        req = _request()
+        brief = _pm_brief(req)
+        arch = _arch(req, brief)
+        tx = ScriptedTransport([brief, arch, _delivery(req, arch)])
+        result, rc = run_model_planner(req, planner_config=CFG, transport=tx,
+                                       persona_overlay=overlay, method_pack=pack)
+        self.assertEqual(rc, 0, result.get("diagnostics"))
+        self.assertIn(skill, json.dumps(tx.calls[-1]["messages"]))
+        self.assertNotIn(skill, json.dumps(tx.calls[0]["messages"]))
+        self.assertIn(skill, json.dumps(result["receipt"]["stage_receipts"][-1]))
+
     def test_default_three_persona_parity_and_no_overlay_leak(self) -> None:
         req = _request()
         brief = _pm_brief(req)

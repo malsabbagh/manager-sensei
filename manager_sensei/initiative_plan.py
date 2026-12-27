@@ -127,7 +127,40 @@ class RequirementMappingRequired(Refusal):
         )
 
 
-def _normalize_request(request: dict[str, Any], *, mapped: bool = False) -> dict[str, Any]:
+DEFAULT_MAX_HANDOFFS = 16
+
+
+def planning_limits(request: dict[str, Any], *, single_story: bool = False) -> dict[str, Any]:
+    """Resolve bounded plan fields, retaining the original top-level budget spellings."""
+    defaults = {"max_handoffs": DEFAULT_MAX_HANDOFFS, "per_task_attempts": 1, **DEFAULT_INITIATIVE_LIMITS}
+    authored = request.get("limits", {})
+    require(type(authored) is dict and not authored.keys() - defaults.keys(), "invalid_budget",
+            "limits must contain only supported planning and receipt bounds.")
+    requested = dict(authored)
+    sources = {key: "limits" if key in authored else "native_default" for key in defaults}
+    for key in ("max_handoffs", "per_task_attempts"):
+        if key in request:
+            require(key not in authored or (type(request[key]) is type(authored[key]) and request[key] == authored[key]),
+                    "invalid_budget", f"Conflicting {key} and limits.{key}.")
+            requested[key] = request[key]
+            sources[key] = "intake"
+    for key, value in requested.items():
+        if key == "max_handoffs" and value is None:
+            continue  # Explicitly unbounded in the initiative plan contract.
+        require(type(value) is int and value >= 1, "invalid_budget", f"limits.{key} must be a positive integer.")
+        if key in ("input_bytes", "artifact_bytes", "artifacts_per_receipt"):
+            require(value <= defaults[key], "invalid_budget",
+                    f"limits.{key} exceeds the protocol maximum of {defaults[key]}.")
+    effective = {**defaults, **requested}
+    if single_story:
+        effective["max_stories"] = 1
+        sources["max_stories"] = "single_story"
+    return {"requested": requested, "effective": effective, "defaults": defaults, "sources": sources}
+
+
+def _normalize_request(
+    request: dict[str, Any], *, mapped: bool = False, model_plan: bool = False,
+) -> dict[str, Any]:
     require(type(request) is dict, "invalid_contract", "Initiative request must be a JSON object.")
     input_kind = request.get("input_kind", "prd")
     require(
@@ -169,7 +202,7 @@ def _normalize_request(request: dict[str, Any], *, mapped: bool = False) -> dict
     require(slice_mode in ("single_story", "multi_story", "multi_phase"), "invalid_contract", "Unknown slice mode.")
     if mapped:
         require(slice_mode in ("multi_phase", "multi_story"), "invalid_contract", "A mapping needs a multi-story intake.")
-    elif slice_mode != "single_story":
+    elif not model_plan and slice_mode != "single_story":
         if not matches_notes_intake(input_kind, [goal], supplied_requirements):
             raise RequirementMappingRequired(
                 request, supplied_requirements,
@@ -181,8 +214,26 @@ def _normalize_request(request: dict[str, Any], *, mapped: bool = False) -> dict
             defers_search and (type(ref) is not str or not ref.strip() or request.get("decision_owner") != "product-director")
         ):
             raise RequirementMappingRequired(request, supplied_requirements, "Provide the owner's explicit deferral decision.")
-    elif len(supplied_requirements) != 1 or request.get("defer_search"):
+    elif slice_mode == "single_story" and (
+        (not model_plan and len(supplied_requirements) != 1) or request.get("defer_search")
+    ):
         raise RequirementMappingRequired(request, supplied_requirements, "Map each outcome and any deferral explicitly.")
+    bounds = planning_limits(request, single_story=model_plan and slice_mode == "single_story")
+    if model_plan:
+        # One implementation, independent Review, QA and continuity per story,
+        # integration per feature, and any separate baseline/release checks.
+        release = int(bool(request.get("release_check_required", slice_mode == "multi_phase")))
+        baseline = int(bool(request.get("baseline_required", True)))
+        bounds["minimum"] = {
+            "max_handoffs": 4 + 1 + baseline + release,
+            "max_profiles": 4,
+            "max_obligations": 3 + 1 + release,
+            "max_criteria": len(supplied_requirements) + release,
+        }
+        bounds["insufficient"] = [
+            key for key, minimum in bounds["minimum"].items()
+            if bounds["effective"][key] is not None and bounds["effective"][key] < minimum
+        ]
     return {
         "input_kind": input_kind,
         "initiative_id": initiative_id,
@@ -208,8 +259,9 @@ def _normalize_request(request: dict[str, Any], *, mapped: bool = False) -> dict
         "baseline_exemption_reason": request.get("baseline_exemption_reason"),
         "release_check_required": bool(request.get("release_check_required", slice_mode == "multi_phase")),
         "hosted_review_required": bool(request.get("hosted_review_required", False)),
-        "max_handoffs": request.get("max_handoffs", 16),
-        "per_task_attempts": request.get("per_task_attempts", 1),
+        "max_handoffs": bounds["effective"]["max_handoffs"],
+        "per_task_attempts": bounds["effective"]["per_task_attempts"],
+        "plan_limits": bounds,
         "code_profile": str(request.get("code_profile") or "cli:code-sensei"),
         "review_profile": str(request.get("review_profile") or "cli:review-sensei:fixture"),
         "qa_profile": str(request.get("qa_profile") or "cli:qa-sensei"),
@@ -346,9 +398,7 @@ def _ambiguity_questions(norm: dict[str, Any], default_scope: str) -> list[dict[
 
 def _make_limits(norm: dict[str, Any]) -> dict[str, Any]:
     return {
-        "max_handoffs": norm["max_handoffs"],
-        "per_task_attempts": norm["per_task_attempts"],
-        **DEFAULT_INITIATIVE_LIMITS,
+        **norm["plan_limits"]["effective"],
         "tokens": None,
         "provider_cost": None,
         "provider_time": None,

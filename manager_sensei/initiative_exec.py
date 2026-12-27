@@ -449,6 +449,7 @@ def advance_initiative(
             "handoff_id": handoff_id, "step": step, "story_id": story_id, "story_revision": story_rev,
             "obligation_id": resolved_ob_id, "role": role, "purpose": purpose,
             "logical_task_id": logical_task_id, "subject": subject,
+            "plan_revision": meta["active_revision"],
         }
         new_seq, ts = _bump_seq(journal)
         journal.db.execute(
@@ -584,7 +585,17 @@ def _validate_receipt_binding(
         require(rec_stage == gate_stage, "receipt_mismatch", f"Receipt gate_stage {rec_stage!r} != expected {gate_stage!r}.", 3)
 
     from .initiative_profiles import validate_evidence_bounds, verify_build_provenance
-    validate_evidence_bounds(receipt)
+    # Use the admitted revision that issued the handoff, including on recovery.
+    # Legacy revisions could vary handoff counts but shared the artifact limits.
+    if "plan_revision" in req_doc:
+        row = journal.db.execute("SELECT plan_json FROM plan_revision WHERE plan_revision=?",
+                                 (req_doc["plan_revision"],)).fetchone()
+        require(row is not None, "journal_corrupt", "Handoff plan revision is missing.", 3)
+        limits = json.loads(row["plan_json"])["limits"]
+    else:
+        limits = journal._active_plan_locked()[0]["limits"]
+    bounds = validate_evidence_bounds(receipt, limits=limits)
+    info = {"dropped_optional": bounds["dropped_optional"]} if bounds["dropped_optional"] else {}
     if hrow["purpose"] in _RELEASE_PURPOSES and isinstance(receipt.get("build_provenance"), dict):
         bp = receipt["build_provenance"]
         res = verify_build_provenance(
@@ -594,8 +605,8 @@ def _validate_receipt_binding(
             expected_stage=gate_stage,
         )
         if isinstance(res, dict):
-            return {"artifact_match": res.get("artifact_match"), "lineage_status": res.get("lineage_status")}
-    return {}
+            info.update(artifact_match=res.get("artifact_match"), lineage_status=res.get("lineage_status"))
+    return info
 
 
 def _promote_receipt_locked(

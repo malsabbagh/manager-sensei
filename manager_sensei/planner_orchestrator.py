@@ -147,11 +147,14 @@ _OPEN_ITEM_SPECS: dict[str, tuple[str, str]] = {
 def _select_stage_methods(
     stage: str,
     *,
+    qualified_skills: tuple[str, ...],
     method_pack: Path | str | None,
     persona_methods: dict[str, list[dict[str, Any]]] | None,
 ) -> tuple[list[dict[str, Any]] | None, list[dict[str, Any]], dict[str, Any] | None]:
     persona = STAGE_TO_PERSONA[stage]
-    requested = (persona_methods or {}).get(persona) or (persona_methods or {}).get(stage) or ()
+    requested = list((persona_methods or {}).get(persona) or (persona_methods or {}).get(stage) or ())
+    known = {m.get("skill_id") for m in requested if isinstance(m, dict)}
+    requested.extend({"skill_id": skill} for skill in qualified_skills if skill not in known)
     if not requested and method_pack is None:
         return None, [], None
     sel = select_planner_persona_methods(
@@ -1001,7 +1004,14 @@ def run_model_planner(
             "non_repairable_refusals": sorted(_NON_REPAIRABLE_CODES),
             "non_skippable_advice_refusals": sorted(_OPTIONAL_ADVICE_NON_SKIPPABLE_CODES),
         }), budget)
-    norm = _normalize_request(request, mapped=True)
+    norm = _normalize_request(request, model_plan=True)
+    bounds = norm["plan_limits"]
+    if bounds["insufficient"]:
+        details = ", ".join(
+            f"{key}={bounds['effective'][key]} ({bounds['sources'][key]}, minimum {bounds['minimum'][key]})"
+            for key in bounds["insufficient"]
+        )
+        raise Refusal("budget_exceeded", f"Insufficient plan capacity before dispatch: {details}.", 3)
     # Normalize requirements to strings list if dict form was supplied.
     norm_reqs = list(norm["supplied_requirements"])
     norm["requirements"] = norm_reqs
@@ -1128,6 +1138,7 @@ def run_model_planner(
             "executed_stages": executed_stages,
             "calls_made": budget.calls_used,
             "budget": budget.snapshot(),
+            "plan_limits": norm["plan_limits"],
             "stage_receipts": stage_receipts,
             "executed_routes": _executed_routes(),
             "delivery_authorized": False,
@@ -1316,7 +1327,9 @@ def run_model_planner(
             continue
 
         if sid == "product":
-            pm_methods, pm_omitted, pm_sel = _select_stage_methods("product", method_pack=method_pack, persona_methods=persona_methods)
+            pm_methods, pm_omitted, pm_sel = _select_stage_methods(
+                "product", qualified_skills=st.qualified_skills, method_pack=method_pack, persona_methods=persona_methods,
+            )
             pm_owner_decisions = stage_decisions["product"]
             pm_env, _pm_fields, _pm_pd = project_product_input(norm, owner_decisions=pm_owner_decisions)
             pm_method_sha = _method_selection_digest(pm_sel)
@@ -1382,7 +1395,9 @@ def run_model_planner(
         elif sid == "architect":
             require(brief is not None, "missing_required_stage", "Stage 'product' must run before 'architect'.", 3)
             arch_advice = _upstream_advice_for("architect")
-            arch_methods, arch_omitted, arch_sel = _select_stage_methods("architect", method_pack=method_pack, persona_methods=persona_methods)
+            arch_methods, arch_omitted, arch_sel = _select_stage_methods(
+                "architect", qualified_skills=st.qualified_skills, method_pack=method_pack, persona_methods=persona_methods,
+            )
             arch_owner_decisions = stage_decisions["architect"]
             arch_env, _arch_fields, _arch_pd = project_architecture_input(
                 norm, brief, pinned_evidence=pinned_evidence, owner_decisions=arch_owner_decisions,
@@ -1457,7 +1472,9 @@ def run_model_planner(
         elif sid == "tech_lead":
             require(brief is not None and arch is not None, "missing_required_stage", "Stages 'product' and 'architect' must run before 'tech_lead'.", 3)
             tl_advice = _upstream_advice_for("tech_lead")
-            tl_methods, tl_omitted, tl_sel = _select_stage_methods("tech_lead", method_pack=method_pack, persona_methods=persona_methods)
+            tl_methods, tl_omitted, tl_sel = _select_stage_methods(
+                "tech_lead", qualified_skills=st.qualified_skills, method_pack=method_pack, persona_methods=persona_methods,
+            )
             tl_owner_decisions = stage_decisions["tech_lead"]
             tl_env, _tl_fields, _tl_pd = project_delivery_input(
                 norm, brief, arch,
@@ -1586,6 +1603,7 @@ def run_model_planner(
             "executed_stages": executed_stages,
             "calls_made": budget.calls_used,
             "budget": budget.snapshot(),
+            "plan_limits": norm["plan_limits"],
             "stage_receipts": stage_receipts,
             "executed_routes": _executed_routes(),
             "delivery_authorized": False,
@@ -1669,6 +1687,7 @@ def run_model_planner(
         "executed_stages": executed_stages,
         "calls_made": budget.calls_used,
         "budget": budget.snapshot(),
+        "plan_limits": norm["plan_limits"],
         "stage_receipts": stage_receipts,
         "executed_routes": _executed_routes(),
         "effective_plan_digest": eff_digest if valid else None,

@@ -63,6 +63,7 @@ def register_initiative_parser(sub) -> None:
     p = init_sub.add_parser("plan-explain", help="Explain the effective planning persona graph and routes without making model calls.")
     _add_common_flags(p)
     p.add_argument("--planner-config", help="Optional native JSON planner routes and budgets.")
+    p.add_argument("--input", help="Show effective plan limits and minimum capacity for this intake.")
     p.add_argument("--llm-provider", help="Override every model-backed planner stage for this invocation.")
     p.add_argument("--llm-model", help="Override the model for every model-backed planner stage for this invocation.")
     p.add_argument("--llm-reasoning", help="Override the reasoning intent for qualified model-backed planner stages.")
@@ -608,6 +609,7 @@ def _cmd_plan_explain(args) -> tuple[dict, int]:
     persona_methods = _load_optional(args.persona_methods)
     result = explain_planner_workflow(
         planner_cfg,
+        request=_load_optional(args.input),
         persona_overlay=args.persona_overlay,
         method_pack=args.method_pack,
         persona_methods=persona_methods,

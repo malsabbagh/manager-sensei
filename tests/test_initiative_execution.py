@@ -165,6 +165,26 @@ class InitiativeProfileAndProvenanceTests(unittest.TestCase):
 
 
 class InitiativeExecutionFlowTests(unittest.TestCase):
+    def test_receipt_honors_authored_artifact_bounds_before_promotion(self):
+        with TemporaryDirectory() as tmp, closing(InitiativeJournal(Path(tmp) / "j.db", create=True)) as j:
+            plan = json.loads((EXAMPLES / "notes-initiative-plan.json").read_text(encoding="utf-8"))
+            plan["limits"].update(artifact_bytes=32, artifacts_per_receipt=1)
+            plan = plan_with_git_source(plan, Path(tmp) / "checkout")
+            j.admit(plan, "cmd-admit", expected_seq=0, trusted_profiles=KNOWN_INITIATIVE_PROFILES)
+            adv = advance_initiative(j, command_id="adv", expected_seq=1, handoff_id="H-base", step="baseline")
+            receipt = _rcpt("qa", "H-base", ob="OB-baseline", purpose="qualify_route", gate_stage="baseline")
+            artifact = receipt["artifacts"][0]
+            for artifacts in ([dict(artifact, bytes=33)], [artifact, artifact]):
+                with self.subTest(artifacts=artifacts), self.assertRaises(Refusal) as caught:
+                    record_initiative_receipt(j, command_id="rec", expected_seq=adv["seq"],
+                                              handoff_id="H-base", receipt=dict(receipt, artifacts=artifacts))
+                self.assertEqual(caught.exception.code, "evidence_bound_exceeded")
+            receipt["optional_captures"] = [dict(artifact, kind="preview", bytes=33)]
+            accepted = record_initiative_receipt(j, command_id="rec", expected_seq=adv["seq"],
+                                                 handoff_id="H-base", receipt=receipt)
+            self.assertEqual(accepted["dropped_optional"], ["preview"])
+            self.assertEqual(accepted["outcome"], "passed")
+
     def test_explicit_child_approval_requires_the_override_commit(self):
         with TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "initiative.sqlite"

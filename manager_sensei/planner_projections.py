@@ -128,6 +128,8 @@ def project_product_input(
         "decision_owner": str(norm_request.get("decision_owner") or ""),
         "owner_decisions": _clean_owner_decisions(owner_decisions),
     }
+    if "plan_limits" in norm_request:
+        payload["plan_limits"] = dict(norm_request["plan_limits"]["effective"])
     diag = _clean_repair_diagnostics(repair_diagnostics)
     if diag is not None:
         payload["repair_diagnostics"] = diag
@@ -208,6 +210,8 @@ def project_architecture_input(
         "owner_decisions": _clean_owner_decisions(owner_decisions),
         "pinned_evidence": bounded_ev,
     }
+    if "plan_limits" in norm_request:
+        payload["plan_limits"] = dict(norm_request["plan_limits"]["effective"])
     diag = _clean_repair_diagnostics(repair_diagnostics)
     if diag is not None:
         payload["repair_diagnostics"] = diag
@@ -338,6 +342,8 @@ def project_delivery_input(
         "available_profiles": _clean_profiles(available_profiles),
         "owner_decisions": _clean_owner_decisions(owner_decisions),
     }
+    if "plan_limits" in norm_request:
+        payload["plan_limits"] = dict(norm_request["plan_limits"]["effective"])
     diag = _clean_repair_diagnostics(repair_diagnostics)
     if diag is not None:
         payload["repair_diagnostics"] = diag
