@@ -469,6 +469,15 @@ class _ScriptedTransport:
 class LivePlannerQualificationTests(unittest.TestCase):
     """Deterministic offline qualification checks covering #119 acceptance criteria."""
 
+    def setUp(self) -> None:
+        # The synthetic qualification inputs test native planner settings.
+        # Reuse the installed harness outside the author's active checkout
+        # just as the opt-in real qualification does.
+        cwd = Path.cwd()
+        isolated = self.enterContext(tempfile.TemporaryDirectory(prefix="planner-fixture-"))
+        self.addCleanup(os.chdir, cwd)
+        os.chdir(isolated)
+
     @classmethod
     def setUpClass(cls) -> None:
         root = _repo_root()
