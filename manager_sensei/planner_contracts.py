@@ -243,21 +243,26 @@ class PlannerBudget:
         }
 
 
+def _validate_planner_schema(config: dict[str, Any]) -> None:
+    if "schema" in config:
+        require(
+            config["schema"] == PLANNER_CONFIG_SCHEMA,
+            "invalid_planner_config",
+            f"Unsupported planner config schema: {config['schema']!r}.",
+            2,
+        )
+
+
 def _unwrap_planner_config(config: dict[str, Any]) -> dict[str, Any]:
     require(isinstance(config, dict), "invalid_planner_config", "Planner config must be a JSON object.", 2)
+    _validate_planner_schema(config)
     if "planner" in config:
         allowed_outer = {"schema", "planner"}
         extra = set(config.keys()) - allowed_outer
         require(not extra, "invalid_planner_config", f"Unexpected top-level planner config keys: {', '.join(sorted(extra))}.", 2)
-        if "schema" in config:
-            require(
-                config["schema"] == PLANNER_CONFIG_SCHEMA,
-                "invalid_planner_config",
-                f"Unsupported planner config schema: {config['schema']!r}.",
-                2,
-            )
         inner = config["planner"]
         require(isinstance(inner, dict), "invalid_planner_config", "'planner' config entry must be a JSON object.", 2)
+        _validate_planner_schema(inner)
         return inner
     return config
 
@@ -267,8 +272,8 @@ def build_planner_budget(config: dict[str, Any] | None = None) -> PlannerBudget:
     raw_limits: dict[str, Any] = {}
     if config is not None:
         inner = _unwrap_planner_config(config)
-        supplied = inner.get("limits")
-        if supplied is not None:
+        if "limits" in inner:
+            supplied = inner["limits"]
             require(isinstance(supplied, dict), "invalid_planner_config", "planner.limits must be a JSON object.", 2)
             extra = set(supplied.keys()) - _LIMIT_KEYS
             require(not extra, "invalid_planner_config", f"Unknown planner.limits keys: {', '.join(sorted(extra))}.", 2)
@@ -355,7 +360,7 @@ def resolve_stage_routes(
     require(not extra_def, "invalid_planner_config", f"Unknown planner.default keys: {', '.join(sorted(extra_def))}.", 2)
 
     all_stages: tuple[str, ...] = tuple(dict.fromkeys((*PLANNER_STAGES, *extra_stages)))
-    stages_cfg = inner.get("stages") or {}
+    stages_cfg = inner.get("stages", {})
     require(isinstance(stages_cfg, dict), "invalid_planner_config", "planner.stages must be a JSON object.", 2)
     unknown_stages = set(stages_cfg.keys()) - set(all_stages)
     require(
@@ -379,12 +384,13 @@ def resolve_stage_routes(
 
     for stage in all_stages:
         layers = [("planner.default", default_cfg)]
-        for layer_label, layer in (
-            (f"planner.stages.{stage}", stages_cfg.get(stage)),
-            (f"overlay.route.{stage}", overlay_routes.get(stage)),
+        for layer_label, overrides in (
+            (f"planner.stages.{stage}", stages_cfg),
+            (f"overlay.route.{stage}", overlay_routes),
         ):
-            if layer is None:
+            if stage not in overrides:
                 continue
+            layer = overrides[stage]
             require(isinstance(layer, dict), "invalid_planner_config", f"{layer_label} must be a JSON object.", 2)
             extra_ov = set(layer.keys()) - _ROUTE_KEYS
             require(

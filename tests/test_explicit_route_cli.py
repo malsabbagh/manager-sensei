@@ -33,11 +33,20 @@ class ExplicitRouteCLI(unittest.TestCase):
             send.assert_not_called()
             return rc, json.loads(out.getvalue())
 
-    def test_supplied_falsy_native_config_is_not_omission(self):
+    def test_invalid_native_config_is_not_omission(self):
         request = ROOT / "examples/initiative/small-fix-request.json"
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "planner.json"
-            for value in (None, False, [], 0, ""):
+            falsy = (None, False, [], 0, "")
+            for value in (
+                *falsy,
+                *({"stages": raw} for raw in falsy),
+                {"stages": {"product": None}},
+                {"planner": {"stages": {"product": None}}},
+                {"limits": None},
+                {"schema": "unknown"},
+                {"planner": {"schema": "unknown"}},
+            ):
                 path.write_text(json.dumps(value), encoding="utf-8")
                 for args in (["plan-explain"], ["plan", "--input", str(request), "--proposal-source", "model"]):
                     with self.subTest(value=value, args=args):

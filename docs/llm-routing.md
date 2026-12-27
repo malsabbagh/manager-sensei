@@ -147,9 +147,30 @@ call count. Manager's own first-party OpenAI transport omits a temperature
 override; its existing response-byte budget is not an API token budget. The
 older rehearsal Review children still own their request parameters, including
 their pinned implementation's legacy completion limit field; a configured
-reasoning model needs qualification on those children separately. The older, separately pinned 0.9.5 owned Review verifier in the
-native execution bridge is governed by its existing qualification policy and
-is not changed by these rehearsal overrides.
+reasoning model needs qualification on those children separately.
+
+### Independent Review 0.9.5
+
+The native execution bridge also verifies a separately pinned Review 0.9.5
+installation. Its live child requires an explicit model from the Review
+namespace. The local profile accepts an explicitly selected local model.
+The deep-verification profile checks its configured model against the
+pinned capability. An unsupported model or reasoning setting stops before
+inference. Manager-only overrides cannot select this child's route.
+
+Use block mappings in the native Review configuration. The 0.9.5 parser
+rejects inline YAML mappings. For example, the repository's current
+native configuration includes this hosted pair.
+
+```yaml
+schema: 1
+inference:
+  backend: cloud-ollama
+  model: deepseek-v4.1-flash:cloud
+```
+
+A successful `review-sensei plan` verifies zero-call configuration only.
+The child still needs separate live qualification for the proposed use.
 
 ## Rehearsal events and live evidence
 
