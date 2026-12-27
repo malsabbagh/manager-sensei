@@ -8,6 +8,8 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from native_planner_fixture import NativePlannerFixtureCase
+
 from manager_sensei.core import Refusal
 from manager_sensei.planner_orchestrator import run_model_planner
 from manager_sensei.workspace_adapter import bind_manager_run, resume_manager_run
@@ -29,7 +31,7 @@ def _bind(root, req, steps, **kwargs):
     )
 
 
-class PlannerExactResumeTest(unittest.TestCase):
+class PlannerExactResumeTest(NativePlannerFixtureCase):
     def test_bad_public_selectors_are_read_only(self):
         req = _request()
         brief = _pm_brief(req)

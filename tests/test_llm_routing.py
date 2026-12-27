@@ -87,6 +87,41 @@ class ManagerRoutingTests(unittest.TestCase):
             self.assertEqual(resolve_stage_routes({}, env={}, repository_root=child)["product"].model,
                              "explicit-yaml")
 
+    def test_manager_checkout_defaults_match_qualified_routes_and_advice_can_override(self):
+        root = Path(__file__).resolve().parents[1]
+        expected = {
+            "product": "deepseek-v4.1-flash:1214",
+            "architect": "deepseek-v4.1-flash:1214",
+            "tech_lead": "deepseek-v4.1-flash:1214",
+            "integration_specialist": "deepseek-v4.1-flash:1214",
+        }
+        with patch("urllib.request.urlopen") as send:
+            picked = resolve_stage_routes({}, env={}, repository_root=root,
+                                          extra_stages=("integration_specialist",), require_credentials=False)
+            self.assertEqual({sid: route.model for sid, route in picked.items()}, expected)
+            self.assertTrue(all(route.provider == "cloud-ollama" for route in picked.values()))
+            overridden = resolve_stage_routes(
+                {}, env={"SENSEI_MANAGER_ADVICE_INTEGRATION_SPECIALIST_PROVIDER": "local-ollama",
+                         "SENSEI_MANAGER_ADVICE_INTEGRATION_SPECIALIST_MODEL": "kimi-k3:cloud"},
+                repository_root=root, extra_stages=("integration_specialist",), require_credentials=False,
+            )
+            self.assertEqual(overridden["integration_specialist"].model, "kimi-k3:cloud")
+            self.assertEqual(overridden["integration_specialist"].provider, "local-ollama")
+            from manager_sensei.llm_routing import load_route_yaml
+            benchmark = resolve_stage_routes(
+                {}, env={}, repository_config=load_route_yaml(root / "examples/initiative/historical-qualification.sensei.yml"),
+                require_credentials=False,
+            )
+            self.assertEqual(benchmark["architect"].model, "glm-5.2:cloud")
+            self.assertEqual(benchmark["tech_lead"].model, "deepseek-v4-pro:cloud")
+            self.assertEqual(benchmark["product"].provider, "local-ollama")
+            env_routes = resolve_stage_routes({}, env={
+                "SENSEI_MANAGER_PROVIDER": "openai-compatible", "SENSEI_MANAGER_MODEL": "gpt-4.1-mini",
+            }, repository_root=root, require_credentials=False)
+            self.assertTrue(all(route.provider == "openai-compatible" and route.model == "gpt-4.1-mini"
+                                for route in env_routes.values()))
+            send.assert_not_called()
+
 class SharedManagerConformance(unittest.TestCase):
     def test_all_shared_vectors(self):
         import json

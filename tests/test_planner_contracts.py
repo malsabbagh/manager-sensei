@@ -10,6 +10,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+from native_planner_fixture import NativePlannerFixtureCase, source_cli_env
+
 from manager_sensei.core import Refusal, canonical, sha
 from manager_sensei.initiative_plan import build_initiative_plan
 from manager_sensei.initiative_schema import KNOWN_INITIATIVE_PROFILES
@@ -135,7 +137,7 @@ def _sample_arch_proposal() -> dict:
     }
 
 
-class TestPlannerRoutesAndBudget(unittest.TestCase):
+class TestPlannerRoutesAndBudget(NativePlannerFixtureCase):
     def test_route_inheritance_and_explicit_overrides(self) -> None:
         cfg = {
             "schema": PLANNER_CONFIG_SCHEMA,
@@ -228,7 +230,7 @@ class TestPlannerRoutesAndBudget(unittest.TestCase):
         self.assertEqual(ctx_time.exception.code, "budget_exceeded")
 
 
-class TestPlannerProjectionsAndTransport(unittest.TestCase):
+class TestPlannerProjectionsAndTransport(NativePlannerFixtureCase):
     def test_wire_capture_blocks_sentinels_across_all_three_stages(self) -> None:
         req = _sample_request()
         pm_brief = _sample_pm_brief()
@@ -362,29 +364,26 @@ class TestPlannerProjectionsAndTransport(unittest.TestCase):
     def test_cli_model_flag_requires_explicit_route_and_validates_credentials(self) -> None:
         repo_root = Path(__file__).resolve().parents[1]
         req_path = repo_root / "examples/initiative/small-fix-request.json"
-        # No env or config route -> typed launch refusal before dispatch.
-        proc1 = subprocess.run(
-            [sys.executable, "-m", "manager_sensei", "initiative", "plan",
-             "--input", str(req_path), "--proposal-source", "model", "--json"],
-            cwd=str(repo_root),
-            env={k: v for k, v in os.environ.items() if not k.startswith("SENSEI_")},
-            capture_output=True, text=True, timeout=20,
-        )
-        self.assertEqual(proc1.returncode, 3)
-        self.assertEqual(json.loads(proc1.stdout)["error"]["code"], "unavailable_route")
-
-        # Valid cloud config without credentials -> refuses with missing_credentials (exit 3, zero fallback).
         with TemporaryDirectory() as tmp:
+            # No env or config route -> typed launch refusal before dispatch.
+            env = source_cli_env()
+            proc1 = subprocess.run(
+                [sys.executable, "-m", "manager_sensei", "initiative", "plan",
+                 "--input", str(req_path), "--proposal-source", "model", "--json"],
+                cwd=tmp, env=env, capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(proc1.returncode, 3)
+            self.assertEqual(json.loads(proc1.stdout)["error"]["code"], "unavailable_route")
+
+            # Valid cloud config without credentials -> typed refusal, not fallback.
             cfg = Path(tmp) / "planner.json"
             cfg.write_text(json.dumps({"default": {"provider": "cloud-ollama", "model": "deepseek-v4.1-flash:1214-cloud"}}))
-            env = {k: v for k, v in os.environ.items() if k != "OLLAMA_API_KEY" and not k.startswith("SENSEI_")}
+            env.pop("OLLAMA_API_KEY", None)
             proc2 = subprocess.run(
                 [sys.executable, "-m", "manager_sensei", "initiative", "plan",
                  "--input", str(req_path), "--proposal-source", "model",
                  "--planner-config", str(cfg), "--json"],
-                cwd=str(repo_root),
-                env=env,
-                capture_output=True, text=True, timeout=20,
+                cwd=tmp, env=env, capture_output=True, text=True, timeout=20,
             )
             self.assertEqual(proc2.returncode, 3)
             self.assertEqual(json.loads(proc2.stdout)["error"]["code"], "missing_credentials")

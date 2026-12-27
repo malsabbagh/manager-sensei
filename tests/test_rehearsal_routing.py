@@ -26,15 +26,15 @@ def _module(relative: str):
 
 
 class RehearsalRoutingTests(unittest.TestCase):
-    def test_migrated_defaults_live_only_in_repository_config(self):
+    def test_economical_defaults_live_only_in_repository_config(self):
         for stage, model in (
-            ("stage2-coder", "glm-5.3-flash:cloud"),
-            ("pilot-106-coder", "deepseek-v4.1-flash:1214-cloud"),
+            ("stage2-coder", "deepseek-v4.1-flash:1214"),
+            ("pilot-106-coder", "deepseek-v4.1-flash:1214"),
         ):
             with self.subTest(stage=stage):
                 routes = resolve_rehearsal_routes(stage, ROOT, env={"OLLAMA_API_KEY": "symbolic-fixture"})
                 self.assertEqual((routes.coder.provider, routes.coder.model), ("cloud-ollama", model))
-                self.assertIn(stage, dict(routes.coder.route_sources)["model"])
+                self.assertEqual(dict(routes.coder.route_sources)["model"], ".sensei.yml:llm.tools.manager.default")
                 self.assertEqual(routes.review.stage, "primary")
                 self.assertEqual(routes.review.model, "deepseek-v4.1-flash:cloud")
                 self.assertEqual(dict(routes.review.route_sources)["model"], ".reviewsensei.yml:inference")

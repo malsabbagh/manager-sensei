@@ -1,0 +1,28 @@
+# Benchmark only: this file is not read automatically. Select these routes
+# deliberately in the root .sensei.yml of a disposable benchmark checkout.
+# All routes in this file can consume hosted Ollama quota.
+schema: 1
+llm:
+  tools:
+    manager:
+      # Past installed planner PM route used a local relay to the hosted model.
+      default:
+        provider: local-ollama
+        model: deepseek-v4.1-flash:1214-cloud
+      stages:
+        architect:
+          provider: local-ollama
+          model: glm-5.2:cloud
+        tech-lead:
+          provider: local-ollama
+          model: deepseek-v4-pro:cloud
+        stage2-coder:
+          provider: cloud-ollama
+          model: glm-5.3-flash:cloud
+        pilot-106-coder:
+          provider: cloud-ollama
+          model: deepseek-v4.1-flash:1214-cloud
+      # Optional example when an overlay actually registers integration_specialist:
+      #   advice-integration_specialist:
+      #     provider: local-ollama
+      #     model: kimi-k3:cloud

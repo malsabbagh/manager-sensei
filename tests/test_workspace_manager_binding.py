@@ -12,6 +12,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from initiative_fixtures import BASE_COMMIT as COMMIT_O, plan_with_git_source
+from native_planner_fixture import NativePlannerFixtureCase
+
 from manager_sensei.core import Journal, Refusal, build_plan, canonical, load, sha
 from manager_sensei.initiative_exec import (
     InjectedCrash,
@@ -119,7 +121,7 @@ def _db_counts(db_path: Path) -> dict:
         j.close()
 
 
-class WorkspaceManagerBindingTests(unittest.TestCase):
+class WorkspaceManagerBindingTests(NativePlannerFixtureCase):
     def test_capabilities_matrix_conforms_and_denies_readonly_writer(self):
         caps = manager_workspace_capabilities()
         validate_capability_matrix(caps)

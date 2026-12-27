@@ -51,6 +51,55 @@ attempts, and sealed publication replays the saved payload without rerouting.
 without calling any provider or requiring credentials. Model-backed planning
 does not need `--planner-config` when other configured sources supply the route.
 
+## Manager's checked-in default and historical comparison
+
+The repository's economical Manager default is
+`cloud-ollama/deepseek-v4.1-flash:1214`, the [model ID Ollama documents
+for direct API requests](https://ollama.com/library/deepseek-v4.1-flash:1214-cloud).
+It is hosted inference, not a quota-free local model. The [accepted #106 live
+run](pilot-106.md#accepted-live-run) reported the historical `:1214-cloud`
+spelling for the direct coder; Ollama uses that spelling in its local CLI
+relay example. The current direct spelling and expanded stage coverage are
+**candidates**, not new live qualifications. All newly registered advice stages inherit the tool default
+unless their registered ID is separately configured.
+
+| Entry point | Previous qualification or legacy route | New configuration |
+| ----------- | -------------------------------------- | ----------------- |
+| Product Manager | `local-ollama/deepseek-v4.1-flash:1214-cloud` (local relay) | Direct DeepSeek Flash candidate; vendor direct spelling and different adapter |
+| Architect | `local-ollama/glm-5.2:cloud` (hosted GLM via local relay) | Direct DeepSeek Flash candidate |
+| Tech Lead | `local-ollama/deepseek-v4-pro:cloud` (hosted Pro via local relay) | Direct DeepSeek Flash candidate |
+| Custom registered advice | Optional Kimi integration specialist used in qualification | Inherits direct DeepSeek Flash candidate unless configured |
+| Stage 2 coding | `cloud-ollama/glm-5.3-flash:cloud` (direct hosted GLM) | Direct DeepSeek Flash candidate |
+| #106 pilot coding | `cloud-ollama/deepseek-v4.1-flash:1214-cloud` | Same model family; vendor direct `:1214` spelling, no new receipt |
+| Independent rehearsal Review child | Repo-native `.reviewsensei.yml` selects `cloud-ollama/deepseek-v4.1-flash:cloud` | Native Review remains independent of Manager's inherited default |
+
+The previous PM, Architect, and Tech Lead route evidence is in the [installed
+planner qualification](live-planner-qualification.md#route-configuration).
+Stage 2's GLM 5.3 and Architect's GLM 5.2 are no longer selected by the Manager's
+checked-in default. Their historical routes, and the Tech Lead Pro route,
+are available in an explicitly activated
+[benchmark config](../examples/initiative/historical-qualification.sensei.yml).
+Copy those settings into a disposable checkout's root `.sensei.yml` only
+when intentionally reproducing the corresponding prior run. GLM 5.2 **can
+consume hosted quota despite using localhost as a relay**; GLM 5.3 consumes it
+directly. The [optional integration specialist](configurable-personas.md#installed-standalone-live-qualification-135)
+can be overridden with `SENSEI_MANAGER_ADVICE_INTEGRATION_SPECIALIST_MODEL`
+only when registered; changing providers also requires choosing a model for
+that provider. Selecting or explaining any of these routes does not execute it.
+
+To inspect a temporary **Manager-only** OpenAI override without consuming quota:
+
+```sh
+SENSEI_MANAGER_PROVIDER=openai-compatible SENSEI_MANAGER_MODEL=gpt-4.1-mini \
+  manager-sensei initiative plan-explain --json
+```
+
+The model shown is illustrative, not a newly qualified live route. Set the
+existing `OPENAI_API_KEY` OS environment binding or approved workflow secret
+before executing a separately authorized live run; the zero-call explain
+requires neither. A project-wide provider+model pair uses `SENSEI_PROVIDER`
+and `SENSEI_MODEL` instead, but only where the consuming adapter is qualified.
+
 ## Example configuration
 
 ```yaml

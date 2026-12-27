@@ -49,7 +49,7 @@ WORK=$(mktemp -d)
 python3 examples/notes-rehearsal/run_rehearsal.py --stage 1 --work-dir "$WORK" --output "$WORK/stage1.json"
 ```
 
-Run Stage 2 (dynamically probes all peer prerequisites; fails closed with exit `3` when any prerequisite is missing, otherwise runs `examples/notes-rehearsal/stage2_driver.py` with live Ollama Cloud when `OLLAMA_API_KEY` is configured, capped by `--max-provider-calls` defaulting to `64`):
+Run Stage 2 (dynamically probes all peer prerequisites; fails closed with exit `3` when any prerequisite is missing, otherwise runs `examples/notes-rehearsal/stage2_driver.py` with the explicit live routes configured in YAML or environment (no automatic fixture fallback), capped by `--max-provider-calls` defaulting to `64`):
 
 ```bash
 python3 examples/notes-rehearsal/run_rehearsal.py --stage 2 --work-dir "$WORK" --max-provider-calls 64 --output "$WORK/stage2.json"
