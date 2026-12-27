@@ -4,6 +4,7 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -21,11 +22,21 @@ def _module(relative: str):
     spec = importlib.util.spec_from_file_location(Path(relative).stem, ROOT / relative)
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    # Rehearsal scripts add their checkout to sys.path. Keep that local to
+    # the import so installed qualification still sees only the tested wheel.
+    with patch.object(sys, "path", sys.path.copy()):
+        spec.loader.exec_module(module)
     return module
 
 
 class RehearsalRoutingTests(unittest.TestCase):
+    def test_example_import_does_not_expose_checkout_to_installed_tests(self):
+        isolated = [p for p in sys.path if p != str(ROOT)]
+        with patch.object(sys, "path", isolated.copy()):
+            _module("examples/notes-rehearsal/stage2_driver.py")
+            _module("examples/pilot-106/run_pilot_106.py")
+            self.assertEqual(sys.path, isolated)
+
     def test_economical_defaults_live_only_in_repository_config(self):
         for stage, model in (
             ("stage2-coder", "deepseek-v4.1-flash:1214"),
