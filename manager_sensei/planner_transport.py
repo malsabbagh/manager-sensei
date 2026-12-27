@@ -28,6 +28,7 @@ from typing import Any, Protocol
 
 from .core import Refusal, canonical, require, sha
 from .planner_contracts import (
+    OPENAI_FIRST_PARTY_ENDPOINT,
     STAGE_INPUT_SCHEMAS,
     STAGE_OUTPUT_SCHEMAS,
     STAGE_RECEIPT_SCHEMA,
@@ -75,12 +76,17 @@ def _build_request_body(route: ResolvedStageRoute, messages: list[dict[str, str]
             "format": "json",
             "options": {"temperature": 0},
         }
-    return {
+    body = {
         "model": route.model,
         "messages": messages,
-        "temperature": 0,
         "response_format": {"type": "json_object"},
     }
+    if route.provider != "openai-compatible" or route.endpoint != OPENAI_FIRST_PARTY_ENDPOINT:
+        body["temperature"] = 0
+    # First-party OpenAI shares one configured route with reasoning models
+    # that reject temperature overrides. This transport has a bounded
+    # response-byte policy, not an API completion-token budget.
+    return body
 
 
 def _extract_int_or_none(value: Any) -> int | None:

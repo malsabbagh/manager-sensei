@@ -123,12 +123,33 @@ llm:
                 send.assert_called_once()
                 req = send.call_args.args[0]
                 self.assertEqual(req.full_url, routes.coder.endpoint)
-                self.assertEqual(json.loads(req.data)["model"], model)
+                request_body = json.loads(req.data)
+                self.assertEqual(request_body["model"], model)
+                if provider == "openai-compatible":
+                    self.assertNotIn("temperature", request_body)
+                    self.assertNotIn("max_tokens", request_body)
+                    self.assertEqual(request_body["response_format"], {"type": "json_object"})
+                else:
+                    self.assertEqual(request_body["options"], {"temperature": 0})
                 self.assertEqual(text, "{}")
                 self.assertEqual(attempt["requested_model"], model)
                 self.assertEqual(attempt["observed_model"], "observed")
                 self.assertEqual(attempt["stage"], "pilot-106-coder")
                 self.assertEqual([attempt["prompt_tokens"], attempt["completion_tokens"], attempt["total_tokens"]], [5, 2, 7])
+
+    def test_native_custom_openai_compatible_wire_parameters_are_unchanged(self):
+        env = {"OPENAI_API_KEY": "symbolic-openai"}
+        route = resolve_stage_routes({"default": {
+            "provider": "openai-compatible", "model": "custom",
+            "endpoint": "https://compatible.example/v1/chat/completions",
+        }}, env=env, repository_config={})["product"]
+        data = io.BytesIO(b'{"choices":[{"message":{"content":"{}"}}]}')
+        with patch("urllib.request.urlopen", return_value=data) as send:
+            HttpStageTransport(env=env).call(route, [{"role": "user", "content": "Return JSON."}],
+                                             max_response_bytes=2000)
+        request_body = json.loads(send.call_args.args[0].data)
+        self.assertEqual(request_body["temperature"], 0)
+        self.assertEqual(request_body["response_format"], {"type": "json_object"})
 
     def test_typed_live_failures_do_not_fallback_or_call(self):
         with tempfile.TemporaryDirectory() as td:

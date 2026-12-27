@@ -90,6 +90,10 @@ model-only aliases for those stages. `REVIEWSENSEI_PROVIDER` and
 Rehearsal receipts distinguish the selected child route from coder usage. The
 pinned child command's actual upstream usage is unknown when its native output
 does not report it; a child CLI invocation is not a measured upstream token or
-call count. The older, separately pinned 0.9.5 owned Review verifier in the
+call count. Manager's own first-party OpenAI transport omits a temperature
+override; its existing response-byte budget is not an API token budget. The
+older rehearsal Review children still own their request parameters, including
+their pinned implementation's legacy completion limit field; a configured
+reasoning model needs qualification on those children separately. The older, separately pinned 0.9.5 owned Review verifier in the
 native execution bridge is governed by its existing qualification policy and
 is not changed by these rehearsal overrides.
