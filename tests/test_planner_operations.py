@@ -493,6 +493,34 @@ class PlannerOperations(NativePlannerFixtureCase):
             self.assertEqual(caught.exception.code, "budget_exceeded")
             self.assertEqual(waits, [0.5, 0.25])
 
+    def test_http_transport_rejects_redirects_without_a_second_request(self):
+        from dataclasses import replace
+        from email.message import Message
+        from urllib.response import addinfourl
+
+        route = replace(resolve_stage_routes(CFG, env={}, require_credentials=False)["product"],
+                        endpoint="https://planner.invalid/api/chat", api_key_env="FIXTURE_KEY")
+        transport = HttpStageTransport(env={"FIXTURE_KEY": "fixture-only"})
+        # Leave the opener's handler chain intact. Replace only the wire.
+        for status in (301, 302, 303, 307, 308):
+            for location in ("/moved", "https://other.invalid/moved"):
+                headers = Message()
+                headers["Location"] = location
+                reply = addinfourl(io.BytesIO(), headers, route.endpoint, code=status)
+                reply.msg = "Redirect"
+                with (self.subTest(status=status, location=location), reply,
+                      patch("manager_sensei.planner_transport._DeadlineHandler.do_open",
+                            side_effect=[reply, AssertionError("unexpected second request")]) as send):
+                    with self.assertRaises(Refusal) as caught:
+                        transport.call(route, [], max_response_bytes=4096)
+                    self.assertEqual(caught.exception.code, "provider_http_error")
+                    send.assert_called_once()
+                    request = send.call_args.args[1]
+                    self.assertEqual(request.full_url, route.endpoint)
+                    self.assertEqual(request.get_method(), "POST")
+                    self.assertEqual(request.get_header("Authorization"), "Bearer fixture-only")
+                    self.assertTrue(reply.closed)
+
     def test_http_request_setup_consumes_dispatch_time_before_any_send(self):
         from urllib.request import Request
 

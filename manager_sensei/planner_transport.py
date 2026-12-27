@@ -209,6 +209,13 @@ class _DeadlineHandler(urllib.request.HTTPHandler, urllib.request.HTTPSHandler):
         return super().do_open(connection, req, **kwargs)
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A charged dispatch authorizes only its configured provider endpoint."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 class HttpStageTransport:
     """Pure-stdlib HTTP JSON transport supporting Ollama and OpenAI-compatible APIs."""
 
@@ -243,7 +250,7 @@ class HttpStageTransport:
         buffer = bytearray()
         now = time.monotonic()
         deadline = route.dispatch_deadline if route.dispatch_deadline is not None else now + route.timeout_seconds
-        opener = urllib.request.build_opener(_DeadlineHandler(deadline))
+        opener = urllib.request.build_opener(_DeadlineHandler(deadline), _NoRedirect())
         wait = min(route.timeout_seconds, deadline - time.monotonic())
         if wait <= 0:
             raise _DeadlineBeforeSend()
