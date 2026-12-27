@@ -103,6 +103,8 @@ def register_workspace_parser(sub) -> None:
     p.add_argument("--planner-config", default=None, help="JSON file defining planner routes and budgets for planner_draft resume.")
     p.add_argument("--clarifications", default=None, help="Optional JSON file containing owner answers/decisions for planner_draft resume.")
     p.add_argument("--persona-overlay", default=None, help="Optional JSON file path for a sensei.manager.persona-overlay/1 configuration.")
+    p.add_argument("--replan-changed-stages", action="store_true",
+                   help="Allow fresh calls for changed planner profiles in the bound draft.")
 
     p = ws_sub.add_parser("timeline", help="Rebuild and render read-only causal timeline across all products.")
     _add_root_flags(p)
@@ -170,14 +172,14 @@ def execute_workspace(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         ), 0
     if sub == "resume":
         root = _resolve_required_root(args)
-        planner_flags_set = any(
+        planner_flags_set = args.replan_changed_stages or any(
             getattr(args, name, None) is not None
             for name in ("planner_request", "planner_config", "clarifications", "persona_overlay")
         )
         if planner_flags_set and args.handoff_id is not None:
             raise Refusal(
                 "stage_mismatch",
-                "Planner flags (--planner-request, --planner-config, --clarifications, --persona-overlay) cannot be combined with --handoff-id.",
+                "Planner resume flags cannot be combined with --handoff-id.",
                 3,
             )
         planner_request = load(args.planner_request) if args.planner_request else None
@@ -196,6 +198,7 @@ def execute_workspace(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             planner_config=planner_config,
             clarifications=clarifications,
             persona_overlay=persona_overlay,
+            replan_changed_stages=args.replan_changed_stages,
         )
         code = 3 if res.get("next_safe_action") == "hold" else 0
         return res, code

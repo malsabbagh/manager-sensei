@@ -506,7 +506,7 @@ class WorkspacePlannerResumeTests(NativePlannerFixtureCase):
                 srv.responses["integration_specialist"] = adv_v2
                 prompt_file.write_text("Review cross-boundary rename serialization v2 (stricter).", encoding="utf-8")
 
-                res_prompt = _run_cli(
+                prompt_args = (
                     "workspace", "resume",
                     "--sensei-dir", str(ws_root),
                     "--run-namespace", ns,
@@ -514,6 +514,11 @@ class WorkspacePlannerResumeTests(NativePlannerFixtureCase):
                     "--persona-overlay", str(ov_path),
                     "--clarifications", str(clr_path),
                 )
+                held = _run_cli(*prompt_args)
+                self.assertEqual(held.returncode, 3, held.stdout + held.stderr)
+                self.assertEqual(json.loads(held.stdout)["error"]["code"], "planner_replay_context_changed")
+                self.assertEqual(srv.calls, [])
+                res_prompt = _run_cli(*prompt_args, "--replan-changed-stages")
                 self.assertEqual(res_prompt.returncode, 0, res_prompt.stdout + res_prompt.stderr)
                 d_prompt = json.loads(res_prompt.stdout)["data"]
                 self.assertEqual(d_prompt["revision"], 3)
@@ -763,6 +768,7 @@ class WorkspacePlannerResumeTests(NativePlannerFixtureCase):
                 ("--planner-request", str(req_path)),
                 ("--clarifications", str(clr_path)),
                 ("--persona-overlay", str(ov_neg_path)),
+                ("--replan-changed-stages",),
             ):
                 comb = _run_cli(
                     "workspace", "resume",
@@ -791,6 +797,7 @@ class WorkspacePlannerResumeTests(NativePlannerFixtureCase):
                 ("--planner-request", str(req_path)),
                 ("--clarifications", str(clr_path)),
                 ("--persona-overlay", str(ov_neg_path)),
+                ("--replan-changed-stages",),
             ):
                 bad_init = _run_cli(
                     "workspace", "resume",

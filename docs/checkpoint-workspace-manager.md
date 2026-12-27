@@ -90,6 +90,14 @@ manager-sensei workspace resume --sensei-dir "$ROOT" --run-namespace "$RUN" \
   --planner-config "$CONFIG" --json
 ```
 
+A changed prompt or route can require new provider calls. Ordinary resume
+reports `planner_replay_context_changed` before spending on a changed profile.
+Inspect the settings first. To replan the changed stages and their dependents,
+repeat the same planner resume command with `--replan-changed-stages`. Include
+the same flag when recovering that operation after interruption. The flag
+cannot release an uncertain attempt or change the bound subject. An unchanged
+completed revision replays without the flag and makes zero calls.
+
 Bound planner resume fences one Manager writer on its original local
 filesystem. Use a v1 workspace whose bound backend declares
 `single_writer_fenced: true` (the default for a local private workspace).

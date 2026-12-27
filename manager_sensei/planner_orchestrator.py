@@ -1264,7 +1264,7 @@ def run_model_planner(
             require(replan_changed_stages or resume_stage == st.stage_id or answered,
                     "planner_replay_context_changed",
                     f"Stage {st.stage_id!r} has changed execution settings or incomplete replay evidence. "
-                    "Review the effective settings and explicitly request a new plan before spending.", 3)
+                    "Review the settings and use --replan-changed-stages to allow new calls.", 3)
             stale.add(st.stage_id)
     if stale:
         prior_stages = {s: row for s, row in prior_stages.items() if s not in stale}
