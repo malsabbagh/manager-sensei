@@ -212,6 +212,121 @@ class PlannerOperations(NativePlannerFixtureCase):
                 self.assertGreater(row["response_bytes"], 0)
                 self.assertNotIn("Repeated lines", json.dumps(row))
 
+    def test_completed_replay_missing_stage_evidence_needs_explicit_replan(self):
+        req = _request()
+        brief = _pm_brief(req)
+        arch = _arch(req, brief)
+        delivery = _delivery(req, arch)
+        first, rc = run_model_planner(req, planner_config=CFG,
+                                     transport=ScriptedTransport([brief, arch, delivery]))
+        self.assertEqual(rc, 0)
+        for missing in ("product", "architect", "tech_lead", "all"):
+            draft = copy.deepcopy(first["draft"])
+            if missing == "all":
+                draft["stages"].clear()
+            else:
+                del draft["stages"][missing]
+            tx = ScriptedTransport([])
+            with self.subTest(missing=missing):
+                with self.assertRaises(Refusal) as caught:
+                    run_model_planner(req, planner_config=CFG, prior_draft=draft, transport=tx)
+                self.assertEqual(caught.exception.code, "planner_replay_context_changed")
+                self.assertEqual(tx.calls, [])
+        tx = ScriptedTransport([brief, arch, delivery])
+        _, rc = run_model_planner(req, planner_config=CFG, prior_draft=draft, transport=tx,
+                                  replan_changed_stages=True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(tx.calls), 3)
+
+    def test_http_request_setup_consumes_dispatch_time_before_any_send(self):
+        from urllib.request import Request
+
+        for delay in (4, 6):
+            now = [0.0]
+
+            def build(*args, **kwargs):
+                now[0] += delay
+                return Request(*args, **kwargs)
+
+            with self.subTest(delay=delay), TemporaryDirectory() as td, patch(
+                "time.monotonic", side_effect=lambda: now[0],
+            ), patch("urllib.request.Request", side_effect=build), patch(
+                "urllib.request.urlopen", return_value=io.BytesIO(b'{"done":false}'),
+            ) as send:
+                journal = PlannerAttemptJournal(Path(td) / "attempts.json", binding={}, context_sha="a" * 64)
+                with self.assertRaises(Refusal) as caught:
+                    run_model_planner(_request(), planner_config={**CFG, "limits": {"max_total_seconds": 5}},
+                                      transport=HttpStageTransport(env={}), attempt_journal=journal)
+                if delay < 5:
+                    self.assertEqual(send.call_args.kwargs["timeout"], 1)
+                    self.assertEqual(caught.exception.code, "incomplete_stage_output")
+                    self.assertEqual(journal.new_sends, 1)
+                else:
+                    self.assertEqual(caught.exception.code, "budget_exceeded")
+                    send.assert_not_called()
+                    self.assertEqual(journal.new_sends, 0)
+                    self.assertFalse(journal.path.exists())
+
+    def test_receipt_write_race_preserves_hold_and_does_not_overwrite(self):
+        from contextlib import redirect_stdout
+        from manager_sensei.cli import main
+
+        with TemporaryDirectory() as td:
+            cfg, req, out = (Path(td) / name for name in ("planner.json", "request.json", "hold.json"))
+            cfg.write_text(json.dumps(CFG))
+            req.write_text(json.dumps(_request()))
+            args = ["initiative", "plan", "--proposal-source", "model", "--input", str(req),
+                    "--planner-config", str(cfg), "--plan-receipt-out", str(out), "--json"]
+
+            def provider(*args, **kwargs):
+                out.write_text("pre-existing evidence")
+                return io.BytesIO(b'{"message":{"content":"PRIVATE_OUTPUT"},"done_reason":"length"}')
+
+            stream = io.StringIO()
+            with redirect_stdout(stream), patch("urllib.request.urlopen", side_effect=provider) as send:
+                self.assertEqual(main(args), 3)
+            send.assert_called_once()
+            self.assertEqual(out.read_text(), "pre-existing evidence")
+            error = json.loads(stream.getvalue())["error"]
+            self.assertEqual(error["code"], "incomplete_stage_output")
+            self.assertEqual(error["receipt_write_error"]["code"], "output_exists")
+            self.assertEqual(error["receipt"]["calls_made"], 1)
+            self.assertEqual(error["receipt"]["budget"]["attempts"][0]["finish_reason"], "length")
+            self.assertNotIn("PRIVATE_OUTPUT", stream.getvalue())
+            with redirect_stdout(io.StringIO()), patch("urllib.request.urlopen") as send:
+                self.assertEqual(main(args), 3)
+            send.assert_not_called()
+
+    def test_completed_plan_remains_available_if_receipt_storage_fails(self):
+        from contextlib import redirect_stdout
+        from manager_sensei.cli import main
+
+        with TemporaryDirectory() as td:
+            cfg, req, out = (Path(td) / name for name in ("planner.json", "request.json", "receipt.json"))
+            request = _request()
+            brief = _pm_brief(request)
+            arch = _arch(request, brief)
+            cfg.write_text(json.dumps(CFG))
+            req.write_text(json.dumps(request))
+            args = ["initiative", "plan", "--proposal-source", "model", "--input", str(req),
+                    "--planner-config", str(cfg), "--plan-receipt-out", str(out), "--json"]
+            replies = [io.BytesIO(json.dumps({"message": {"content": json.dumps(doc)},
+                                              "done_reason": "stop"}).encode())
+                       for doc in (brief, arch, _delivery(request, arch))]
+            stream = io.StringIO()
+            with redirect_stdout(stream), patch("urllib.request.urlopen", side_effect=replies) as send, patch(
+                "manager_sensei.initiative_cli.write_render_exclusive", side_effect=OSError("storage unavailable"),
+            ):
+                self.assertEqual(main(args), 4)
+            response = json.loads(stream.getvalue())
+            self.assertFalse(response["ok"])
+            self.assertEqual(response["error"]["code"], "local_operation_failed")
+            self.assertTrue(response["data"]["valid"])
+            self.assertIsNotNone(response["data"]["draft"]["compiled_plan"])
+            self.assertEqual(response["data"]["receipt"]["calls_made"], 3)
+            self.assertEqual(send.call_count, 3)
+            self.assertFalse(out.exists())
+
     def test_cli_writes_redacted_hold_receipt_without_repair(self):
         from contextlib import redirect_stdout
         from manager_sensei.cli import main
@@ -260,14 +375,16 @@ class PlannerOperations(NativePlannerFixtureCase):
 
             def read1(self, n):
                 now[0] += 1
-                return super().read1(min(n, 30))
+                chunk = super().read1(min(n, 30))
+                self.length -= len(chunk)
+                return chunk
 
         route = resolve_stage_routes(CFG, env={}, require_credentials=False)["product"]
         raw = b'{"message": {"content": "{}"}, "done": true}'
         for remaining in (0, 12):
             waits.clear()
             stream = Stream(raw)
-            stream.length = remaining
+            stream.length = len(raw) + remaining
             with patch("time.monotonic", side_effect=lambda: now[0]), patch(
                 "urllib.request.urlopen", return_value=stream,
             ):
@@ -351,6 +468,11 @@ class PlannerOperations(NativePlannerFixtureCase):
                     run_model_planner(_request(), planner_config=CFG, transport=HttpStageTransport(env={}),
                                       attempt_journal=PlannerAttemptJournal(path, binding={}, context_sha="a" * 64))
                 self.assertEqual(retry.exception.code, "planner_attempt_uncertain")
+                restored = retry.exception.receipt["budget"]
+                self.assertEqual(restored["bytes_received"], len(prefix + tail))
+                attempt, = restored["attempts"]
+                self.assertEqual(attempt["response_sha256"], row["wire"]["response_sha256"])
+                self.assertTrue(attempt["response_is_prefix"])
                 self.assertEqual(send.call_count, 1)
 
     def test_remaining_deadline_bounds_send_and_late_results_do_not_repair(self):

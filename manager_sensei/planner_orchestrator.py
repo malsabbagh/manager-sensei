@@ -1255,11 +1255,16 @@ def run_model_planner(
         and isinstance(prior_draft.get("stages"), dict)
     ), "invalid_contract", "Expected a frozen planner draft with a stage map.")
     prior_stages = (prior_draft or {}).get("stages", {})
+    completed = prior_draft is not None and (
+        prior_draft.get("compiled_plan") is not None or prior_draft.get("effective_plan_digest") is not None
+    )
     stale = set()
     for st in stages_to_visit:
-        prior = prior_stages.get(st.stage_id)
-        if prior is None:
+        # A held draft can legitimately stop before downstream stages. A
+        # compiled draft must account for every stage, even optional skips.
+        if st.stage_id not in prior_stages and not completed:
             continue
+        prior = prior_stages.get(st.stage_id)
         valid_evidence = isinstance(prior, dict) and prior.get("stage") == st.stage_id and _has_replay_evidence(prior)
         method_changed = st.builtin and isinstance(prior, dict) and (
             prior.get("method_selection_sha256") != _method_selection_digest(workflow.method_selections.get(st.stage_id))

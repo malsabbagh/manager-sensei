@@ -208,8 +208,10 @@ Supply positive overrides in the intake's `limits` object. The original
 top-level `max_handoffs` and `per_task_attempts` spellings remain valid.
 Conflicting values are refused. The intake can tighten `input_bytes`,
 `artifact_bytes` and `artifacts_per_receipt` within their protocol maxima.
-Receipt validation uses the plan revision that issued the request. Required
-artifacts must fit. Optional exclusions appear in the receipt.
+Receipt validation uses the plan revision that issued the request. For
+older handoffs without a revision field, Manager looks up the last plan
+revision event before the handoff. Required artifacts must fit. Optional
+exclusions appear in the receipt.
 
 Model-based `single_story` planning accepts multiple requirements for one
 story. Explicit mapping worksheets retain their multi-story contract.
@@ -288,6 +290,14 @@ selection, budget or incomplete replay record holds for inspection. Pass
 `--replan-changed-stages` with the draft only when a new call is intended.
 An answer to a recorded open question can resume the affected stage with
 its saved settings. Changing those settings still requires explicit replanning.
+A held draft can resume stages it never reached. A compiled draft with
+missing stage evidence holds before any new dispatch.
+
 `--plan-receipt-out` retains accounting for a dispatch hold as well as for a
 successful run. The receipt contains measured bytes, finish state and
-available usage without the raw provider answer.
+available usage without the raw provider answer. An existing destination
+stops the command before dispatch. If the exclusive write fails later,
+the CLI retains the original hold in `error`, with `error.receipt` and
+`error.receipt_write_error`. For an already returned planner result,
+the CLI reports the write failure and keeps the result in `data`.
+Preserve that response before considering any further calls.

@@ -165,6 +165,27 @@ class InitiativeProfileAndProvenanceTests(unittest.TestCase):
 
 
 class InitiativeExecutionFlowTests(unittest.TestCase):
+    def test_legacy_handoff_uses_issuing_revision_not_later_limits(self):
+        from manager_sensei.initiative_exec import _validate_receipt_binding
+
+        with TemporaryDirectory() as tmp, closing(InitiativeJournal(Path(tmp) / "j.db", create=True)) as j:
+            plan = json.loads((EXAMPLES / "notes-initiative-plan.json").read_text(encoding="utf-8"))
+            plan["limits"].update(artifact_bytes=32, artifacts_per_receipt=2)
+            plan = plan_with_git_source(plan, Path(tmp) / "checkout")
+            j.admit(plan, "cmd-admit", expected_seq=0, trusted_profiles=KNOWN_INITIATIVE_PROFILES)
+            advance_initiative(j, command_id="adv", expected_seq=1, handoff_id="H-base", step="baseline")
+            row = j.db.execute("SELECT * FROM handoff WHERE handoff_id='H-base'").fetchone()
+            legacy = json.loads(row["request_json"])
+            del legacy["plan_revision"]
+            receipt = _rcpt("qa", "H-base", ob="OB-baseline", purpose="qualify_route", gate_stage="baseline")
+            later = dict(plan, limits=dict(plan["limits"], artifact_bytes=16, artifacts_per_receipt=1))
+            with mock.patch.object(j, "_active_plan_locked", return_value=(later, {})):
+                _validate_receipt_binding(j, row, legacy, receipt, sha(receipt))
+                receipt["artifacts"][0]["bytes"] = 33
+                with self.assertRaises(Refusal) as caught:
+                    _validate_receipt_binding(j, row, legacy, receipt, sha(receipt))
+                self.assertEqual(caught.exception.code, "evidence_bound_exceeded")
+
     def test_receipt_honors_authored_artifact_bounds_before_promotion(self):
         with TemporaryDirectory() as tmp, closing(InitiativeJournal(Path(tmp) / "j.db", create=True)) as j:
             plan = json.loads((EXAMPLES / "notes-initiative-plan.json").read_text(encoding="utf-8"))

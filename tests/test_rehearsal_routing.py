@@ -130,6 +130,41 @@ class RehearsalRoutingTests(unittest.TestCase):
                 self.assertEqual(len({p for pair in launches for p in pair}), 8)
                 self.assertEqual(budget.metrics([])["child_upstream_calls"], [1, None, 1, None])
 
+    def test_review_history_distinguishes_missing_partial_and_complete_file_bytes(self):
+        import hashlib
+        from manager_sensei.rehearsal_limits import ProviderBudget, read_review, review_output_paths
+        from test_native_receipt_adapters import _review_outcome, _review_result
+
+        candidate = _review_outcome()
+        budget = ProviderBudget()
+        request = {
+            "request_id": "R1",
+            "candidate": {"base_sha": candidate["base_sha"], "head_sha": candidate["head_sha"],
+                          "diff_sha256": "c" * 64},
+            "inventory": {"paths": ["src/app.py"], "hunks": [{"path": "src/app.py", "index": 0}]},
+        }
+        good = json.dumps(_review_result(comments=[]), indent=2).encode()
+        outcome = json.dumps(candidate, indent=2).encode()
+        with tempfile.TemporaryDirectory() as td:
+            for raw, status in ((None, "missing"), (b'{"value":"private-fragment', "invalid_json"),
+                                (b"[]", "not_object"), (good, "parsed")):
+                result_path, outcome_path = review_output_paths(Path(td), "R1")
+                if raw is not None:
+                    result_path.write_bytes(raw)
+                outcome_path.write_bytes(outcome)
+                budget.consume("review", "R1")
+                receipt, *_ = read_review(request, result=result_path, outcome=outcome_path,
+                                          exit_code=0, budget=budget, redact=str)
+                history = budget.review_history[-1]
+                self.assertEqual(history["result_artifact"]["status"], status)
+                self.assertEqual(history["result_artifact"]["name"], result_path.name)
+                self.assertEqual(history["outcome_artifact"]["name"], outcome_path.name)
+                self.assertEqual(history["outcome_artifact"]["status"], "parsed")
+                self.assertEqual(history["outcome_sha256"], hashlib.sha256(outcome).hexdigest())
+                self.assertEqual(history["result_sha256"], hashlib.sha256(raw).hexdigest() if raw is not None else None)
+                self.assertNotIn("private-fragment", json.dumps(history))
+                self.assertEqual(receipt["verdict"], "approved" if status == "parsed" else "incomplete")
+
     def test_child_usage_is_not_inferred_from_launch_counts(self):
         for script in ("examples/notes-rehearsal/stage2_driver.py", "examples/pilot-106/run_pilot_106.py"):
             with self.subTest(script=script):

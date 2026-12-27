@@ -281,7 +281,7 @@ def _cmd_plan(args) -> tuple[dict, int]:
     )
     if args.proposal_source == "model":
         from .core import canonical
-        from .planner_contracts import PlannerDispatchHold
+        from .planner_contracts import PlannerDispatchHold, PlannerReceiptWriteError
         from .planner_orchestrator import run_model_planner
 
         planner_cfg = load(args.planner_config) if args.planner_config is not None else {}
@@ -300,12 +300,22 @@ def _cmd_plan(args) -> tuple[dict, int]:
             args.prior_draft,
         )
 
-        def write_receipt(receipt: dict) -> None:
-            if args.plan_receipt_out:
+        if args.plan_receipt_out and Path(args.plan_receipt_out).exists():
+            raise Refusal("output_exists", "The requested plan receipt already exists. No dispatch.", 3)
+
+        def write_receipt(receipt: dict) -> Refusal | None:
+            if not args.plan_receipt_out:
+                return None
+            try:
                 write_render_exclusive(
                     args.plan_receipt_out, canonical(receipt).decode("utf-8") + "\n",
                     protected_paths=model_protected,
                 )
+            except Refusal as exc:
+                return exc
+            except OSError:
+                return Refusal("local_operation_failed", "Could not save the plan receipt. Preserve the CLI result.", 4)
+            return None
 
         try:
             result, exit_code = run_model_planner(
@@ -321,9 +331,13 @@ def _cmd_plan(args) -> tuple[dict, int]:
                 replan_changed_stages=bool(args.replan_changed_stages),
             )
         except PlannerDispatchHold as exc:
-            write_receipt(exc.receipt)
+            failure = write_receipt(exc.receipt)
+            if failure is not None:
+                exc.receipt_write_error = {"code": failure.code, "message": failure.message}
             raise
-        write_receipt(result["receipt"])
+        failure = write_receipt(result["receipt"])
+        if failure is not None:
+            raise PlannerReceiptWriteError(failure, result)
         if result.get("valid") and isinstance(result.get("plan"), dict):
             summary = render_summary_markdown(result["plan"])
             result["summary_markdown"] = summary

@@ -242,10 +242,14 @@ def main(argv=None):
         result = {"schema": "sensei.manager.command/1.0", "command": cmd, "ok": False,
                   "error": {"code": exc.code, "message": exc.message}}
         if cmd == "initiative":
-            from .planner_contracts import PlannerDispatchHold
+            from .planner_contracts import PlannerDispatchHold, PlannerReceiptWriteError
 
             if isinstance(exc, PlannerDispatchHold):
                 result["error"]["receipt"] = exc.receipt
+                if exc.receipt_write_error is not None:
+                    result["error"]["receipt_write_error"] = exc.receipt_write_error
+            elif isinstance(exc, PlannerReceiptWriteError):
+                result["data"] = exc.result
     except (OSError, sqlite3.Error) as exc:
         exit_code = 4
         result = {"schema": "sensei.manager.command/1.0", "command": cmd, "ok": False,

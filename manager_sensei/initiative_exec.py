@@ -585,15 +585,22 @@ def _validate_receipt_binding(
         require(rec_stage == gate_stage, "receipt_mismatch", f"Receipt gate_stage {rec_stage!r} != expected {gate_stage!r}.", 3)
 
     from .initiative_profiles import validate_evidence_bounds, verify_build_provenance
-    # Use the admitted revision that issued the handoff, including on recovery.
-    # Legacy revisions could vary handoff counts but shared the artifact limits.
+    # A pre-revision handoff can outlive its issuing plan. Recover that plan
+    # from the last revision event before dispatch, never from today's limits.
     if "plan_revision" in req_doc:
-        row = journal.db.execute("SELECT plan_json FROM plan_revision WHERE plan_revision=?",
-                                 (req_doc["plan_revision"],)).fetchone()
-        require(row is not None, "journal_corrupt", "Handoff plan revision is missing.", 3)
-        limits = json.loads(row["plan_json"])["limits"]
+        revision = req_doc["plan_revision"]
     else:
-        limits = journal._active_plan_locked()[0]["limits"]
+        event = journal.db.execute(
+            "SELECT payload_json FROM event WHERE seq < ? AND kind IN "
+            "('initiative.admit.v1', 'initiative.approve.v1', 'initiative.supersede.v1') "
+            "ORDER BY seq DESC LIMIT 1", (hrow["created_seq"],),
+        ).fetchone()
+        require(event is not None, "journal_corrupt", "Handoff has no issuing revision event.", 3)
+        revision = json.loads(event["payload_json"]).get("plan_revision")
+    require(type(revision) is int and revision > 0, "journal_corrupt", "Invalid handoff plan revision.", 3)
+    row = journal.db.execute("SELECT plan_json FROM plan_revision WHERE plan_revision=?", (revision,)).fetchone()
+    require(row is not None, "journal_corrupt", "Handoff plan revision is missing.", 3)
+    limits = json.loads(row["plan_json"])["limits"]
     bounds = validate_evidence_bounds(receipt, limits=limits)
     info = {"dropped_optional": bounds["dropped_optional"]} if bounds["dropped_optional"] else {}
     if hrow["purpose"] in _RELEASE_PURPOSES and isinstance(receipt.get("build_provenance"), dict):

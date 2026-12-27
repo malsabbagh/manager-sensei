@@ -95,9 +95,11 @@ the entire response reservation. Each response consumes only its measured
 bytes. A read stops at the limit plus one detection byte. The receipt marks a
 prefix digest separately from a complete response digest. The transport uses
 the lesser of the per-call timeout and the remaining run time. Manager
-rechecks the remaining time after recording the pre-send marker, between
-body reads and before accepting the response. If the time expires before
-transmission, the unsent attempt consumes no call or byte allowance.
+carries the same absolute deadline through request setup. It rechecks time
+after recording the pre-send marker, immediately before opening the HTTP
+connection, between body reads and before accepting the response. If time
+expires before entering the HTTP client, the confirmed unsent attempt
+consumes no call or byte allowance.
 
 These deadlines govern dispatch and acceptance. Python's synchronous HTTP
 client uses socket inactivity timeouts. Name resolution, connection setup,

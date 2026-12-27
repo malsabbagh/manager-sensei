@@ -1,6 +1,7 @@
 """Shared accounting for the two bounded Manager rehearsal graphs."""
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -185,14 +186,25 @@ def review_output_paths(work_dir: Path, review_id: str) -> tuple[Path, Path]:
     return work_dir / f"{prefix}-cli-result.json", work_dir / f"{prefix}-cli-outcome.json"
 
 
-def _read_object(path: Path) -> dict[str, Any] | None:
-    if not path.is_file():
-        return None
+def _read_object(path: Path) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    """Identify the exact launch bytes, including a malformed or partial file."""
+    artifact = {"name": path.name, "sha256": None, "bytes": None}
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
+        if not path.is_file():
+            return None, {**artifact, "status": "not_file" if path.exists() else "missing"}
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return None, {**artifact, "status": "missing"}
+    except OSError:
+        return None, {**artifact, "status": "unreadable"}
+    artifact.update(sha256=hashlib.sha256(raw).hexdigest(), bytes=len(raw))
+    try:
+        value = json.loads(raw.decode("utf-8"))
     except (ValueError, RecursionError):
-        return None
-    return value if isinstance(value, dict) else None
+        return None, {**artifact, "status": "invalid_json"}
+    if not isinstance(value, dict):
+        return None, {**artifact, "status": "not_object"}
+    return value, {**artifact, "status": "parsed"}
 
 
 def read_review(
@@ -201,7 +213,8 @@ def read_review(
     """Reconcile native status, coverage, usage and complete redacted feedback."""
     from .native_receipt_adapters import import_native_review_receipt
 
-    result_doc, outcome_doc = _read_object(result), _read_object(outcome)
+    result_doc, result_artifact = _read_object(result)
+    outcome_doc, outcome_artifact = _read_object(outcome)
     budget.record_child(outcome_doc)
     candidate, inventory = request["candidate"], request["inventory"]
     receipt = import_native_review_receipt(
@@ -230,8 +243,8 @@ def read_review(
         findings.append({k: item[k] for k in ("fingerprint", "path", "severity", "blocking", "status")})
     budget.review_history.append({
         "review_id": request["request_id"], "request_sha256": sha(request),
-        "result_sha256": sha(result_doc) if result_doc is not None else None,
-        "outcome_sha256": sha(outcome_doc) if outcome_doc is not None else None,
+        "result_sha256": result_artifact["sha256"], "outcome_sha256": outcome_artifact["sha256"],
+        "result_artifact": result_artifact, "outcome_artifact": outcome_artifact,
         "verdict": receipt["verdict"], "coverage_complete": receipt["coverage_complete"],
         "feedback_coverage": feedback_coverage(feedback), "blocking_feedback": feedback,
         "upstream_calls": budget.child_usage[-1], "allowance": budget.child_allowances[-1],

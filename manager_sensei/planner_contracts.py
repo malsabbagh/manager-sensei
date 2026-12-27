@@ -11,7 +11,7 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlparse
 
 from .core import COMMIT, HEX, Refusal, closed, require, sha
@@ -142,11 +142,20 @@ class PlannerDispatchHold(Refusal):
 
     def __init__(self, refusal: Refusal, *, stage: str, budget: PlannerBudget):
         super().__init__(refusal.code, refusal.message, refusal.exit_code)
+        self.receipt_write_error: dict[str, str] | None = None
         self.receipt = {
             "schema": PLANNER_RUN_RECEIPT_SCHEMA, "status": "held", "held_at_stage": stage,
             "reason": refusal.code, "calls_made": budget.calls_used,
             "budget": budget.snapshot(), "delivery_authorized": False,
         }
+
+
+class PlannerReceiptWriteError(Refusal):
+    """A completed planner result remains available when its receipt cannot be saved."""
+
+    def __init__(self, refusal: Refusal, result: dict[str, Any]):
+        super().__init__(refusal.code, refusal.message, refusal.exit_code)
+        self.result = result
 
 
 @dataclass(frozen=True)
@@ -169,6 +178,8 @@ class ResolvedStageRoute:
     run_max_calls: int | None = None
     max_calls: int | None = None
     max_retries: int | None = None
+    # Per-attempt monotonic time. Excluded from durable configuration identity.
+    dispatch_deadline: float | None = field(default=None, repr=False, compare=False)
 
     def operations(self, budget: PlannerBudget, default_retries: int = 1) -> dict[str, Any]:
         sources = dict(self.route_sources)
@@ -208,6 +219,14 @@ class ResolvedStageRoute:
     def public_summary(self) -> dict[str, str]:
         """Return non-secret route metadata safe for receipts and diagnostics."""
         return {"provider": self.provider, "model": self.model}
+
+
+@dataclass(frozen=True)
+class DispatchWindow:
+    index: int
+    started: float
+    deadline: float
+    cancel_unsent: Callable[[], None]
 
 
 @dataclass
@@ -299,23 +318,31 @@ class PlannerBudget:
             )
 
     def record_attempt(self, *, request_bytes: int) -> int:
-        index, _ = self.begin_dispatch(request_bytes=request_bytes, timeout_seconds=self.stage_timeout_seconds)
-        return index
+        return self.begin_dispatch(request_bytes=request_bytes, timeout_seconds=self.stage_timeout_seconds).index
 
-    def begin_dispatch(self, *, request_bytes: int, timeout_seconds: float) -> tuple[int, float]:
+    def begin_dispatch(self, *, request_bytes: int, timeout_seconds: float) -> DispatchWindow:
         self.check_before_call(request_bytes=request_bytes)
         index = self.calls_used + 1
-        cancel = self.before_dispatch(index, request_bytes) if self.before_dispatch else None
-        # Persisting the marker can itself consume the last of the deadline.
-        # Only this pre-transport branch can confirm that nothing was sent.
-        timeout = min(self.remaining_seconds, timeout_seconds)
-        if timeout <= 0:
-            if cancel is not None:
-                cancel()
+        clear_marker = self.before_dispatch(index, request_bytes) if self.before_dispatch else None
+        # The same absolute deadline covers the marker, request setup and I/O.
+        started = time.monotonic()
+        run_deadline = self._started_at + self.max_total_seconds - self.restored_elapsed_seconds
+        deadline = min(run_deadline, started + timeout_seconds)
+        if deadline <= started:
+            if clear_marker is not None:
+                clear_marker()
             raise Refusal("budget_exceeded", "No dispatch time remains.", 3)
         self.calls_used = index
         self.bytes_sent += request_bytes
-        return index, timeout
+
+        def cancel_unsent() -> None:
+            # Only the transport's pre-I/O refusal proves that it did not send.
+            if clear_marker is not None:
+                clear_marker()
+            self.calls_used -= 1
+            self.bytes_sent -= request_bytes
+
+        return DispatchWindow(index, started, deadline, cancel_unsent)
 
     def record_response(self, *, response_bytes: int) -> None:
         require(type(response_bytes) is int and response_bytes >= 0, "invalid_contract",

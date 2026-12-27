@@ -138,6 +138,13 @@ def _extract_cost_or_none(value: Any) -> float | None:
     return None
 
 
+class _DeadlineBeforeSend(Refusal):
+    """Issued only before entering the network, never for an ambiguous timeout."""
+
+    def __init__(self) -> None:
+        super().__init__("budget_exceeded", "The deadline expired before transmission. No request sent.", 3)
+
+
 class HttpStageTransport:
     """Pure-stdlib HTTP JSON transport supporting Ollama and OpenAI-compatible APIs."""
 
@@ -169,10 +176,14 @@ class HttpStageTransport:
             headers=headers,
             method="POST",
         )
-        deadline = time.monotonic() + route.timeout_seconds
         buffer = bytearray()
+        now = time.monotonic()
+        deadline = route.dispatch_deadline if route.dispatch_deadline is not None else now + route.timeout_seconds
+        wait = min(route.timeout_seconds, deadline - now)
+        if wait <= 0:
+            raise _DeadlineBeforeSend()
         try:
-            with urllib.request.urlopen(req, timeout=route.timeout_seconds) as resp:
+            with urllib.request.urlopen(req, timeout=wait) as resp:
                 # read1 yields between socket reads, so a trickling stream cannot
                 # renew the whole deadline by repeatedly returning small chunks.
                 while len(buffer) <= max_response_bytes:
@@ -431,22 +442,32 @@ def invoke_stage_call(
     wire_bytes = canonical(_build_request_body(route, messages))
     request_bytes = len(wire_bytes)
 
-    # Step 4: budget check + record attempt before transmission.
-    call_index, timeout = budget.begin_dispatch(request_bytes=request_bytes, timeout_seconds=route.timeout_seconds)
-    started = time.monotonic()
+    # Compute durable evidence before reserving the send. The HTTP adapter
+    # receives the absolute deadline so preparation cannot renew its timeout.
     evidence = {
-        "stage": stage, "attempt": attempt, "call_index": call_index,
+        "stage": stage, "attempt": attempt,
         "execution_sha256": route.execution_sha256(budget),
         "request_sha256": hashlib.sha256(wire_bytes).hexdigest(), "request_bytes": request_bytes,
         "message_content_bytes": sum(len(m["content"].encode("utf-8")) for m in messages),
         "projected_fields_digest": projected_fields_digest,
-        "reserved_response_bytes": budget.max_response_bytes, "dispatch_timeout_seconds": timeout,
+        "reserved_response_bytes": budget.max_response_bytes,
         "finish_reason": "unknown", "elapsed_seconds": 0.0,
     }
+    window = budget.begin_dispatch(request_bytes=request_bytes, timeout_seconds=route.timeout_seconds)
+    started = window.started
+    timeout = window.deadline - started
+    evidence.update(call_index=window.index, dispatch_timeout_seconds=timeout)
     budget.attempts.append(evidence)
     try:
-        resp = transport.call(replace(route, timeout_seconds=timeout), messages,
-                              max_response_bytes=budget.max_response_bytes)
+        remaining = window.deadline - time.monotonic()
+        if remaining <= 0:
+            raise _DeadlineBeforeSend()
+        dispatch_route = replace(route, timeout_seconds=remaining, dispatch_deadline=window.deadline)
+        resp = transport.call(dispatch_route, messages, max_response_bytes=budget.max_response_bytes)
+    except _DeadlineBeforeSend:
+        budget.attempts.pop()
+        window.cancel_unsent()
+        raise
     except Refusal as exc:
         evidence.update(error_code=exc.code, elapsed_seconds=round(time.monotonic() - started, 4))
         if isinstance(exc.__cause__, urllib.error.HTTPError):

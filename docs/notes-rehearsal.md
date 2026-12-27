@@ -134,10 +134,12 @@ never infers a single upstream call from a launch.
 
 Each required comment retains its complete redacted text and occurrence ID.
 Each launch uses fresh result and outcome paths, including when a work
-directory and review ID are reused. The review history binds the request,
-result and outcome digests. Missing or
-partial output holds even after a zero process exit. An explicit empty list
-can pass only with complete matching coverage and the required verdict.
+directory and review ID are reused. The review history records each
+artifact's filename, parse status, measured byte count and digest of the
+exact bytes read. Missing and unreadable files have no digest. A malformed
+file retains its digest. Missing or partial output holds even after a zero
+process exit. An explicit empty list can pass only with complete matching
+coverage and the required verdict.
 
 Use `--max-coder-request-bytes` to bound the serialized request locally. By
 default Manager sends a single complete packet and sets no extra request
