@@ -208,11 +208,10 @@ class PlannerAttemptJournal:
             nonlocal response_seen
             entries[key]["wire"] = evidence
             response_seen = evidence["finish_reason"] != "interrupted_http_body"
-            if not response_seen:
-                # A read failure is not a settled provider response. Retain
-                # observed bytes without changing the possibly_sent state.
-                entries[key]["response_bytes"] = evidence["response_bytes"]
-                self._persist()
+            # Preserve the observed wire identity before classification. A
+            # durable outcome is still required to settle this possibly_sent call.
+            entries[key]["response_bytes"] = evidence["response_bytes"]
+            self._persist()
 
         budget.before_dispatch = before_send
         budget.response_returned = response_returned

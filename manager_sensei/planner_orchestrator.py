@@ -1022,6 +1022,7 @@ def run_model_planner(
         raise refusal
 
     check_capacity(norm["plan_limits"])
+    intake_limits_sha = sha(norm["plan_limits"]["effective"])
     # Normalize requirements to strings list if dict form was supplied.
     norm_reqs = list(norm["supplied_requirements"])
     norm["requirements"] = norm_reqs
@@ -1059,7 +1060,7 @@ def run_model_planner(
     ) -> dict[str, Any]:
         record.update(
             stage=st.stage_id, profile_sha256=st.profile_sha256,
-            execution_sha256=st.route.execution_sha256(budget),
+            execution_sha256=st.route.execution_sha256(budget), intake_limits_sha256=intake_limits_sha,
             prompt_source=st.prompt_source, prompt_version=st.prompt_version, prompt_sha256=st.prompt_sha256,
         )
         if receipt is not None:
@@ -1270,7 +1271,8 @@ def run_model_planner(
             prior.get("method_selection_sha256") != _method_selection_digest(workflow.method_selections.get(st.stage_id))
         )
         if (not valid_evidence or method_changed or prior.get("profile_sha256") != st.profile_sha256
-                or prior.get("execution_sha256") != st.route.execution_sha256(budget)):
+                or prior.get("execution_sha256") != st.route.execution_sha256(budget)
+                or prior.get("intake_limits_sha256") != intake_limits_sha):
             require(replan_changed_stages or resume_stage == st.stage_id,
                     "planner_replay_context_changed",
                     f"Stage {st.stage_id!r} has changed execution settings or incomplete replay evidence. "
@@ -1632,6 +1634,8 @@ def run_model_planner(
                 or prior.get("route") != st.route.public_summary()
                 or not _has_replay_evidence(prior)
                 or prior.get("profile_sha256") != st.profile_sha256
+                or prior.get("execution_sha256") != st.route.execution_sha256(budget)
+                or prior.get("intake_limits_sha256") != intake_limits_sha
                 or any(dep in invalidated for dep in st.dependencies)
             ):
                 invalidated.add(st.stage_id)

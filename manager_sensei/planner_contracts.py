@@ -323,12 +323,12 @@ class PlannerBudget:
     def begin_dispatch(self, *, request_bytes: int, timeout_seconds: float) -> DispatchWindow:
         self.check_before_call(request_bytes=request_bytes)
         index = self.calls_used + 1
-        clear_marker = self.before_dispatch(index, request_bytes) if self.before_dispatch else None
         # The same absolute deadline covers the marker, request setup and I/O.
         started = time.monotonic()
         run_deadline = self._started_at + self.max_total_seconds - self.restored_elapsed_seconds
         deadline = min(run_deadline, started + timeout_seconds)
-        if deadline <= started:
+        clear_marker = self.before_dispatch(index, request_bytes) if self.before_dispatch else None
+        if deadline <= time.monotonic():
             if clear_marker is not None:
                 clear_marker()
             raise Refusal("budget_exceeded", "No dispatch time remains.", 3)

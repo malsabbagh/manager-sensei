@@ -37,7 +37,7 @@ if str(REPO_ROOT) not in sys.path:
 from manager_sensei.core import Refusal
 from manager_sensei.hosted_rehearsal import LiveRehearsal, ReviewInvocation, child_environment, redact_report
 from manager_sensei.rehearsal_limits import (
-    DEFAULT_MAX_PROVIDER_CALLS, STAGE2_RETRIES, ProviderBudget, feedback_coverage, read_review,
+    DEFAULT_MAX_PROVIDER_CALLS, STAGE2_RETRIES, ProviderBudget, feedback_coverage, read_review, run_review_child,
     require_approved_review, review_output_paths,
 )
 from manager_sensei.rehearsal_routing import (
@@ -490,8 +490,8 @@ def _build_and_validate_review(
         out_json, out_outcome = review_output_paths(work_dir, review_id)
         budget.consume("review", f"review-{review_id}", review_allowance=req_envelope["budget"]["max_calls"])
         cli_calls = 1
-        rev_proc = _run_cmd(
-            [
+        exit_code = run_review_child(
+            _run_cmd, [
                 review_bin,
                 "--diff", str(patch_path),
                 *review_cli_route_args(review_route),
@@ -503,11 +503,11 @@ def _build_and_validate_review(
                 "--exit-semantics", "operational",
                 "--allow-unqualified-profile",
             ],
+            request=req_envelope, result=out_json, outcome=out_outcome, budget=budget,
             cwd=repo,
             env=review.environment(),
             timeout=review_route.timeout_seconds,
         )
-        exit_code = rev_proc.returncode
         native_import, raw_review_summary, findings, blocking_feedback, feedback_paths = read_review(
             req_envelope, result=out_json, outcome=out_outcome, exit_code=exit_code,
             budget=budget, redact=review.redact,

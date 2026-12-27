@@ -178,6 +178,8 @@ class InitiativeExecutionFlowTests(unittest.TestCase):
             legacy = json.loads(row["request_json"])
             del legacy["plan_revision"]
             receipt = _rcpt("qa", "H-base", ob="OB-baseline", purpose="qualify_route", gate_stage="baseline")
+            receipt["artifacts"][0]["bytes"] = 32
+            receipt["artifacts"].append({"kind": "details", "bytes": 16, "sha256": "f" * 64})
             later = dict(plan, limits=dict(plan["limits"], artifact_bytes=16, artifacts_per_receipt=1))
             with mock.patch.object(j, "_active_plan_locked", return_value=(later, {})):
                 _validate_receipt_binding(j, row, legacy, receipt, sha(receipt))
@@ -208,7 +210,15 @@ class InitiativeExecutionFlowTests(unittest.TestCase):
                     limits=dict(plan["limits"], artifacts_per_receipt=2),
                 )
                 self.assertEqual(bounds["dropped_optional"], dropped)
-            receipt["optional_captures"] = [dict(artifact, kind="preview", bytes=33)]
+            preview = dict(artifact, kind="preview", bytes=32)
+            optional = [dict(preview, kind="too_big", bytes=33), preview, dict(preview, kind="overflow")]
+            bounds = validate_evidence_bounds(
+                dict(receipt, optional_captures=optional), limits=dict(plan["limits"], artifacts_per_receipt=2),
+            )
+            self.assertEqual(bounds["dropped_optional"], ["too_big", "overflow"])
+            self.assertEqual(bounds["optional_captures"], [preview])
+            self.assertEqual(bounds["optional_count"], 1)
+            receipt["optional_captures"] = [preview]
             accepted = record_initiative_receipt(j, command_id="rec", expected_seq=adv["seq"],
                                                  handoff_id="H-base", receipt=receipt)
             self.assertEqual(accepted["dropped_optional"], ["preview"])

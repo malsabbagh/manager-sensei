@@ -156,6 +156,24 @@ def _responses():
 
 
 class PlannerAttemptCrashTest(NativePlannerFixtureCase):
+    def test_complete_wire_evidence_survives_crash_before_outcome(self):
+        with TemporaryDirectory() as tmp, _LoopbackPlannerServer(_responses()) as server:
+            base = Path(tmp)
+            _, bound, args = _fixture(base, server.endpoint)
+            pending = _cli(*args, base=base, mode="response_not_committed")
+            self.assertEqual(pending.returncode, 73, pending.stdout + pending.stderr)
+            path = Path(bound["run_dir"]) / "checkpoints" / "planner-attempts.json"
+            row = json.loads(path.read_text())["attempts"]["product:1"]
+            self.assertEqual(row["state"], "possibly_sent")
+            self.assertNotIn("artifact", row)
+            self.assertGreater(row["response_bytes"], 0)
+            self.assertEqual(row["response_bytes"], row["wire"]["response_bytes"])
+            self.assertRegex(row["wire"]["response_sha256"], r"^[0-9a-f]{64}$")
+            resumed = _cli(*args, base=base)
+            self.assertEqual(resumed.returncode, 3, resumed.stdout + resumed.stderr)
+            self.assertEqual(json.loads(resumed.stdout)["error"]["code"], "planner_attempt_uncertain")
+            self.assertEqual(server.counts, {"product": 1})
+
     def test_native_boundaries_after_hard_exit(self):
         for mode, expected_first, hold, expected_new in (
             ("before_reservation", {}, False, 3),

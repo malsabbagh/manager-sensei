@@ -95,7 +95,8 @@ the entire response reservation. Each response consumes only its measured
 bytes. A read stops at the limit plus one detection byte. The receipt marks a
 prefix digest separately from a complete response digest. The transport uses
 the lesser of the per-call timeout and the remaining run time. Manager
-carries the same absolute deadline through request setup. It rechecks time
+starts the per-call clock before writing the pre-send marker and carries
+the same absolute deadline through request setup. It rechecks time
 after recording the pre-send marker, immediately before opening the HTTP
 connection, between body reads and before accepting the response. If time
 expires before entering the HTTP client, the confirmed unsent attempt
@@ -106,7 +107,9 @@ client uses socket inactivity timeouts. Name resolution, connection setup,
 header reads and a single blocking read can outlast the deadline. The
 command may therefore return later, but a late response cannot become an
 accepted plan. An interrupted body read retains its observed byte count
-and prefix digest. A workspace keeps the uncertain attempt on hold.
+and prefix digest. A workspace saves the wire evidence for complete bodies
+as well. Until the stage outcome is durable, recovery holds the attempt
+as `possibly_sent` and will not dispatch it again.
 
 Explicit truncation, incomplete bodies, empty output and invalid provider
 envelopes hold without automatic resubmission. A provider that omits its stop

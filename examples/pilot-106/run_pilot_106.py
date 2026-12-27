@@ -59,7 +59,7 @@ except ImportError:
 from manager_sensei.core import Refusal
 from manager_sensei.hosted_rehearsal import LiveRehearsal, ReviewInvocation, child_environment, redact_report
 from manager_sensei.rehearsal_limits import (
-    DEFAULT_MAX_PROVIDER_CALLS, PILOT_RETRIES, ProviderBudget, feedback_coverage, read_review,
+    DEFAULT_MAX_PROVIDER_CALLS, PILOT_RETRIES, ProviderBudget, feedback_coverage, read_review, run_review_child,
     require_approved_review, review_output_paths,
 )
 from manager_sensei.rehearsal_routing import (
@@ -1503,8 +1503,8 @@ def _run_review(
                 "and one expected POST per case; it does not decide review findings, approval, or restart QA. "
                 + json.dumps(relay_observation, sort_keys=True)
             )
-        rev_proc = _run_cmd(
-            [
+        exit_code = run_review_child(
+            _run_cmd, [
                 review_bin,
                 "--diff", str(patch_path),
                 *review_cli_route_args(review_route),
@@ -1520,11 +1520,11 @@ def _run_review(
                 "--exit-semantics", "operational",
                 "--allow-unqualified-profile",
             ],
+            request=req_env, result=out_json, outcome=out_outcome_json, budget=budget,
             cwd=repo,
             env=review.environment(),
             timeout=review_route.timeout_seconds,
         )
-        exit_code = rev_proc.returncode
         native_import, summary, findings, blocking_feedback, feedback_paths = read_review(
             req_env, result=out_json, outcome=out_outcome_json, exit_code=exit_code,
             budget=budget, redact=review.redact,

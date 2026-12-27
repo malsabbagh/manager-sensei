@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import subprocess
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -207,15 +208,45 @@ def _read_object(path: Path) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     return value, {**artifact, "status": "parsed"}
 
 
+def _review_evidence(
+    request: dict[str, Any], result: Path, outcome: Path, budget: ProviderBudget,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, Any]]:
+    result_doc, result_artifact = _read_object(result)
+    outcome_doc, outcome_artifact = _read_object(outcome)
+    budget.record_child(outcome_doc)
+    return result_doc, outcome_doc, {
+        "review_id": request["request_id"], "request_sha256": sha(request),
+        "result_sha256": result_artifact["sha256"], "outcome_sha256": outcome_artifact["sha256"],
+        "result_artifact": result_artifact, "outcome_artifact": outcome_artifact,
+        "upstream_calls": budget.child_usage[-1], "allowance": budget.child_allowances[-1],
+    }
+
+
+def run_review_child(
+    run_cmd, cmd: list[str], *, request: dict[str, Any], result: Path, outcome: Path,
+    budget: ProviderBudget, **options: Any,
+) -> int:
+    """Keep the timed-out launch's evidence even when no exit status is available."""
+    try:
+        return run_cmd(cmd, **options).returncode
+    except subprocess.TimeoutExpired:
+        _, _, evidence = _review_evidence(request, result, outcome, budget)
+        budget.review_history.append({
+            **evidence, "exit_code": None, "timed_out": True,
+            "verdict": "incomplete", "coverage_complete": False,
+            "feedback_coverage": feedback_coverage([]), "blocking_feedback": [],
+        })
+        budget.check_settled_usage()
+        raise Refusal("review_timeout", "Review timed out. Holding further work without retry.", 3) from None
+
+
 def read_review(
     request: dict[str, Any], *, result: Path, outcome: Path, exit_code: int, budget: ProviderBudget, redact,
 ) -> tuple[dict[str, Any], str, list[dict[str, Any]], list[str], list[str]]:
     """Reconcile native status, coverage, usage and complete redacted feedback."""
     from .native_receipt_adapters import import_native_review_receipt
 
-    result_doc, result_artifact = _read_object(result)
-    outcome_doc, outcome_artifact = _read_object(outcome)
-    budget.record_child(outcome_doc)
+    result_doc, outcome_doc, evidence = _review_evidence(request, result, outcome, budget)
     candidate, inventory = request["candidate"], request["inventory"]
     receipt = import_native_review_receipt(
         result_doc=result_doc, outcome_doc=outcome_doc, exit_code=exit_code,
@@ -242,12 +273,9 @@ def read_review(
             paths.append(item["path"])
         findings.append({k: item[k] for k in ("fingerprint", "path", "severity", "blocking", "status")})
     budget.review_history.append({
-        "review_id": request["request_id"], "request_sha256": sha(request),
-        "result_sha256": result_artifact["sha256"], "outcome_sha256": outcome_artifact["sha256"],
-        "result_artifact": result_artifact, "outcome_artifact": outcome_artifact,
+        **evidence, "exit_code": exit_code, "timed_out": False,
         "verdict": receipt["verdict"], "coverage_complete": receipt["coverage_complete"],
         "feedback_coverage": feedback_coverage(feedback), "blocking_feedback": feedback,
-        "upstream_calls": budget.child_usage[-1], "allowance": budget.child_allowances[-1],
     })
     budget.check_settled_usage()
     summary = redact(str((result_doc or {}).get("summary") or ""))

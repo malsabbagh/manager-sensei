@@ -92,6 +92,53 @@ class RehearsalRoutingTests(unittest.TestCase):
             budget.consume("review", "R3")
         self.assertEqual(budget.metrics([])["child_launches"], 2)
 
+    def test_timeout_holds_and_reconciles_review_artifacts_in_both_drivers(self):
+        import hashlib
+        import subprocess
+        from types import SimpleNamespace
+        from test_native_receipt_adapters import _review_outcome, _review_result
+        from test_pilot_106 import _test_review_binding
+
+        diff = b"deterministic patch"
+        digest = hashlib.sha256(diff).hexdigest()
+        inventory = {"diff_sha256": digest, "paths": ["src/app.py"], "hunks": [{"path": "src/app.py", "index": 0}]}
+        candidate = _review_outcome() | {"provider_calls": 2}
+        outcome = json.dumps(candidate).encode()
+        for script, entry in (("examples/notes-rehearsal/stage2_driver.py", "_build_and_validate_review"),
+                              ("examples/pilot-106/run_pilot_106.py", "_run_review")):
+            module = _module(script)
+            for raw, status in ((b'{"summary":"incomplete data', "invalid_json"),
+                                (json.dumps(_review_result(comments=[])).encode(), "parsed")):
+                with self.subTest(script=script, status=status), tempfile.TemporaryDirectory() as td:
+                    budget = module.ProviderBudget()
+
+                    def child(cmd, **kwargs):
+                        if "--output" in cmd:
+                            Path(cmd[cmd.index("--output") + 1]).write_bytes(raw)
+                            Path(cmd[cmd.index("--outcome") + 1]).write_bytes(outcome)
+                            raise subprocess.TimeoutExpired(cmd, 1)
+                        return SimpleNamespace(returncode=0, stdout=json.dumps({"inventory": inventory}), stderr="")
+
+                    with patch.object(module, "_git", return_value=diff), patch.object(module, "_run_cmd", side_effect=child):
+                        with self.assertRaises(Refusal) as caught:
+                            getattr(module, entry)(
+                                review_bin="review-sensei", repo=Path(td), base_sha=candidate["base_sha"],
+                                head_sha=candidate["head_sha"], diff_sha256=digest, policy_sha256="a" * 64,
+                                work_dir=Path(td), review_id="R-S1", live_llm=True,
+                                review=_test_review_binding("m"), budget=budget,
+                            )
+                    self.assertEqual(caught.exception.code, "review_timeout")
+                    self.assertEqual(budget.metrics([])["child_upstream_calls"], [2])
+                    [row] = budget.review_history
+                    self.assertEqual(row["verdict"], "incomplete")
+                    self.assertFalse(row["coverage_complete"])
+                    self.assertTrue(row["timed_out"])
+                    self.assertIsNone(row["exit_code"])
+                    self.assertEqual(row["result_artifact"]["status"], status)
+                    self.assertEqual(row["result_sha256"], hashlib.sha256(raw).hexdigest())
+                    self.assertEqual(row["outcome_sha256"], hashlib.sha256(outcome).hexdigest())
+                    self.assertNotIn("incomplete data", json.dumps(row))
+
     def test_each_review_launch_requires_its_own_result_and_outcome(self):
         from types import SimpleNamespace
         from test_native_receipt_adapters import _review_outcome, _review_result

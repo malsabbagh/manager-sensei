@@ -210,8 +210,10 @@ Conflicting values are refused. The intake can tighten `input_bytes`,
 `artifact_bytes` and `artifacts_per_receipt` within their protocol maxima.
 Receipt validation uses the plan revision that issued the request. For
 older handoffs without a revision field, Manager looks up the last plan
-revision event before the handoff. Required artifacts must fit. Optional
-exclusions appear in the receipt.
+revision event before the handoff. Required artifacts claim the available
+slots first and must fit. Valid optional captures fill the remaining slots
+in receipt order. Missing, malformed, oversized and excess captures appear
+in `dropped_optional`.
 
 Model-based `single_story` planning accepts multiple requirements for one
 story. Explicit mapping worksheets retain their multi-story contract.
@@ -286,7 +288,9 @@ Pass `--clarifications answers.json` to supply owner answers after a hold, and
 `--prior-draft draft.json` to reuse unaffected stage artifacts or replay a
 frozen valid draft with zero model calls and an identical
 `effective_plan_digest`. A changed effective route, prompt profile, method
-selection, budget or incomplete replay record holds for inspection. Pass
+selection, budget, effective intake limit or incomplete replay record holds
+for inspection. Moving an unchanged limit between supported spellings
+preserves replay. Pass
 `--replan-changed-stages` with the draft only when a new call is intended.
 An answer to a recorded open question can resume the affected stage with
 its saved settings. Changing those settings still requires explicit replanning.

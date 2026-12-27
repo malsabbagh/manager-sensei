@@ -128,6 +128,46 @@ class PlannerOperations(NativePlannerFixtureCase):
         self.assertEqual(len(tx.calls), 3)
         self.assertEqual(result["draft"]["stages"]["integration_specialist"]["reason"], "required_calls_reserved")
 
+    def test_optional_advice_cannot_skip_post_send_budget_failures(self):
+        from test_planner_personas import _advice
+
+        req = _request()
+        brief = _pm_brief(req)
+        arch = _arch(req, brief)
+        specialist = "integration_specialist"
+        for failure in ("late", "oversized"):
+            now = [0.0]
+
+            class FailingAdvice(ScriptedTransport):
+                def call(self, route, messages, **kwargs):
+                    response = super().call(route, messages, **kwargs)
+                    if route.stage == specialist:
+                        if failure == "late":
+                            now[0] += 121
+                        else:
+                            from dataclasses import replace
+                            response = replace(response, response_bytes=kwargs["max_response_bytes"] + 1,
+                                               finish_reason="response_byte_limit")
+                    return response
+
+            tx = FailingAdvice([brief, arch, _advice(req, specialist), _delivery(req, arch)])
+            with self.subTest(failure=failure), patch("time.monotonic", side_effect=lambda: now[0]):
+                with self.assertRaises(Refusal) as caught:
+                    run_model_planner(req, planner_config=CFG, transport=tx,
+                                      persona_overlay=_specialist_overlay(optional=True))
+                self.assertEqual(caught.exception.code, "budget_exceeded")
+                self.assertEqual([c["route"].stage for c in tx.calls], ["product", "architect", specialist])
+                receipt = caught.exception.receipt
+                self.assertEqual(receipt["held_at_stage"], specialist)
+                self.assertEqual(receipt["calls_made"], 3)
+                attempt = receipt["budget"]["attempts"][-1]
+                self.assertEqual(attempt["stage"], specialist)
+                self.assertGreater(attempt["response_bytes"], 0)
+                if failure == "late":
+                    self.assertGreater(attempt["elapsed_seconds"], attempt["dispatch_timeout_seconds"])
+                else:
+                    self.assertEqual(attempt["finish_reason"], "response_byte_limit")
+
     def test_repair_reserves_independent_advice_when_its_projection_has_changed(self):
         from test_planner_personas import _advice
 
@@ -211,6 +251,31 @@ class PlannerOperations(NativePlannerFixtureCase):
                 self.assertEqual(row["finish_reason"], finish)
                 self.assertGreater(row["response_bytes"], 0)
                 self.assertNotIn("Repeated lines", json.dumps(row))
+
+    def test_effective_intake_limit_change_requires_explicit_replan(self):
+        req = _request()
+        brief = _pm_brief(req)
+        arch = _arch(req, brief)
+        responses = [brief, arch, _delivery(req, arch)]
+        first, rc = run_model_planner(req, planner_config=CFG, transport=ScriptedTransport(list(responses)))
+        self.assertEqual(rc, 0)
+        draft = first["draft"]
+        relocated = dict(req)
+        relocated["limits"] = {"max_handoffs": relocated.pop("max_handoffs")}
+        tx = ScriptedTransport([])
+        _, rc = run_model_planner(relocated, planner_config=CFG, prior_draft=draft, transport=tx)
+        self.assertEqual(rc, 0)
+        self.assertEqual(tx.calls, [])
+        changed = dict(req, max_handoffs=req["max_handoffs"] + 1)
+        with self.assertRaises(Refusal) as caught:
+            run_model_planner(changed, planner_config=CFG, prior_draft=draft, transport=tx)
+        self.assertEqual(caught.exception.code, "planner_replay_context_changed")
+        self.assertEqual(tx.calls, [])
+        tx = ScriptedTransport(responses)
+        _, rc = run_model_planner(changed, planner_config=CFG, prior_draft=draft, transport=tx,
+                                  replan_changed_stages=True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(tx.calls), 3)
 
     def test_completed_replay_missing_stage_evidence_needs_explicit_replan(self):
         req = _request()
@@ -410,6 +475,26 @@ class PlannerOperations(NativePlannerFixtureCase):
         })
         self.assertEqual(message.count("TAIL"), 1)
         self.assertEqual(json.loads(message)["envelope"]["payload"]["repair_diagnostics"], diagnostic)
+
+    def test_per_call_timeout_includes_pre_send_marker(self):
+        now = [0.0]
+        cfg = dict(CFG, default=dict(CFG["default"], timeout_seconds=1))
+        with TemporaryDirectory() as td, patch("time.monotonic", side_effect=lambda: now[0]):
+            journal = PlannerAttemptJournal(Path(td) / "attempts.json", binding={}, context_sha="a" * 64)
+            persist = journal._persist
+
+            def slow_marker():
+                persist()
+                if journal.doc["attempts"].get("product:1", {}).get("state") == "possibly_sent":
+                    now[0] += 2
+
+            tx = ScriptedTransport([])
+            with patch.object(journal, "_persist", side_effect=slow_marker), self.assertRaises(Refusal) as caught:
+                run_model_planner(_request(), planner_config=cfg, transport=tx, attempt_journal=journal)
+            self.assertEqual(caught.exception.code, "budget_exceeded")
+            self.assertEqual(tx.calls, [])
+            self.assertEqual(journal.new_sends, 0)
+            self.assertFalse(journal.path.exists())
 
     def test_deadline_expiring_while_marking_send_clears_only_unsent_attempt(self):
         now = [0.0]

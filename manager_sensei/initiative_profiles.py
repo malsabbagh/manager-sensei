@@ -271,10 +271,14 @@ def validate_evidence_bounds(
         total_bytes += size
     optional = receipt.get("optional_captures", [])
     require(type(optional) is list, "invalid_contract", "optional_captures must be a list.")
-    dropped = [
-        str(c.get("kind", i) if type(c) is dict else i)
-        for i, c in enumerate(optional)
-        if type(c) is not dict or c.get("missing") or (type(c.get("bytes")) is int and c["bytes"] > byte_limit)
-    ]
-    return {"valid": True, "mandatory_count": len(mandatory), "optional_count": len(optional),
-            "total_mandatory_bytes": total_bytes, "optional_captures": optional, "dropped_optional": dropped}
+    retained, dropped = [], []
+    slots = count_limit - len(mandatory)
+    for i, capture in enumerate(optional):
+        size = capture.get("bytes") if type(capture) is dict else None
+        if (type(size) is not int or not 0 <= size <= byte_limit
+                or capture.get("missing") or len(retained) >= slots):
+            dropped.append(str(capture.get("kind", i) if type(capture) is dict else i))
+        else:
+            retained.append(capture)
+    return {"valid": True, "mandatory_count": len(mandatory), "optional_count": len(retained),
+            "total_mandatory_bytes": total_bytes, "optional_captures": retained, "dropped_optional": dropped}
