@@ -443,9 +443,12 @@ class TestPlannerOrchestrator(NativePlannerFixtureCase):
         self.assertEqual(len(tx_pm.calls), 3)
         self.assertEqual(replan_pm["receipt"]["reused_stages"], [])
 
-        # Tampered prior draft artifact is invalidated cleanly.
+        # Explicitly replan a changed artifact. An ordinary replay must hold.
         tampered_draft = copy.deepcopy(first["draft"])
         tampered_draft["stages"]["architect"]["artifact"]["summary"] = "tampered!"
+        with self.assertRaises(Refusal) as mismatch:
+            run_model_planner(req, planner_config=CFG, transport=ScriptedTransport([]), prior_draft=tampered_draft)
+        self.assertEqual(mismatch.exception.code, "planner_replay_context_changed")
         tx_tamp = ScriptedTransport([arch, delivery])
         res_tamp, rc4 = run_model_planner(
             req,
@@ -453,6 +456,7 @@ class TestPlannerOrchestrator(NativePlannerFixtureCase):
             transport=tx_tamp,
             trusted_profiles=KNOWN_INITIATIVE_PROFILES,
             prior_draft=tampered_draft,
+            replan_changed_stages=True,
         )
         self.assertEqual(rc4, 0)
         self.assertEqual(len(tx_tamp.calls), 2)
@@ -466,6 +470,7 @@ class TestPlannerOrchestrator(NativePlannerFixtureCase):
             req,
             planner_config=cfg_route,
             transport=tx_route,
+            replan_changed_stages=True,
             trusted_profiles=KNOWN_INITIATIVE_PROFILES,
             prior_draft=first["draft"],
         )
@@ -1040,7 +1045,14 @@ class TestPlannerOrchestrator(NativePlannerFixtureCase):
                 prior_draft=malformed_held,
                 clarifications={"answers": [{"question_id": "OTHER-99", "scope": "tech_lead", "answer": "Unrelated."}]},
             )
-        self.assertEqual(ctx_malf.exception.code, "malformed_stage_output")
+        self.assertEqual(ctx_malf.exception.code, "planner_replay_context_changed")
+        # Even an internally consistent receipt cannot replace domain validation.
+        from manager_sensei.planner_orchestrator import _replay_digest
+        row = malformed_held["stages"]["tech_lead"]
+        row["replay_sha256"] = _replay_digest(row)
+        with self.assertRaises(Refusal) as invalid:
+            run_model_planner(req, planner_config=CFG, transport=ScriptedTransport([]), prior_draft=malformed_held)
+        self.assertEqual(invalid.exception.code, "malformed_stage_output")
 
 
 if __name__ == "__main__":

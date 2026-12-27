@@ -250,9 +250,13 @@ class PlannerAttemptCrashTest(NativePlannerFixtureCase):
                         self.assertEqual(records[1]["attempt"], 2)
 
     def test_interrupted_work_preserves_budget_and_rejects_changed_context(self):
-        with TemporaryDirectory() as tmp, _LoopbackPlannerServer(_responses()) as server:
+        # Three required stages fit exactly. A repair at Architect cannot spend
+        # the Tech Lead reservation, even after recovering the Product result.
+        responses = _responses()
+        responses["architect"] = {}
+        with TemporaryDirectory() as tmp, _LoopbackPlannerServer(responses) as server:
             base = Path(tmp)
-            _, _, args = _fixture(base, server.endpoint, max_calls=2)
+            _, _, args = _fixture(base, server.endpoint, max_calls=3)
             self.assertEqual(_cli(*args, base=base, mode="after_durable_result").returncode, 73)
             self.assertEqual(server.counts, {"product": 1})
             changed = _cli(*args, "--stage-id", "planner:product", base=base)
@@ -388,12 +392,12 @@ class PlannerAttemptCrashTest(NativePlannerFixtureCase):
         with TemporaryDirectory() as tmp, _LoopbackPlannerServer(_responses()) as server:
             base = Path(tmp)
             _, _, args = _fixture(base, server.endpoint, max_calls=1)
-            self.assertEqual(_cli(*args, base=base, mode="after_durable_result").returncode, 73)
+            # The mandatory floor is now checked before even the first send.
             for _ in range(2):
                 proc = _cli(*args, base=base)
                 self.assertEqual(proc.returncode, 3, proc.stdout + proc.stderr)
                 self.assertEqual(json.loads(proc.stdout)["error"]["code"], "budget_exceeded")
-                self.assertEqual(server.counts, {"product": 1})
+                self.assertEqual(server.counts, {})
 
     def test_invalid_event_suffix_is_not_erased_by_reprojection(self):
         with TemporaryDirectory() as tmp, _LoopbackPlannerServer(_responses()) as server:

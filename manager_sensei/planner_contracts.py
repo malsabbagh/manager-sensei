@@ -7,6 +7,7 @@ with zero hidden fallback, and hard call/byte/time budget accounting.
 from __future__ import annotations
 
 import os
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -14,7 +15,10 @@ from typing import Any
 from urllib.parse import urlparse
 
 from .core import COMMIT, HEX, Refusal, closed, require, sha
-from .llm_routing import load_repository_config, resolve_route_fields, validate_registered_stage_overrides
+from .llm_routing import (
+    OPERATION_KEYS, load_repository_config, resolve_call_pool, resolve_route_fields,
+    validate_registered_stage_overrides,
+)
 from .provider_options import RouteOptions, first_party_responses_endpoint, resolve_route_options
 
 PLANNER_CONFIG_SCHEMA = "sensei.manager.planner-config/1.0"
@@ -66,7 +70,7 @@ _ROUTE_KEYS: frozenset[str] = frozenset({
     "model",
     "endpoint",
     "api_key_env",
-    "timeout_seconds",
+    *OPERATION_KEYS,
     "allow_custom_endpoint",
 })
 
@@ -77,6 +81,7 @@ _LIMIT_KEYS: frozenset[str] = frozenset({
     "max_response_bytes",
     "max_total_seconds",
     "stage_timeout_seconds",
+    "context_headroom_bytes",
 })
 
 OPENAI_FIRST_PARTY_ENDPOINT = "https://api.openai.com/v1/chat/completions"
@@ -128,7 +133,20 @@ DEFAULT_PLANNER_LIMITS: dict[str, Any] = {
     "max_response_bytes": 131072,
     "max_total_seconds": 300.0,
     "stage_timeout_seconds": 120.0,
+    "context_headroom_bytes": 0,
 }
+
+
+class PlannerDispatchHold(Refusal):
+    """A stopped operation with non-sensitive accounting for attempted calls."""
+
+    def __init__(self, refusal: Refusal, *, stage: str, budget: PlannerBudget):
+        super().__init__(refusal.code, refusal.message, refusal.exit_code)
+        self.receipt = {
+            "schema": PLANNER_RUN_RECEIPT_SCHEMA, "status": "held", "held_at_stage": stage,
+            "reason": refusal.code, "calls_made": budget.calls_used,
+            "budget": budget.snapshot(), "delivery_authorized": False,
+        }
 
 
 @dataclass(frozen=True)
@@ -147,6 +165,44 @@ class ResolvedStageRoute:
     routing_stage: str | None = None
     options: RouteOptions = field(default_factory=RouteOptions)
     discarded_route_options: tuple[tuple[str, str], ...] = ()
+    requested_timeout_seconds: float | None = None
+    max_calls: int | None = None
+    max_retries: int | None = None
+
+    def operations(self, budget: PlannerBudget, default_retries: int = 1) -> dict[str, Any]:
+        sources = dict(self.route_sources)
+        timeout = self.requested_timeout_seconds
+        tokens = self.options.max_output_tokens
+        retries = default_retries if self.max_retries is None else self.max_retries
+        cap = min(self.max_calls or budget.max_calls, budget.max_calls)
+        return {
+            "max_output_tokens": {
+                "requested": tokens, "effective": tokens, "default": None,
+                "source": (sources.get("max_output_tokens") or sources.get("provider_options"))
+                          if tokens is not None else "provider_default",
+            },
+            "timeout_seconds": {
+                "requested": timeout, "effective": self.timeout_seconds, "default": budget.stage_timeout_seconds,
+                "source": sources.get("timeout_seconds", budget.source("stage_timeout_seconds")),
+            },
+            "max_calls": {
+                "requested": self.max_calls, "effective": cap, "default": budget.max_calls,
+                "source": sources.get("max_calls", budget.source("max_calls")),
+            },
+            "max_retries": {
+                "requested": self.max_retries, "effective": min(retries, cap - 1), "default": default_retries,
+                "source": sources.get("max_retries", "native_default"),
+            },
+        }
+
+    def execution_sha256(self, budget: PlannerBudget) -> str:
+        # Endpoint identity is bound without exporting the URL or credentials.
+        return sha({
+            "stage": self.stage, "routing_stage": self.routing_stage, "provider": self.provider,
+            "model": self.model, "protocol": self.protocol, "endpoint": self.endpoint,
+            "options": self.options.public_summary(), "budget": budget.policy(),
+            "operations": {k: v["effective"] for k, v in self.operations(budget).items()},
+        })
 
     def public_summary(self) -> dict[str, str]:
         """Return non-secret route metadata safe for receipts and diagnostics."""
@@ -163,10 +219,17 @@ class PlannerBudget:
     max_response_bytes: int = DEFAULT_PLANNER_LIMITS["max_response_bytes"]
     max_total_seconds: float = DEFAULT_PLANNER_LIMITS["max_total_seconds"]
     stage_timeout_seconds: float = DEFAULT_PLANNER_LIMITS["stage_timeout_seconds"]
+    context_headroom_bytes: int = 0
+    requested_max_calls: int | None = None
+    requested_calls_source: str | None = None
+    limit_sources: dict[str, str] = field(default_factory=dict)
+    reserved_calls: int = 0
     calls_used: int = 0
     bytes_sent: int = 0
     bytes_received: int = 0
-    _started_at: float = field(default_factory=time.monotonic, repr=False)
+    _started_at: float = field(default_factory=lambda: time.monotonic(), repr=False)
+    attempts: list[dict[str, Any]] = field(default_factory=list, repr=False)
+    optional_stage: bool = False
     restored_elapsed_seconds: float = field(default=0.0, repr=False)
     before_dispatch: Any = field(default=None, repr=False)
     response_returned: Any = field(default=None, repr=False)
@@ -179,23 +242,52 @@ class PlannerBudget:
     def elapsed_seconds(self) -> float:
         return self.restored_elapsed_seconds + max(0.0, time.monotonic() - self._started_at)
 
+    @property
+    def remaining_seconds(self) -> float:
+        return max(0.0, self.max_total_seconds - self.elapsed_seconds)
+
+    def source(self, key: str) -> str:
+        return self.limit_sources.get(key, "native_default")
+
+    def policy(self) -> dict[str, Any]:
+        return {key: getattr(self, key) for key in DEFAULT_PLANNER_LIMITS}
+
+    def explain(self) -> dict[str, Any]:
+        return {
+            **self.policy(),
+            "defaults": dict(DEFAULT_PLANNER_LIMITS),
+            "sources": {key: self.source(key) for key in DEFAULT_PLANNER_LIMITS},
+            "requested_max_calls": self.requested_max_calls,
+            "requested_calls_source": self.requested_calls_source,
+            "response_reservation_bytes": self.max_response_bytes,
+            "request_capacity_bytes": self.max_request_bytes - self.context_headroom_bytes,
+            "deadline_basis": "elapsed_wall_time_including_resume_wait",
+        }
+
     def check_before_call(self, *, request_bytes: int) -> None:
-        if self.calls_used >= self.max_calls:
+        require(type(request_bytes) is int and request_bytes >= 0, "invalid_contract",
+                "Measured request bytes must be a nonnegative integer.", 3)
+        if self.calls_used + self.reserved_calls >= self.max_calls:
+            if self.optional_stage:
+                raise Refusal("required_calls_reserved", "Remaining calls are reserved for required stages.", 3)
             raise Refusal(
                 "budget_exceeded",
-                f"Planner call budget exhausted ({self.calls_used}/{self.max_calls}).",
+                f"Planner call budget exhausted ({self.calls_used}/{self.max_calls}, "
+                f"{self.reserved_calls} required downstream calls reserved).",
                 3,
             )
-        if request_bytes > self.max_request_bytes:
+        if request_bytes + self.context_headroom_bytes > self.max_request_bytes:
             raise Refusal(
                 "budget_exceeded",
-                f"Stage request size {request_bytes} exceeds max_request_bytes ({self.max_request_bytes}).",
+                f"Stage request size {request_bytes} plus {self.context_headroom_bytes} bytes of headroom "
+                f"exceeds max_request_bytes ({self.max_request_bytes}).",
                 3,
             )
-        if self.total_bytes + request_bytes > self.max_total_bytes:
+        if self.total_bytes + request_bytes + self.max_response_bytes > self.max_total_bytes:
             raise Refusal(
                 "budget_exceeded",
-                f"Planner byte budget would be exceeded ({self.total_bytes + request_bytes}/{self.max_total_bytes}).",
+                f"Cannot reserve {self.max_response_bytes} response bytes with {request_bytes} request bytes "
+                f"and {self.max_total_bytes - self.total_bytes} bytes remaining.",
                 3,
             )
         if self.elapsed_seconds >= self.max_total_seconds:
@@ -212,34 +304,42 @@ class PlannerBudget:
         return self.calls_used
 
     def record_response(self, *, response_bytes: int) -> None:
+        require(type(response_bytes) is int and response_bytes >= 0, "invalid_contract",
+                "Measured response bytes must be a nonnegative integer.", 3)
+        # Charge the observed wire bytes even on a terminal, over-limit read.
+        self.bytes_received += response_bytes
         if response_bytes > self.max_response_bytes:
             raise Refusal(
                 "budget_exceeded",
-                f"Stage response size {response_bytes} exceeds max_response_bytes ({self.max_response_bytes}).",
+                f"response_byte_limit: read {response_bytes} bytes, max_response_bytes={self.max_response_bytes}. "
+                "Response incomplete. No automatic retry.",
                 3,
             )
-        projected_total = self.total_bytes + response_bytes
+        projected_total = self.total_bytes
         if projected_total > self.max_total_bytes:
             raise Refusal(
                 "budget_exceeded",
                 f"Planner byte budget exceeded after response ({projected_total}/{self.max_total_bytes}).",
                 3,
             )
-        self.bytes_received += response_bytes
 
     def snapshot(self) -> dict[str, Any]:
+        elapsed = self.elapsed_seconds
+        active = sum(row["elapsed_seconds"] for row in self.attempts)
         return {
-            "max_calls": self.max_calls,
+            **self.explain(),
             "calls_used": self.calls_used,
-            "max_total_bytes": self.max_total_bytes,
-            "max_request_bytes": self.max_request_bytes,
-            "max_response_bytes": self.max_response_bytes,
+            "attempts": list(self.attempts),
+            "remaining_calls": self.max_calls - self.calls_used,
+            "remaining_bytes": self.max_total_bytes - self.total_bytes,
             "bytes_sent": self.bytes_sent,
             "bytes_received": self.bytes_received,
             "total_bytes": self.total_bytes,
-            "max_total_seconds": self.max_total_seconds,
-            "stage_timeout_seconds": self.stage_timeout_seconds,
-            "elapsed_seconds": round(self.elapsed_seconds, 4),
+            "remaining_seconds": round(self.remaining_seconds, 4),
+            "restored_wall_seconds": round(self.restored_elapsed_seconds, 4),
+            "elapsed_seconds": round(elapsed, 4),
+            "observed_call_seconds": round(active, 4),
+            "other_wall_seconds": round(max(0.0, elapsed - active), 4),
         }
 
 
@@ -282,16 +382,21 @@ def build_planner_budget(config: dict[str, Any] | None = None) -> PlannerBudget:
     for key in ("max_calls", "max_total_bytes", "max_request_bytes", "max_response_bytes"):
         val = merged[key]
         require(type(val) is int and val >= 1, "invalid_planner_config", f"planner.limits.{key} must be a positive integer.", 2)
+    headroom = merged["context_headroom_bytes"]
+    require(type(headroom) is int and 0 <= headroom < merged["max_request_bytes"], "invalid_planner_config",
+            "context_headroom_bytes must be nonnegative and leave positive request capacity.", 2)
     for key in ("max_total_seconds", "stage_timeout_seconds"):
         val = merged[key]
         require(
-            isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0,
+            type(val) in (int, float) and 0 < val <= sys.float_info.max,
             "invalid_planner_config",
             f"planner.limits.{key} must be a positive number.",
             2,
         )
     return PlannerBudget(
         max_calls=int(merged["max_calls"]),
+        context_headroom_bytes=headroom,
+        limit_sources={key: f"planner.limits.{key}" for key in raw_limits},
         max_total_bytes=int(merged["max_total_bytes"]),
         max_request_bytes=int(merged["max_request_bytes"]),
         max_response_bytes=int(merged["max_response_bytes"]),
@@ -333,7 +438,11 @@ def _validate_endpoint(provider: str, endpoint: str, *, allow_custom_endpoint: b
     return endpoint.strip()
 
 
-def resolve_stage_routes(
+def resolve_stage_routes(config: dict[str, Any], **kwargs: Any) -> dict[str, ResolvedStageRoute]:
+    return resolve_planner_routes(config, **kwargs)[0]
+
+
+def resolve_planner_routes(
     config: dict[str, Any],
     *,
     env: dict[str, str] | None = None,
@@ -343,7 +452,7 @@ def resolve_stage_routes(
     repository_config: dict[str, Any] | None = None,
     repository_root: Path | None = None,
     invocation_route: dict[str, Any] | None = None,
-) -> dict[str, ResolvedStageRoute]:
+) -> tuple[dict[str, ResolvedStageRoute], PlannerBudget]:
     """Resolve and validate one effective route per planning stage with zero hidden fallback."""
     inner = _unwrap_planner_config(config)
     allowed_inner = {"schema", "default", "stages", "limits"}
@@ -378,6 +487,14 @@ def resolve_stage_routes(
     logical_stages = {"product": "pm", "architect": "architect", "tech_lead": "tech-lead"}
     logical_stages.update({stage: f"advice-{stage}" for stage in extra_stages})
     shared = load_repository_config(repository_root) if repository_config is None else repository_config
+    requested, source = resolve_call_pool("manager", default_cfg, shared, active_env, invocation_route)
+    if requested is not None:
+        budget.requested_max_calls = requested
+        budget.requested_calls_source = source
+        # An authored aggregate ceiling still binds a portable run request.
+        if "max_calls" not in budget.limit_sources or requested <= budget.max_calls:
+            budget.max_calls = requested
+            budget.limit_sources["max_calls"] = source
     validate_registered_stage_overrides(
         "manager", (*logical_stages.values(), "stage2-coder", "pilot-106-coder"), shared, active_env,
     )
@@ -412,7 +529,7 @@ def resolve_stage_routes(
             overridden=len(layers) > 1 or any(value != "planner.default" for value in provenance.values()),
         )
 
-    return resolved
+    return resolved, budget
 
 
 def validate_effective_route(
@@ -476,6 +593,7 @@ def validate_effective_route(
         stage, provider, model,
         endpoint=endpoint,
         reasoning=effective.get("reasoning"), provider_options=effective.get("provider_options"),
+        max_output_tokens=effective.get("max_output_tokens"),
     )
 
     api_key_env = effective.get("api_key_env", spec["default_api_key_env"])
@@ -511,6 +629,9 @@ def validate_effective_route(
         endpoint=endpoint,
         api_key_env=api_key_env,
         timeout_seconds=min(float(timeout), budget.max_total_seconds),
+        requested_timeout_seconds=effective.get("timeout_seconds"),
+        max_calls=effective.get("max_calls"),
+        max_retries=effective.get("max_retries"),
         overridden=overridden,
         route_sources=tuple(sorted(provenance.items())),
         routing_stage=routing_stage,

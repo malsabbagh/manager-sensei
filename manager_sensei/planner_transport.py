@@ -17,13 +17,14 @@ with zero conversation history:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Protocol
 
 from .core import Refusal, canonical, require, sha
@@ -52,6 +53,39 @@ class TransportResponse:
     completion_tokens: int | None = None
     total_tokens: int | None = None
     cost_usd: float | None = None
+    finish_reason: str = "not_reported"
+    response_sha256: str | None = None
+
+    def completion(self) -> str:
+        if self.finish_reason not in ("stop", "not_reported"):
+            return self.finish_reason
+        return self.finish_reason if self.text.strip() else "empty"
+
+    def require_complete(self, stage: str) -> None:
+        reason = self.completion()
+        require(reason in ("stop", "not_reported"), "incomplete_stage_output",
+                f"Stage {stage!r} returned {self.response_bytes} bytes with finish reason {reason}. "
+                "Output is incomplete. No automatic retry.", 3)
+
+    def evidence(self) -> dict[str, Any]:
+        return {
+            "finish_reason": self.completion(),
+            "response_bytes": self.response_bytes,
+            "response_sha256": self.response_sha256 or hashlib.sha256(self.text.encode("utf-8")).hexdigest(),
+            "response_is_prefix": self.finish_reason == "response_byte_limit",
+            "usage": {"prompt_tokens": self.prompt_tokens, "completion_tokens": self.completion_tokens,
+                      "total_tokens": self.total_tokens, "cost_usd": self.cost_usd},
+        }
+
+
+def _finish_reason(record: dict[str, Any], key: str) -> str:
+    # Only allow protocol vocabulary into receipts, never provider free text.
+    if key not in record:
+        return "not_reported"
+    reason = record[key]
+    if reason in ("stop", "length", "max_tokens", "content_filter", "tool_calls", "function_call", "error"):
+        return reason
+    return "incomplete"
 
 
 class StageTransport(Protocol):
@@ -132,9 +166,20 @@ class HttpStageTransport:
             headers=headers,
             method="POST",
         )
+        deadline = time.monotonic() + route.timeout_seconds
         try:
             with urllib.request.urlopen(req, timeout=route.timeout_seconds) as resp:
-                raw = resp.read(max_response_bytes + 1)
+                # read1 yields between socket reads, so a trickling stream cannot
+                # renew the whole deadline by repeatedly returning small chunks.
+                buffer = bytearray()
+                while len(buffer) <= max_response_bytes:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError()
+                    chunk = resp.read1(min(65536, max_response_bytes + 1 - len(buffer)))
+                    if not chunk:
+                        break
+                    buffer.extend(chunk)
+                raw = bytes(buffer)
         except urllib.error.HTTPError as exc:
             raise Refusal(
                 "provider_http_error",
@@ -148,30 +193,21 @@ class HttpStageTransport:
                 3,
             ) from exc
 
+        digest = hashlib.sha256(raw).hexdigest()
         if len(raw) > max_response_bytes:
-            raise Refusal(
-                "budget_exceeded",
-                f"Stage {route.stage!r} response exceeded max_response_bytes ({max_response_bytes}).",
-                3,
-            )
+            return TransportResponse("", len(raw), finish_reason="response_byte_limit", response_sha256=digest)
         try:
             parsed = json.loads(raw.decode("utf-8"))
-        except (ValueError, UnicodeError) as exc:
-            raise Refusal(
-                "malformed_stage_output",
-                f"Provider {route.provider!r} returned invalid JSON envelope for stage {route.stage!r}.",
-                3,
-            ) from exc
-
+        except (ValueError, UnicodeError, RecursionError):
+            parsed = None
         if not isinstance(parsed, dict):
-            raise Refusal(
-                "malformed_stage_output",
-                f"Provider {route.provider!r} returned non-object envelope for stage {route.stage!r}.",
-                3,
-            )
+            return TransportResponse("", len(raw), finish_reason="invalid_envelope", response_sha256=digest)
 
         observed_model = parsed.get("model") if isinstance(parsed.get("model"), str) else None
         if route.protocol == "ollama":
+            finish = _finish_reason(parsed, "done_reason")
+            if "done" in parsed and parsed["done"] is not True:
+                finish = "incomplete"
             msg = parsed.get("message")
             content = msg.get("content") if isinstance(msg, dict) else None
             p_tok = _extract_int_or_none(parsed.get("prompt_eval_count"))
@@ -181,6 +217,7 @@ class HttpStageTransport:
         else:
             choices = parsed.get("choices")
             first = choices[0] if isinstance(choices, list) and choices else None
+            finish = _finish_reason(first, "finish_reason") if isinstance(first, dict) else "missing_choice"
             msg = first.get("message") if isinstance(first, dict) else None
             content = msg.get("content") if isinstance(msg, dict) else None
             usage = parsed.get("usage") if isinstance(parsed.get("usage"), dict) else {}
@@ -191,14 +228,10 @@ class HttpStageTransport:
                 tot_tok = p_tok + c_tok
             cost = _extract_cost_or_none(usage.get("cost")) or _extract_cost_or_none(usage.get("cost_usd"))
 
-        if not isinstance(content, str) or not content.strip():
-            raise Refusal(
-                "malformed_stage_output",
-                f"Provider {route.provider!r} returned empty content for stage {route.stage!r}.",
-                3,
-            )
         return TransportResponse(
-            text=content,
+            text=content if isinstance(content, str) else "",
+            finish_reason=finish,
+            response_sha256=digest,
             response_bytes=len(raw),
             observed_model=observed_model,
             observed_provider=route.provider if observed_model else None,
@@ -379,12 +412,36 @@ def invoke_stage_call(
     call_index = budget.record_attempt(request_bytes=request_bytes)
     if budget.before_dispatch is not None:
         budget.before_dispatch(call_index, request_bytes)
+    timeout = min(budget.remaining_seconds, route.timeout_seconds)
+    require(timeout > 0, "budget_exceeded", "No dispatch time remains.", 3)
     started = time.monotonic()
-    resp = transport.call(route, messages, max_response_bytes=budget.max_response_bytes)
-    if budget.response_returned is not None:
-        budget.response_returned()
+    evidence = {
+        "stage": stage, "attempt": attempt, "call_index": call_index,
+        "execution_sha256": route.execution_sha256(budget),
+        "request_sha256": hashlib.sha256(wire_bytes).hexdigest(), "request_bytes": request_bytes,
+        "message_content_bytes": sum(len(m["content"].encode("utf-8")) for m in messages),
+        "projected_fields_digest": projected_fields_digest,
+        "reserved_response_bytes": budget.max_response_bytes, "dispatch_timeout_seconds": timeout,
+        "finish_reason": "unknown", "elapsed_seconds": 0.0,
+    }
+    budget.attempts.append(evidence)
+    try:
+        resp = transport.call(replace(route, timeout_seconds=timeout), messages,
+                              max_response_bytes=budget.max_response_bytes)
+    except Refusal as exc:
+        evidence.update(error_code=exc.code, elapsed_seconds=round(time.monotonic() - started, 4))
+        if isinstance(exc.__cause__, urllib.error.HTTPError):
+            evidence["http_status"] = exc.__cause__.code
+        raise
     elapsed = max(0.0, time.monotonic() - started)
+    evidence.update(elapsed_seconds=round(elapsed, 4), **resp.evidence())
+    if budget.response_returned is not None:
+        budget.response_returned(evidence)
     budget.record_response(response_bytes=resp.response_bytes)
+    require(elapsed <= timeout and budget.remaining_seconds > 0, "budget_exceeded",
+            f"Stage {stage!r} returned {resp.response_bytes} bytes after its deadline "
+            f"(finish reason {resp.completion()}). No automatic retry.", 3)
+    resp.require_complete(stage)
 
     # Step 5: parse strict JSON object output.
     parsed_output = _parse_json_object(resp.text, stage=stage)
@@ -395,6 +452,8 @@ def invoke_stage_call(
         else None
     )
     limitations: list[str] = []
+    if resp.finish_reason == "not_reported":
+        limitations.append("provider_did_not_report_finish_reason")
     if observed_route is None:
         limitations.append("provider_did_not_report_observed_model")
     if resp.cost_usd is None:
@@ -404,12 +463,9 @@ def invoke_stage_call(
 
     receipt = {
         "schema": STAGE_RECEIPT_SCHEMA,
-        "stage": stage,
         "input_schema": input_schema if input_schema is not None else STAGE_INPUT_SCHEMAS[stage],
         "output_schema": output_schema if output_schema is not None else STAGE_OUTPUT_SCHEMAS[stage],
         "operation_id": operation_id,
-        "attempt": attempt,
-        "call_index": call_index,
         "subject": dict(envelope["subject"]),
         "requested_route": route.public_summary(),
         "observed_route": observed_route,
@@ -422,19 +478,10 @@ def invoke_stage_call(
         "input_digest": envelope["request_digest"],
         "output_digest": sha(parsed_output),
         "projected_fields": list(projected_fields),
-        "projected_fields_digest": projected_fields_digest,
         "predecessor_digests": [ref["artifact_digest"] for ref in envelope["upstream"]],
         "sanitizer": sanitizer_receipt,
         "calls": 1,
-        "usage": {
-            "prompt_tokens": resp.prompt_tokens,
-            "completion_tokens": resp.completion_tokens,
-            "total_tokens": resp.total_tokens,
-            "cost_usd": resp.cost_usd,
-        },
-        "elapsed_seconds": round(elapsed, 4),
-        "request_bytes": request_bytes,
-        "response_bytes": resp.response_bytes,
+        **evidence,
         "status": "ok",
         "limitations": limitations,
     }

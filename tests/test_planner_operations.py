@@ -1,0 +1,236 @@
+"""Offline boundaries for the portable planner controls and dispatch journal."""
+from __future__ import annotations
+
+import copy
+import io
+import json
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from manager_sensei.core import Refusal
+from manager_sensei.planner_contracts import build_planner_budget, resolve_stage_routes
+from manager_sensei.planner_orchestrator import run_model_planner
+from manager_sensei.planner_personas import explain_planner_workflow
+from manager_sensei.planner_transport import HttpStageTransport
+from manager_sensei.workspace_planner_journal import PlannerAttemptJournal
+from native_planner_fixture import NativePlannerFixtureCase, source_cli_env
+from test_planner_orchestrator import CFG, ScriptedTransport, _arch, _delivery, _pm_brief, _request
+from test_planner_personas import _specialist_overlay
+
+
+class PlannerOperations(NativePlannerFixtureCase):
+    def test_route_changes_preserve_portable_operations_and_stage_scope(self):
+        config = {"schema": 1, "llm": {
+            "default": {"max_output_tokens": 8000, "max_retries": 2},
+            "tools": {"manager": {"default": {"max_output_tokens": 8100},
+                                  "stages": {"pm": {"max_output_tokens": 8200, "max_calls": 2}}}},
+        }}
+        native = {"default": {"provider": "local-ollama", "model": "example", "timeout_seconds": 13}}
+        env = {"SENSEI_PROVIDER": "openai-compatible", "SENSEI_MODEL": "gpt-5.1",
+               "SENSEI_MANAGER_TIMEOUT_SECONDS": "4.75", "SENSEI_MANAGER_PM_MAX_RETRIES": "0",
+               "SENSEI_STAGE_ROUTES": '{"manager":{"advice-audit":{"max_calls":1}}}'}
+        with patch("urllib.request.urlopen") as dispatch:
+            for overrides, tokens in [
+                ({}, 8200),
+                ({"SENSEI_MAX_OUTPUT_TOKENS": "8300"}, 8300),
+                ({"SENSEI_MAX_OUTPUT_TOKENS": "8300", "SENSEI_MANAGER_MAX_OUTPUT_TOKENS": "8400"}, 8400),
+                ({"SENSEI_MANAGER_MAX_OUTPUT_TOKENS": "8400", "SENSEI_MANAGER_PM_MAX_OUTPUT_TOKENS": "8500"}, 8500),
+            ]:
+                stages = resolve_stage_routes(native, repository_config=config, extra_stages=("audit",),
+                                              require_credentials=False, env={**env, **overrides})
+                product = stages["product"]
+                self.assertEqual(dict(product.options.request_fields), {"max_completion_tokens": tokens})
+                self.assertEqual((product.timeout_seconds, product.max_retries, product.max_calls), (4.75, 0, 2))
+                self.assertEqual(stages["architect"].max_retries, 2)
+                self.assertEqual(stages["audit"].max_calls, 1)
+            dispatch.assert_not_called()
+
+    def test_invalid_or_unsupported_options_refuse_before_send(self):
+        base = {"SENSEI_PROVIDER": "openai", "SENSEI_MODEL": "gpt-5.1"}
+        for env, invocation, reason in (
+            ({"SENSEI_MANAGER_PM_MAX_RETRIES": "-1"}, {}, "invalid_llm_config"),
+            ({"SENSEI_MAX_CALLS": "0"}, {}, "invalid_llm_config"),
+            ({"SENSEI_TIMEOUT_SECONDS": "nan"}, {}, "invalid_llm_config"),
+            ({"SENSEI_MANAGER_OLD_MAX_OUTPUT_TOKENS": "5"}, {}, "invalid_route_stage"),
+            ({}, {"max_calls": True}, "invalid_llm_config"),
+            ({}, {"max_output_tokens": 12, "provider": "local-ollama", "model": "custom"}, "unsupported_route_option"),
+            ({}, {"max_output_tokens": 12, "provider_options": {"openai": {"max_completion_tokens": 13}}},
+             "conflicting_route_options"),
+        ):
+            with self.subTest(env=env, invocation=invocation), patch("urllib.request.urlopen") as send:
+                with self.assertRaises(Refusal) as caught:
+                    resolve_stage_routes({}, env={**base, **env}, require_credentials=False, invocation_route=invocation)
+                self.assertEqual(caught.exception.code, reason)
+                send.assert_not_called()
+
+    def test_cli_explain_overrides_and_explicit_run_ceiling(self):
+        with TemporaryDirectory() as td:
+            base = Path(td)
+            (base / "planner.json").write_text(json.dumps(CFG))
+            (base / "intake.json").write_text(json.dumps(_request(max_handoffs=3)))
+            result = subprocess.run(
+                [sys.executable, "-m", "manager_sensei", "initiative", "plan-explain", "--json",
+                 "--input", "intake.json", "--planner-config", "planner.json",
+                 "--llm-provider", "openai", "--llm-model", "gpt-5.1", "--llm-max-output-tokens", "9999",
+                 "--llm-timeout-seconds", "500", "--llm-max-calls", "9", "--llm-max-retries", "0"],
+                cwd=base, env={**source_cli_env(), "SENSEI_MANAGER_PM_MAX_OUTPUT_TOKENS": "25"},
+                capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            info = json.loads(result.stdout)["data"]
+            self.assertEqual(info["calls_made"], 0)
+            self.assertIn("max_handoffs", info["plan_limits"]["insufficient"])
+            self.assertEqual(info["budget"]["max_calls"], 6)
+            self.assertEqual(info["budget"]["requested_max_calls"], 9)
+            self.assertEqual(info["budget"]["mandatory_calls"], 3)
+            ops = info["operations"]["product"]
+            self.assertEqual(ops["timeout_seconds"]["effective"], 300)
+            self.assertEqual(ops["max_retries"]["effective"], 0)
+            self.assertEqual(ops["max_output_tokens"]["source"], "invocation")
+            self.assertEqual(ops["max_output_tokens"]["effective"], 9999)
+
+    def test_stage_limit_cannot_expand_or_collapse_run_pool(self):
+        env = {"SENSEI_MANAGER_MAX_CALLS": "9", "SENSEI_MANAGER_PM_MAX_CALLS": "1"}
+        info = explain_planner_workflow({"default": CFG["default"]}, env=env)
+        self.assertEqual(info["budget"]["max_calls"], 9)
+        self.assertEqual(info["operations"]["product"]["max_calls"]["effective"], 1)
+        self.assertIsNone(info["operations"]["product"]["max_output_tokens"]["effective"])
+        self.assertEqual(info["operations"]["product"]["max_output_tokens"]["source"], "provider_default")
+
+    def test_pre_dispatch_reserves_whole_response_and_named_request_headroom(self):
+        budget = build_planner_budget({"limits": {"max_request_bytes": 100, "context_headroom_bytes": 20,
+                                                "max_total_bytes": 120, "max_response_bytes": 40}})
+        budget.record_attempt(request_bytes=80)
+        budget.record_response(response_bytes=1)
+        with self.assertRaisesRegex(Refusal, "reserve"):
+            budget.record_attempt(request_bytes=1)
+        self.assertEqual(budget.calls_used, 1)
+        with self.assertRaisesRegex(Refusal, "headroom"):
+            budget.record_attempt(request_bytes=81)
+
+    def test_mandatory_call_floor_before_first_send_and_optional_capacity(self):
+        overlay = _specialist_overlay()
+        overlay["add"] = [dict(overlay["add"][0], id=f"specialist-{i}") for i in range(4)]
+        info = explain_planner_workflow(CFG, persona_overlay=overlay)
+        self.assertEqual(info["budget"]["missing_mandatory_calls"], 1)
+        req = _request()
+        with self.assertRaisesRegex(Refusal, "required"):
+            run_model_planner(req, planner_config=CFG, persona_overlay=overlay, transport=ScriptedTransport([]))
+        brief = _pm_brief(req)
+        arch = _arch(req, brief)
+        tx = ScriptedTransport([brief, arch, _delivery(req, arch)])
+        result, rc = run_model_planner(req, planner_config={**CFG, "limits": {"max_calls": 3}},
+                                       persona_overlay=_specialist_overlay(optional=True), transport=tx)
+        self.assertEqual(rc, 0, result.get("diagnostics"))
+        self.assertEqual(len(tx.calls), 3)
+        self.assertEqual(result["draft"]["stages"]["integration_specialist"]["reason"], "required_calls_reserved")
+
+    def test_repair_never_spends_mandatory_reservation_or_disabled_retry(self):
+        for config, env in (({**CFG, "limits": {"max_calls": 3}}, {}),
+                            (CFG, {"SENSEI_MANAGER_PM_MAX_RETRIES": "0"}),
+                            (CFG, {"SENSEI_MANAGER_PM_MAX_CALLS": "1"})):
+            tx = ScriptedTransport([{}])
+            with self.subTest(env=env), self.assertRaises(Refusal):
+                run_model_planner(_request(), planner_config=config, env=env, transport=tx)
+            self.assertEqual(len(tx.calls), 1)
+
+    def test_wire_finish_and_coverage_are_bound_to_replay_even_without_overlay(self):
+        req = _request()
+        brief = _pm_brief(req)
+        arch = _arch(req, brief)
+        cfg = {"default": {"provider": "openai-compatible", "model": "gpt-5.1",
+                           "endpoint": "https://api.openai.com/v1/chat/completions",
+                           "reasoning": "low", "max_output_tokens": 3300}}
+        with patch("urllib.request.urlopen", side_effect=[
+            io.BytesIO(json.dumps({"choices": [{"message": {"content": json.dumps(output)},
+                                               "finish_reason": "stop"}]}).encode())
+            for output in (brief, arch, _delivery(req, arch))
+        ]):
+            first, code = run_model_planner(req, planner_config=cfg, transport=HttpStageTransport(env={}))
+        self.assertEqual(code, 0, first.get("diagnostics"))
+        product = first["draft"]["stages"]["product"]
+        self.assertEqual(product["finish_reason"], "stop")
+        self.assertIn("profile_sha256", product)
+        self.assertIn("replay_sha256", product)
+        for change in ({"reasoning": "high"}, {"max_output_tokens": 4400}, {"timeout_seconds": 1}):
+            with self.subTest(change=change), self.assertRaises(Refusal) as caught:
+                run_model_planner(req, planner_config=cfg, invocation_route=change,
+                                  prior_draft=first["draft"], transport=ScriptedTransport([]))
+            self.assertEqual(caught.exception.code, "planner_replay_context_changed")
+        for key, value in (("finish_reason", "length"), ("request_sha256", "c" * 64)):
+            changed = copy.deepcopy(first["draft"])
+            changed["stages"]["product"][key] = value
+            with self.assertRaises(Refusal) as caught:
+                run_model_planner(req, planner_config=cfg, prior_draft=changed, transport=ScriptedTransport([]))
+            self.assertEqual(caught.exception.code, "planner_replay_context_changed")
+
+    def test_explicit_stops_and_empty_or_oversized_wire_are_terminal_and_accounted(self):
+        good = json.dumps(_pm_brief(_request()))
+        for body, finish in (
+            ({"message": {"content": good}, "done_reason": "length"}, "length"),
+            ({"message": {"content": good}, "done": False}, "incomplete"),
+            ({"message": {"content": ""}, "done": True}, "empty"),
+            ({"message": {"content": "x" * 131073}}, "response_byte_limit"),
+        ):
+            with self.subTest(finish=finish), TemporaryDirectory() as td, patch(
+                "urllib.request.urlopen", return_value=io.BytesIO(json.dumps(body).encode())
+            ) as send:
+                journal = PlannerAttemptJournal(Path(td) / "attempts.json", binding={}, context_sha="a" * 64)
+                with self.assertRaises(Refusal) as caught:
+                    run_model_planner(_request(), planner_config=CFG, transport=HttpStageTransport(env={}),
+                                      attempt_journal=journal)
+                self.assertEqual(send.call_count, 1)
+                self.assertIn(finish, caught.exception.message)
+                self.assertEqual(caught.exception.receipt["calls_made"], 1)
+                self.assertEqual(caught.exception.receipt["budget"]["attempts"][0]["finish_reason"], finish)
+                row, = journal.receipts()
+                self.assertEqual(row["state"], "rejected")
+                self.assertEqual(row["finish_reason"], finish)
+                self.assertGreater(row["response_bytes"], 0)
+                self.assertNotIn("Repeated lines", json.dumps(row))
+
+    def test_cli_writes_redacted_hold_receipt_without_repair(self):
+        from contextlib import redirect_stdout
+        from manager_sensei.cli import main
+
+        with TemporaryDirectory() as td:
+            req = Path(td) / "request.json"
+            req.write_text(json.dumps(_request()))
+            cfg = Path(td) / "planner.json"
+            cfg.write_text(json.dumps(CFG))
+            out = Path(td) / "hold.json"
+            partial = b'{"message":{"content":"PRIVATE_OUTPUT"},"done":true,"done_reason":"length"}'
+            stream = io.StringIO()
+            args = ["manager-sensei", "initiative", "plan", "--proposal-source", "model", "--input", str(req),
+                    "--planner-config", str(cfg), "--plan-receipt-out", str(out), "--json"]
+            with patch.object(sys, "argv", args), redirect_stdout(stream), patch(
+                "urllib.request.urlopen", return_value=io.BytesIO(partial)
+            ) as send:
+                self.assertEqual(main(), 3)
+            send.assert_called_once()
+            error = json.loads(stream.getvalue())["error"]
+            self.assertEqual(error["code"], "incomplete_stage_output")
+            self.assertEqual(json.loads(out.read_text()), error["receipt"])
+            self.assertEqual(error["receipt"]["budget"]["attempts"][0]["finish_reason"], "length")
+            self.assertNotIn("PRIVATE_OUTPUT", stream.getvalue() + out.read_text())
+
+    def test_remaining_deadline_bounds_send_and_late_results_do_not_repair(self):
+        now = [0.0]
+        req = _request()
+        brief = _pm_brief(req)
+        arch = _arch(req, brief)
+
+        class Delayed(ScriptedTransport):
+            def call(self, route, messages, **kwargs):
+                now[0] += 119 if route.stage == "product" else 2
+                return super().call(route, messages, **kwargs)
+
+        tx = Delayed([brief, arch])
+        with patch("time.monotonic", side_effect=lambda: now[0]), self.assertRaises(Refusal) as caught:
+            run_model_planner(req, planner_config={**CFG, "limits": {"max_total_seconds": 120}}, transport=tx)
+        self.assertEqual(caught.exception.code, "budget_exceeded")
+        self.assertEqual([c["route"].timeout_seconds for c in tx.calls], [120, 1])
+

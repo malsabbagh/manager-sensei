@@ -9,7 +9,7 @@ import tempfile
 from urllib.parse import urlsplit
 
 from .core import HEX, TYPED_REVIEW_PROFILE, Refusal, ReviewWithheld, closed, parse, require, sha
-from .llm_routing import load_route_yaml, resolve_route_fields
+from .llm_routing import OPERATION_KEYS, load_route_yaml, resolve_route_fields
 from .native import check, digest, fields, file_digest, freeze, invoke, read
 from .review_authority import authorize
 from .review_inventory import inventory
@@ -103,7 +103,7 @@ def select_owned_review_route(provider, config_path, *, env=None, repository_con
     )
     require(route["provider"] == authorized_provider, "unavailable_route",
             "The configured child provider differs from the pinned Review profile.", 3)
-    require(not ({"reasoning", "provider_options"} & set(route)), "unsupported_route_option",
+    require(not ({"reasoning", "provider_options", *OPERATION_KEYS} & set(route)), "unsupported_route_option",
             "The pinned Review wheel cannot preserve the requested route options.", 3)
     provider_args(provider, route["model"])
     return route, sources

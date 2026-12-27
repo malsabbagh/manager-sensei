@@ -154,6 +154,7 @@ class PlannerAttemptJournal:
         budget.calls_used = len(sent)
         budget.bytes_sent = sum(row["request_bytes"] for _, _, row in sent)
         budget.bytes_received = sum(row.get("response_bytes", 0) for _, _, row in sent)
+        budget.attempts = [row["wire"] for _, _, row in sent if "wire" in row]
 
     def _persist(self) -> None:
         _write(self.path, self.doc)
@@ -196,9 +197,10 @@ class PlannerAttemptJournal:
             self._persist()
             self.new_sends += 1
 
-        def response_returned() -> None:
+        def response_returned(evidence: dict) -> None:
             nonlocal response_seen
             response_seen = True
+            entries[key]["wire"] = evidence
 
         budget.before_dispatch = before_send
         budget.response_returned = response_returned
@@ -254,6 +256,8 @@ class PlannerAttemptJournal:
                 "call_index": saved["call_index"], "request_bytes": saved["request_bytes"],
                 "response_bytes": saved["response_bytes"],
             }
+            if "wire" in saved:
+                row.update(saved["wire"])
             if state == "completed":
                 row.update(artifact_sha256=sha(saved["artifact"]), receipt_sha256=sha(saved["receipt"]))
             else:

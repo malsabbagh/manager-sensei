@@ -45,9 +45,7 @@ from .initiative_schema import (
 from .planner_contracts import (
     PLANNER_RUN_RECEIPT_SCHEMA,
     PLANNER_STAGES,
-    PlannerBudget,
-    build_planner_budget,
-    resolve_stage_routes,
+    PlannerDispatchHold,
 )
 from .planner_methods import (
     STAGE_TO_PERSONA,
@@ -98,6 +96,8 @@ _NON_REPAIRABLE_CODES = frozenset({
     "blocked_by_policy",
     "content_digest_mismatch",
     "context_bytes_exceeded",
+    "required_calls_reserved",
+    "incomplete_stage_output",
     "provider_http_error",
     "provider_transport_error",
     "authority_escalation",
@@ -114,6 +114,9 @@ _NON_REPAIRABLE_CODES = frozenset({
 
 _OPTIONAL_ADVICE_NON_SKIPPABLE_CODES = frozenset({
     "planner_stage_prerequisite",
+    "incomplete_stage_output",
+    "provider_http_error",
+    "provider_transport_error",
     "planner_attempt_uncertain",
     "planner_attempt_journal_invalid",
     "planner_attempt_context_mismatch",
@@ -454,6 +457,23 @@ def _build_decision_references(
     return refs
 
 
+def _replay_digest(record: dict[str, Any]) -> str:
+    # Artifact bytes have their own digest, checked independently below.
+    return sha({k: v for k, v in record.items() if k not in ("artifact", "replay_sha256")})
+
+
+def _has_replay_evidence(record: dict[str, Any]) -> bool:
+    if record.get("replay_sha256") != _replay_digest(record):
+        return False
+    if record.get("status") == "optional_skipped":
+        return record.get("finish_reason") == "optional_skipped"
+    return (
+        record.get("finish_reason") in ("stop", "not_reported")
+        and isinstance(record.get("artifact"), dict)
+        and record.get("artifact_sha256") == sha(record["artifact"])
+    )
+
+
 def _verify_prior_stage_record(
     prior_draft: dict[str, Any] | None,
     stage: str,
@@ -461,7 +481,7 @@ def _verify_prior_stage_record(
     expected_input_digest: str,
     expected_route: dict[str, str],
     expected_method_sha: str,
-    expected_profile_sha: str | None = None,
+    expected_profile_sha: str,
 ) -> dict[str, Any] | None:
     if not isinstance(prior_draft, dict) or prior_draft.get("schema") != PLANNER_DRAFT_SCHEMA:
         return None
@@ -483,7 +503,7 @@ def _verify_prior_stage_record(
         return None
     if rec.get("method_selection_sha256") != expected_method_sha:
         return None
-    if expected_profile_sha is not None and rec.get("profile_sha256") != expected_profile_sha:
+    if rec.get("profile_sha256") != expected_profile_sha:
         return None
     return rec
 
@@ -967,12 +987,15 @@ def run_model_planner(
     clarifications: dict[str, Any] | None = None,
     prior_draft: dict[str, Any] | None = None,
     pinned_evidence: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
-    max_repairs_per_stage: int = 1,
+    max_repairs_per_stage: int | None = None,
+    replan_changed_stages: bool = False,
     resume_stage: str | None = None,
     attempt_journal: PlannerAttemptJournal | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Run the validated persona planning workflow with repair, clarification holds, selective replan, and zero-call replay."""
     available_profiles = trusted_profiles if trusted_profiles is not None else KNOWN_INITIATIVE_PROFILES
+    if max_repairs_per_stage is not None:
+        invocation_route = {**(invocation_route or {}), "max_retries": max_repairs_per_stage}
     workflow: EffectivePlanningWorkflow = resolve_effective_planning_workflow(
         planner_config,
         persona_overlay=persona_overlay,
@@ -990,7 +1013,7 @@ def run_model_planner(
         3,
     )
     routes = workflow.routes_map()
-    budget: PlannerBudget = build_planner_budget(planner_config)
+    budget = workflow.budget
     if attempt_journal is not None:
         require("compile" not in workflow.stage_ids, "invalid_persona_graph",
                 "The planner workspace reserves 'compile' for deterministic compilation.", 3)
@@ -1000,7 +1023,7 @@ def run_model_planner(
                  st.route.timeout_seconds, st.route.api_key_env]
                 for st in workflow.stages
             ],
-            "max_repairs_per_stage": max_repairs_per_stage,
+            "budget": budget.policy(),
             "non_repairable_refusals": sorted(_NON_REPAIRABLE_CODES),
             "non_skippable_advice_refusals": sorted(_OPTIONAL_ADVICE_NON_SKIPPABLE_CODES),
         }), budget)
@@ -1037,8 +1060,6 @@ def run_model_planner(
     policy_snap = _policy_snapshot(norm)
 
     def _effective_prompt_kwargs(st: ResolvedPersonaStage) -> dict[str, Any]:
-        if not workflow.overlay_used:
-            return {}
         return {
             "system_prompt_override": st.prompt_text if st.prompt_source != "builtin" else None,
             "prompt_version_override": st.prompt_version,
@@ -1046,15 +1067,21 @@ def run_model_planner(
             "profile_sha256": st.profile_sha256,
         }
 
-    def _stage_record_extra(st: ResolvedPersonaStage) -> dict[str, Any]:
-        if not workflow.overlay_used:
-            return {}
-        return {
-            "profile_sha256": st.profile_sha256,
-            "prompt_source": st.prompt_source,
-            "prompt_version": st.prompt_version,
-            "prompt_sha256": st.prompt_sha256,
-        }
+    def _stage_record(
+        st: ResolvedPersonaStage, record: dict[str, Any], receipt: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        record.update(
+            stage=st.stage_id, profile_sha256=st.profile_sha256,
+            execution_sha256=st.route.execution_sha256(budget),
+            prompt_source=st.prompt_source, prompt_version=st.prompt_version, prompt_sha256=st.prompt_sha256,
+        )
+        if receipt is not None:
+            for field in ("finish_reason", "request_sha256", "response_sha256", "projected_fields_digest", "attempt"):
+                record[field] = receipt[field]
+        else:
+            record["finish_reason"] = "optional_skipped"
+        record["replay_sha256"] = _replay_digest(record)
+        return record
 
     def _upstream_advice_for(consumer: str) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
@@ -1071,9 +1098,11 @@ def run_model_planner(
             f"The selected stage requires an eligible saved result for {stage!r}; use unfiltered resume.",
             3,
         )
+        budget.reserved_calls = _required_after(index)
         diagnostics: list[dict[str, Any]] | None = None
         last_exc: Refusal | None = None
-        for attempt in range(1, max_repairs_per_stage + 2):
+        retries = routes[stage].operations(budget)["max_retries"]["effective"]
+        for attempt in range(1, retries + 2):
             try:
                 if attempt_journal is None:
                     return invoke_fn(attempt=attempt, repair_diagnostics=diagnostics)
@@ -1083,9 +1112,11 @@ def run_model_planner(
                 )
             except Refusal as exc:
                 last_exc = exc
-                if exc.code in _NON_REPAIRABLE_CODES or attempt > max_repairs_per_stage:
+                if exc.code in _NON_REPAIRABLE_CODES or attempt > retries:
                     if attempt_journal is not None:
                         attempt_journal.assert_terminal_stage(stage)
+                    if budget.calls_used:
+                        raise PlannerDispatchHold(exc, stage=stage, budget=budget) from exc
                     raise
                 diagnostics = [{
                     "code": exc.code,
@@ -1102,6 +1133,7 @@ def run_model_planner(
             st.stage_id: {"stage": st.route.routing_stage or st.stage_id,
                           **st.route.public_summary(), **st.route.options.public_summary(),
                           "sources": dict(st.route.route_sources),
+                          "operations": st.route.operations(budget),
                           **({"discarded_route_options": dict(st.route.discarded_route_options)}
                              if st.route.discarded_route_options else {})}
             for st in workflow.stages if st.stage_id in executed_stages
@@ -1216,11 +1248,55 @@ def run_model_planner(
             if st.stage_id in needed:
                 needed.update(st.dependencies)
         stages_to_visit = tuple(st for st in workflow.stages if st.stage_id in needed)
+    # Check the complete frozen context before dispatching any new work. New
+    # owner answers and selected-stage resume explicitly request a fresh result.
+    require(prior_draft is None or (
+        isinstance(prior_draft, dict) and prior_draft.get("schema") == PLANNER_DRAFT_SCHEMA
+        and isinstance(prior_draft.get("stages"), dict)
+    ), "invalid_contract", "Expected a frozen planner draft with a stage map.")
+    prior_stages = (prior_draft or {}).get("stages", {})
+    _, open_questions = _extract_prior_open_ids(prior_draft, extra_stages=advice_stage_ids)
+    stale = set()
     for st in stages_to_visit:
+        prior = prior_stages.get(st.stage_id)
+        if prior is None:
+            continue
+        valid_evidence = isinstance(prior, dict) and prior.get("stage") == st.stage_id and _has_replay_evidence(prior)
+        if (not valid_evidence
+                or prior.get("execution_sha256") != st.route.execution_sha256(budget)):
+            answered = valid_evidence and any(
+                decision.get("question_id") in open_questions[st.stage_id]
+                for decision in stage_decisions[st.stage_id]
+            )
+            require(replan_changed_stages or resume_stage == st.stage_id or answered,
+                    "planner_replay_context_changed",
+                    f"Stage {st.stage_id!r} has changed execution settings or incomplete replay evidence. "
+                    "Review the effective settings and explicitly request a new plan before spending.", 3)
+            stale.add(st.stage_id)
+    if stale:
+        prior_stages = {s: row for s, row in prior_stages.items() if s not in stale}
+        prior_draft = {**prior_draft, "stages": prior_stages}
+
+    def _required_after(index: int) -> int:
+        # Each new send must preserve capacity for downstream mandatory work.
+        # Journal replays return before dispatch and consume no second charge.
+        changed = set(invalidated_stages)
+        required = 0
+        for future in stages_to_visit[index + 1:]:
+            saved = prior_stages.get(future.stage_id)
+            if (saved is not None and saved.get("profile_sha256") == future.profile_sha256
+                    and not stage_decisions.get(future.stage_id) and not changed.intersection(future.dependencies)):
+                continue
+            changed.add(future.stage_id)
+            required += int(not future.optional)
+        return required
+
+    for index, st in enumerate(stages_to_visit):
         sid = st.stage_id
+        budget.optional_stage = st.optional
         upstream_changed = any(dep in invalidated_stages for dep in st.dependencies)
         route_summary = st.route.public_summary()
-        expected_prof_sha = st.profile_sha256 if workflow.overlay_used else None
+        expected_prof_sha = st.profile_sha256
 
         if st.kind == ADVICE_KIND:
             adv_owner_decisions = stage_decisions.get(sid, [])
@@ -1292,28 +1368,26 @@ def run_model_planner(
                     )
                     stage_receipts.append(adv_rcpt)
                     executed_stages.append(sid)
-                    stage_records[sid] = {
+                    stage_records[sid] = _stage_record(st, {
                         "artifact": adv_art,
                         "artifact_sha256": sha(adv_art),
                         "input_digest": adv_env["request_digest"],
                         "route": route_summary,
                         "method_selection_sha256": adv_method_sha,
-                        **_stage_record_extra(st),
-                    }
+                    }, adv_rcpt)
                     stage_artifacts[sid] = adv_art
                     if adv_art["questions"]:
                         return _hold_for_clarification(sid, adv_art["questions"])
                 except Refusal as exc:
                     if st.optional and exc.code not in _OPTIONAL_ADVICE_NON_SKIPPABLE_CODES:
                         rejected = attempt_journal.confirmed_rejections(sid) if attempt_journal else 0
-                        stage_records[sid] = {
+                        stage_records[sid] = _stage_record(st, {
                             "status": "optional_skipped",
                             "reason": exc.code,
                             "received_rejections": rejected,
                             "input_digest": adv_env["request_digest"],
                             "route": route_summary,
-                            **_stage_record_extra(st),
-                        }
+                        })
                         stage_receipts.append({
                             "stage": sid,
                             "status": "optional_skipped",
@@ -1342,7 +1416,7 @@ def run_model_planner(
             )
             if pm_held is not None:
                 pm_rec, open_pm_qs, pm_base_env = pm_held
-                if expected_prof_sha is None or pm_rec.get("profile_sha256") == expected_prof_sha:
+                if pm_rec.get("profile_sha256") == expected_prof_sha:
                     validate_product_brief(copy.deepcopy(pm_rec["artifact"]), pm_base_env, expected_source_sha=src_sha)
                     stage_records["product"] = pm_rec
                     reused_stages.append("product")
@@ -1380,14 +1454,13 @@ def run_model_planner(
                 )
                 stage_receipts.append(pm_rcpt)
                 executed_stages.append("product")
-                stage_records["product"] = {
+                stage_records["product"] = _stage_record(st, {
                     "artifact": brief,
                     "artifact_sha256": sha(brief),
                     "input_digest": pm_env["request_digest"],
                     "route": route_summary,
                     "method_selection_sha256": pm_method_sha,
-                    **_stage_record_extra(st),
-                }
+                }, pm_rcpt)
             stage_artifacts["product"] = brief
             if brief["unresolved_questions"]:
                 return _hold_for_clarification("product", brief["unresolved_questions"])
@@ -1417,7 +1490,7 @@ def run_model_planner(
             )
             if arch_held is not None:
                 arch_rec, open_arch_qs, arch_base_env = arch_held
-                if expected_prof_sha is None or arch_rec.get("profile_sha256") == expected_prof_sha:
+                if arch_rec.get("profile_sha256") == expected_prof_sha:
                     validate_architecture_proposal(copy.deepcopy(arch_rec["artifact"]), arch_base_env, expected_source_sha=src_sha, expected_pm_digest=sha(brief))
                     stage_records["architect"] = arch_rec
                     reused_stages.append("architect")
@@ -1457,14 +1530,13 @@ def run_model_planner(
                 )
                 stage_receipts.append(arch_rcpt)
                 executed_stages.append("architect")
-                stage_records["architect"] = {
+                stage_records["architect"] = _stage_record(st, {
                     "artifact": arch,
                     "artifact_sha256": sha(arch),
                     "input_digest": arch_env["request_digest"],
                     "route": route_summary,
                     "method_selection_sha256": arch_method_sha,
-                    **_stage_record_extra(st),
-                }
+                }, arch_rcpt)
             stage_artifacts["architect"] = arch
             if arch["behavior_impact_questions"]:
                 return _hold_for_clarification("architect", arch["behavior_impact_questions"])
@@ -1503,7 +1575,7 @@ def run_model_planner(
             )
             if tl_held is not None:
                 tl_rec, open_tl_conflicts, tl_base_env = tl_held
-                if expected_prof_sha is None or tl_rec.get("profile_sha256") == expected_prof_sha:
+                if tl_rec.get("profile_sha256") == expected_prof_sha:
                     validate_delivery_plan(copy.deepcopy(tl_rec["artifact"]), tl_base_env, expected_source_sha=src_sha, expected_arch_digest=sha(arch))
                     stage_records["tech_lead"] = tl_rec
                     reused_stages.append("tech_lead")
@@ -1544,14 +1616,13 @@ def run_model_planner(
                 )
                 stage_receipts.append(tl_rcpt)
                 executed_stages.append("tech_lead")
-                stage_records["tech_lead"] = {
+                stage_records["tech_lead"] = _stage_record(st, {
                     "artifact": delivery,
                     "artifact_sha256": sha(delivery),
                     "input_digest": tl_env["request_digest"],
                     "route": route_summary,
                     "method_selection_sha256": tl_method_sha,
-                    **_stage_record_extra(st),
-                }
+                }, tl_rcpt)
             stage_artifacts["tech_lead"] = delivery
             if delivery["integration_conflicts"]:
                 return _hold_for_clarification("tech_lead", delivery["integration_conflicts"])
@@ -1560,7 +1631,6 @@ def run_model_planner(
         # Keep other retained artifacts as candidates for later validation. The
         # ordinary resume rechecks their exact input/route/profile before reuse.
         retained = {}
-        prior_stages = (prior_draft or {}).get("stages") or {}
         invalidated = set(invalidated_stages)
         for st in workflow.stages:
             if st.stage_id in stage_records:
@@ -1569,7 +1639,8 @@ def run_model_planner(
             if (
                 not isinstance(prior, dict)
                 or prior.get("route") != st.route.public_summary()
-                or prior.get("profile_sha256") != (st.profile_sha256 if workflow.overlay_used else None)
+                or not _has_replay_evidence(prior)
+                or prior.get("profile_sha256") != st.profile_sha256
                 or any(dep in invalidated for dep in st.dependencies)
             ):
                 invalidated.add(st.stage_id)

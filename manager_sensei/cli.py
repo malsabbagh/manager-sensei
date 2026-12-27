@@ -241,6 +241,11 @@ def main(argv=None):
         exit_code = exc.exit_code
         result = {"schema": "sensei.manager.command/1.0", "command": cmd, "ok": False,
                   "error": {"code": exc.code, "message": exc.message}}
+        if cmd == "initiative":
+            from .planner_contracts import PlannerDispatchHold
+
+            if isinstance(exc, PlannerDispatchHold):
+                result["error"]["receipt"] = exc.receipt
     except (OSError, sqlite3.Error) as exc:
         exit_code = 4
         result = {"schema": "sensei.manager.command/1.0", "command": cmd, "ok": False,

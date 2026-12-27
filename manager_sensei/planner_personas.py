@@ -37,7 +37,8 @@ from .planner_contracts import (
     ResolvedStageRoute,
     STAGE_INPUT_SCHEMAS,
     STAGE_OUTPUT_SCHEMAS,
-    resolve_stage_routes,
+    PlannerBudget,
+    resolve_planner_routes,
 )
 from .planner_methods import (
     DEFAULT_MAX_CONTEXT_BYTES,
@@ -192,6 +193,7 @@ class EffectivePlanningWorkflow:
     overlay_sha256: str | None
     overlay_used: bool
     stages: tuple[ResolvedPersonaStage, ...]
+    budget: PlannerBudget
 
     @property
     def stage_ids(self) -> tuple[str, ...]:
@@ -411,7 +413,7 @@ def resolve_effective_planning_workflow(
 ) -> EffectivePlanningWorkflow:
     """Build and strictly validate the ordered effective planning workflow before any model call."""
     if persona_overlay is None:
-        routes = resolve_stage_routes(planner_config, env=env, require_credentials=require_credentials,
+        routes, budget = resolve_planner_routes(planner_config, env=env, require_credentials=require_credentials,
                                       invocation_route=invocation_route)
         stages_out: list[ResolvedPersonaStage] = []
         for idx, sid in enumerate(PLANNER_STAGES):
@@ -440,6 +442,7 @@ def resolve_effective_planning_workflow(
                 "prompt_version": pver,
                 "prompt_sha256": psha,
                 "route": routes[sid].public_summary(),
+                "execution_sha256": routes[sid].execution_sha256(budget),
                 **({"route_options": settings} if (settings := routes[sid].options.public_summary()) else {}),
                 "qualified_skills": list(skills),
                 "reads": list(reads),
@@ -471,6 +474,7 @@ def resolve_effective_planning_workflow(
             recipe_id=DEFAULT_PLANNING_RECIPE_ID,
             overlay_sha256=None,
             overlay_used=False,
+            budget=budget,
             stages=tuple(stages_out),
         )
 
@@ -538,7 +542,7 @@ def resolve_effective_planning_workflow(
             require(isinstance(spec["route"], dict), "invalid_persona_overlay", f"Specialist {spec['id']!r}.route must be an object.", 2)
             stage_route_overrides[spec["id"]] = spec["route"]
 
-    routes = resolve_stage_routes(
+    routes, budget = resolve_planner_routes(
         planner_config,
         env=env,
         require_credentials=require_credentials,
@@ -588,6 +592,7 @@ def resolve_effective_planning_workflow(
                 "prompt_version": pver,
                 "prompt_sha256": psha,
                 "route": routes[sid].public_summary(),
+                "execution_sha256": routes[sid].execution_sha256(budget),
                 **({"route_options": settings} if (settings := routes[sid].options.public_summary()) else {}),
                 "qualified_skills": list(skills),
                 "reads": list(reads),
@@ -641,6 +646,7 @@ def resolve_effective_planning_workflow(
                 "prompt_version": pver,
                 "prompt_sha256": psha,
                 "route": routes[sid].public_summary(),
+                "execution_sha256": routes[sid].execution_sha256(budget),
                 **({"route_options": settings} if (settings := routes[sid].options.public_summary()) else {}),
                 "qualified_skills": list(skills),
                 "reads": list(reads),
@@ -684,6 +690,7 @@ def resolve_effective_planning_workflow(
         recipe_id=DEFAULT_PLANNING_RECIPE_ID,
         overlay_sha256=overlay_sha,
         overlay_used=True,
+        budget=budget,
         stages=tuple(stages_out),
     )
 
@@ -714,8 +721,17 @@ def explain_planner_workflow(
     from .initiative_plan import _normalize_request, planning_limits
 
     bounds = planning_limits({}) if request is None else _normalize_request(request, model_plan=True)["plan_limits"]
+    mandatory = sum(not stage.optional for stage in wf.stages)
     return {
         "schema": EFFECTIVE_PLANNING_WORKFLOW_SCHEMA,
+        "operations": {s.stage_id: s.route.operations(wf.budget) for s in wf.stages},
+        "budget": {
+            **wf.budget.explain(),
+            "mandatory_calls": mandatory,
+            "optional_stages": [s.stage_id for s in wf.stages if s.optional],
+            "optional_and_repair_calls": max(0, wf.budget.max_calls - mandatory),
+            "missing_mandatory_calls": max(0, mandatory - wf.budget.max_calls),
+        },
         "plan_limits": bounds,
         "recipe_id": wf.recipe_id,
         "overlay_used": wf.overlay_used,

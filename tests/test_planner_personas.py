@@ -387,6 +387,7 @@ class TestPlannerPersonas(NativePlannerFixtureCase):
             inline_prompts=inline_v1,
             prior_draft=r1["draft"],
             transport=t_tl,
+            replan_changed_stages=True,
             env={"OLLAMA_API_KEY": "k"},
         )
         self.assertEqual(code_tl, 0, r_tl.get("diagnostics"))
