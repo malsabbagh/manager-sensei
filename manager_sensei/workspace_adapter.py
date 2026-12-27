@@ -468,6 +468,7 @@ def _extract_overlay_stage_metadata(
     *,
     planner_config: dict[str, Any] | None = None,
     inline_prompts: dict[str, str] | None = None,
+    env: dict[str, str] | None = None,
 ) -> tuple[list[dict[str, Any]], str] | None:
     """Validate overlay, return (ordered stage metadata, overlay_sha256) using planner_personas."""
     if persona_overlay is None:
@@ -478,6 +479,7 @@ def _extract_overlay_stage_metadata(
             planner_config,
             persona_overlay=persona_overlay,
             inline_prompts=inline_prompts,
+            env=env,
             require_credentials=False,
         )
         return (
@@ -2407,13 +2409,10 @@ def resume_manager_run(
             "Planner stage resume requires planner_request (or a stored source_request_ref in planner-revision.json).",
             2,
         )
-        require(
-            planner_config is not None,
-            "invalid_cli",
-            "Planner stage resume requires planner_config.",
-            2,
-        )
-        assert planner_request is not None and planner_config is not None
+        assert planner_request is not None
+        # Native planner JSON is optional when env or checkout YAML supplies
+        # an explicit route; the existing attempt journal still binds it.
+        planner_config = {} if planner_config is None else planner_config
         draft_path = ckpt_dir / PLANNER_DRAFT_FILENAME
         require(draft_path.exists(), "planner_draft_missing", "Prior planner draft missing from checkpoints/.", 3)
         prior_draft = _read_json(draft_path)
@@ -2476,8 +2475,10 @@ def resume_manager_run(
             )
         ov_info = _extract_overlay_stage_metadata(
             persona_overlay,
-            planner_config=planner_config,
+            # Sealed publication is replayed from saved artifacts, never re-routed.
+            planner_config=None if publication else planner_config,
             inline_prompts=inline_prompts,
+            env=env,
         )
         configured_stages: list[dict[str, Any]] | None = None
         actual_overlay_sha: str | None = None

@@ -9,6 +9,8 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from native_planner_fixture import NativePlannerFixtureCase, source_cli_env
+
 from manager_sensei.core import Refusal, sha
 from manager_sensei.initiative_schema import KNOWN_INITIATIVE_PROFILES, validate_initiative_plan
 from manager_sensei.planner_contracts import (
@@ -241,7 +243,7 @@ class ScriptedTransport:
         )
 
 
-class TestPlannerOrchestrator(unittest.TestCase):
+class TestPlannerOrchestrator(NativePlannerFixtureCase):
     def test_clean_three_call_run_and_zero_call_frozen_replay(self) -> None:
         req = _request()
         brief = _pm_brief(req)
@@ -472,7 +474,6 @@ class TestPlannerOrchestrator(unittest.TestCase):
             self.assertEqual(json.loads(proc.stdout)["error"]["code"], "invalid_cli")
 
     def test_cli_refuses_render_out_overwriting_prior_draft(self) -> None:
-        repo_root = Path(__file__).resolve().parents[1]
         req = _request()
         brief = _pm_brief(req)
         arch = _arch(req, brief)
@@ -498,7 +499,7 @@ class TestPlannerOrchestrator(unittest.TestCase):
                  "--planner-config", str(cfg_path),
                  "--prior-draft", str(draft_path),
                  "--render-out", str(draft_path), "--json"],
-                cwd=str(repo_root),
+                cwd=tmp, env=source_cli_env(),
                 capture_output=True, text=True, timeout=20,
             )
             self.assertNotEqual(proc.returncode, 0)

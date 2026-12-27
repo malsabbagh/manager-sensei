@@ -1,0 +1,278 @@
+# Explicit model routing
+
+A model-backed stage has no built-in provider/model default. The installed
+Manager CLI reads the OS process environment and an optional repository-root
+`.sensei.yml`; use `python -m pip install .` for a source checkout to install its
+YAML dependency. The file nearest the repository's Git root is used, not a home
+configuration. Starting the installed CLI in another checkout uses that checkout's
+configuration, not the environment used to build the wheel.
+
+| Rank | Source (highest first) | Example |
+| ---- | ---------------------- | ------- |
+| 1 | Explicit authorized invocation override, where exposed by the caller | `initiative plan --llm-provider ... --llm-model ...`; Review child's qualified arguments |
+| 2 | Environment for the exact stage | `SENSEI_MANAGER_ARCHITECT_MODEL` |
+| 3 | Environment for the tool | `SENSEI_MANAGER_MODEL` |
+| 4 | Global environment | `SENSEI_MODEL` |
+| 5 | Shared project file, exact stage | `llm.tools.manager.stages.architect` |
+| 6 | Shared project file, tool default | `llm.tools.manager.default` |
+| 7 | Shared project file, global default | `llm.default` |
+| 8 | Native route configuration | Native planner JSON; `.reviewsensei.yml` for the Review rehearsal child |
+
+The planner's `--llm-provider` and `--llm-model` apply to every model-backed
+stage for one invocation; use stage-specific environment or YAML for regular
+per-stage selection. In the environment, each example `*_MODEL` has a corresponding `*_PROVIDER`.
+Whitespace-only environment values are unset. `.sensei.yml` wins over conflicting
+route values in `.reviewsensei.yml`; it does not replace unrelated Review
+publication, budget, or policy configuration. A model override may inherit the
+same provider; a changed provider must get a compatible model and cannot carry
+over the old provider's model, endpoint, or credential alias. Existing adapter
+capabilities supply provider-owned endpoints, not provider/model defaults.
+Incomplete or incompatible routes and required credentials that are not supplied
+hold the live command before any model call. None switches to fixture mode.
+
+## Manager stage names
+
+| Role | Stable route ID | Environment stage suffix |
+| ---- | --------------- | ------------------------ |
+| Product Manager | `pm` | `PM` |
+| System Architect | `architect` | `ARCHITECT` |
+| Tech Lead | `tech-lead` | `TECH_LEAD` |
+| Model-backed advice added by a planner persona overlay | `advice-<registered-id>` | `ADVICE_<NORMALIZED_ID>` |
+| Stage 2 rehearsal coding | `stage2-coder` | `STAGE2_CODER` |
+| #106 pilot coding | `pilot-106-coder` | `PILOT_106_CODER` |
+
+Changing the prompt persona without adding a distinct model-backed advice stage
+does not create a new route. Stage IDs use uppercased, underscore-normalized
+environment names; collisions and unknown registered planner stage overrides
+fail before calls. A stage override applies to the initial call and its repairs.
+The planner uses its existing route/workflow journal binding for recorded
+attempts, and sealed publication replays the saved payload without rerouting.
+`manager-sensei initiative plan-explain` shows selected routes and sources
+without calling any provider or requiring credentials. Model-backed planning
+does not need `--planner-config` when other configured sources supply the route.
+
+## Manager's checked-in default and historical comparison
+
+The repository's economical Manager default is
+`cloud-ollama/deepseek-v4.1-flash:1214`, the [model ID Ollama documents
+for direct API requests](https://ollama.com/library/deepseek-v4.1-flash:1214-cloud).
+It is hosted inference, not a quota-free local model. The [accepted #106 live
+run](pilot-106.md#accepted-live-run) reported the historical `:1214-cloud`
+spelling for the direct coder; Ollama uses that spelling in its local CLI
+relay example. The current direct spelling and expanded stage coverage are
+**candidates**, not new live qualifications. All newly registered advice stages inherit the tool default
+unless their registered ID is separately configured.
+
+| Entry point | Previous qualification or legacy route | New configuration |
+| ----------- | -------------------------------------- | ----------------- |
+| Product Manager | `local-ollama/deepseek-v4.1-flash:1214-cloud` (local relay) | Direct DeepSeek Flash candidate; vendor direct spelling and different adapter |
+| Architect | `local-ollama/glm-5.2:cloud` (hosted GLM via local relay) | Direct DeepSeek Flash candidate |
+| Tech Lead | `local-ollama/deepseek-v4-pro:cloud` (hosted Pro via local relay) | Direct DeepSeek Flash candidate |
+| Custom registered advice | Optional Kimi integration specialist used in qualification | Inherits direct DeepSeek Flash candidate unless configured |
+| Stage 2 coding | `cloud-ollama/glm-5.3-flash:cloud` (direct hosted GLM) | Direct DeepSeek Flash candidate |
+| #106 pilot coding | `cloud-ollama/deepseek-v4.1-flash:1214-cloud` | Same model family; vendor direct `:1214` spelling, no new receipt |
+| Independent rehearsal Review child | Repo-native `.reviewsensei.yml` selects `cloud-ollama/deepseek-v4.1-flash:cloud` | Native Review remains independent of Manager's inherited default |
+
+The previous PM, Architect, and Tech Lead route evidence is in the [installed
+planner qualification](live-planner-qualification.md#route-configuration).
+Stage 2's GLM 5.3 and Architect's GLM 5.2 are no longer selected by the Manager's
+checked-in default. Their historical routes, and the Tech Lead Pro route,
+are available in an explicitly activated
+[benchmark config](../examples/initiative/historical-qualification.sensei.yml).
+Copy those settings into a disposable checkout's root `.sensei.yml` only
+when intentionally reproducing the corresponding prior run. GLM 5.2 **can
+consume hosted quota despite using localhost as a relay**; GLM 5.3 consumes it
+directly. The [optional integration specialist](configurable-personas.md#installed-standalone-live-qualification-135)
+can be overridden with `SENSEI_MANAGER_ADVICE_INTEGRATION_SPECIALIST_MODEL`
+only when registered; changing providers also requires choosing a model for
+that provider. Selecting or explaining any of these routes does not execute it.
+
+To inspect a temporary **Manager-only** OpenAI override without consuming quota:
+
+```sh
+SENSEI_MANAGER_PROVIDER=openai-compatible SENSEI_MANAGER_MODEL=gpt-4.1-mini \
+  manager-sensei initiative plan-explain --json
+```
+
+The model shown is illustrative, not a newly qualified live route. Set the
+existing `OPENAI_API_KEY` OS environment binding or approved workflow secret
+before executing a separately authorized live run; the zero-call explain
+requires neither. A project-wide provider+model pair uses `SENSEI_PROVIDER`
+and `SENSEI_MODEL` instead, but only where the consuming adapter is qualified.
+
+## Example configuration
+
+```yaml
+schema: 1
+llm:
+  default:
+    provider: openai-compatible
+    model: gpt-4.1-mini
+  tools:
+    manager:
+      stages:
+        architect:
+          model: gpt-4.1
+    review:
+      stages:
+        primary:
+          provider: cloud-ollama
+          model: your-qualified-ollama-model:cloud
+```
+
+Use existing provider credential environment bindings separately. Never set
+credentials in this file or in a GitHub repository variable. Rehearsal callers
+explicitly map non-secret GitHub `vars` into the matching environment names; they
+do not export the Variables or Secrets contexts wholesale. `SENSEI_STAGE_ROUTES`
+is an optional bounded JSON object for hosted environments that cannot export
+dynamic stage variable names (for example
+`{"manager":{"advice-storage":{"model":"your-model"}}}`). This is the same
+priority as named stage environment variables; contradictory same-tier values
+are an error. Live qualification and runtime credential availability are
+separate from this configuration contract.
+
+The route settings alone never start inference. Stage 2 requires an explicit
+`--live-llm` or `--no-live-llm` choice. Pilot #106 requires `--live` or
+`--offline-dry-run`. Stage 1 always stays deterministic.
+
+The rehearsal scripts freeze the coder route and the Review child's independent
+`review/primary` route before generating code. Legacy
+`REVIEWSENSEI_CLOUD_MODEL` (Stage 2 coder) and `PILOT_106_MODEL` (#106 coder) are
+model-only aliases for those stages. `REVIEWSENSEI_PROVIDER` and
+`REVIEWSENSEI_MODEL`, when present, are scoped to the Review child, not the coder.
+Rehearsal receipts distinguish the selected child route from coder usage. The
+pinned child command's actual upstream usage is unknown when its native output
+does not report it; a child CLI invocation is not a measured upstream token or
+call count. Manager's own first-party OpenAI transport omits a temperature
+override; its existing response-byte budget is not an API token budget. The
+older rehearsal Review children still own their request parameters, including
+their pinned implementation's legacy completion limit field; a configured
+reasoning model needs qualification on those children separately.
+
+### Independent Review 0.9.5
+
+The native execution bridge also verifies a separately pinned Review 0.9.5
+installation. Its live child requires an explicit model from the Review
+namespace. The local profile accepts an explicitly selected local model.
+The deep-verification profile checks its configured model against the
+pinned capability. An unsupported model or reasoning setting stops before
+inference. Manager-only overrides cannot select this child's route.
+
+Use block mappings in the native Review configuration. The 0.9.5 parser
+rejects inline YAML mappings. For example, the repository's current
+native configuration includes this hosted pair.
+
+```yaml
+schema: 1
+inference:
+  backend: cloud-ollama
+  model: deepseek-v4.1-flash:cloud
+```
+
+A successful `review-sensei plan` verifies zero-call configuration only.
+The child still needs separate live qualification for the proposed use.
+
+## Rehearsal events and live evidence
+
+[CLI controls](../.github/workflows/ci.yml) run on push and ordinary PR
+events. The deterministic `stage2-offline` job checks real Docker and
+Playwright settlement with `--no-live-llm` and zero provider calls. It
+cannot supply the required `stage2-rehearsal` check. The #106 offline
+dry run also remains part of the normal test suite.
+
+Only request a hosted run after separately confirming approval and quota.
+Opening or updating a draft triggers neither hosted rehearsal. Moving a
+PR to ready can also trigger the separate ReviewSensei workflow.
+
+- [Stage 2](../.github/workflows/stage2-rehearsal.yml) accepts an explicit
+  dispatch on the PR branch with `pr_number` and `expected_head` (the full
+  40-character SHA). A newly introduced dispatch workflow must first
+  [exist on the default branch](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow).
+  For the first PR, apply the label `stage2-<full-head-sha>` to the
+  same-repository draft **before** deliberately marking it ready. Labeling
+  alone runs nothing. A ready event without that exact label fails before
+  inference. The live job reruns the offline settlement control first.
+- [Pilot #106](../.github/workflows/pilot-106.yml) has its own manual
+  dispatch with the same two inputs. It does not run on PR activity.
+- The workflows compare the local checkout to the requested head and
+  GitHub's public PR head ref at checkout, before inference, and before
+  accepting the report. They refuse an old run's retry. Request a fresh
+  run for a new head. The report's companion `.head.json` records its
+  digest, PR, head SHA, event SHA and run ID. A changed head during an
+  in-flight call invalidates the result and cannot undo provider usage.
+
+Each live job plans without credentials after installation. It checks the two
+repository routing files against the requested commit and binds the run ID,
+attempt, explicit inputs, both effective routes and their symbolic credential
+names to a SHA-256 digest. The hosted JSON bridge is limited to 16 KiB and the
+two registered Manager coder stages plus `review/primary`. The planner's own
+registry continues to handle planner and custom advice routes separately.
+
+Only the live step can receive the selected `OLLAMA_API_KEY` or
+`OPENAI_API_KEY` bindings. Execution checks the digest before reading either
+value. The coder transport and live Review child each receive their own selected
+binding. Git, Docker, Code, QA, inventory and envelope commands receive neither.
+The report verifier checks each recorded role against the plan and includes
+the digest in the head receipt. A missing binding or changed plan holds the
+run. These checks establish requested routes only. They do not attest upstream
+model use, an available account, App approval or successful live qualification.
+
+The live Stage 2 check retains the existing QA matrix, coverage and
+lineage checks. A completed rehearsal with findings still leaves
+unapproved stories unsettled. A provider refusal, missing live evidence,
+or a failed preflight cannot satisfy the required job. Neither rehearsal
+grants delivery, App approval or human approval.
+
+## Reasoning and provider-native settings
+
+Add a portable `reasoning` value where you would configure the model. Local OS
+environment and mapped non-secret GitHub variables use the parallel names
+`SENSEI_REASONING`, `SENSEI_MANAGER_REASONING`, and
+`SENSEI_MANAGER_<STAGE>_REASONING`. Planner callers can pass
+`--llm-reasoning`. Unset makes no reasoning request; explicit `off` only
+works if the selected adapter/model has a real off setting. In YAML, unquoted
+`off` remains text; boolean `false` is not a reasoning setting. Levels use exact
+capability mappings, not fuzzy model names or a fallback tier.
+
+Manager consumes the same versioned, non-selecting provider capability
+metadata as the other Sensei CLIs. For Manager's first-party Chat Completions
+profile it explicitly admits [`gpt-6.2-sol`](https://developers.openai.com/api/docs/models/gpt-6.2-sol)
+at `medium` (shared minimum); [`gpt-6.3-astra`](https://developers.openai.com/api/docs/models/gpt-6.3-astra)
+at `low`, `medium`, `high`, or native `xhigh` but not `max`; and legacy
+[`gpt-5.1`](https://developers.openai.com/api/docs/models/gpt-5.1) at `off`
+(mapped to `none`), `low`, `medium`, or `high`. This transport does not use
+Responses or persistent reasoning. A model-only route does not acquire
+capability controls merely because its name is supplied. An unqualified
+reasoning option fails before a provider call; this metadata does not attest
+account access or a live provider result.
+
+Native settings are available in YAML or the invocation API only. At the
+selected scope, name only its provider and only adapter-declared settings:
+
+```yaml
+schema: 1
+llm:
+  tools:
+    manager:
+      stages:
+        architect:
+          provider: openai-compatible
+          model: gpt-5.1
+          reasoning: medium
+          provider_options:
+            openai:
+              max_completion_tokens: 4096
+```
+
+The first-party adapter also accepts native `reasoning_effort` when supported by
+the exact model; it must agree with a simultaneously configured portable
+`reasoning` intent. A higher scope can replace the native option block.
+Changing provider, endpoint, or model clears lower tuple-bound options; explain
+and reports identify discarded sources. A standalone portable reasoning intent
+applies to the final selected route, including its first provider binding.
+An unsupported intent fails before dispatch. Explain and run evidence retain the actual profile and catalog digest
+for qualified settings. Effective options participate in the planner's frozen
+workflow identity. Existing pinned Review rehearsal child versions fail closed
+if asked to forward these settings; prefer a Manager-scoped override instead
+of a global reasoning setting in those rehearsals. Direct Manager planner/coder
+transport is separate from those children.

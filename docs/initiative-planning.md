@@ -229,8 +229,8 @@ from misinterpreting coordinator tables or mutating initiative state.
 ## Opt-in live three-persona model planner (`--proposal-source model`)
 
 Alongside the offline `deterministic`, `alternate`, and `--mapping` paths,
-ManagerSensei supports opt-in model-driven planning via three bounded,
-single-turn persona calls orchestrated deterministically by Manager:
+ManagerSensei supports opt-in model-driven planning. Its default recipe
+has three stages.
 
 1. **Product Manager** (`sensei.manager.product-input/1.0` -> `sensei.manager.product-brief/1.0`)
 2. **Architect** (`sensei.manager.architecture-input/1.0` -> `sensei.manager.architecture-proposal/1.0`)
@@ -238,10 +238,18 @@ single-turn persona calls orchestrated deterministically by Manager:
 
 Each call receives only its allowlisted projection, passes through local
 per-call sanitize-and-continue (`manager_sensei/privacy_sanitizer.py`, plus
-optional `local_sanitizer` composition when installed), and uses either
-`planner.default.{provider,model}` or an explicit per-stage override with zero
-hidden fallback. Manager never makes a fourth model call, creates no journal
-entries, and grants no approvals.
+optional `local_sanitizer` composition when installed), and requires an
+[explicit provider and model](llm-routing.md). A registered
+[advice stage](configurable-personas.md) or a bounded repair can add calls.
+Planning grants no approvals.
+
+Use `manager-sensei initiative plan-explain --json` to inspect the selected
+routes without making calls. Pass the same planner config, overlay and
+route flags you intend to use for the plan. The native JSON configuration
+is optional when the other sources supply all routes. Its `default`,
+`stages`, individual stage entries and `limits` must be objects when
+present. A malformed stage map stops planning even with environment overrides.
+Only request model-backed proposals when you intend to run them.
 
 ```sh
 manager-sensei initiative plan \

@@ -1,5 +1,7 @@
 """One independent ReviewSensei invocation for the exact retained text diff."""
 import json
+from functools import lru_cache
+from importlib.resources import files
 import os
 import sqlite3
 from pathlib import Path
@@ -7,6 +9,7 @@ import tempfile
 from urllib.parse import urlsplit
 
 from .core import HEX, TYPED_REVIEW_PROFILE, Refusal, ReviewWithheld, closed, parse, require, sha
+from .llm_routing import load_route_yaml, resolve_route_fields
 from .native import check, digest, fields, file_digest, freeze, invoke, read
 from .review_authority import authorize
 from .review_inventory import inventory
@@ -14,7 +17,6 @@ from .review_install import VERSION, provenance, qualify_installation
 
 COMPONENT = "review-sensei"
 CLOUD_PROFILE = "deep-verification"
-CLOUD_MODEL = "deepseek-v4.1-flash:cloud"
 VERSION_TIMEOUT_SECONDS = 5
 VERSION_OUTPUT_BYTES = 256
 PLAN_TIMEOUT_SECONDS = 15
@@ -56,12 +58,55 @@ def isolated_call(tool, args, cwd, **bounds):
         return invoke(tool, args, cwd, env=env, **bounds)
 
 
-def provider_args(provider):
-    if provider == CLOUD_PROFILE:
-        return ["--provider", "cloud-ollama", "--profile", CLOUD_PROFILE, "--model", CLOUD_MODEL]
+@lru_cache(maxsize=1)
+def qualified_cloud_model() -> str:
+    """The pinned backward-compatibility check; not a source of route defaults."""
+    raw = files("manager_sensei").joinpath("data", "legacy-review-0.9.5.json").read_text(encoding="utf-8")
+    profile = json.loads(raw)
+    require(profile["review_cli_version"] == VERSION and profile["profile"] == CLOUD_PROFILE,
+            "unavailable_route", "The legacy Review route capability does not match the installed profile.", 3)
+    return profile["eligible_model"]
+
+
+def provider_args(provider, model=None):
     if provider == "fixture":
         return ["--provider", "fixture", "--model", "fixture-v1"]
-    return ["--provider", "local-ollama"]
+    require(isinstance(model, str) and bool(model.strip()), "unavailable_route",
+            "Independent live Review requires an explicitly configured model.", 3)
+    if provider == CLOUD_PROFILE:
+        require(model == qualified_cloud_model(), "unavailable_route",
+                "The configured model does not match the legacy qualified Review profile.", 3)
+        return ["--provider", "cloud-ollama", "--profile", CLOUD_PROFILE, "--model", model]
+    require(provider == "local-ollama", "unavailable_route", "The pinned Review route is unsupported.", 3)
+    return ["--provider", "local-ollama", "--model", model]
+
+
+def select_owned_review_route(provider, config_path, *, env=None, repository_config=None):
+    """Resolve an explicit child route before consulting the old wheel's defaults."""
+    if provider == "fixture":
+        return {"provider": "fixture", "model": "fixture-v1"}, {}
+    require(provider in {CLOUD_PROFILE, "local-ollama"}, "unavailable_route",
+            "The pinned Review route is unsupported.", 3)
+    authorized_provider = "cloud-ollama" if provider == CLOUD_PROFILE else "local-ollama"
+    doc = load_route_yaml(config_path)
+    require(isinstance(doc, dict) and isinstance(doc.get("inference", {}), dict), "invalid_llm_config",
+            "The supplied Review config must contain a valid inference mapping.", 2)
+    native = doc.get("inference", {})
+    configured = {"provider": native.get("backend", authorized_provider)}
+    for field in ("model", "reasoning", "provider_options"):
+        if field in native:
+            configured[field] = native[field]
+    route, sources = resolve_route_fields(
+        "review", "primary", native_layers=[("review-config:inference", configured)], env=env,
+        repository_config=repository_config, legacy_stage_provider="REVIEWSENSEI_PROVIDER",
+        legacy_stage_model="REVIEWSENSEI_MODEL",
+    )
+    require(route["provider"] == authorized_provider, "unavailable_route",
+            "The configured child provider differs from the pinned Review profile.", 3)
+    require(not ({"reasoning", "provider_options"} & set(route)), "unsupported_route_option",
+            "The pinned Review wheel cannot preserve the requested route options.", 3)
+    provider_args(provider, route["model"])
+    return route, sources
 
 
 def validate_inventory(raw, patch, *, require_postimages=False):
@@ -77,7 +122,7 @@ def validate_inventory(raw, patch, *, require_postimages=False):
     return actual
 
 
-def validate_policy(raw, provider, candidate, paths):
+def validate_policy(raw, provider, candidate, paths, *, requested_model=None):
     plan = parse(raw)
     fields(plan, ("schema_version", "status", "identity", "diff", "verification", "operations",
                   "provider_configuration"), "Review plan")
@@ -99,6 +144,7 @@ def validate_policy(raw, provider, candidate, paths):
     model = selected["model"]
     decision = fields(selected["decision"], ("enabled",), "Review decision policy")
     check(type(model) is str and bool(model.strip()) and type(selected["base_url"]) is str
+          and (requested_model is None or model == requested_model)
           and selected["execution_location"] == "local" and decision["enabled"] is False,
           "The fixed Review route requires a model and no secondary decision route.")
     if provider == "fixture":
@@ -106,7 +152,7 @@ def validate_policy(raw, provider, candidate, paths):
               and selected["profile"] is None and selected["inference_location"] == "local",
               "Review planning selected a different fixture policy.")
     elif provider == CLOUD_PROFILE:
-        check(selected["provider"] == "ollama" and model == CLOUD_MODEL and selected["profile"] == CLOUD_PROFILE
+        check(selected["provider"] == "ollama" and model == qualified_cloud_model() and selected["profile"] == CLOUD_PROFILE
               and selected["base_url"] == "https://ollama.com/api" and selected["qualification_status"] == "qualified"
               and selected["inference_location"] == "remote", "Review planning selected a different cloud policy.")
     else:
@@ -148,6 +194,7 @@ def qualify(tool, *, root, provider, candidate, typed=False):
     patch = read(diff)
     check(digest(patch) == candidate["diff_sha256"], "The Review input is not the retained candidate diff.")
     _verify_install(tool, typed)
+    selected, _sources = select_owned_review_route(provider, root / "config.yml")
     unavailable = "The installed reviewer cannot inventory this diff. No review was started."
     try:
         code, raw = isolated_call(tool, ["plan", "--diff", diff, "--json", "--diff-inventory-only"], root,
@@ -158,10 +205,10 @@ def qualify(tool, *, root, provider, candidate, typed=False):
     observed = validate_inventory(raw, patch)
     code, plan = isolated_call(tool, ["plan", "--diff", diff, "--json", "--config", root / "config.yml",
                                "--base-sha", candidate["base_commit"], "--head-sha", candidate["commit"],
-                               *provider_args(provider)], root, timeout=PLAN_TIMEOUT_SECONDS)
+                               *provider_args(provider, selected["model"])], root, timeout=PLAN_TIMEOUT_SECONDS)
     check(code == 0, "The installed reviewer could not resolve this policy.")
     try:
-        policy = validate_policy(plan, provider, candidate, observed["paths"])
+        policy = validate_policy(plan, provider, candidate, observed["paths"], requested_model=selected["model"])
     except (ValueError, TypeError) as exc:
         raise Refusal("native_evidence", "The installed reviewer reported an invalid policy.", 3) from exc
     _verify_install(tool, typed)
@@ -181,9 +228,8 @@ def _command(h, journal, typed):
     args = ["--diff", root / "input.diff", "--config", root / "config.yml", "--base-sha", c["base_commit"],
             "--head-sha", c["commit"], "--format", "json", "--exit-semantics", "review", "--no-learning-proposals",
             "--output", root / "result.json", "--outcome", root / "outcome.json"]
-    args.extend(provider_args(n["provider"]))
-    if n["provider"] == "local-ollama":
-        args.extend(["--model", n["review_qualification"]["policy"]["model"]])
+    model = n.get("review_qualification", {}).get("policy", {}).get("model")
+    args.extend(provider_args(n["provider"], model))
     if n["provider"] == "fixture":
         check(digest(read(root / "fixture.json")) == settings["fixture_sha256"], "The reserved review fixture changed.")
         args.extend(["--fixture-response", root / "fixture.json"])
@@ -264,7 +310,7 @@ def observe(h, journal, evidence):
               and result.get("model") == policy["model"] and result["provider"] == policy["provider"],
               "The review differs from its reserved wheel, candidate, or effective provider policy.")
     if route == CLOUD_PROFILE:
-        check(result.get("model") == CLOUD_MODEL, "The review model differs from the selected profile.")
+        check(result.get("model") == qualified_cloud_model(), "The review model differs from the selected profile.")
         expected_provider = "ollama"
     check(outcome["schema_version"] == "1.0" and outcome["base_sha"] == c["base_commit"]
           and outcome["head_sha"] == c["commit"] and result["provider"] == expected_provider,

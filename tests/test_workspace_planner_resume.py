@@ -13,8 +13,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
+from unittest.mock import patch
 
 from initiative_fixtures import BASE_COMMIT as COMMIT_O, plan_with_git_source
+from native_planner_fixture import NativePlannerFixtureCase, source_cli_env
+
 from manager_sensei.core import Refusal, canonical, sha
 from manager_sensei.initiative_schema import KNOWN_INITIATIVE_PROFILES
 from manager_sensei.planner_contracts import ADVICE_OUTPUT_SCHEMA
@@ -55,9 +58,11 @@ def _cli_cmd() -> list[str]:
 
 
 def _run_cli(*args: str, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+    if cwd is None:
+        cwd = Path(args[args.index("--sensei-dir") + 1]).resolve().parent if "--sensei-dir" in args else REPO_ROOT
     return subprocess.run(
         [*_cli_cmd(), *args, "--json"],
-        cwd=str(cwd) if cwd else str(REPO_ROOT),
+        cwd=cwd, env=source_cli_env(installed=bool(os.environ.get("MANAGER_SENSEI_CLI"))),
         capture_output=True,
         text=True,
         timeout=30,
@@ -211,7 +216,7 @@ class _LoopbackPlannerServer:
             self.counts.clear()
 
 
-class WorkspacePlannerResumeTests(unittest.TestCase):
+class WorkspacePlannerResumeTests(NativePlannerFixtureCase):
     def test_capabilities_includes_dynamic_persona_stage(self) -> None:
         caps = manager_workspace_capabilities()
         validate_capability_matrix(caps)
@@ -745,10 +750,10 @@ class WorkspacePlannerResumeTests(unittest.TestCase):
             clr_path = base / "clr.json"
             clr_path.write_text(json.dumps({"answers": []}), encoding="utf-8")
 
-            # 1. Missing --planner-config refused cleanly (exit 2).
+            # 1. The native file is optional, but no configured route must fail closed.
             miss_cfg = _run_cli("workspace", "resume", "--sensei-dir", str(ws_root), "--run-namespace", ns)
-            self.assertEqual(miss_cfg.returncode, 2)
-            self.assertEqual(json.loads(miss_cfg.stdout)["error"]["code"], "invalid_cli")
+            self.assertEqual(miss_cfg.returncode, 3, miss_cfg.stdout + miss_cfg.stderr)
+            self.assertEqual(json.loads(miss_cfg.stdout)["error"]["code"], "unavailable_route")
 
             # 2. --handoff-id combined with planner flags refused (stage_mismatch).
             ov_neg_path = base / "neg-overlay.json"

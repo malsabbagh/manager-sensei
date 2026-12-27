@@ -11,6 +11,8 @@ from tempfile import TemporaryDirectory
 from threading import Event
 import unittest
 
+from native_planner_fixture import NativePlannerFixtureCase
+
 from manager_sensei.core import Refusal
 from manager_sensei.planner_orchestrator import run_model_planner
 from manager_sensei.workspace_adapter import (
@@ -150,7 +152,7 @@ def _responses():
     return {"product": pm, "architect": arch, "tech_lead": _delivery(req, arch)}
 
 
-class PlannerAttemptCrashTest(unittest.TestCase):
+class PlannerAttemptCrashTest(NativePlannerFixtureCase):
     def test_native_boundaries_after_hard_exit(self):
         for mode, expected_first, hold, expected_new in (
             ("before_reservation", {}, False, 3),

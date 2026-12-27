@@ -119,9 +119,10 @@ class IndependentProducts(unittest.TestCase):
                 getattr(self, name.split("-")[0])(cli, work)
 
     def command(self, prefix, name, work):
-        def cli(*args, expected=0, plain=False):
+        def cli(*args, expected=0, plain=False, route_env=None):
             env = {"PATH": str(prefix / "bin") + os.pathsep + os.defpath, "HOME": str(work), "TMPDIR": str(work),
-                   "PYTHONNOUSERSITE": "1", "PYTHONSAFEPATH": "1", "GIT_CONFIG_NOSYSTEM": "1"}
+                   "PYTHONNOUSERSITE": "1", "PYTHONSAFEPATH": "1", "GIT_CONFIG_NOSYSTEM": "1",
+                   **(route_env or {})}
             result = subprocess.run([prefix / "bin" / name, *args], cwd=work, env=env, check=False,
                                     capture_output=True, timeout=30)
             self.assertEqual(result.returncode, expected, (name, result.stderr[:300], result.stdout[:300]))
@@ -155,6 +156,30 @@ class IndependentProducts(unittest.TestCase):
         self.assertEqual(missing["schema"], reply["schema"])
         self.assertIs(missing["ok"], False)
         self.assertEqual(missing["error"]["code"], "invalid_cli")
+
+        route_file = work / ".sensei.yml"
+        route_file.write_text(
+            "schema: 1\nllm:\n  default: {provider: local-ollama, model: wheel-default}\n",
+            encoding="utf-8",
+        )
+        try:
+            cfg = cli("initiative", "plan-explain")["data"]
+            self.assertIs(cfg["credentials_checked"], False)
+            self.assertEqual(cfg["calls_made"], 0)
+            self.assertEqual(cfg["routes"]["product"]["model"], "wheel-default")
+            env = cli("initiative", "plan-explain", route_env={
+                "SENSEI_MODEL": "wheel-env-global", "SENSEI_MANAGER_ARCHITECT_MODEL": "wheel-env-stage",
+            })["data"]
+            self.assertEqual(env["routes"]["product"]["model"], "wheel-env-global")
+            self.assertEqual(env["routes"]["architect"]["model"], "wheel-env-stage")
+            self.assertEqual(env["route_sources"]["architect"]["model"], "env:SENSEI_MANAGER_ARCHITECT_MODEL")
+            self.assertEqual(env["calls_made"], 0)
+            explicit = cli("initiative", "plan-explain", "--llm-model", "explicit-argv",
+                           route_env={"SENSEI_MANAGER_ARCHITECT_MODEL": "stage-env"})["data"]
+            self.assertEqual(explicit["routes"]["architect"]["model"], "explicit-argv")
+            self.assertEqual(explicit["route_sources"]["architect"]["model"], "invocation")
+        finally:
+            route_file.unlink()
 
     def assert_adapter_table(self, advertised, guide):
         """Every adapter occurs once on each side. Row order has no meaning."""

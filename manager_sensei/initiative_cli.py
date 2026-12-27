@@ -48,6 +48,9 @@ def register_initiative_parser(sub) -> None:
         default="deterministic",
     )
     p.add_argument("--planner-config", help="JSON config defining default/per-stage routes and budgets for --proposal-source model.")
+    p.add_argument("--llm-provider", help="Override every model-backed planner stage for this invocation.")
+    p.add_argument("--llm-model", help="Override the model for every model-backed planner stage for this invocation.")
+    p.add_argument("--llm-reasoning", help="Override the reasoning intent for qualified model-backed planner stages.")
     p.add_argument("--persona-overlay", help="Optional path to a closed sensei.manager.persona-overlay/1 JSON file.")
     p.add_argument("--method-pack", help="Optional path to a reviewed method pack directory for persona guidance.")
     p.add_argument("--persona-methods", help="Optional JSON file declaring per-persona requested methods.")
@@ -59,7 +62,10 @@ def register_initiative_parser(sub) -> None:
 
     p = init_sub.add_parser("plan-explain", help="Explain the effective planning persona graph and routes without making model calls.")
     _add_common_flags(p)
-    p.add_argument("--planner-config", required=True, help="JSON config defining default/per-stage routes and budgets.")
+    p.add_argument("--planner-config", help="Optional native JSON planner routes and budgets.")
+    p.add_argument("--llm-provider", help="Override every model-backed planner stage for this invocation.")
+    p.add_argument("--llm-model", help="Override the model for every model-backed planner stage for this invocation.")
+    p.add_argument("--llm-reasoning", help="Override the reasoning intent for qualified model-backed planner stages.")
     p.add_argument("--persona-overlay", help="Optional path to a closed sensei.manager.persona-overlay/1 JSON file.")
     p.add_argument("--method-pack", help="Optional path to a reviewed method pack directory.")
     p.add_argument("--persona-methods", help="Optional JSON file declaring per-persona requested methods.")
@@ -261,13 +267,15 @@ def _cmd_plan(args) -> tuple[dict, int]:
         args.clarifications,
         args.prior_draft,
         args.plan_receipt_out,
+        args.llm_provider,
+        args.llm_model,
+        args.llm_reasoning,
     )
     if args.proposal_source == "model":
-        require(args.planner_config is not None, "missing_planner_config", "--proposal-source model requires --planner-config.", 2)
         from .core import canonical
         from .planner_orchestrator import run_model_planner
 
-        planner_cfg = load(args.planner_config)
+        planner_cfg = load(args.planner_config) if args.planner_config is not None else {}
         persona_methods = _load_optional(args.persona_methods)
         clarifications = _load_optional(args.clarifications)
         prior_draft = _load_optional(args.prior_draft)
@@ -275,6 +283,7 @@ def _cmd_plan(args) -> tuple[dict, int]:
             request,
             planner_config=planner_cfg,
             trusted_profiles=trusted_profiles,
+            invocation_route=_planner_invocation_route(args),
             persona_overlay=args.persona_overlay,
             method_pack=args.method_pack,
             persona_methods=persona_methods,
@@ -319,7 +328,7 @@ def _cmd_plan(args) -> tuple[dict, int]:
     require(
         all(flag is None for flag in model_only_flags),
         "invalid_cli",
-        "Planner flags (--planner-config, --persona-overlay, --method-pack, --persona-methods, --clarifications, --prior-draft, --plan-receipt-out) require --proposal-source model.",
+        "Planner flags (--planner-config, --persona-overlay, --method-pack, --persona-methods, --clarifications, --prior-draft, --plan-receipt-out, --llm-provider, --llm-model, --llm-reasoning) require --proposal-source model.",
         2,
     )
     source = (
@@ -587,16 +596,22 @@ def _cmd_gate(args) -> tuple[dict, int]:
     return result, exit_code
 
 
+def _planner_invocation_route(args) -> dict[str, str] | None:
+    values = {"provider": args.llm_provider, "model": args.llm_model, "reasoning": args.llm_reasoning}
+    return {k: v for k, v in values.items() if v is not None} or None
+
+
 def _cmd_plan_explain(args) -> tuple[dict, int]:
     from .planner_personas import explain_planner_workflow
 
-    planner_cfg = load(args.planner_config)
+    planner_cfg = load(args.planner_config) if args.planner_config is not None else {}
     persona_methods = _load_optional(args.persona_methods)
     result = explain_planner_workflow(
         planner_cfg,
         persona_overlay=args.persona_overlay,
         method_pack=args.method_pack,
         persona_methods=persona_methods,
+        invocation_route=_planner_invocation_route(args),
         require_credentials=bool(getattr(args, "check_credentials", False)),
     )
     return result, 0

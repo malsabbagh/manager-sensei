@@ -469,6 +469,15 @@ class _ScriptedTransport:
 class LivePlannerQualificationTests(unittest.TestCase):
     """Deterministic offline qualification checks covering #119 acceptance criteria."""
 
+    def setUp(self) -> None:
+        # The synthetic qualification inputs test native planner settings.
+        # Reuse the installed harness outside the author's active checkout
+        # just as the opt-in real qualification does.
+        cwd = Path.cwd()
+        isolated = self.enterContext(tempfile.TemporaryDirectory(prefix="planner-fixture-"))
+        self.addCleanup(os.chdir, cwd)
+        os.chdir(isolated)
+
     @classmethod
     def setUpClass(cls) -> None:
         root = _repo_root()
@@ -844,25 +853,29 @@ def main() -> int:
     parser.add_argument("--run-live", action="store_true", help="Execute live 3-model qualification via installed CLI.")
     parser.add_argument("--cli-bin", help="Path to installed manager-sensei executable.")
     parser.add_argument("--out-dir", help="Output directory for live qualification artifacts.")
-    parser.add_argument("--default-provider", default="local-ollama")
-    parser.add_argument("--default-model", default="deepseek-v4.1-flash:1214-cloud")
-    parser.add_argument("--architect-model", default="glm-5.2:cloud")
-    parser.add_argument("--tech-lead-model", default="deepseek-v4-pro:cloud")
+    parser.add_argument("--default-provider")
+    parser.add_argument("--default-model")
+    parser.add_argument("--architect-model")
+    parser.add_argument("--tech-lead-model")
     parser.add_argument("--cases", default="review244,audit_export,notes")
     args = parser.parse_args()
 
     if args.run_live or os.environ.get("MANAGER_LIVE_PLANNER_QUALIFY") == "1":
         if not args.cli_bin or not args.out_dir:
             parser.error("--run-live requires --cli-bin and --out-dir")
+        # Only emit explicitly supplied native fields. The installed CLI
+        # resolves environment and checkout routes and refuses missing pairs.
         cfg = {
-            "default": {"provider": args.default_provider, "model": args.default_model},
-            "stages": {
-                "architect": {"model": args.architect_model},
-                "tech_lead": {"model": args.tech_lead_model},
-            },
+            "default": {k: v for k, v in (("provider", args.default_provider), ("model", args.default_model))
+                        if v is not None},
+            "stages": {stage: {"model": model} for stage, model in
+                       (("architect", args.architect_model), ("tech_lead", args.tech_lead_model))
+                       if model is not None},
             "limits": {"max_calls": 9},
         }
         cases = tuple(c.strip() for c in args.cases.split(",") if c.strip())
+        if not cases:
+            parser.error("--cases must include at least one qualification case")
         rep = run_live_qualification(cli_bin=args.cli_bin, out_dir=Path(args.out_dir), planner_config=cfg, cases=cases)
         print(json.dumps(rep, indent=2))
         all_ok = all(

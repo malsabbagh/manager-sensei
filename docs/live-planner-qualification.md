@@ -45,7 +45,11 @@ against three distinct real model routes and zero-call offline replay.
 
 ## Route configuration
 
-One global default route plus two explicit per-stage overrides (no fallback):
+The historical run used one global route and two explicit stage overrides.
+The qualification harness no longer supplies provider or model defaults.
+Its route flags populate native planner JSON. The installed CLI applies
+[normal route precedence](llm-routing.md) in the isolated run directory.
+The following local relay routes consume hosted quota.
 
 | Stage | Route kind | Provider | Requested model | Observed model |
 | --- | --- | --- | --- | --- |

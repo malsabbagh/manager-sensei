@@ -1,0 +1,10 @@
+schema: 1
+llm:
+  tools:
+    manager:
+      # Direct API spelling, per Ollama's vendor example. #106 historically
+      # used the :1214-cloud alias; this direct spelling is not a new live receipt.
+      # This is hosted Ollama inference, not a local or quota-free route.
+      default:
+        provider: cloud-ollama
+        model: deepseek-v4.1-flash:1214

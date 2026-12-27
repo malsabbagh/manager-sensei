@@ -64,10 +64,14 @@ manager-sensei dispatch --db workflow.db --task-id qualify --operation-id baseli
 For an already authorized Ollama Cloud review, select
 `cli:review-sensei:deep-verification` in the reviewed plan and supply `config`
 and `config_sha256`. The installed ReviewSensei 0.9.5 named profile selects the
-Ollama Cloud endpoint and its configured credential. Manager pins
-`deepseek-v4.1-flash:cloud` on invocation and verifies the adapter and model in
-the retained result. The operator supplies the allowance and source disclosure
-authority for that provider.
+Ollama Cloud endpoint and its configured credential. Explicitly configure
+`inference.model: deepseek-v4.1-flash:cloud` in the supplied Review config or
+select that same eligible model through Review-scoped environment or shared
+route settings. Manager binds that selected child route to the qualified
+profile and verifies the adapter and model in the retained result. It will not
+apply the old wheel's default or accept a different model on this profile.
+The operator supplies the allowance and source disclosure authority for that
+provider.
 
 Before committing a fresh Review handoff, Manager checks the exact installed
 wheel, package bytes, launcher, environment and executable version. It compares

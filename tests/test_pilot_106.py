@@ -9,6 +9,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+from manager_sensei.hosted_rehearsal import ReviewInvocation
+from manager_sensei.planner_contracts import PlannerBudget, validate_effective_route
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PILOT_DIR = REPO_ROOT / "examples" / "pilot-106"
 
@@ -23,6 +26,15 @@ def _load_pilot_module():
         return mod
     finally:
         sys.path[:] = saved_path
+
+
+def _test_review_binding(model: str):
+    route = validate_effective_route(
+        "primary", {"provider": "cloud-ollama", "model": model}, {},
+        budget=PlannerBudget(max_total_seconds=300, stage_timeout_seconds=300), env={},
+        require_credentials=False,
+    )
+    return ReviewInvocation(route, "synthetic-review")
 
 
 def _write_service_fixture(mod, repo: Path, app: str) -> None:
@@ -192,7 +204,7 @@ class TestPilot106(unittest.TestCase):
                 result = mod._run_review(
                     review_bin="review-sensei", repo=repo, base_sha=base, head_sha=candidate,
                     diff_sha256=digest, policy_sha256="a" * 64, work_dir=work,
-                    review_id="R-test", live_llm=True, model="fixture", budget=mod.ProviderBudget(),
+                    review_id="R-test", live_llm=True, review=_test_review_binding("fixture"), budget=mod.ProviderBudget(),
                 )
             evidence = json.loads((work / "R-test-s2-upstream-status.json").read_text())
             request = json.loads((work / "R-test-request.json").read_text())
@@ -224,7 +236,7 @@ class TestPilot106(unittest.TestCase):
                     mod._run_review(
                         review_bin="review-sensei", repo=repo, base_sha=base, head_sha=candidate,
                         diff_sha256=digest, policy_sha256="a" * 64, work_dir=work, review_id="R-red",
-                        live_llm=True, model="fixture", budget=budget,
+                        live_llm=True, review=_test_review_binding("fixture"), budget=budget,
                     )
             rejected = json.loads((work / "R-red-s2-upstream-status.json").read_text())
             self.assertEqual(rejected["candidate_commit"], candidate)
@@ -272,13 +284,12 @@ class TestPilot106(unittest.TestCase):
 
     def test_live_mode_fails_closed_when_prerequisites_missing(self) -> None:
         mod = _load_pilot_module()
-        with patch.object(mod.shutil, "which", return_value=None), patch.dict("os.environ", {"OLLAMA_API_KEY": ""}, clear=False):
+        with patch.object(mod.shutil, "which", return_value=None):
             rep, rc = mod.run_pilot(live=True, work_dir=None, max_provider_calls=64)
         self.assertEqual(rc, 3)
         self.assertEqual(rep["pilot_status"], "held_missing_external_prerequisites")
         self.assertIs(rep["delivery_authorized"], False)
         self.assertEqual(rep["fabricated_passes"], 0)
-        self.assertIn("missing_env:OLLAMA_API_KEY", rep["missing_prerequisites"])
         self.assertIn("missing_cli:qa-sensei", rep["missing_prerequisites"])
 
     def test_fault_and_baseline_substitutions_differ_from_target(self) -> None:
@@ -340,7 +351,7 @@ class TestPilot106(unittest.TestCase):
                 review_bin=None, repo=repo, base_sha=base_sha, head_sha=head_sha,
                 diff_sha256=mod._sha256_bytes(diff_bytes), policy_sha256="a" * 64,
                 work_dir=root / "reviews", review_id="R-test", live_llm=False,
-                model="fixture-v1", budget=mod.ProviderBudget(),
+                review=None, budget=mod.ProviderBudget(),
             )
             env = rev["result_envelope"]
             self.assertEqual(env["request_sha256"], rev["request_sha256"])
@@ -384,7 +395,7 @@ class TestPilot106(unittest.TestCase):
                     review_bin="review-sensei", repo=repo, base_sha=base_sha, head_sha=head_sha,
                     diff_sha256=diff_sha, policy_sha256="a" * 64,
                     work_dir=root / "reviews", review_id="R-missing", live_llm=True,
-                    model="m", budget=mod.ProviderBudget(),
+                    review=_test_review_binding("m"), budget=mod.ProviderBudget(),
                 )
             self.assertEqual(rev["verdict"], "incomplete")
             self.assertFalse(rev["result_envelope"]["coverage_complete"])
@@ -457,7 +468,7 @@ class TestPilot106(unittest.TestCase):
                     review_bin="review-sensei", repo=repo, base_sha=base_sha, head_sha=head_sha,
                     diff_sha256=diff_sha, policy_sha256="a" * 64,
                     work_dir=root / "reviews", review_id="R-ctx", live_llm=True,
-                    model="m", budget=mod.ProviderBudget(),
+                    review=_test_review_binding("m"), budget=mod.ProviderBudget(),
                 )
             self.assertEqual(rev["verdict"], "approved")
             self.assertTrue(rev["result_envelope"]["coverage_complete"])
@@ -513,7 +524,7 @@ class TestPilot106(unittest.TestCase):
                     review_bin="review-sensei", repo=repo, base_sha=base_sha, head_sha=head_sha,
                     diff_sha256=diff_sha, policy_sha256="a" * 64,
                     work_dir=root / "reviews", review_id="R-nocov", live_llm=True,
-                    model="m", budget=mod.ProviderBudget(),
+                    review=_test_review_binding("m"), budget=mod.ProviderBudget(),
                 )
             self.assertEqual(rev["verdict"], "incomplete")
             self.assertFalse(rev["result_envelope"]["coverage_complete"])

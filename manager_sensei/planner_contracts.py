@@ -9,10 +9,13 @@ from __future__ import annotations
 import os
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 from .core import COMMIT, HEX, Refusal, closed, require, sha
+from .llm_routing import load_repository_config, resolve_route_fields, validate_registered_stage_overrides
+from .provider_options import RouteOptions, first_party_responses_endpoint, resolve_route_options
 
 PLANNER_CONFIG_SCHEMA = "sensei.manager.planner-config/1.0"
 PRODUCT_INPUT_SCHEMA = "sensei.manager.product-input/1.0"
@@ -58,6 +61,7 @@ UPSTREAM_REF_FIELDS: tuple[str, ...] = (
 SUBJECT_FIELDS: tuple[str, ...] = ("repo", "base", "head")
 
 _ROUTE_KEYS: frozenset[str] = frozenset({
+    "reasoning", "provider_options",
     "provider",
     "model",
     "endpoint",
@@ -74,6 +78,8 @@ _LIMIT_KEYS: frozenset[str] = frozenset({
     "max_total_seconds",
     "stage_timeout_seconds",
 })
+
+OPENAI_FIRST_PARTY_ENDPOINT = "https://api.openai.com/v1/chat/completions"
 
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -137,6 +143,10 @@ class ResolvedStageRoute:
     api_key_env: str | None
     timeout_seconds: float
     overridden: bool
+    route_sources: tuple[tuple[str, str], ...] = ()
+    routing_stage: str | None = None
+    options: RouteOptions = field(default_factory=RouteOptions)
+    discarded_route_options: tuple[tuple[str, str], ...] = ()
 
     def public_summary(self) -> dict[str, str]:
         """Return non-secret route metadata safe for receipts and diagnostics."""
@@ -233,21 +243,26 @@ class PlannerBudget:
         }
 
 
+def _validate_planner_schema(config: dict[str, Any]) -> None:
+    if "schema" in config:
+        require(
+            config["schema"] == PLANNER_CONFIG_SCHEMA,
+            "invalid_planner_config",
+            f"Unsupported planner config schema: {config['schema']!r}.",
+            2,
+        )
+
+
 def _unwrap_planner_config(config: dict[str, Any]) -> dict[str, Any]:
     require(isinstance(config, dict), "invalid_planner_config", "Planner config must be a JSON object.", 2)
+    _validate_planner_schema(config)
     if "planner" in config:
         allowed_outer = {"schema", "planner"}
         extra = set(config.keys()) - allowed_outer
         require(not extra, "invalid_planner_config", f"Unexpected top-level planner config keys: {', '.join(sorted(extra))}.", 2)
-        if "schema" in config:
-            require(
-                config["schema"] == PLANNER_CONFIG_SCHEMA,
-                "invalid_planner_config",
-                f"Unsupported planner config schema: {config['schema']!r}.",
-                2,
-            )
         inner = config["planner"]
         require(isinstance(inner, dict), "invalid_planner_config", "'planner' config entry must be a JSON object.", 2)
+        _validate_planner_schema(inner)
         return inner
     return config
 
@@ -257,8 +272,8 @@ def build_planner_budget(config: dict[str, Any] | None = None) -> PlannerBudget:
     raw_limits: dict[str, Any] = {}
     if config is not None:
         inner = _unwrap_planner_config(config)
-        supplied = inner.get("limits")
-        if supplied is not None:
+        if "limits" in inner:
+            supplied = inner["limits"]
             require(isinstance(supplied, dict), "invalid_planner_config", "planner.limits must be a JSON object.", 2)
             extra = set(supplied.keys()) - _LIMIT_KEYS
             require(not extra, "invalid_planner_config", f"Unknown planner.limits keys: {', '.join(sorted(extra))}.", 2)
@@ -325,6 +340,9 @@ def resolve_stage_routes(
     require_credentials: bool = True,
     extra_stages: tuple[str, ...] = (),
     stage_route_overrides: dict[str, dict[str, Any]] | None = None,
+    repository_config: dict[str, Any] | None = None,
+    repository_root: Path | None = None,
+    invocation_route: dict[str, Any] | None = None,
 ) -> dict[str, ResolvedStageRoute]:
     """Resolve and validate one effective route per planning stage with zero hidden fallback."""
     inner = _unwrap_planner_config(config)
@@ -336,13 +354,13 @@ def resolve_stage_routes(
         f"Unknown planner config keys: {', '.join(sorted(extra_inner))}.",
         2,
     )
-    default_cfg = inner.get("default")
-    require(isinstance(default_cfg, dict), "unavailable_route", "planner.default must specify provider and model.", 3)
+    default_cfg = inner.get("default", {})
+    require(isinstance(default_cfg, dict), "invalid_planner_config", "planner.default must be an object.", 2)
     extra_def = set(default_cfg.keys()) - _ROUTE_KEYS
     require(not extra_def, "invalid_planner_config", f"Unknown planner.default keys: {', '.join(sorted(extra_def))}.", 2)
 
     all_stages: tuple[str, ...] = tuple(dict.fromkeys((*PLANNER_STAGES, *extra_stages)))
-    stages_cfg = inner.get("stages") or {}
+    stages_cfg = inner.get("stages", {})
     require(isinstance(stages_cfg, dict), "invalid_planner_config", "planner.stages must be a JSON object.", 2)
     unknown_stages = set(stages_cfg.keys()) - set(all_stages)
     require(
@@ -357,15 +375,22 @@ def resolve_stage_routes(
     active_env = os.environ if env is None else env
     resolved: dict[str, ResolvedStageRoute] = {}
 
+    logical_stages = {"product": "pm", "architect": "architect", "tech_lead": "tech-lead"}
+    logical_stages.update({stage: f"advice-{stage}" for stage in extra_stages})
+    shared = load_repository_config(repository_root) if repository_config is None else repository_config
+    validate_registered_stage_overrides(
+        "manager", (*logical_stages.values(), "stage2-coder", "pilot-106-coder"), shared, active_env,
+    )
+
     for stage in all_stages:
-        effective = dict(default_cfg)
-        overridden = False
-        for layer_label, layer in (
-            (f"planner.stages.{stage}", stages_cfg.get(stage)),
-            (f"overlay.route.{stage}", overlay_routes.get(stage)),
+        layers = [("planner.default", default_cfg)]
+        for layer_label, overrides in (
+            (f"planner.stages.{stage}", stages_cfg),
+            (f"overlay.route.{stage}", overlay_routes),
         ):
-            if layer is None:
+            if stage not in overrides:
                 continue
+            layer = overrides[stage]
             require(isinstance(layer, dict), "invalid_planner_config", f"{layer_label} must be a JSON object.", 2)
             extra_ov = set(layer.keys()) - _ROUTE_KEYS
             require(
@@ -374,84 +399,124 @@ def resolve_stage_routes(
                 f"Unknown {layer_label} keys: {', '.join(sorted(extra_ov))}.",
                 2,
             )
-            prev_provider = effective.get("provider")
-            effective = {**effective, **layer}
-            # Changing provider without explicitly specifying endpoint/api_key_env must not inherit
-            # the previous layer's endpoint or credential variable name.
-            if "provider" in layer and layer["provider"] != prev_provider:
-                if "endpoint" not in layer:
-                    effective.pop("endpoint", None)
-                if "api_key_env" not in layer:
-                    effective.pop("api_key_env", None)
-            overridden = True
+            layers.append((layer_label, layer))
 
-        provider = effective.get("provider")
-        require(
-            isinstance(provider, str) and provider in SUPPORTED_PROVIDERS,
-            "unavailable_route",
-            f"Unsupported planner provider for stage {stage!r}: {provider!r}.",
-            3,
+        effective, provenance = resolve_route_fields(
+            "manager", logical_stages[stage], native_layers=layers,
+            repository_config=shared, env=active_env, invocation=invocation_route,
         )
-        spec = SUPPORTED_PROVIDERS[provider]
-
-        model = effective.get("model")
-        require(
-            isinstance(model, str) and bool(model.strip()),
-            "unavailable_route",
-            f"Missing or empty model ID for stage {stage!r} (provider {provider!r}).",
-            3,
-        )
-        model = model.strip()
-
-        allow_custom = bool(effective.get("allow_custom_endpoint", False))
-        endpoint = effective.get("endpoint")
-        if endpoint is None:
-            if spec["requires_explicit_endpoint"]:
-                raise Refusal(
-                    "unavailable_route",
-                    f"Provider {provider!r} for stage {stage!r} requires an explicit endpoint.",
-                    3,
-                )
-            endpoint = spec["default_endpoint"]
-        endpoint = _validate_endpoint(provider, str(endpoint), allow_custom_endpoint=allow_custom)
-
-        api_key_env = effective.get("api_key_env", spec["default_api_key_env"])
-        if api_key_env is not None:
-            require(
-                isinstance(api_key_env, str) and bool(api_key_env.strip()),
-                "unavailable_route",
-                f"Invalid api_key_env for stage {stage!r}.",
-                3,
-            )
-            api_key_env = api_key_env.strip()
-
-        if require_credentials and spec["requires_api_key"]:
-            require(
-                api_key_env is not None and bool((active_env.get(api_key_env) or "").strip()),
-                "missing_credentials",
-                f"Missing credential environment variable {api_key_env!r} for stage {stage!r} (provider {provider!r}).",
-                3,
-            )
-
-        timeout = effective.get("timeout_seconds", budget.stage_timeout_seconds)
-        require(
-            isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and timeout > 0,
-            "invalid_planner_config",
-            f"Invalid timeout_seconds for stage {stage!r}.",
-            2,
-        )
-        resolved[stage] = ResolvedStageRoute(
-            stage=stage,
-            provider=provider,
-            protocol=str(spec["protocol"]),
-            model=model,
-            endpoint=endpoint,
-            api_key_env=api_key_env,
-            timeout_seconds=min(float(timeout), budget.max_total_seconds),
-            overridden=overridden,
+        resolved[stage] = validate_effective_route(
+            stage, effective, provenance, budget=budget, env=active_env,
+            require_credentials=require_credentials,
+            routing_stage=logical_stages[stage],
+            overridden=len(layers) > 1 or any(value != "planner.default" for value in provenance.values()),
         )
 
     return resolved
+
+
+def validate_effective_route(
+    stage: str,
+    effective: dict[str, Any],
+    provenance: dict[str, str],
+    *,
+    budget: PlannerBudget,
+    env: dict[str, str] | None = None,
+    require_credentials: bool = True,
+    overridden: bool = True,
+    routing_stage: str | None = None,
+) -> ResolvedStageRoute:
+    """Validate an explicitly selected route using the existing Manager transport policy."""
+    active_env = os.environ if env is None else env
+    provider = effective.get("provider")
+    require(
+        isinstance(provider, str) and provider in SUPPORTED_PROVIDERS,
+        "unavailable_route",
+        f"Unsupported planner provider for stage {stage!r}: {provider!r}.",
+        3,
+    )
+    spec = SUPPORTED_PROVIDERS[provider]
+
+    model = effective.get("model")
+    require(
+        isinstance(model, str) and bool(model.strip()),
+        "unavailable_route",
+        f"Missing or empty model ID for stage {stage!r} (provider {provider!r}).",
+        3,
+    )
+    model = model.strip()
+
+    allow_custom = bool(effective.get("allow_custom_endpoint", False))
+    endpoint = effective.get("endpoint")
+    if endpoint is None:
+        # Explicit portable selection of this adapter uses its qualified
+        # first-party capability. Keep the existing native custom route
+        # contract: a native OpenAI-compatible route specifies its URL.
+        portable_openai = provider == "openai-compatible" and (
+            provenance.get("provider", "").startswith(("env:", ".sensei.yml:"))
+            or provenance.get("provider") == "invocation"
+        )
+        if portable_openai:
+            endpoint = OPENAI_FIRST_PARTY_ENDPOINT
+        elif spec["requires_explicit_endpoint"]:
+            raise Refusal(
+                "unavailable_route",
+                f"Provider {provider!r} for stage {stage!r} requires an explicit endpoint.",
+                3,
+            )
+        else:
+            endpoint = spec["default_endpoint"]
+    endpoint = _validate_endpoint(provider, str(endpoint), allow_custom_endpoint=allow_custom)
+    require(endpoint != first_party_responses_endpoint(), "unavailable_route",
+            f"Manager's planner transport uses Chat Completions, not Responses, at stage {stage!r}.", 3)
+    for key in ("reasoning", "provider_options"):
+        require(key not in effective or effective[key] is not None, "invalid_route_option",
+                f"Explicit {key} must not be null at stage {stage!r}.", 3)
+    options = resolve_route_options(
+        stage, provider, model,
+        endpoint=endpoint,
+        reasoning=effective.get("reasoning"), provider_options=effective.get("provider_options"),
+    )
+
+    api_key_env = effective.get("api_key_env", spec["default_api_key_env"])
+    if api_key_env is not None:
+        require(
+            isinstance(api_key_env, str) and bool(api_key_env.strip()),
+            "unavailable_route",
+            f"Invalid api_key_env for stage {stage!r}.",
+            3,
+        )
+        api_key_env = api_key_env.strip()
+
+    if require_credentials and spec["requires_api_key"]:
+        require(
+            api_key_env is not None and bool((active_env.get(api_key_env) or "").strip()),
+            "missing_credentials",
+            f"Missing credential environment variable {api_key_env!r} for stage {stage!r} (provider {provider!r}).",
+            3,
+        )
+
+    timeout = effective.get("timeout_seconds", budget.stage_timeout_seconds)
+    require(
+        isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and timeout > 0,
+        "invalid_planner_config",
+        f"Invalid timeout_seconds for stage {stage!r}.",
+        2,
+    )
+    return ResolvedStageRoute(
+        stage=stage,
+        provider=provider,
+        protocol=str(spec["protocol"]),
+        model=model,
+        endpoint=endpoint,
+        api_key_env=api_key_env,
+        timeout_seconds=min(float(timeout), budget.max_total_seconds),
+        overridden=overridden,
+        route_sources=tuple(sorted(provenance.items())),
+        routing_stage=routing_stage,
+        options=options,
+        discarded_route_options=tuple(sorted(effective.get("discarded_route_options", {}).items())),
+    )
 
 
 def validate_stage_input_envelope(

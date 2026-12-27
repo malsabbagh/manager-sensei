@@ -5,6 +5,8 @@ import copy
 import json
 import unittest
 
+from native_planner_fixture import NativePlannerFixtureCase
+
 from manager_sensei.core import Refusal, sha
 from manager_sensei.initiative_schema import KNOWN_INITIATIVE_PROFILES
 from manager_sensei.planner_contracts import (
@@ -220,8 +222,9 @@ def _valid_delivery(req: dict, arch: dict) -> dict:
     }
 
 
-class TestPlannerStages(unittest.TestCase):
+class TestPlannerStages(NativePlannerFixtureCase):
     def setUp(self) -> None:
+        super().setUp()
         self.routes = resolve_stage_routes(
             {
                 "default": {"provider": "local-ollama", "model": "pm-model"},

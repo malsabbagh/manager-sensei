@@ -148,7 +148,9 @@ export MANAGER_CLI="$(command -v manager-sensei)"
 solo="$(mktemp -d)"
 python -m venv --without-pip "$solo"
 export MANAGER_STANDALONE_BIN="$solo/bin"
-python -m pip --python "$MANAGER_STANDALONE_BIN/python" install --no-index \
+python -m pip download --only-binary=:all: --dest "$solo/deps" \
+  "$SENSEI_QUALIFICATION_WHEELS"/manager_sensei-*.whl
+python -m pip --python "$MANAGER_STANDALONE_BIN/python" install --no-index --find-links "$solo/deps" \
   "$SENSEI_QUALIFICATION_WHEELS"/manager_sensei-*.whl
 python -m pip --python "$MANAGER_STANDALONE_BIN/python" check
 python -I -B -m unittest discover -s "$MANAGER_SOURCE/tests" -p qualify_ownership.py -v
