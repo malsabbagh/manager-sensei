@@ -115,6 +115,14 @@ class TestPlannerPersonas(NativePlannerFixtureCase):
         }
         explanation = explain_planner_workflow(CFG, persona_overlay=overlay, method_pack=pack)
         self.assertEqual(explanation["calls_made"], 0)
+        methods = explanation["methods"]["tech_lead"]
+        selected, = methods["selected"]
+        self.assertEqual(selected["skill_id"], skill)
+        self.assertNotIn("text", selected)
+        self.assertEqual(methods["selected_bytes"], selected["context_bytes"])
+        self.assertEqual(methods["max_context_bytes"], 4096)
+        no_pack = explain_planner_workflow(CFG, persona_overlay=overlay)
+        self.assertEqual(no_pack["methods"]["tech_lead"]["omitted"][0]["reason"], "pack_not_provided")
         req = _request()
         brief = _pm_brief(req)
         arch = _arch(req, brief)
@@ -397,6 +405,13 @@ class TestPlannerPersonas(NativePlannerFixtureCase):
         # 4) Override specialist prompt -> specialist + tech_lead rerun (2 calls; PM/Arch reused)
         inline_v2 = {"prompts/spec.md": "Check cross-module integration v2 (stricter)."}
         adv_v2 = _advice(req, "integration_specialist", summary="ADVICE_V2_UPDATED")
+        for updated_overlay, prompts in ((overlay, inline_v2), (copy.deepcopy(overlay), inline_v1)):
+            if updated_overlay is not overlay:
+                updated_overlay["add"][0]["role"] = "Domain Analyst"
+            with self.assertRaises(Refusal) as changed:
+                run_model_planner(req, planner_config=cfg, persona_overlay=updated_overlay, inline_prompts=prompts,
+                                  prior_draft=r1["draft"], transport=ScriptedTransport([]), env={"OLLAMA_API_KEY": "k"})
+            self.assertEqual(changed.exception.code, "planner_replay_context_changed")
         t_sp = ScriptedTransport([adv_v2, delivery])
         r_sp, code_sp = run_model_planner(
             req,
@@ -406,6 +421,7 @@ class TestPlannerPersonas(NativePlannerFixtureCase):
             inline_prompts=inline_v2,
             prior_draft=r1["draft"],
             transport=t_sp,
+            replan_changed_stages=True,
             env={"OLLAMA_API_KEY": "k"},
         )
         self.assertEqual(code_sp, 0, r_sp.get("diagnostics"))

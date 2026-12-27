@@ -47,16 +47,12 @@ from .planner_contracts import (
     PLANNER_STAGES,
     PlannerDispatchHold,
 )
-from .planner_methods import (
-    STAGE_TO_PERSONA,
-    mark_observed_methods,
-    select_planner_persona_methods,
-)
 from .planner_projections import (
     project_advice_input,
     project_architecture_input,
     project_delivery_input,
     project_product_input,
+    project_pinned_evidence,
 )
 from .planner_personas import (
     ADVICE_KIND,
@@ -145,28 +141,6 @@ _OPEN_ITEM_SPECS: dict[str, tuple[str, str]] = {
     "architect": ("behavior_impact_questions", "question_id"),
     "tech_lead": ("integration_conflicts", "conflict_id"),
 }
-
-
-def _select_stage_methods(
-    stage: str,
-    *,
-    qualified_skills: tuple[str, ...],
-    method_pack: Path | str | None,
-    persona_methods: dict[str, list[dict[str, Any]]] | None,
-) -> tuple[list[dict[str, Any]] | None, list[dict[str, Any]], dict[str, Any] | None]:
-    persona = STAGE_TO_PERSONA[stage]
-    requested = list((persona_methods or {}).get(persona) or (persona_methods or {}).get(stage) or ())
-    known = {m.get("skill_id") for m in requested if isinstance(m, dict)}
-    requested.extend({"skill_id": skill} for skill in qualified_skills if skill not in known)
-    if not requested and method_pack is None:
-        return None, [], None
-    sel = select_planner_persona_methods(
-        persona=persona,
-        requested_methods=requested,
-        pack_dir=method_pack,
-    )
-    selected = sel["selected"] if sel["selected"] else None
-    return selected, list(sel["omitted"]), sel
 
 
 def _method_selection_digest(selection: dict[str, Any] | None) -> str:
@@ -622,7 +596,7 @@ def _compile_initiative_plan(
     design_decisions = [
         {
             "decision_id": "DD-planner-arch",
-            "title": arch["summary"][:120],
+            "title": arch["summary"],
             "rationale": arch["rationale"],
             "trade_offs": list(arch["trade_offs"]) or ["Explicit module boundaries specified upfront."],
             "feature_ids": list(all_feature_ids),
@@ -1012,6 +986,7 @@ def run_model_planner(
         "The selected planner stage is not in the bound recipe.",
         3,
     )
+    pinned_evidence = project_pinned_evidence(pinned_evidence)
     routes = workflow.routes_map()
     budget = workflow.budget
     if attempt_journal is not None:
@@ -1024,6 +999,8 @@ def run_model_planner(
                 for st in workflow.stages
             ],
             "budget": budget.policy(),
+            "methods": {sid: _method_selection_digest(sel) for sid, sel in workflow.method_selections.items()},
+            "pinned_evidence_sha256": sha(pinned_evidence),
             "non_repairable_refusals": sorted(_NON_REPAIRABLE_CODES),
             "non_skippable_advice_refusals": sorted(_OPTIONAL_ADVICE_NON_SKIPPABLE_CODES),
         }), budget)
@@ -1083,13 +1060,26 @@ def run_model_planner(
         record["replay_sha256"] = _replay_digest(record)
         return record
 
-    def _upstream_advice_for(consumer: str) -> list[dict[str, Any]]:
-        out: list[dict[str, Any]] = []
-        for adv_st in workflow.advisors_for(consumer):
-            art = stage_artifacts.get(adv_st.stage_id)
-            if isinstance(art, dict):
-                out.append(art)
-        return out
+    def _upstream_advice_for(consumer: str, artifacts: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+        return [artifacts[advisor.stage_id] for advisor in workflow.advisors_for(consumer)
+                if advisor.stage_id in artifacts]
+
+    def _project_input(st: ResolvedPersonaStage, artifacts: dict[str, dict[str, Any]]) -> dict[str, Any]:
+        """Use the same materialized inputs for capacity planning and actual replay."""
+        sid = st.stage_id
+        decisions = stage_decisions[sid]
+        if st.kind == ADVICE_KIND:
+            return project_advice_input(sid, st.reads, norm, artifacts, pinned_evidence=pinned_evidence,
+                                        owner_decisions=decisions)[0]
+        if sid == "product":
+            return project_product_input(norm, owner_decisions=decisions)[0]
+        advice = _upstream_advice_for(sid, artifacts)
+        if sid == "architect":
+            return project_architecture_input(norm, artifacts["product"], pinned_evidence=pinned_evidence,
+                                              owner_decisions=decisions, upstream_advice=advice)[0]
+        return project_delivery_input(norm, artifacts["product"], artifacts["architect"],
+                                      available_profiles=available_profiles, policy_snapshot=policy_snap,
+                                      owner_decisions=decisions, upstream_advice=advice)[0]
 
     def _run_with_repair(stage: str, invoke_fn) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
         require(
@@ -1262,7 +1252,10 @@ def run_model_planner(
         if prior is None:
             continue
         valid_evidence = isinstance(prior, dict) and prior.get("stage") == st.stage_id and _has_replay_evidence(prior)
-        if (not valid_evidence
+        method_changed = st.builtin and isinstance(prior, dict) and (
+            prior.get("method_selection_sha256") != _method_selection_digest(workflow.method_selections.get(st.stage_id))
+        )
+        if (not valid_evidence or method_changed or prior.get("profile_sha256") != st.profile_sha256
                 or prior.get("execution_sha256") != st.route.execution_sha256(budget)):
             answered = valid_evidence and any(
                 decision.get("question_id") in open_questions[st.stage_id]
@@ -1281,11 +1274,15 @@ def run_model_planner(
         # Each new send must preserve capacity for downstream mandatory work.
         # Journal replays return before dispatch and consume no second charge.
         changed = set(invalidated_stages)
+        projected = dict(stage_artifacts)
         required = 0
         for future in stages_to_visit[index + 1:]:
             saved = prior_stages.get(future.stage_id)
-            if (saved is not None and saved.get("profile_sha256") == future.profile_sha256
-                    and not stage_decisions.get(future.stage_id) and not changed.intersection(future.dependencies)):
+            if (saved is not None and not changed.intersection(future.dependencies)
+                    and saved.get("route") == future.route.public_summary()
+                    and saved.get("input_digest") == _project_input(future, projected)["request_digest"]):
+                if saved.get("status") != "optional_skipped":
+                    projected[future.stage_id] = saved["artifact"]
                 continue
             changed.add(future.stage_id)
             required += int(not future.optional)
@@ -1300,14 +1297,7 @@ def run_model_planner(
 
         if st.kind == ADVICE_KIND:
             adv_owner_decisions = stage_decisions.get(sid, [])
-            adv_env, _adv_fields, _adv_pd = project_advice_input(
-                sid,
-                st.reads,
-                norm,
-                stage_artifacts,
-                pinned_evidence=pinned_evidence,
-                owner_decisions=adv_owner_decisions,
-            )
+            adv_env = _project_input(st, stage_artifacts)
             adv_method_sha = _method_selection_digest(None)
             adv_prior = None if upstream_changed else _verify_prior_stage_record(
                 prior_draft, sid,
@@ -1401,11 +1391,9 @@ def run_model_planner(
             continue
 
         if sid == "product":
-            pm_methods, pm_omitted, pm_sel = _select_stage_methods(
-                "product", qualified_skills=st.qualified_skills, method_pack=method_pack, persona_methods=persona_methods,
-            )
+            pm_methods, pm_omitted, pm_sel = workflow.methods_for("product")
             pm_owner_decisions = stage_decisions["product"]
-            pm_env, _pm_fields, _pm_pd = project_product_input(norm, owner_decisions=pm_owner_decisions)
+            pm_env = _project_input(st, stage_artifacts)
             pm_method_sha = _method_selection_digest(pm_sel)
             pm_held = None if upstream_changed else _verify_prior_held_stage_without_matching_answer(
                 prior_draft, "product",
@@ -1467,15 +1455,10 @@ def run_model_planner(
 
         elif sid == "architect":
             require(brief is not None, "missing_required_stage", "Stage 'product' must run before 'architect'.", 3)
-            arch_advice = _upstream_advice_for("architect")
-            arch_methods, arch_omitted, arch_sel = _select_stage_methods(
-                "architect", qualified_skills=st.qualified_skills, method_pack=method_pack, persona_methods=persona_methods,
-            )
+            arch_advice = _upstream_advice_for("architect", stage_artifacts)
+            arch_methods, arch_omitted, arch_sel = workflow.methods_for("architect")
             arch_owner_decisions = stage_decisions["architect"]
-            arch_env, _arch_fields, _arch_pd = project_architecture_input(
-                norm, brief, pinned_evidence=pinned_evidence, owner_decisions=arch_owner_decisions,
-                upstream_advice=arch_advice,
-            )
+            arch_env = _project_input(st, stage_artifacts)
             arch_method_sha = _method_selection_digest(arch_sel)
             arch_held = None if upstream_changed else _verify_prior_held_stage_without_matching_answer(
                 prior_draft, "architect",
@@ -1543,18 +1526,10 @@ def run_model_planner(
 
         elif sid == "tech_lead":
             require(brief is not None and arch is not None, "missing_required_stage", "Stages 'product' and 'architect' must run before 'tech_lead'.", 3)
-            tl_advice = _upstream_advice_for("tech_lead")
-            tl_methods, tl_omitted, tl_sel = _select_stage_methods(
-                "tech_lead", qualified_skills=st.qualified_skills, method_pack=method_pack, persona_methods=persona_methods,
-            )
+            tl_advice = _upstream_advice_for("tech_lead", stage_artifacts)
+            tl_methods, tl_omitted, tl_sel = workflow.methods_for("tech_lead")
             tl_owner_decisions = stage_decisions["tech_lead"]
-            tl_env, _tl_fields, _tl_pd = project_delivery_input(
-                norm, brief, arch,
-                available_profiles=available_profiles,
-                policy_snapshot=policy_snap,
-                owner_decisions=tl_owner_decisions,
-                upstream_advice=tl_advice,
-            )
+            tl_env = _project_input(st, stage_artifacts)
             tl_method_sha = _method_selection_digest(tl_sel)
             tl_held = None if upstream_changed else _verify_prior_held_stage_without_matching_answer(
                 prior_draft, "tech_lead",

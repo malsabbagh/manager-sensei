@@ -18,6 +18,7 @@ with zero conversation history:
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -72,7 +73,7 @@ class TransportResponse:
             "finish_reason": self.completion(),
             "response_bytes": self.response_bytes,
             "response_sha256": self.response_sha256 or hashlib.sha256(self.text.encode("utf-8")).hexdigest(),
-            "response_is_prefix": self.finish_reason == "response_byte_limit",
+            "response_is_prefix": self.finish_reason in ("response_byte_limit", "incomplete_http_body"),
             "usage": {"prompt_tokens": self.prompt_tokens, "completion_tokens": self.completion_tokens,
                       "total_tokens": self.total_tokens, "cost_usd": self.cost_usd},
         }
@@ -173,20 +174,30 @@ class HttpStageTransport:
                 # renew the whole deadline by repeatedly returning small chunks.
                 buffer = bytearray()
                 while len(buffer) <= max_response_bytes:
-                    if time.monotonic() >= deadline:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
                         raise TimeoutError()
+                    # urllib uses the initial timeout as an inactivity timer.
+                    # Narrow each socket wait to the actual remaining deadline.
+                    # In-memory and already-closed responses have no socket.
+                    raw_stream = getattr(getattr(resp, "fp", None), "raw", None)
+                    sock = getattr(raw_stream, "_sock", None)
+                    if sock is not None:
+                        sock.settimeout(remaining)
                     chunk = resp.read1(min(65536, max_response_bytes + 1 - len(buffer)))
                     if not chunk:
                         break
                     buffer.extend(chunk)
                 raw = bytes(buffer)
+                remaining_body = getattr(resp, "length", None)
         except urllib.error.HTTPError as exc:
+            exc.close()
             raise Refusal(
                 "provider_http_error",
                 f"Provider {route.provider!r} returned HTTP {exc.code} for stage {route.stage!r}.",
                 3,
             ) from exc
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
             raise Refusal(
                 "provider_transport_error",
                 f"Provider {route.provider!r} transport failed for stage {route.stage!r} ({type(exc).__name__}).",
@@ -196,6 +207,8 @@ class HttpStageTransport:
         digest = hashlib.sha256(raw).hexdigest()
         if len(raw) > max_response_bytes:
             return TransportResponse("", len(raw), finish_reason="response_byte_limit", response_sha256=digest)
+        if isinstance(remaining_body, int) and remaining_body > 0:
+            return TransportResponse("", len(raw), finish_reason="incomplete_http_body", response_sha256=digest)
         try:
             parsed = json.loads(raw.decode("utf-8"))
         except (ValueError, UnicodeError, RecursionError):
@@ -322,7 +335,10 @@ def _build_user_message(sanitized_packet: dict[str, Any]) -> str:
     payload: dict[str, Any] = {"envelope": sanitized_packet["envelope"]}
     if sanitized_packet.get("method_guidance"):
         payload["method_guidance"] = sanitized_packet["method_guidance"]
-    if sanitized_packet.get("repair_diagnostics"):
+    # The normal envelope already binds the projected diagnostics in its
+    # request digest. Keep the separate field only for callers without it.
+    if (sanitized_packet.get("repair_diagnostics")
+            and "repair_diagnostics" not in sanitized_packet["envelope"].get("payload", {})):
         payload["repair_diagnostics"] = sanitized_packet["repair_diagnostics"]
     return canonical(payload).decode("utf-8")
 

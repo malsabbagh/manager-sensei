@@ -194,6 +194,13 @@ class EffectivePlanningWorkflow:
     overlay_used: bool
     stages: tuple[ResolvedPersonaStage, ...]
     budget: PlannerBudget
+    method_selections: dict[str, dict[str, Any]]
+
+    def methods_for(self, stage: str):
+        selection = self.method_selections.get(stage)
+        if selection is None:
+            return None, [], None
+        return selection["selected"] or None, list(selection["omitted"]), selection
 
     @property
     def stage_ids(self) -> tuple[str, ...]:
@@ -400,6 +407,36 @@ def load_persona_overlay(
     return doc, base_dir, sha(doc)
 
 
+def _select_workflow_methods(
+    stages: list[ResolvedPersonaStage], pack: Path | str | None,
+    requests: dict[str, list[dict[str, Any]]] | None,
+) -> dict[str, dict[str, Any]]:
+    """Freeze every qualified selection before the first paid stage."""
+    selections = {}
+    for st in stages:
+        if not st.builtin:
+            continue
+        persona = STAGE_TO_PERSONA[st.stage_id]
+        requested = list((requests or {}).get(persona) or (requests or {}).get(st.stage_id) or ())
+        known = {m.get("skill_id") for m in requested if isinstance(m, dict)}
+        requested.extend({"skill_id": skill} for skill in st.qualified_skills if skill not in known)
+        if requested or pack is not None:
+            selections[st.stage_id] = select_planner_persona_methods(
+                persona=persona, requested_methods=requested, pack_dir=pack,
+            )
+    return selections
+
+
+def _method_summary(selection: dict[str, Any]) -> dict[str, Any]:
+    selected = [{k: v for k, v in item.items() if k != "text"} for item in selection["selected"]]
+    return {
+        "max_context_bytes": DEFAULT_MAX_CONTEXT_BYTES,
+        "selected_bytes": sum(item["context_bytes"] for item in selected),
+        "selected": selected,
+        "omitted": [{k: item[k] for k in ("skill_id", "reason")} for item in selection["omitted"]],
+    }
+
+
 def resolve_effective_planning_workflow(
     planner_config: dict[str, Any],
     *,
@@ -476,6 +513,7 @@ def resolve_effective_planning_workflow(
             overlay_used=False,
             budget=budget,
             stages=tuple(stages_out),
+            method_selections=_select_workflow_methods(stages_out, method_pack, persona_methods),
         )
 
     if inline_prompts is not None:
@@ -643,6 +681,7 @@ def resolve_effective_planning_workflow(
             prof_sha = sha({
                 "stage_id": sid,
                 "kind": ADVICE_KIND,
+                "role": role,
                 "prompt_version": pver,
                 "prompt_sha256": psha,
                 "route": routes[sid].public_summary(),
@@ -675,23 +714,13 @@ def resolve_effective_planning_workflow(
                 profile_sha256=prof_sha,
             ))
 
-    # Validate method_pack compatibility if provided (no calls).
-    if method_pack is not None:
-        for st in stages_out:
-            if st.qualified_skills and st.builtin:
-                select_planner_persona_methods(
-                    persona=STAGE_TO_PERSONA[st.stage_id],
-                    pack_dir=method_pack,
-                    requested_methods=[{"skill_id": s} for s in st.qualified_skills],
-                    max_context_bytes=DEFAULT_MAX_CONTEXT_BYTES,
-                )
-
     return EffectivePlanningWorkflow(
         recipe_id=DEFAULT_PLANNING_RECIPE_ID,
         overlay_sha256=overlay_sha,
         overlay_used=True,
         budget=budget,
         stages=tuple(stages_out),
+        method_selections=_select_workflow_methods(stages_out, method_pack, persona_methods),
     )
 
 
@@ -725,6 +754,7 @@ def explain_planner_workflow(
     return {
         "schema": EFFECTIVE_PLANNING_WORKFLOW_SCHEMA,
         "operations": {s.stage_id: s.route.operations(wf.budget) for s in wf.stages},
+        "methods": {sid: _method_summary(selection) for sid, selection in wf.method_selections.items()},
         "budget": {
             **wf.budget.explain(),
             "mandatory_calls": mandatory,

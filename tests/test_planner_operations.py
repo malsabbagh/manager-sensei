@@ -128,6 +128,26 @@ class PlannerOperations(NativePlannerFixtureCase):
         self.assertEqual(len(tx.calls), 3)
         self.assertEqual(result["draft"]["stages"]["integration_specialist"]["reason"], "required_calls_reserved")
 
+    def test_repair_reserves_independent_advice_when_its_projection_has_changed(self):
+        from test_planner_personas import _advice
+
+        overlay = _specialist_overlay()
+        overlay["add"][0]["reads"] = ["request.goal"]
+        req = _request()
+        brief = _pm_brief(req)
+        arch = _arch(req, brief)
+        config = {**CFG, "limits": {"max_calls": 4}}
+        tx = ScriptedTransport([brief, arch, _advice(req, "integration_specialist"), _delivery(req, arch)])
+        first, code = run_model_planner(req, planner_config=config, persona_overlay=overlay, transport=tx)
+        self.assertEqual(code, 0)
+        # A Product repair cannot use the slot needed by the independent specialist.
+        tx = ScriptedTransport([{}])
+        with self.assertRaises(Refusal) as held:
+            run_model_planner(_request(goal="A revised goal"), planner_config=config, persona_overlay=overlay,
+                              prior_draft=first["draft"], transport=tx)
+        self.assertEqual(held.exception.code, "budget_exceeded")
+        self.assertEqual(len(tx.calls), 1)
+
     def test_repair_never_spends_mandatory_reservation_or_disabled_retry(self):
         for config, env in (({**CFG, "limits": {"max_calls": 3}}, {}),
                             (CFG, {"SENSEI_MANAGER_PM_MAX_RETRIES": "0"}),
@@ -216,6 +236,63 @@ class PlannerOperations(NativePlannerFixtureCase):
             self.assertEqual(json.loads(out.read_text()), error["receipt"])
             self.assertEqual(error["receipt"]["budget"]["attempts"][0]["finish_reason"], "length")
             self.assertNotIn("PRIVATE_OUTPUT", stream.getvalue() + out.read_text())
+
+    def test_required_late_method_and_invalid_pinned_context_hold_before_any_send(self):
+        from manager_sensei.planner_projections import MAX_PINNED_EVIDENCE_BYTES
+
+        for extra in (
+            {"persona_methods": {"tech_lead": [{"skill_id": "pstack.principle-prove-it-works", "required": True}]}},
+            {"pinned_evidence": [{"path": "a.py", "excerpt": "x" * MAX_PINNED_EVIDENCE_BYTES}]},
+            {"pinned_evidence": [{"path": "a.py"}]},
+            {"pinned_evidence": [None]},
+        ):
+            with self.subTest(setting=next(iter(extra))), self.assertRaises(Refusal):
+                run_model_planner(_request(), planner_config=CFG, transport=ScriptedTransport([]), **extra)
+
+    def test_socket_wait_decreases_and_short_http_envelopes_cannot_pass(self):
+        from types import SimpleNamespace
+
+        now = [0.0]
+        waits = []
+
+        class Stream(io.BytesIO):
+            fp = SimpleNamespace(raw=SimpleNamespace(_sock=SimpleNamespace(settimeout=waits.append)))
+
+            def read1(self, n):
+                now[0] += 1
+                return super().read1(min(n, 30))
+
+        route = resolve_stage_routes(CFG, env={}, require_credentials=False)["product"]
+        raw = b'{"message": {"content": "{}"}, "done": true}'
+        for remaining in (0, 12):
+            waits.clear()
+            stream = Stream(raw)
+            stream.length = remaining
+            with patch("time.monotonic", side_effect=lambda: now[0]), patch(
+                "urllib.request.urlopen", return_value=stream,
+            ):
+                result = HttpStageTransport(env={}).call(route, [], max_response_bytes=4096)
+            self.assertEqual(waits, [120, 119, 118])
+            self.assertEqual(result.response_bytes, len(raw))
+            if remaining:
+                with self.assertRaises(Refusal):
+                    result.require_complete("product")
+                self.assertTrue(result.evidence()["response_is_prefix"])
+            else:
+                result.require_complete("product")
+
+    def test_repair_diagnostics_are_complete_and_appear_once(self):
+        from manager_sensei.planner_projections import _clean_repair_diagnostics
+        from manager_sensei.planner_transport import _build_user_message
+
+        diagnostic = [{"code": "x" * 92, "field_or_id": "y" * 145, "reason": "z" * 555 + " TAIL"}]
+        projected = _clean_repair_diagnostics(diagnostic)
+        self.assertEqual(projected, diagnostic)
+        message = _build_user_message({
+            "envelope": {"payload": {"repair_diagnostics": projected}}, "repair_diagnostics": diagnostic,
+        })
+        self.assertEqual(message.count("TAIL"), 1)
+        self.assertEqual(json.loads(message)["envelope"]["payload"]["repair_diagnostics"], diagnostic)
 
     def test_remaining_deadline_bounds_send_and_late_results_do_not_repair(self):
         now = [0.0]

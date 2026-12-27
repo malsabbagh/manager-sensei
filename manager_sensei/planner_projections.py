@@ -69,9 +69,9 @@ def _clean_repair_diagnostics(repair_diagnostics: list[dict[str, Any]] | None) -
         if not isinstance(item, dict):
             continue
         cleaned.append({
-            "code": str(item.get("code") or "validation_error")[:80],
-            "field_or_id": str(item.get("field_or_id") or "")[:128],
-            "reason": str(item.get("reason") or "")[:400],
+            "code": str(item.get("code") or "validation_error"),
+            "field_or_id": str(item.get("field_or_id") or ""),
+            "reason": str(item.get("reason") or ""),
         })
     return cleaned
 
@@ -143,6 +143,28 @@ def project_product_input(
     )
 
 
+def project_pinned_evidence(pinned_evidence) -> list[dict[str, str]]:
+    """Treat supplied evidence units as required. Never drop invalid or oversized context."""
+    require(isinstance(pinned_evidence, (list, tuple)), "invalid_contract", "Expected a list of pinned evidence.")
+    require(len(pinned_evidence) <= MAX_PINNED_EVIDENCE_ITEMS, "budget_exceeded",
+            f"Received {len(pinned_evidence)} pinned evidence items, maximum {MAX_PINNED_EVIDENCE_ITEMS}.", 3)
+    entries, size = [], 0
+    for index, item in enumerate(pinned_evidence, 1):
+        require(isinstance(item, dict) and isinstance(item.get("path"), str) and item["path"].strip()
+                and isinstance(item.get("excerpt"), str) and item["excerpt"].strip(),
+                "invalid_contract", f"Pinned evidence {index} requires a path and a complete excerpt.")
+        path, excerpt = item["path"].strip(), item["excerpt"]
+        entry = {
+            "path": path, "excerpt": excerpt,
+            "sha256": str(item.get("sha256") or sha({"path": path, "excerpt": excerpt})),
+        }
+        size += len(canonical(entry))
+        require(size <= MAX_PINNED_EVIDENCE_BYTES, "budget_exceeded",
+                f"Pinned evidence needs {size} bytes through item {index}, maximum {MAX_PINNED_EVIDENCE_BYTES}.", 3)
+        entries.append(entry)
+    return entries
+
+
 def project_architecture_input(
     norm_request: dict[str, Any],
     product_brief: dict[str, Any],
@@ -181,25 +203,7 @@ def project_architecture_input(
         if isinstance(c, dict) and c.get("criterion_id") and c.get("observable_outcome")
     ]
 
-    bounded_ev: list[dict[str, str]] = []
-    used_bytes = 0
-    for item in pinned_evidence:
-        require(len(bounded_ev) < MAX_PINNED_EVIDENCE_ITEMS, "budget_exceeded", f"Too many pinned evidence items (max {MAX_PINNED_EVIDENCE_ITEMS}).", 3)
-        if not isinstance(item, dict):
-            continue
-        path = str(item.get("path") or "").strip()
-        excerpt = str(item.get("excerpt") or "")
-        if not path or not excerpt:
-            continue
-        entry = {
-            "path": path,
-            "sha256": str(item.get("sha256") or sha({"path": path, "excerpt": excerpt})),
-            "excerpt": excerpt,
-        }
-        size = len(canonical(entry))
-        require(used_bytes + size <= MAX_PINNED_EVIDENCE_BYTES, "budget_exceeded", f"Pinned evidence exceeds {MAX_PINNED_EVIDENCE_BYTES} bytes.", 3)
-        bounded_ev.append(entry)
-        used_bytes += size
+    bounded_ev = project_pinned_evidence(pinned_evidence)
 
     payload: dict[str, Any] = {
         "goal": str(norm_request.get("goal") or ""),
@@ -437,7 +441,7 @@ def project_advice_input(
         elif port == "request.owner_decisions":
             payload["owner_decisions"] = _clean_owner_decisions(owner_decisions)
         elif port == "request.pinned_evidence":
-            payload["pinned_evidence"] = [copy.deepcopy(x) for x in pinned_evidence if isinstance(x, dict)]
+            payload["pinned_evidence"] = project_pinned_evidence(pinned_evidence)
         elif port == "product.outcomes":
             val = copy.deepcopy(list(brief.get("outcomes") or ()))
             payload["outcomes"] = val
@@ -518,4 +522,5 @@ __all__ = [
     "project_architecture_input",
     "project_delivery_input",
     "project_product_input",
+    "project_pinned_evidence",
 ]
