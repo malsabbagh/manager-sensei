@@ -222,26 +222,16 @@ def _review_evidence(
     }
 
 
-def run_review_child(
-    run_cmd, cmd: list[str], *, request: dict[str, Any], result: Path, outcome: Path,
-    budget: ProviderBudget, **options: Any,
-) -> int:
-    """Keep the timed-out launch's evidence even when no exit status is available."""
+def run_review_child(run_cmd, cmd: list[str], **options: Any) -> int | None:
+    """Return the child exit status, or None to reconcile a timed-out launch."""
     try:
         return run_cmd(cmd, **options).returncode
     except subprocess.TimeoutExpired:
-        _, _, evidence = _review_evidence(request, result, outcome, budget)
-        budget.review_history.append({
-            **evidence, "exit_code": None, "timed_out": True,
-            "verdict": "incomplete", "coverage_complete": False,
-            "feedback_coverage": feedback_coverage([]), "blocking_feedback": [],
-        })
-        budget.check_settled_usage()
-        raise Refusal("review_timeout", "Review timed out. Holding further work without retry.", 3) from None
+        return None
 
 
 def read_review(
-    request: dict[str, Any], *, result: Path, outcome: Path, exit_code: int, budget: ProviderBudget, redact,
+    request: dict[str, Any], *, result: Path, outcome: Path, exit_code: int | None, budget: ProviderBudget, redact,
 ) -> tuple[dict[str, Any], str, list[dict[str, Any]], list[str], list[str]]:
     """Reconcile native status, coverage, usage and complete redacted feedback."""
     from .native_receipt_adapters import import_native_review_receipt
@@ -253,6 +243,11 @@ def read_review(
         expected_subject={"base_commit": candidate["base_sha"], "candidate_commit": candidate["head_sha"]},
         expected_diff_sha256=candidate["diff_sha256"],
     )
+    timed_out = exit_code is None
+    if timed_out:
+        # The child can finish writing comments before it times out. Retain
+        # redacted diagnostics, but never accept the result or run rework.
+        receipt.update(verdict="incomplete", coverage_complete=False)
     coverage = (result_doc or {}).get("coverage")
     if isinstance(coverage, dict) and receipt["coverage_complete"]:
         def keys(doc):
@@ -273,11 +268,13 @@ def read_review(
             paths.append(item["path"])
         findings.append({k: item[k] for k in ("fingerprint", "path", "severity", "blocking", "status")})
     budget.review_history.append({
-        **evidence, "exit_code": exit_code, "timed_out": False,
+        **evidence, "exit_code": exit_code, "timed_out": timed_out,
         "verdict": receipt["verdict"], "coverage_complete": receipt["coverage_complete"],
         "feedback_coverage": feedback_coverage(feedback), "blocking_feedback": feedback,
     })
     budget.check_settled_usage()
+    if timed_out:
+        raise Refusal("review_timeout", "Review timed out. Holding further work without retry.", 3)
     summary = redact(str((result_doc or {}).get("summary") or ""))
     return receipt, summary, findings, feedback, paths
 

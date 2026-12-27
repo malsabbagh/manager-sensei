@@ -241,7 +241,7 @@ def main(argv=None):
         exit_code = exc.exit_code
         result = {"schema": "sensei.manager.command/1.0", "command": cmd, "ok": False,
                   "error": {"code": exc.code, "message": exc.message}}
-        if cmd == "initiative":
+        if cmd in {"initiative", "workspace"}:
             from .planner_contracts import PlannerDispatchHold, PlannerReceiptWriteError
 
             if isinstance(exc, PlannerDispatchHold):

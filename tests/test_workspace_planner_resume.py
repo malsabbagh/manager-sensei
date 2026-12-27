@@ -158,6 +158,7 @@ class _LoopbackPlannerServer:
         self.responses = responses
         self.lock = threading.Lock()
         self.calls: list[dict[str, Any]] = []
+        self.response_bodies: list[bytes] = []
         self.counts: dict[str, int] = {}
         server = self
 
@@ -187,6 +188,8 @@ class _LoopbackPlannerServer:
                     "eval_count": 34,
                 }
                 encoded = json.dumps(resp_obj).encode("utf-8")
+                with server.lock:
+                    server.response_bodies.append(encoded)
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(encoded)))

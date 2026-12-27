@@ -294,8 +294,10 @@ preserves replay. Pass
 `--replan-changed-stages` with the draft only when a new call is intended.
 An answer to a recorded open question can resume the affected stage with
 its saved settings. Changing those settings still requires explicit replanning.
-A held draft can resume stages it never reached. A compiled draft with
-missing stage evidence holds before any new dispatch.
+A partial draft lists the stages still pending. A missing stage can run
+without a new opt-in only if it is pending and no retained result or hold
+depends on it. Older drafts without that list require explicit replanning
+for missing stages. A compiled draft must account for every stage.
 
 `--plan-receipt-out` retains accounting for a dispatch hold as well as for a
 successful run. The receipt contains measured bytes, finish state and

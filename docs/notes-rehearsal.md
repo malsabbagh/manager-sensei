@@ -139,7 +139,9 @@ artifact's filename, parse status, measured byte count and digest of the
 exact bytes read. Missing and unreadable files have no digest. A malformed
 file retains its digest. If Review times out, Manager records the available
 files and any reported usage with `timed_out: true` and no exit code.
-Even complete files from that launch cannot authorize continuation.
+It retains complete redacted blocking comments for diagnosis, including
+repeated occurrences. Even complete files from that launch cannot authorize
+continuation.
 Missing or partial output holds even after a zero
 process exit. An explicit empty list can pass only with complete matching
 coverage and the required verdict.

@@ -1520,7 +1520,6 @@ def _run_review(
                 "--exit-semantics", "operational",
                 "--allow-unqualified-profile",
             ],
-            request=req_env, result=out_json, outcome=out_outcome_json, budget=budget,
             cwd=repo,
             env=review.environment(),
             timeout=review_route.timeout_seconds,

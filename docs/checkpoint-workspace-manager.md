@@ -98,6 +98,11 @@ the same flag when recovering that operation after interruption. The flag
 cannot release an uncertain attempt or change the bound subject. An unchanged
 completed revision replays without the flag and makes zero calls.
 
+After a dispatch, `workspace resume --json` includes the hold receipt in
+`error.receipt` when planning stops. A response received before a crash
+can have a known digest and byte count while the attempt remains
+`possibly_sent`. These measurements do not settle the attempt.
+
 Bound planner resume fences one Manager writer on its original local
 filesystem. Use a v1 workspace whose bound backend declares
 `single_writer_fenced: true` (the default for a local private workspace).

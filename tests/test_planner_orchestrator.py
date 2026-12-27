@@ -642,6 +642,21 @@ class TestPlannerOrchestrator(NativePlannerFixtureCase):
             ]
         }
 
+        # A hold permits genuinely unvisited stages, never a second unapproved
+        # send for a missing prerequisite or a lost record of the hold itself.
+        for missing in ("product", "architect", "tech_lead", "all"):
+            draft = copy.deepcopy(run1["draft"])
+            if missing == "all":
+                draft["stages"].clear()
+            else:
+                del draft["stages"][missing]
+            tx = ScriptedTransport([])
+            with self.subTest(missing=missing):
+                with self.assertRaises(Refusal) as caught:
+                    run_model_planner(req, planner_config=CFG, transport=tx, prior_draft=draft)
+                self.assertEqual(caught.exception.code, "planner_replay_context_changed")
+                self.assertEqual(tx.calls, [])
+
         # An answer only authorizes changes to the held stage's input.
         changed = copy.deepcopy(CFG)
         changed["stages"]["tech_lead"]["model"] = "different-tl-model"

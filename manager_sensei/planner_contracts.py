@@ -251,8 +251,8 @@ class PlannerBudget:
     attempts: list[dict[str, Any]] = field(default_factory=list, repr=False)
     optional_stage: bool = False
     restored_elapsed_seconds: float = field(default=0.0, repr=False)
-    before_dispatch: Any = field(default=None, repr=False)
-    response_returned: Any = field(default=None, repr=False)
+    before_dispatch: Callable[[int, int], Callable[[], None] | None] | None = field(default=None, repr=False)
+    response_returned: Callable[[dict[str, Any]], None] | None = field(default=None, repr=False)
 
     @property
     def total_bytes(self) -> int:

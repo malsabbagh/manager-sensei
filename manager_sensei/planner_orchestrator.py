@@ -1160,6 +1160,8 @@ def run_model_planner(
             "schema": PLANNER_DRAFT_SCHEMA,
             "source_requirement_sha256": src_sha,
             "stages": stage_records,
+            "held_at_stage": stage,
+            "pending_stages": [sid for sid in workflow.stage_ids if sid not in stage_records],
             "compiled_plan": None,
             "effective_plan_digest": None,
         }
@@ -1259,11 +1261,20 @@ def run_model_planner(
     completed = prior_draft is not None and (
         prior_draft.get("compiled_plan") is not None or prior_draft.get("effective_plan_digest") is not None
     )
+    # Partial drafts identify unvisited stages explicitly. Never infer that
+    # a missing record permits a new send, including on an older draft.
+    pending = (prior_draft or {}).get("pending_stages", [])
+    pending_ids = set(pending) if isinstance(pending, list) and all(isinstance(s, str) for s in pending) else set()
+    reached = set(prior_stages)
+    held_at = (prior_draft or {}).get("held_at_stage")
+    if isinstance(held_at, str):
+        reached.add(held_at)
+    for st in reversed(workflow.stages):
+        if st.stage_id in reached:
+            reached.update(st.dependencies)
     stale = set()
     for st in stages_to_visit:
-        # A held draft can legitimately stop before downstream stages. A
-        # compiled draft must account for every stage, even optional skips.
-        if st.stage_id not in prior_stages and not completed:
+        if prior_draft is None or (not completed and st.stage_id in pending_ids and st.stage_id not in reached):
             continue
         prior = prior_stages.get(st.stage_id)
         valid_evidence = isinstance(prior, dict) and prior.get("stage") == st.stage_id and _has_replay_evidence(prior)
@@ -1654,6 +1665,7 @@ def run_model_planner(
             "schema": PLANNER_DRAFT_SCHEMA,
             "source_requirement_sha256": src_sha,
             "stages": {**retained, **stage_records},
+            "pending_stages": [sid for sid in workflow.stage_ids if sid not in retained and sid not in stage_records],
             "compiled_plan": None,
             "effective_plan_digest": None,
         }

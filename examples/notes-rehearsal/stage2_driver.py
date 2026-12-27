@@ -503,7 +503,6 @@ def _build_and_validate_review(
                 "--exit-semantics", "operational",
                 "--allow-unqualified-profile",
             ],
-            request=req_envelope, result=out_json, outcome=out_outcome, budget=budget,
             cwd=repo,
             env=review.environment(),
             timeout=review_route.timeout_seconds,

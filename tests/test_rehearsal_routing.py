@@ -104,11 +104,13 @@ class RehearsalRoutingTests(unittest.TestCase):
         inventory = {"diff_sha256": digest, "paths": ["src/app.py"], "hunks": [{"path": "src/app.py", "index": 0}]}
         candidate = _review_outcome() | {"provider_calls": 2}
         outcome = json.dumps(candidate).encode()
+        comment = {"path": "src/app.py", "line": 4, "severity": "high", "body": "inspect synthetic-review now"}
+        complete = json.dumps(_review_result(comments=[comment, comment])).encode()
         for script, entry in (("examples/notes-rehearsal/stage2_driver.py", "_build_and_validate_review"),
                               ("examples/pilot-106/run_pilot_106.py", "_run_review")):
             module = _module(script)
             for raw, status in ((b'{"summary":"incomplete data', "invalid_json"),
-                                (json.dumps(_review_result(comments=[])).encode(), "parsed")):
+                                (json.dumps(_review_result(comments=[])).encode(), "parsed"), (complete, "parsed")):
                 with self.subTest(script=script, status=status), tempfile.TemporaryDirectory() as td:
                     budget = module.ProviderBudget()
 
@@ -138,6 +140,14 @@ class RehearsalRoutingTests(unittest.TestCase):
                     self.assertEqual(row["result_sha256"], hashlib.sha256(raw).hexdigest())
                     self.assertEqual(row["outcome_sha256"], hashlib.sha256(outcome).hexdigest())
                     self.assertNotIn("incomplete data", json.dumps(row))
+                    self.assertNotIn("synthetic-review", json.dumps(row))
+                    count = 2 if raw == complete else 0
+                    self.assertEqual(len(row["blocking_feedback"]), count)
+                    self.assertEqual(row["feedback_coverage"]["total"], count)
+                    self.assertEqual(len(set(row["feedback_coverage"]["ids"])), count)
+                    if count:
+                        self.assertIn("src/app.py:4 [high] inspect", row["blocking_feedback"][0])
+                        self.assertIn("now", row["blocking_feedback"][0])
 
     def test_each_review_launch_requires_its_own_result_and_outcome(self):
         from types import SimpleNamespace

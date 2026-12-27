@@ -157,6 +157,8 @@ def _responses():
 
 class PlannerAttemptCrashTest(NativePlannerFixtureCase):
     def test_complete_wire_evidence_survives_crash_before_outcome(self):
+        import hashlib
+
         with TemporaryDirectory() as tmp, _LoopbackPlannerServer(_responses()) as server:
             base = Path(tmp)
             _, bound, args = _fixture(base, server.endpoint)
@@ -166,12 +168,21 @@ class PlannerAttemptCrashTest(NativePlannerFixtureCase):
             row = json.loads(path.read_text())["attempts"]["product:1"]
             self.assertEqual(row["state"], "possibly_sent")
             self.assertNotIn("artifact", row)
-            self.assertGreater(row["response_bytes"], 0)
-            self.assertEqual(row["response_bytes"], row["wire"]["response_bytes"])
-            self.assertRegex(row["wire"]["response_sha256"], r"^[0-9a-f]{64}$")
+            [raw] = server.response_bodies
+            digest = hashlib.sha256(raw).hexdigest()
+            self.assertEqual(row["response_bytes"], len(raw))
+            self.assertEqual(row["wire"]["response_bytes"], len(raw))
+            self.assertEqual(row["wire"]["response_sha256"], digest)
             resumed = _cli(*args, base=base)
             self.assertEqual(resumed.returncode, 3, resumed.stdout + resumed.stderr)
-            self.assertEqual(json.loads(resumed.stdout)["error"]["code"], "planner_attempt_uncertain")
+            error = json.loads(resumed.stdout)["error"]
+            self.assertEqual(error["code"], "planner_attempt_uncertain")
+            budget = error["receipt"]["budget"]
+            self.assertEqual(budget["bytes_received"], len(raw))
+            self.assertEqual(budget["calls_used"], 1)
+            [attempt] = budget["attempts"]
+            self.assertEqual(attempt["response_sha256"], digest)
+            self.assertEqual(attempt["response_bytes"], len(raw))
             self.assertEqual(server.counts, {"product": 1})
 
     def test_native_boundaries_after_hard_exit(self):
