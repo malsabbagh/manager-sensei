@@ -618,8 +618,8 @@ b.consume("call-2")
 try:
     b.consume("call-3")
     raise AssertionError("expected cap enforcement")
-except RuntimeError:
-    pass
+except dmod.Refusal as exc:
+    assert (exc.code, exc.exit_code) == ("budget_exceeded", 3)
 print("STAGE2_PEER_PROBE_OK")
 """
         proc = subprocess.run(

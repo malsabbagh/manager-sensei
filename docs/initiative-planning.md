@@ -208,6 +208,10 @@ Supply positive overrides in the intake's `limits` object. The original
 top-level `max_handoffs` and `per_task_attempts` spellings remain valid.
 Conflicting values are refused. The intake can tighten `input_bytes`,
 `artifact_bytes` and `artifacts_per_receipt` within their protocol maxima.
+The intake and the resulting plan must each fit `input_bytes`, measured
+as canonical UTF-8 JSON. Manager checks the intake before a provider
+call. The file transport also enforces its separate 1 MiB read bound.
+
 Receipt validation uses the plan revision that issued the request. For
 older handoffs without a revision field, Manager looks up the last plan
 revision event before the handoff. Required artifacts claim the available
@@ -301,8 +305,9 @@ for missing stages. A compiled draft must account for every stage.
 
 `--plan-receipt-out` retains accounting for a dispatch hold as well as for a
 successful run. The receipt contains measured bytes, finish state and
-available usage without the raw provider answer. An existing destination
-stops the command before dispatch. If the exclusive write fails later,
+available usage without the raw provider answer. An existing directory
+entry, including a dangling symlink, stops the command before dispatch.
+If the exclusive write fails later,
 the CLI retains the original hold in `error`, with `error.receipt` and
 `error.receipt_write_error`. For an already returned planner result,
 the CLI reports the write failure and keeps the result in `data`.

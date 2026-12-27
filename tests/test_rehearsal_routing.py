@@ -30,6 +30,38 @@ def _module(relative: str):
 
 
 class RehearsalRoutingTests(unittest.TestCase):
+    def test_fresh_graph_budget_holds_both_reports_before_any_dispatch(self):
+        from contextlib import ExitStack
+        from types import SimpleNamespace
+
+        for script, field in (("examples/notes-rehearsal/stage2_driver.py", "stage2_status"),
+                              ("examples/pilot-106/run_pilot_106.py", "pilot_status")):
+            with self.subTest(script=script), ExitStack() as stack:
+                module = _module(script)
+                # Synthetic route only. No command, peer or network I/O is permitted.
+                route = SimpleNamespace(provider="fixture", model="fixture", stage="stage2-coder",
+                                        run_max_calls=None, max_calls=None, max_retries=None)
+                run = SimpleNamespace(plan=SimpleNamespace(routes=SimpleNamespace(coder=route, review=route)),
+                                      coder=SimpleNamespace(attempts=[]), review=None, redact=lambda x: x, receipt=dict)
+                stack.enter_context(patch.object(module, "LiveRehearsal", return_value=run))
+                stack.enter_context(patch.object(module.shutil, "which", return_value="fixture"))
+                blocked = stack.enter_context(patch("subprocess.run", side_effect=AssertionError("unexpected child")))
+                send = stack.enter_context(patch("urllib.request.urlopen", side_effect=AssertionError("unexpected send")))
+                if field == "pilot_status":
+                    stack.enter_context(patch.object(module, "_check_live_prerequisites", return_value=(True, [], {})))
+                    report, code = module.run_pilot(live=True, work_dir=None, max_provider_calls=4)
+                else:
+                    report, code = module.run_stage_2_live(live_llm=True, work_dir=None, manager_cmd=["fixture"],
+                                                          max_provider_calls=4)
+                self.assertEqual((report[field], code), ("held", 3), report.get("error"))
+                self.assertEqual(report["error_code"], "budget_exceeded")
+                self.assertIn("5 required", report["error"])
+                self.assertEqual(report["metrics"]["provider_calls"], 0)
+                self.assertEqual(report["metrics"]["child_launches"], 0)
+                self.assertFalse(report["delivery_authorized"])
+                blocked.assert_not_called()
+                send.assert_not_called()
+
     def test_round_limits_and_reconciliation_hold_preserve_review_evidence(self):
         from manager_sensei.rehearsal_limits import ProviderBudget, read_review
         from test_native_receipt_adapters import _review_outcome, _review_result
@@ -59,7 +91,7 @@ class RehearsalRoutingTests(unittest.TestCase):
                 "candidate": {"base_sha": outcome["base_sha"], "head_sha": outcome["head_sha"], "diff_sha256": "c" * 64},
                 "inventory": {"paths": ["src/app.py"], "hunks": [{"path": "src/app.py", "index": 0}]},
             }
-            with self.assertRaisesRegex(RuntimeError, "exceeded"):
+            with self.assertRaisesRegex(Refusal, "exceeded"):
                 read_review(request, result=result_path, outcome=outcome_path, exit_code=0, budget=budget, redact=str)
         self.assertEqual(budget.review_history[0]["upstream_calls"], 11)
         self.assertEqual(budget.remaining, 0)
@@ -74,7 +106,7 @@ class RehearsalRoutingTests(unittest.TestCase):
         budget.consume("review", "R1")
         budget.record_child({"provider_calls": 2})
         self.assertEqual(budget.remaining, 8)
-        with self.assertRaisesRegex(RuntimeError, "exceeded"):
+        with self.assertRaisesRegex(Refusal, "exceeded"):
             budget.check_settled_usage()
         self.assertEqual(budget.metrics([])["child_allowances"], [1])
 
@@ -88,7 +120,7 @@ class RehearsalRoutingTests(unittest.TestCase):
         budget.consume("review", "R2")
         budget.record_child({"provider_calls": 1})
         budget.check_settled_usage()
-        with self.assertRaises(RuntimeError):
+        with self.assertRaisesRegex(Refusal, "Insufficient"):
             budget.consume("review", "R3")
         self.assertEqual(budget.metrics([])["child_launches"], 2)
 
@@ -240,7 +272,7 @@ class RehearsalRoutingTests(unittest.TestCase):
                 self.assertEqual(metrics["known_upstream_calls"], 4)
                 self.assertEqual(metrics["children_with_unknown_usage"], 1)
                 self.assertIsNone(metrics["upstream_calls"])
-                with self.assertRaises(RuntimeError):
+                with self.assertRaisesRegex(Refusal, "Insufficient"):
                     budget.reserve_story(later_stories=1)
                 self.assertEqual(budget.used, 3)
 

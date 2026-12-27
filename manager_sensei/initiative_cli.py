@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 
 from .core import Refusal, load, require
@@ -300,7 +301,7 @@ def _cmd_plan(args) -> tuple[dict, int]:
             args.prior_draft,
         )
 
-        if args.plan_receipt_out and Path(args.plan_receipt_out).exists():
+        if args.plan_receipt_out and os.path.lexists(args.plan_receipt_out):
             raise Refusal("output_exists", "The requested plan receipt already exists. No dispatch.", 3)
 
         def write_receipt(receipt: dict) -> Refusal | None:

@@ -85,10 +85,10 @@ class ProviderBudget:
     def _check(self, code: int, review: int, label: str) -> None:
         for role, count in (("code", code), ("review", review)):
             if count > self._role_remaining(role):
-                raise RuntimeError(f"Insufficient {role} allowance before {label} ({count} required).")
+                raise Refusal("budget_exceeded", f"Insufficient {role} allowance before {label} ({count} required).", 3)
         if code + review > self.remaining:
-            raise RuntimeError(f"Insufficient Manager budget before {label}: "
-                               f"{code + review} required, {self.remaining} remaining.")
+            raise Refusal("budget_exceeded", f"Insufficient Manager budget before {label}: "
+                          f"{code + review} required, {self.remaining} remaining.", 3)
 
     def reserve_story(self, *, later_stories: int, later_coders: int | None = None) -> None:
         """Keep the next stories and the combined review possible, including on repair."""
@@ -110,7 +110,7 @@ class ProviderBudget:
             if review_allowance is None:
                 review_allowance = available
             if type(review_allowance) is not int or not 1 <= review_allowance <= available:
-                raise RuntimeError("Invalid or stale Review call allowance before launch.")
+                raise Refusal("budget_exceeded", "Invalid or stale Review call allowance before launch.", 3)
             self.child_allowances.append(review_allowance)
             self.future_review = max(0, self.future_review - 1)
             self.child_usage.append(None)
@@ -125,7 +125,7 @@ class ProviderBudget:
         available = min(self.remaining - self.future_code - future,
                         self._role_remaining("review") - future)
         if available < 1:
-            raise RuntimeError("Insufficient Manager budget for Review and required follow-up.")
+            raise Refusal("budget_exceeded", "Insufficient Manager budget for Review and required follow-up.", 3)
         return {"max_calls": min(available, 100), "max_retries": 0,
                 "timeout_seconds": int(route.timeout_seconds) if route else 300}
 
@@ -137,10 +137,11 @@ class ProviderBudget:
     def check_settled_usage(self) -> None:
         for count, allowed in zip(self.child_usage, self.child_allowances, strict=True):
             if count is not None and count > allowed:
-                raise RuntimeError(f"Reported child calls ({count}) exceeded the Review allowance ({allowed}). "
-                                   "Holding further work.")
+                raise Refusal("budget_exceeded", f"Reported child calls ({count}) exceeded the Review allowance "
+                              f"({allowed}). Holding further work.", 3)
         if self.used + self.extra_review_calls > self.max_calls or self._role_remaining("review") < 0:
-            raise RuntimeError("Reported child calls exceeded the remaining allowance. Holding further work.")
+            raise Refusal("budget_exceeded",
+                          "Reported child calls exceeded the remaining allowance. Holding further work.", 3)
 
     def metrics(self, attempts: list[dict[str, Any]]) -> dict[str, Any]:
         direct = self.by_role.get("code", 0)

@@ -332,6 +332,68 @@ class PlannerOperations(NativePlannerFixtureCase):
                     self.assertEqual(journal.new_sends, 0)
                     self.assertFalse(journal.path.exists())
 
+    def test_intake_and_method_errors_stop_both_cli_paths_before_dispatch(self):
+        from contextlib import redirect_stdout
+        from manager_sensei.cli import main
+        from manager_sensei.core import canonical
+
+        with TemporaryDirectory() as td:
+            cfg, req, methods = (Path(td) / name for name in ("planner.json", "request.json", "methods.json"))
+            cfg.write_text(json.dumps(CFG))
+            request = _request(limits={"input_bytes": 4096}, non_goals=["é"])
+            request["non_goals"][0] += "x" * (4096 - len(canonical(request)))
+            self.assertEqual(len(canonical(request)), 4096)
+            req.write_bytes(canonical(request))
+            common = ["--input", str(req), "--planner-config", str(cfg), "--json"]
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["initiative", "plan-explain", *common]), 0)
+
+            def refused(expected, *flags):
+                for action in (["plan-explain"], ["plan", "--proposal-source", "model"]):
+                    with self.subTest(action=action, expected=expected), patch(
+                        "urllib.request.urlopen", side_effect=AssertionError("unexpected dispatch"),
+                    ) as send:
+                        output = io.StringIO()
+                        with redirect_stdout(output):
+                            self.assertEqual(main(["initiative", *action, *common, *flags]), 2)
+                        error = json.loads(output.getvalue())["error"]
+                        self.assertEqual(error["code"], expected)
+                        self.assertIn("persona" if flags else "input_bytes", error["message"])
+                        send.assert_not_called()
+
+            request["non_goals"][0] += "x"
+            req.write_bytes(canonical(request))
+            refused("input_too_large")
+            req.write_bytes(canonical(_request()))
+            for malformed in ({"product": [{"skill_id": []}]}, {"architect": 1}, [{"skill_id": "bad"}]):
+                methods.write_text(json.dumps(malformed))
+                refused("invalid_contract", "--persona-methods", str(methods))
+                tx = ScriptedTransport([])
+                with self.assertRaises(Refusal) as caught:
+                    run_model_planner(_request(), planner_config=CFG, persona_methods=malformed, transport=tx)
+                self.assertEqual(caught.exception.code, "invalid_contract")
+                self.assertEqual(tx.calls, [])
+
+    def test_dangling_plan_receipt_entry_refuses_before_dispatch(self):
+        from contextlib import redirect_stdout
+        from manager_sensei.cli import main
+
+        with TemporaryDirectory() as td:
+            cfg, req, out = (Path(td) / name for name in ("planner.json", "request.json", "receipt.json"))
+            cfg.write_text(json.dumps(CFG))
+            req.write_text(json.dumps(_request()))
+            missing = Path(td) / "missing.json"
+            out.symlink_to(missing)
+            args = ["initiative", "plan", "--proposal-source", "model", "--input", str(req),
+                    "--planner-config", str(cfg), "--plan-receipt-out", str(out), "--json"]
+            output = io.StringIO()
+            with redirect_stdout(output), patch("urllib.request.urlopen", side_effect=AssertionError("dispatch")) as send:
+                self.assertEqual(main(args), 3)
+            self.assertEqual(json.loads(output.getvalue())["error"]["code"], "output_exists")
+            send.assert_not_called()
+            self.assertTrue(out.is_symlink())
+            self.assertFalse(missing.exists())
+
     def test_receipt_write_race_preserves_hold_and_does_not_overwrite(self):
         from contextlib import redirect_stdout
         from manager_sensei.cli import main

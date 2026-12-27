@@ -912,6 +912,9 @@ def run_stage_2_live(
         spec.loader.exec_module(notes_app)
 
     try:
+        if use_live:
+            # Check both story rounds and the combined review before seeding.
+            budget.reserve_story(later_stories=1)
         repo = root / "disposable-repo"
         repo.mkdir(parents=True, exist_ok=True)
         code_state = root / "code-state"
@@ -1269,6 +1272,7 @@ def run_stage_2_live(
             "delivery_authorized": False,
             "fabricated_passes": 0,
             "error": f"{type(exc).__name__}: {exc}",
+            **({"error_code": exc.code} if isinstance(exc, Refusal) else {}),
             **(run.receipt() if run else {}),
             **({"coder_invocations": coder.attempts} if coder else {}),
             "metrics": {

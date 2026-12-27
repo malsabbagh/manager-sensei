@@ -304,10 +304,7 @@ class RehearsalCoder:
                     f"Complete feedback needs {len(ends)} batches. Explicitly allow continuation or enlarge the packet.", 3)
             require(len(ends) <= allowance - number + 1, "budget_exceeded",
                     "Whole feedback batches would exceed the remaining coder attempts.", 3)
-            try:
-                budget.require_coder_capacity(len(ends))
-            except RuntimeError as exc:
-                raise Refusal("budget_exceeded", str(exc), 3) from exc
+            budget.require_coder_capacity(len(ends))
             end = ends[0]
             system, user = prompts(start, end)
             coverage = feedback_coverage(feedback, start, end)

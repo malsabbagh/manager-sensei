@@ -105,7 +105,10 @@ The default `--max-provider-calls 64` limits Manager dispatches. Each direct
 coder attempt and each Review launch consumes one slot. Additional upstream
 calls reported by the child reduce the remaining allowance. Before starting
 another attempt Manager reserves the next mandatory story and combined
-reviews. The minimum for two fresh stories is five dispatches.
+reviews. The minimum for two fresh stories is five dispatches. Each
+driver checks that minimum before preparing its disposable repository.
+An insufficient allowance returns `held` with `budget_exceeded` and exit
+code 3. The initial reservation consumes no calls.
 
 | Live graph | Story rounds | Coder attempts per round | Integrated rework rounds | Most dispatches before limits |
 | --- | ---: | ---: | ---: | ---: |

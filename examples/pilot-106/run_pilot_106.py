@@ -2356,6 +2356,9 @@ def run_pilot(
     root.mkdir(parents=True, exist_ok=True)
 
     try:
+        if live:
+            # Check both story rounds and the combined review before seeding.
+            budget.reserve_story(later_stories=1)
         req_base = json.loads((HERE / "pilot_request.json").read_text(encoding="utf-8"))
         oracle_bytes = (HERE / "expected_oracle.json").read_text(encoding="utf-8")
         oracle_sha = _sha256_bytes(oracle_bytes.encode("utf-8"))
@@ -2975,6 +2978,7 @@ def run_pilot(
             "delivery_authorized": False,
             "fabricated_passes": 0,
             "error": f"{type(exc).__name__}: {exc}",
+            **({"error_code": exc.code} if isinstance(exc, Refusal) else {}),
             **(run.receipt() if run else {}),
             **({"coder_invocations": coder.attempts} if coder else {}),
             "metrics": {**budget.metrics(coder.attempts if coder else []), "wall_seconds": round(time.monotonic() - t_wall, 3)},

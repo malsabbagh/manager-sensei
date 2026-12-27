@@ -449,6 +449,15 @@ def resolve_effective_planning_workflow(
     require_credentials: bool = True,
 ) -> EffectivePlanningWorkflow:
     """Build and strictly validate the ordered effective planning workflow before any model call."""
+    if persona_methods is not None:
+        require(isinstance(persona_methods, dict), "invalid_contract",
+                "Expected a persona method map keyed by persona or stage.")
+        for methods in persona_methods.values():
+            require(isinstance(methods, list), "invalid_contract", "Each persona requires a list of methods.")
+            for method in methods:
+                require(isinstance(method, dict) and isinstance(method.get("skill_id"), str)
+                        and method["skill_id"].strip(), "invalid_contract",
+                        "Each requested persona method must specify a nonempty skill_id.")
     if persona_overlay is None:
         routes, budget = resolve_planner_routes(planner_config, env=env, require_credentials=require_credentials,
                                       invocation_route=invocation_route)

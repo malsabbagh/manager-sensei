@@ -240,6 +240,11 @@ def _normalize_request(
     ):
         raise RequirementMappingRequired(request, supplied_requirements, "Map each outcome and any deferral explicitly.")
     bounds = planning_limits(request, single_story=model_plan and slice_mode == "single_story")
+    # Use the same UTF-8 canonical encoding as initiative plan validation.
+    intake_size = len(canonical(request))
+    input_limit = bounds["effective"]["input_bytes"]
+    require(intake_size <= input_limit, "input_too_large",
+            f"Initiative intake is {intake_size} bytes and exceeds limits.input_bytes ({input_limit}).")
     if model_plan:
         bounds = _model_plan_capacity(
             bounds, criteria=len(supplied_requirements),
