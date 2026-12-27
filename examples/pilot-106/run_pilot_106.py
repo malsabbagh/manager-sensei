@@ -1039,9 +1039,30 @@ def _write_repo_file(repo: Path, rel: str, content: str) -> None:
 
 def _run_dev_check_s1(repo: Path) -> tuple[bool, str]:
     script = r"""
-import json, sys, tempfile, unittest
+import inspect, sys, tempfile
+from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 from src.storage.store import NoteStore
+
+text = inspect.signature(NoteStore.create_note).parameters.get("text")
+assert text is not None and text.kind is inspect.Parameter.KEYWORD_ONLY and text.default is inspect.Parameter.empty, (
+    "S1_STORAGE_COMPATIBILITY:required_text create_note text must remain required and keyword-only"
+)
+for data_dir in (None, ""):
+    memory = NoteStore(data_dir=data_dir)
+    try:
+        assert memory.health()["mode"] == "memory" and not Path("notes.db").exists(), (
+            "S1_STORAGE_COMPATIBILITY:empty_path default and empty data_dir must stay in memory"
+        )
+        try:
+            memory.create_note(title="Missing text")
+        except TypeError:
+            pass
+        else:
+            raise AssertionError("S1_STORAGE_COMPATIBILITY:required_text create_note accepted omitted text")
+    finally:
+        if hasattr(memory, "close"):
+            memory.close()
 
 with tempfile.TemporaryDirectory() as td:
     s1 = NoteStore(data_dir=td)
@@ -1096,12 +1117,175 @@ with tempfile.TemporaryDirectory() as td:
         s2.close()
 print("S1_STORAGE_DEV_CHECK_OK")
 """
-    proc = _run_cmd(
-        [sys.executable, "-B", "-c", script, str(repo)],
-        timeout=60,
-        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
-    )
+    # A broken empty-path implementation must not create files in the
+    # caller's current checkout while this read-only compatibility runs.
+    with tempfile.TemporaryDirectory(prefix="pilot106-s1-check-") as scratch:
+        proc = _run_cmd(
+            [sys.executable, "-B", "-c", script, str(repo.resolve())],
+            cwd=Path(scratch),
+            timeout=60,
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+        )
     return proc.returncode == 0, (proc.stdout + proc.stderr).strip()
+
+
+_S2_RELAY_EXPECTED = {"upstream_200": 200, "upstream_400": 400, "upstream_404": 404}
+_S2_RELAY_FILES = (
+    "src/__init__.py",
+    "src/browser/__init__.py",
+    "src/browser/ui.py",
+    "src/service/__init__.py",
+    "src/service/app.py",
+)
+
+
+def _run_s2_upstream_status_check(repo: Path) -> dict[str, Any]:
+    """Force actual wire responses using otherwise valid edits, not local validation."""
+    script = r"""
+import json, sys, threading, time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from socketserver import TCPServer
+
+sys.path.insert(0, sys.argv[1])
+from src.service.app import NotesService
+
+cases = json.loads(sys.argv[2])
+note_ids = {"upstream_200": "0011223344556677", "upstream_400": "8899aabbccddeeff", "upstream_404": "0123456789abcdef"}
+case_by_path = {f"/notes/{note_id}": case for case, note_id in note_ids.items()}
+requests = []
+payload = {"text": "valid edit", "title": "valid title"}
+
+def response_body(case):
+    return {"response_from_test_datastore": case}
+
+class DatastoreHandler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        received = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        requests.append({"path": self.path, "payload": received})
+        case = case_by_path.get(self.path)
+        raw = json.dumps(response_body(case)).encode()
+        self.send_response(cases.get(case, 412))
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def log_message(self, *_args):
+        pass
+
+class Datastore(HTTPServer):
+    def server_bind(self):
+        # HTTPServer resolves the local hostname on bind. This disposable
+        # numeric loopback server doesn't need DNS or the runner resolver.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address
+
+    def get_request(self):
+        client, address = super().get_request()
+        client.settimeout(5)
+        return client, address
+
+observed = {}
+driver_error = None
+with Datastore(("127.0.0.1", 0), DatastoreHandler) as datastore:
+    finished = threading.Event()
+    datastore.timeout = 0.1
+
+    def exercise_candidate():
+        global driver_error
+        try:
+            service = NotesService(datastore_url=f"http://127.0.0.1:{datastore.server_port}", mode="durable")
+            for case in cases:
+                start = len(requests)
+                note_id = note_ids[case]
+                result = service.update_note(note_id, **payload)
+                is_pair = isinstance(result, tuple) and len(result) == 2 and type(result[0]) is int
+                observed[case] = {
+                    "observed_http_status": result[0] if is_pair else None,
+                    "response_body_forwarded": is_pair and result[1] == response_body(case),
+                    "one_expected_post": requests[start:] == [{"path": f"/notes/{note_id}", "payload": payload}],
+                }
+        except Exception:
+            driver_error = "candidate_execution_error"
+        finally:
+            finished.set()
+
+    # The main thread owns listen/accept. Poll finite requests instead of
+    # calling shutdown() and joining an independently serving HTTP thread.
+    threading.Thread(target=exercise_candidate, daemon=True).start()
+    deadline = time.monotonic() + 18
+    while not finished.is_set() and time.monotonic() < deadline:
+        datastore.handle_request()
+    if not finished.is_set():
+        driver_error = "driver_request_timeout"
+print(json.dumps({"cases": observed, "driver_error": driver_error}, sort_keys=True))
+"""
+    observed: dict[str, Any] = {}
+    driver_error = None
+    try:
+        proc = _run_cmd(
+            [sys.executable, "-I", "-B", "-c", script, str(repo.resolve()), json.dumps(_S2_RELAY_EXPECTED)],
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired:
+        driver_error = "driver_timeout"
+    except OSError:
+        driver_error = "driver_spawn"
+    else:
+        if proc.returncode != 0:
+            driver_error = "driver_exit"
+        else:
+            try:
+                result = json.loads(proc.stdout)
+            except ValueError:
+                result = None
+            cases = result.get("cases") if isinstance(result, dict) else None
+            error = result.get("driver_error") if isinstance(result, dict) else None
+            if isinstance(cases, dict) and error in (None, "driver_request_timeout", "candidate_execution_error"):
+                observed = cases
+                driver_error = error if error is not None or set(cases) == set(_S2_RELAY_EXPECTED) else "invalid_driver_output"
+            else:
+                driver_error = "invalid_driver_output"
+    rows = {}
+    for case, expected in _S2_RELAY_EXPECTED.items():
+        row = observed.get(case)
+        row = row if isinstance(row, dict) else {}
+        status = row.get("observed_http_status")
+        rows[case] = {
+            "expected_http_status": expected,
+            "observed_http_status": status if type(status) is int else None,
+            "response_body_forwarded": row.get("response_body_forwarded") is True,
+            "one_expected_post": row.get("one_expected_post") is True,
+        }
+    return {
+        "schema": "sensei.manager.pilot-106.s2-upstream-status/1.0",
+        "driver": "independent_loopback_datastore",
+        "passed": driver_error is None and all(
+            row["observed_http_status"] == row["expected_http_status"]
+            and row["response_body_forwarded"] and row["one_expected_post"]
+            for row in rows.values()
+        ),
+        "cases": rows,
+        **({"driver_error": driver_error} if driver_error is not None else {}),
+    }
+
+
+def _candidate_s2_upstream_status(repo: Path, candidate: str) -> dict[str, Any]:
+    """Observe only the exact Git candidate, not mutable working-tree contents."""
+    with tempfile.TemporaryDirectory(prefix="pilot106-s2-status-") as tmp:
+        snapshot = Path(tmp)
+        for rel in _S2_RELAY_FILES:
+            path = snapshot / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(_git(repo, "show", f"{candidate}:{rel}", binary=True))
+        service_sha = _sha256_file(snapshot / "src/service/app.py")
+        observation = _run_s2_upstream_status_check(snapshot)
+    return {
+        **observation,
+        "candidate_commit": candidate,
+        "candidate_tree": _git(repo, "rev-parse", f"{candidate}^{{tree}}"),
+        "candidate_service_sha256": service_sha,
+    }
 
 
 def _run_dev_check_s2(repo: Path) -> tuple[bool, str]:
@@ -1172,7 +1356,11 @@ print("S2_SERVICE_DEV_CHECK_OK")
         timeout=60,
         env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
     )
-    return proc.returncode == 0, (proc.stdout + proc.stderr).strip()
+    diagnostics = (proc.stdout + proc.stderr).strip()
+    if proc.returncode != 0:
+        return False, diagnostics
+    observation = _run_s2_upstream_status_check(repo)
+    return observation["passed"], diagnostics + "\n" + json.dumps(observation, sort_keys=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1201,10 +1389,12 @@ def _implement_story(
             "Implement durable SQLite persistence in `src/storage/store.py` ONLY using Python stdlib `sqlite3`.\n"
             "Requirements:\n"
             "- Keep exact public interface expected by read-only `src/storage/server.py` below: "
-            "`NoteStore(data_dir=None, *, volume_id=None)`, `health()`, `create_note(title='', text=..., note_id=None)`, "
+            "`NoteStore(data_dir=None, *, volume_id=None)`, `health()`, `create_note(*, title='', text, note_id=None)`, "
             "`update_note(note_id, *, text=..., title=None)`, `get_note(note_id)`, `list_notes()`, plus `close()`.\n"
-            "- When `data_dir` is given, create it, connect to `Path(data_dir) / 'notes.db'` with `check_same_thread=False`, "
-            "`PRAGMA journal_mode=WAL`, `PRAGMA busy_timeout=5000`; when `None`, use `':memory:'`.\n"
+            "- Preserve baseline compatibility: `create_note` requires the keyword-only `text` argument without a default. "
+            "Omitting `data_dir`, passing `None` or passing the empty string uses `':memory:'`, never the working directory.\n"
+            "- With a nonempty `data_dir`, create it, connect to `Path(data_dir) / 'notes.db'` with `check_same_thread=False`, "
+            "`PRAGMA journal_mode=WAL`, `PRAGMA busy_timeout=5000`.\n"
             "- Table: `notes(id TEXT PRIMARY KEY, title TEXT NOT NULL, text TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`. "
             "Use parameterized `?` SQL queries ONLY under `self._lock`; commit each write; wrap locked SQLite read/write operations in "
             "`try ... except BaseException: self._conn.rollback(); raise` (mapping `sqlite3.IntegrityError` to `ValueError('note id already exists')` "
@@ -1324,6 +1514,19 @@ def _run_review(
         changed = [p for p in _git(repo, "diff", "--name-only", base_sha, head_sha).splitlines() if p]
         inventory = {"diff_sha256": diff_sha256, "paths": changed, "hunks": [{"path": p, "index": 0} for p in changed]}
 
+    relay_observation = None
+    if live_llm and "src/service/app.py" in inventory["paths"]:
+        relay_observation = _candidate_s2_upstream_status(repo, head_sha)
+        _write_json(work_dir / f"{review_id}-s2-upstream-status.json", relay_observation)
+        if not relay_observation["passed"]:
+            raise RuntimeError(
+                f"Candidate S2 datastore relay check failed for {review_id}: "
+                + json.dumps(
+                    {k: relay_observation[k] for k in ("driver_error", "cases") if k in relay_observation},
+                    sort_keys=True,
+                )
+            )
+
     req_env = {
         "schema": "sensei.review.request/1.0",
         "request_id": review_id,
@@ -1344,7 +1547,7 @@ def _run_review(
         },
         "policy_sha256": policy_sha256,
         "budget": {"max_calls": min(budget.max_calls, 100), "max_retries": 0, "timeout_seconds": 300},
-        "task_context_sha256": None,
+        "task_context_sha256": _canonical_sha256(relay_observation) if relay_observation is not None else None,
     }
     req_path = _write_json(work_dir / f"{review_id}-request.json", req_env)
     if review_bin is not None:
@@ -1367,16 +1570,23 @@ def _run_review(
         out_json = work_dir / f"{review_id}-cli-result.json"
         out_outcome_json = work_dir / f"{review_id}-cli-outcome.json"
         review_instructions = (
-            "Repository contract (verified by symbol context from the base snapshot): "
+            "Repository contract to check against the current candidate: "
             "src/storage/server.py calls store.update_note(nid, text=..., title=...) on POST /notes/<id>, "
             "catches KeyError -> 404 and ValueError -> 400, and returns 200 with the updated note JSON "
             "(id, title, text, created_at, updated_at). "
-            "src/service/app.py's _http_json(...) catches urllib.error.HTTPError and returns (status_code, dict); "
-            "NotesService.update_note returns (status_code, dict). "
+            "src/service/app.py's _http_json(...) is expected to catch urllib.error.HTTPError and return (status_code, dict); "
+            "NotesService.update_note should forward that status and body unchanged. "
             "Each story (S1 = src/storage/store.py, S2 = src/service/app.py) has a single-file permitted_write_scope; "
             "independent behavioral checks and Docker+Playwright restart QA run externally against the exact commit, "
             "so do not raise blocking findings solely for missing test files inside the single-file production diff."
         )
+        if relay_observation is not None:
+            review_instructions += (
+                "\nObserved on the exact candidate by the independent loopback datastore with valid edit inputs "
+                "(not app-side input validation). This evidence is limited to status, response-body forwarding, "
+                "and one expected POST per case; it does not decide review findings, approval, or restart QA. "
+                + json.dumps(relay_observation, sort_keys=True)
+            )
         rev_proc = _run_cmd(
             [
                 review_bin,
@@ -1480,6 +1690,7 @@ def _run_review(
             raise RuntimeError(f"review-sensei envelope result failed: {val_res.stderr or val_res.stdout}")
     return {
         "review_id": review_id,
+        **({"s2_upstream_status": relay_observation} if relay_observation is not None else {}),
         "mode": mode,
         "verdict": verdict,
         "exit_code": exit_code,
@@ -2672,6 +2883,7 @@ def run_pilot(*, live: bool, work_dir: Path | None, max_provider_calls: int, man
                     "exit_code": v.get("exit_code"),
                     "unresolved_blocking": v.get("unresolved_blocking"),
                     "blocking_feedback": list(v.get("blocking_feedback") or [])[:10],
+                    **({"s2_upstream_status": v["s2_upstream_status"]} if "s2_upstream_status" in v else {}),
                 }
                 for k, v in reviews_out.items()
             }
