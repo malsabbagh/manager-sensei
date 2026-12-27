@@ -31,6 +31,7 @@ from functools import partial
 from typing import Any, Protocol
 
 from .core import Refusal, canonical, require, sha
+from .planner_connection import connect_before_deadline
 from .planner_contracts import (
     OPENAI_FIRST_PARTY_ENDPOINT,
     STAGE_INPUT_SCHEMAS,
@@ -141,7 +142,7 @@ def _extract_cost_or_none(value: Any) -> float | None:
 
 
 class _DeadlineBeforeSend(Refusal):
-    """Issued only before entering the network, never for an ambiguous timeout."""
+    """Issued only when the request could not yet have reached a provider."""
 
     def __init__(self) -> None:
         super().__init__("budget_exceeded", "The deadline expired before transmission. No request sent.", 3)
@@ -186,14 +187,22 @@ class _DeadlineHandler(urllib.request.HTTPHandler, urllib.request.HTTPSHandler):
     def __init__(self, deadline: float) -> None:
         super().__init__()
         self._deadline = deadline
+        self._connected = False
+
+    def _connect(self, address, timeout, source_address=None):
+        try:
+            sock = connect_before_deadline(address, timeout, source_address, deadline=self._deadline)
+        except TimeoutError as exc:
+            if not self._connected:
+                raise _DeadlineBeforeSend() from exc
+            raise
+        self._connected = True
+        return sock
 
     def do_open(self, http_class, req, **kwargs):
         def connection(*args, **options):
-            remaining = self._deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError()
-            options["timeout"] = min(options["timeout"], remaining)
             conn = http_class(*args, **options)
+            conn._create_connection = self._connect
             conn.response_class = partial(_DeadlineResponse, deadline=self._deadline)
             return conn
 

@@ -96,9 +96,12 @@ bytes. A read stops at the limit plus one detection byte. The receipt marks a
 prefix digest separately from a complete response digest. The transport uses
 the lesser of the per-call timeout and the remaining run time. Manager
 starts the per-call clock before writing the pre-send marker and carries
-the same absolute deadline through request setup. If time expires before
-entering the HTTP client, the confirmed unsent attempt consumes no call or
-byte allowance.
+the same absolute deadline through request setup, name resolution and
+every candidate address. Numeric endpoints need no lookup. For a hostname,
+a short-lived isolated resolver receives only the host and port. Manager
+stops and reaps it if the window expires. A timeout before any connection
+is established consumes no call or byte allowance. Once a send is uncertain,
+Manager keeps its charge and holds for reconciliation.
 
 Each socket read uses the time still available, including reads within a
 single header line, chunk size or trailer. A stream of small fragments
@@ -106,11 +109,11 @@ cannot renew the wait. Manager checks the deadline again after recording
 the response evidence. The measured transport time excludes the journal
 write. A late write holds the run and preserves the measured usage.
 
-These deadlines govern dispatch and acceptance. Synchronous name resolution,
-connection setup and local storage can still return late. An interrupted
-body retains its observed byte count and prefix digest. Until the stage
-outcome is durable, recovery holds the attempt as `possibly_sent` and will
-not dispatch it again.
+The deadline governs dispatch and acceptance. OS scheduling, process
+startup, socket cleanup or a local write can delay the command's return.
+An interrupted body retains its observed byte count and prefix digest.
+Until the stage outcome is durable, recovery holds the attempt as
+`possibly_sent` and will not dispatch it again.
 
 Explicit truncation, incomplete bodies, empty output and invalid provider
 envelopes hold without automatic resubmission. A provider that omits its stop

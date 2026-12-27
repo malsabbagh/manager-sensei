@@ -312,7 +312,8 @@ class PlannerOperations(NativePlannerFixtureCase):
         outputs = [brief, arch, _delivery(req, arch)]
         first, rc = run_model_planner(req, planner_config=CFG, transport=ScriptedTransport(outputs))
         self.assertEqual(rc, 0)
-        for field in ("request_sha256", "response_sha256", "projected_fields_digest", "attempt"):
+        for field in ("request_sha256", "response_sha256", "projected_fields_digest", "attempt",
+                      "route", "input_digest", "prompt_source", "prompt_version", "prompt_sha256"):
             for invalid in (None, True, 0, "x" * 64):
                 with self.subTest(field=field, invalid=invalid):
                     draft = copy.deepcopy(first["draft"])
@@ -425,6 +426,72 @@ class PlannerOperations(NativePlannerFixtureCase):
                     stop.set()
                     worker.join(timeout=4)
                     self.assertFalse(worker.is_alive())
+
+    def test_stalled_resolver_is_reaped_before_any_provider_send(self):
+        import time
+        from manager_sensei import planner_connection
+
+        config = {"default": dict(CFG["default"], endpoint="http://localhost:1/api/chat",
+                                  allow_custom_endpoint=True), "limits": {"max_total_seconds": 0.5}}
+        children = []
+        spawn = subprocess.Popen
+
+        def capture(*args, **kwargs):
+            child = spawn(*args, **kwargs)
+            children.append(child)
+            return child
+
+        with TemporaryDirectory() as td, patch.dict("os.environ", {"no_proxy": "localhost"}):
+            journal = PlannerAttemptJournal(Path(td) / "attempts.json", binding={}, context_sha="a" * 64)
+            delayed = "import time\ntime.sleep(5)\n" + planner_connection._LOOKUP
+            with (patch.object(planner_connection, "_LOOKUP", delayed),
+                  patch.object(subprocess, "Popen", side_effect=capture),
+                  self.assertRaises(Refusal) as caught):
+                start = time.monotonic()
+                run_model_planner(_request(), planner_config=config,
+                                  transport=HttpStageTransport(env={}), attempt_journal=journal)
+            elapsed = time.monotonic() - start
+            self.assertEqual(caught.exception.code, "budget_exceeded")
+            self.assertGreaterEqual(elapsed, 0.45)
+            self.assertLess(elapsed, 1.5)
+            self.assertEqual(len(children), 1)
+            self.assertIsNotNone(children[0].returncode)
+            self.assertEqual(journal.new_sends, 0)
+            self.assertFalse(journal.path.exists())
+
+    def test_resolver_and_candidate_sockets_share_the_dispatch_window(self):
+        import socket
+        from manager_sensei import planner_connection
+
+        now, waits = [0.0], []
+        real_lookup = planner_connection._addresses
+        real_connect = socket.socket.connect
+
+        def candidates(host, port, deadline):
+            self.assertEqual(host, "localhost")
+            choices = real_lookup(host, port, deadline)
+            local = next(item for item in choices if item[4][0] == "127.0.0.1")
+            now[0] += 0.125
+            return [local, local, local]
+
+        def timed_connect(sock, address):
+            waits.append(sock.gettimeout())
+            now[0] += 0.25
+            return real_connect(sock, address)
+
+        # Bind without listening so both real loopback connects are refused.
+        # The third address must never be attempted after expiry.
+        with socket.socket() as bound, patch.dict("os.environ", {"no_proxy": "localhost"}):
+            bound.bind(("127.0.0.1", 0))
+            endpoint = f"http://localhost:{bound.getsockname()[1]}/api/chat"
+            config = {"default": dict(CFG["default"], endpoint=endpoint, allow_custom_endpoint=True),
+                      "limits": {"stage_timeout_seconds": 0.625}}
+            with (patch("time.monotonic", side_effect=lambda: now[0]),
+                  patch.object(planner_connection, "_addresses", side_effect=candidates),
+                  patch.object(socket.socket, "connect", timed_connect), self.assertRaises(Refusal) as caught):
+                run_model_planner(_request(), planner_config=config, transport=HttpStageTransport(env={}))
+            self.assertEqual(caught.exception.code, "budget_exceeded")
+            self.assertEqual(waits, [0.5, 0.25])
 
     def test_http_request_setup_consumes_dispatch_time_before_any_send(self):
         from urllib.request import Request
@@ -605,14 +672,21 @@ class PlannerOperations(NativePlannerFixtureCase):
     def test_required_late_method_and_invalid_pinned_context_hold_before_any_send(self):
         from manager_sensei.planner_projections import MAX_PINNED_EVIDENCE_BYTES
 
-        for extra in (
-            {"persona_methods": {"tech_lead": [{"skill_id": "pstack.principle-prove-it-works", "required": True}]}},
-            {"pinned_evidence": [{"path": "a.py", "excerpt": "x" * MAX_PINNED_EVIDENCE_BYTES}]},
-            {"pinned_evidence": [{"path": "a.py"}]},
-            {"pinned_evidence": [None]},
+        for extra, code, detail in (
+            ({"persona_methods": {"tech_lead": [{"skill_id": "pstack.principle-prove-it-works", "required": True}]}},
+             "missing_required_method", "No method pack supplied"),
+            ({"pinned_evidence": [{"path": "a.py", "excerpt": "x" * MAX_PINNED_EVIDENCE_BYTES}]},
+             "budget_exceeded", "Pinned evidence needs"),
+            ({"pinned_evidence": [{"path": "a.py"}]}, "invalid_contract", "requires a path and a complete excerpt"),
+            ({"pinned_evidence": [None]}, "invalid_contract", "requires a path and a complete excerpt"),
         ):
-            with self.subTest(setting=next(iter(extra))), self.assertRaises(Refusal):
-                run_model_planner(_request(), planner_config=CFG, transport=ScriptedTransport([]), **extra)
+            with self.subTest(code=code, detail=detail):
+                tx = ScriptedTransport([])
+                with self.assertRaises(Refusal) as caught:
+                    run_model_planner(_request(), planner_config=CFG, transport=tx, **extra)
+                self.assertEqual(caught.exception.code, code)
+                self.assertIn(detail, caught.exception.message)
+                self.assertEqual(tx.calls, [])
 
     def test_socket_wait_decreases_and_short_http_envelopes_cannot_pass(self):
         from types import SimpleNamespace

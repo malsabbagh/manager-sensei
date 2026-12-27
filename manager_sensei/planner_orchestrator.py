@@ -440,6 +440,10 @@ def _replay_digest(record: dict[str, Any]) -> str:
 def _has_replay_evidence(record: dict[str, Any], *, optional: bool) -> bool:
     if record.get("replay_sha256") != _replay_digest(record):
         return False
+    # A changed live input can invalidate a downstream stage. A missing
+    # historical binding must never be mistaken for that permission to send.
+    if not isinstance(record.get("input_digest"), str) or not HEX.fullmatch(record["input_digest"]):
+        return False
     if record.get("status") == "optional_skipped":
         reason = record.get("reason")
         return (optional and record.get("finish_reason") == "optional_skipped"
@@ -1060,14 +1064,28 @@ def run_model_planner(
             "profile_sha256": st.profile_sha256,
         }
 
+    def _stage_bindings(st: ResolvedPersonaStage) -> dict[str, Any]:
+        return {
+            "stage": st.stage_id, "profile_sha256": st.profile_sha256,
+            "route": st.route.public_summary(), "execution_sha256": st.route.execution_sha256(budget),
+            "intake_limits_sha256": intake_limits_sha, "prompt_source": st.prompt_source,
+            "prompt_version": st.prompt_version, "prompt_sha256": st.prompt_sha256,
+        }
+
+    def _matches_stage(st: ResolvedPersonaStage, prior: Any) -> bool:
+        if not isinstance(prior, dict) or not _has_replay_evidence(prior, optional=st.optional):
+            return False
+        if any(key not in prior or prior[key] != value for key, value in _stage_bindings(st).items()):
+            return False
+        if prior.get("status") == "optional_skipped":
+            return True
+        selection = workflow.method_selections.get(st.stage_id) if st.builtin else None
+        return prior.get("method_selection_sha256") == _method_selection_digest(selection)
+
     def _stage_record(
         st: ResolvedPersonaStage, record: dict[str, Any], receipt: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        record.update(
-            stage=st.stage_id, profile_sha256=st.profile_sha256,
-            execution_sha256=st.route.execution_sha256(budget), intake_limits_sha256=intake_limits_sha,
-            prompt_source=st.prompt_source, prompt_version=st.prompt_version, prompt_sha256=st.prompt_sha256,
-        )
+        record.update(_stage_bindings(st))
         if receipt is not None:
             for field in ("finish_reason", "request_sha256", "response_sha256", "projected_fields_digest", "attempt"):
                 record[field] = receipt[field]
@@ -1282,14 +1300,7 @@ def run_model_planner(
         if prior_draft is None or (not completed and st.stage_id in pending_ids and st.stage_id not in reached):
             continue
         prior = prior_stages.get(st.stage_id)
-        valid_evidence = (isinstance(prior, dict) and prior.get("stage") == st.stage_id
-                          and _has_replay_evidence(prior, optional=st.optional))
-        method_changed = st.builtin and isinstance(prior, dict) and (
-            prior.get("method_selection_sha256") != _method_selection_digest(workflow.method_selections.get(st.stage_id))
-        )
-        if (not valid_evidence or method_changed or prior.get("profile_sha256") != st.profile_sha256
-                or prior.get("execution_sha256") != st.route.execution_sha256(budget)
-                or prior.get("intake_limits_sha256") != intake_limits_sha):
+        if not _matches_stage(st, prior):
             require(replan_changed_stages or resume_stage == st.stage_id,
                     "planner_replay_context_changed",
                     f"Stage {st.stage_id!r} has changed execution settings or incomplete replay evidence. "
@@ -1391,7 +1402,6 @@ def run_model_planner(
                         "artifact": adv_art,
                         "artifact_sha256": sha(adv_art),
                         "input_digest": adv_env["request_digest"],
-                        "route": route_summary,
                         "method_selection_sha256": adv_method_sha,
                     }, adv_rcpt)
                     stage_artifacts[sid] = adv_art
@@ -1405,7 +1415,6 @@ def run_model_planner(
                             "reason": exc.code,
                             "received_rejections": rejected,
                             "input_digest": adv_env["request_digest"],
-                            "route": route_summary,
                         })
                         stage_receipts.append({
                             "stage": sid,
@@ -1475,7 +1484,6 @@ def run_model_planner(
                     "artifact": brief,
                     "artifact_sha256": sha(brief),
                     "input_digest": pm_env["request_digest"],
-                    "route": route_summary,
                     "method_selection_sha256": pm_method_sha,
                 }, pm_rcpt)
             stage_artifacts["product"] = brief
@@ -1552,7 +1560,6 @@ def run_model_planner(
                     "artifact": arch,
                     "artifact_sha256": sha(arch),
                     "input_digest": arch_env["request_digest"],
-                    "route": route_summary,
                     "method_selection_sha256": arch_method_sha,
                 }, arch_rcpt)
             stage_artifacts["architect"] = arch
@@ -1630,7 +1637,6 @@ def run_model_planner(
                     "artifact": delivery,
                     "artifact_sha256": sha(delivery),
                     "input_digest": tl_env["request_digest"],
-                    "route": route_summary,
                     "method_selection_sha256": tl_method_sha,
                 }, tl_rcpt)
             stage_artifacts["tech_lead"] = delivery
@@ -1646,15 +1652,7 @@ def run_model_planner(
             if st.stage_id in stage_records:
                 continue
             prior = prior_stages.get(st.stage_id)
-            if (
-                not isinstance(prior, dict)
-                or prior.get("route") != st.route.public_summary()
-                or not _has_replay_evidence(prior, optional=st.optional)
-                or prior.get("profile_sha256") != st.profile_sha256
-                or prior.get("execution_sha256") != st.route.execution_sha256(budget)
-                or prior.get("intake_limits_sha256") != intake_limits_sha
-                or any(dep in invalidated for dep in st.dependencies)
-            ):
+            if not _matches_stage(st, prior) or any(dep in invalidated for dep in st.dependencies):
                 invalidated.add(st.stage_id)
                 continue
             retained[st.stage_id] = prior
