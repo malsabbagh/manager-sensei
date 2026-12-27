@@ -228,9 +228,9 @@ def resolve_route_fields(
             # Route settings belong to one qualified provider/model/profile.
             # Changing that identity requires reasserting its options.
             for key in _MODEL_SCOPED_KEYS:
-                if key == "reasoning" and key not in tuple_bound and not (provider_changed or endpoint_changed):
-                    # Independent portable intent is not an old model-specific
-                    # setting. It may qualify for a replacement model.
+                if key == "reasoning" and key not in tuple_bound:
+                    # Standalone intent belongs to the selected stage. Validate
+                    # it against the final adapter, including its first binding.
                     continue
                 tuple_bound.discard(key)
                 route.pop(key, None)

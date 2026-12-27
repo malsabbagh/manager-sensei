@@ -80,6 +80,22 @@ llm:
                     "--base-url", "https://api.openai.com/v1",
                 ])
 
+    def test_child_native_options_cannot_be_silently_dropped(self):
+        with tempfile.TemporaryDirectory() as td, patch("urllib.request.urlopen") as send:
+            root = Path(td)
+            for setting in ("reasoning: medium", "provider_options: {openai: {reasoning_effort: low}}"):
+                with self.subTest(setting=setting):
+                    (root / ".reviewsensei.yml").write_text(
+                        "schema: 1\ninference:\n  backend: openai-compatible\n  model: gpt-6.2-sol\n  "
+                        + setting + "\n", encoding="utf-8",
+                    )
+                    with self.assertRaises(Refusal) as held:
+                        resolve_rehearsal_routes("stage2-coder", root, env={
+                            "SENSEI_MANAGER_PROVIDER": "cloud-ollama", "SENSEI_MANAGER_MODEL": "coder",
+                        })
+                    self.assertEqual(held.exception.code, "unsupported_route_option")
+                    send.assert_not_called()
+
     def test_native_review_openai_explicit_pair_uses_its_qualified_endpoint(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

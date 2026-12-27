@@ -3010,14 +3010,14 @@ def run_pilot(*, live: bool, work_dir: Path | None, max_provider_calls: int, man
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Multi-story four-CLI live pilot harness for ManagerSensei #106.")
-    mode_group = parser.add_mutually_exclusive_group()
+    mode_group = parser.add_mutually_exclusive_group(required=True)
     mode_group.add_argument("--live", action="store_true", help="Run full live Docker + Playwright + four-CLI pilot.")
     mode_group.add_argument("--offline-dry-run", action="store_true", help="Run deterministic offline verification (0 LLM calls, no Docker/Playwright).")
     parser.add_argument("--max-provider-calls", type=int, default=DEFAULT_MAX_PROVIDER_CALLS)
     parser.add_argument("--work-dir", type=Path, default=None)
     parser.add_argument("--output", type=Path, default=None)
     args = parser.parse_args()
-    live = not args.offline_dry_run
+    live = args.live
     report, rc = run_pilot(live=live, work_dir=args.work_dir, max_provider_calls=args.max_provider_calls)
     text = json.dumps(report, indent=2, sort_keys=True) + "\n"
     if args.output is not None:

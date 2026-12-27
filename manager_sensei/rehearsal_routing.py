@@ -32,7 +32,9 @@ def _review_file_route(root: Path) -> dict[str, Any]:
     require(isinstance(doc, dict), "invalid_llm_config", ".reviewsensei.yml must be a mapping.", 2)
     inference = doc.get("inference", {})
     require(isinstance(inference, dict), "invalid_llm_config", ".reviewsensei.yml inference must be a mapping.", 2)
-    route = {k: inference[src] for k, src in (("provider", "backend"), ("model", "model")) if src in inference}
+    route = {k: inference[k] for k in ("model", "reasoning", "provider_options") if k in inference}
+    if "backend" in inference:
+        route["provider"] = inference["backend"]
     # The integration only qualifies provider-owned endpoints. Preserve a
     # native endpoint as evidence for validation rather than silently replacing
     # it; a higher-layer provider change discards that lower-provider endpoint.

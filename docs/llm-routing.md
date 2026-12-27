@@ -131,6 +131,10 @@ priority as named stage environment variables; contradictory same-tier values
 are an error. Live qualification and runtime credential availability are
 separate from this configuration contract.
 
+The route settings alone never start inference. Stage 2 requires an explicit
+`--live-llm` or `--no-live-llm` choice. Pilot #106 requires `--live` or
+`--offline-dry-run`. Stage 1 always stays deterministic.
+
 The rehearsal scripts freeze the coder route and the Review child's independent
 `review/primary` route before generating code. Legacy
 `REVIEWSENSEI_CLOUD_MODEL` (Stage 2 coder) and `PILOT_106_MODEL` (#106 coder) are
@@ -192,9 +196,9 @@ The first-party adapter also accepts native `reasoning_effort` when supported by
 the exact model; it must agree with a simultaneously configured portable
 `reasoning` intent. A higher scope can replace the native option block.
 Changing provider, endpoint, or model clears lower tuple-bound options; explain
-and reports identify discarded sources. Standalone portable reasoning intent
-may carry over to a replacement model on the same adapter only if that model
-admits it. Explain and run evidence retain the actual profile and catalog digest
+and reports identify discarded sources. A standalone portable reasoning intent
+applies to the final selected route, including its first provider binding.
+An unsupported intent fails before dispatch. Explain and run evidence retain the actual profile and catalog digest
 for qualified settings. Effective options participate in the planner's frozen
 workflow identity. Existing pinned Review rehearsal child versions fail closed
 if asked to forward these settings; prefer a Manager-scoped override instead

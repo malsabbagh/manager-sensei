@@ -275,7 +275,7 @@ def _cmd_plan(args) -> tuple[dict, int]:
         from .core import canonical
         from .planner_orchestrator import run_model_planner
 
-        planner_cfg = _load_optional(args.planner_config) or {}
+        planner_cfg = load(args.planner_config) if args.planner_config is not None else {}
         persona_methods = _load_optional(args.persona_methods)
         clarifications = _load_optional(args.clarifications)
         prior_draft = _load_optional(args.prior_draft)
@@ -604,7 +604,7 @@ def _planner_invocation_route(args) -> dict[str, str] | None:
 def _cmd_plan_explain(args) -> tuple[dict, int]:
     from .planner_personas import explain_planner_workflow
 
-    planner_cfg = _load_optional(args.planner_config) or {}
+    planner_cfg = load(args.planner_config) if args.planner_config is not None else {}
     persona_methods = _load_optional(args.persona_methods)
     result = explain_planner_workflow(
         planner_cfg,

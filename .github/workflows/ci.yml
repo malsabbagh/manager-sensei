@@ -124,7 +124,10 @@ jobs:
           # An independent Manager can read an existing receipt without its peers.
           python -m venv --without-pip "$RUNNER_TEMP/manager-only"
           export MANAGER_STANDALONE_BIN="$RUNNER_TEMP/manager-only/bin"
-          python -m pip --python "$MANAGER_STANDALONE_BIN/python" install --no-index "$wheels"/manager_sensei-*.whl
+          # Resolve the Manager wheel's declared dependencies separately from the four pinned products.
+          solo_deps="$RUNNER_TEMP/manager-deps"
+          python -m pip download --only-binary=:all: --dest "$solo_deps" "$wheels"/manager_sensei-*.whl
+          python -m pip --python "$MANAGER_STANDALONE_BIN/python" install --no-index --find-links "$solo_deps" "$wheels"/manager_sensei-*.whl
           python -m pip --python "$MANAGER_STANDALONE_BIN/python" check
           python -I - "$tests" "$src/qa/tests" <<'PY'
           import sys
@@ -308,7 +311,7 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           rc=0
           python examples/notes-rehearsal/run_rehearsal.py \
-            --stage 2 \
+            --stage 2 --live-llm \
             --max-provider-calls 64 \
             --work-dir "$RUNNER_TEMP/stage2-work" \
             --output "$RUNNER_TEMP/stage2-report.json" || rc=$?

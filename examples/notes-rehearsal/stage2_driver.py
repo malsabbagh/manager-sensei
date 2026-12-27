@@ -939,7 +939,7 @@ def run_stage_2_live(
     work_dir: Path | None,
     manager_cmd: list[str],
     max_provider_calls: int = DEFAULT_MAX_PROVIDER_CALLS,
-    live_llm: bool = True,
+    live_llm: bool = False,
 ) -> tuple[dict[str, Any], int]:
     """Execute Stage 2 with real peers and an explicitly live or fixture route."""
     t_wall = time.monotonic()

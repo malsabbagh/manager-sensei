@@ -760,7 +760,7 @@ def run_stage_2(
     manager_cmd: list[str] | None = None,
     *,
     max_provider_calls: int = 64,
-    live_llm: bool = True,
+    live_llm: bool = False,
 ) -> tuple[dict[str, Any], int]:
     """Stage 2 prerequisite probe + live execution when all peer prerequisites are qualified."""
     if type(max_provider_calls) is not int or max_provider_calls < 1:
@@ -829,8 +829,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--manager-cmd")
     parser.add_argument("--output")
     parser.add_argument("--max-provider-calls", type=int, default=64)
-    parser.add_argument("--no-live-llm", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--live-llm", dest="live_llm", action="store_true", default=None,
+                      help="Explicitly enable live Stage 2 provider calls.")
+    mode.add_argument("--no-live-llm", dest="live_llm", action="store_false",
+                      help="Run Stage 2 with deterministic code and review fixtures.")
     args = parser.parse_args(argv)
+    if args.stage == 2 and args.live_llm is None:
+        parser.error("Stage 2 requires --live-llm or --no-live-llm")
+    if args.stage == 1 and args.live_llm:
+        parser.error("Stage 1 is deterministic and cannot use --live-llm")
     if args.max_provider_calls < 1:
         parser.error("--max-provider-calls must be >= 1")
     wdir = Path(args.work_dir) if args.work_dir else None
@@ -839,7 +847,7 @@ def main(argv: list[str] | None = None) -> int:
         result, code = run_stage_1(wdir, mcmd)
     else:
         result, code = run_stage_2(
-            wdir, mcmd, max_provider_calls=args.max_provider_calls, live_llm=not args.no_live_llm
+            wdir, mcmd, max_provider_calls=args.max_provider_calls, live_llm=args.live_llm
         )
     encoded = json.dumps(result, indent=2, sort_keys=True) + "\n"
     if args.output:
