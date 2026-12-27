@@ -956,7 +956,7 @@ def run_model_planner(
     trusted_profiles: dict[str, dict[str, Any]] | None = None,
     transport: StageTransport | None = None,
     env: dict[str, str] | None = None,
-    invocation_route: dict[str, str] | None = None,
+    invocation_route: dict[str, Any] | None = None,
     persona_overlay: dict[str, Any] | Path | str | None = None,
     inline_prompts: dict[str, str] | None = None,
     method_pack: Path | str | None = None,
@@ -1090,7 +1090,10 @@ def run_model_planner(
         # normalized usage and requested/observed identity for every attempt.
         return {
             st.stage_id: {"stage": st.route.routing_stage or st.stage_id,
-                          **st.route.public_summary(), "sources": dict(st.route.route_sources)}
+                          **st.route.public_summary(), **st.route.options.public_summary(),
+                          "sources": dict(st.route.route_sources),
+                          **({"discarded_route_options": dict(st.route.discarded_route_options)}
+                             if st.route.discarded_route_options else {})}
             for st in workflow.stages if st.stage_id in executed_stages
         }
 

@@ -1,7 +1,7 @@
 """Non-secret route selection shared by planner and live rehearsal entry points.
 
 This module does not authorize a call or resolve a credential. It selects only
-provider/model and tracks their input sources. Manager's existing route and
+provider/model/options and tracks their input sources. Manager's existing route and
 transport policy validates the selected route before dispatch.
 """
 from __future__ import annotations
@@ -14,7 +14,9 @@ from typing import Any
 
 from .core import Refusal, load_bytes, parse, require
 
-_ROUTING_KEYS = frozenset({"provider", "model"})
+_SCALAR_KEYS = ("provider", "model", "reasoning")
+_ROUTING_KEYS = frozenset((*_SCALAR_KEYS, "provider_options"))
+_MODEL_SCOPED_KEYS = ("reasoning", "provider_options")
 _TOOLS = frozenset({"manager", "code", "qa", "review"})
 _STAGE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 
@@ -50,8 +52,8 @@ def validate_registered_stage_overrides(
     for name, table in ((".sensei.yml", yaml_stages), ("SENSEI_STAGE_ROUTES", writes)):
         for stage, pair in table.items():
             require(stage in ids, "invalid_route_stage", f"{name} specifies an unregistered {tool} stage: {stage!r}.", 3)
-            _pair(pair, f"{name}:{tool}:{stage}")
-    expression = re.compile(rf"SENSEI_{tool.upper()}_(.+)_(?:PROVIDER|MODEL)\Z")
+            _pair(pair, f"{name}:{tool}:{stage}", allow_native=name != "SENSEI_STAGE_ROUTES")
+    expression = re.compile(rf"SENSEI_{tool.upper()}_(.+)_(?:PROVIDER|MODEL|REASONING)\Z")
     for key in env:
         match = expression.fullmatch(key)
         if match and env[key].strip():
@@ -59,14 +61,20 @@ def validate_registered_stage_overrides(
                     f"{key} does not identify a registered {tool} stage.", 3)
 
 
-def _pair(value: Any, where: str) -> dict[str, str]:
-    require(isinstance(value, dict) and set(value) <= _ROUTING_KEYS,
-            "invalid_llm_config", f"{where} must map provider/model only.", 2)
-    out = {}
+def _pair(value: Any, where: str, *, allow_native: bool = True) -> dict[str, Any]:
+    keys = _ROUTING_KEYS if allow_native else frozenset(_SCALAR_KEYS)
+    require(isinstance(value, dict) and set(value) <= keys,
+            "invalid_llm_config", f"{where} contains an unsupported route field.", 2)
+    out: dict[str, Any] = {}
     for key, item in value.items():
-        require(isinstance(item, str) and bool(item.strip()),
-                "invalid_llm_config", f"{where}.{key} must be nonempty text.", 2)
-        out[key] = item.strip()
+        if key == "provider_options":
+            require(isinstance(item, dict) and bool(item),
+                    "invalid_llm_config", f"{where}.{key} must map providers to native options.", 2)
+            out[key] = item
+        else:
+            require(isinstance(item, str) and bool(item.strip()),
+                    "invalid_llm_config", f"{where}.{key} must be nonempty text.", 2)
+            out[key] = item.strip()
     return out
 
 
@@ -102,13 +110,21 @@ def load_route_yaml(path: Path) -> Any:
                 result[key] = self.construct_object(value_node, deep=deep)
             return result
 
+    # Interpret only true/false as booleans; YAML 1.1 treats unquoted 'off'
+    # as false, but off is a deliberate string intent in the route schema.
+    MappingLoader.yaml_implicit_resolvers = {
+        prefix: [(tag, regex) for tag, regex in entries if tag != "tag:yaml.org,2002:bool"]
+        for prefix, entries in yaml.SafeLoader.yaml_implicit_resolvers.items()
+    }
+    MappingLoader.add_implicit_resolver("tag:yaml.org,2002:bool",
+                                        re.compile(r"^(?:true|false)$", re.I), "tTfF")
     try:
         return yaml.load(load_bytes(path).decode("utf-8"), Loader=MappingLoader)
     except (OSError, UnicodeError, yaml.YAMLError) as exc:
         raise Refusal("invalid_llm_config", "Unable to read the selected UTF-8 YAML configuration.", 2) from exc
 
 
-def _yaml_layers(config: dict[str, Any], tool: str, stage: str) -> list[tuple[str, dict[str, str]]]:
+def _yaml_layers(config: dict[str, Any], tool: str, stage: str) -> list[tuple[str, dict[str, Any]]]:
     if not config:
         return []
     require(type(config.get("schema")) is int and config["schema"] == 1,
@@ -133,7 +149,7 @@ def _yaml_layers(config: dict[str, Any], tool: str, stage: str) -> list[tuple[st
 
 
 def _env_pair(env: Mapping[str, str], prefix: str) -> dict[str, str]:
-    return {field: val for field in ("provider", "model")
+    return {field: val for field in _SCALAR_KEYS
             if (val := env.get(f"{prefix}_{field.upper()}", "").strip())}
 
 
@@ -158,7 +174,7 @@ def _structured_scope(env: Mapping[str, str], tool: str) -> dict[str, Any]:
 
 def _structured_stage(env: Mapping[str, str], tool: str, stage: str) -> dict[str, str]:
     stages = _structured_scope(env, tool)
-    return _pair(stages.get(stage, {}), f"SENSEI_STAGE_ROUTES.{tool}.{stage}")
+    return _pair(stages.get(stage, {}), f"SENSEI_STAGE_ROUTES.{tool}.{stage}", allow_native=False)
 
 
 def resolve_route_fields(
@@ -166,7 +182,7 @@ def resolve_route_fields(
     stage: str,
     *,
     native_layers: Iterable[tuple[str, dict[str, Any]]] = (),
-    invocation: dict[str, str] | None = None,
+    invocation: dict[str, Any] | None = None,
     repository_config: dict[str, Any] | None = None,
     repository_root: Path | None = None,
     env: Mapping[str, str] | None = None,
@@ -192,6 +208,7 @@ def resolve_route_fields(
 
     route: dict[str, Any] = {}
     provenance: dict[str, str] = {}
+    discarded_options: dict[str, str] = {}
 
     def apply(layer: dict[str, Any], label: str, *, env_prefix: str | None = None) -> None:
         if "provider" in layer and layer["provider"] != route.get("provider"):
@@ -200,6 +217,16 @@ def resolve_route_fields(
             for key in ("model", "endpoint", "api_key_env", "allow_custom_endpoint"):
                 route.pop(key, None)
                 provenance.pop(key, None)
+        if any(key in layer and layer[key] != route.get(key) for key in ("model", "endpoint", "provider")):
+            # Route settings belong to one qualified provider/model/profile.
+            # Changing that identity requires reasserting its options.
+            for key in _MODEL_SCOPED_KEYS:
+                route.pop(key, None)
+                previous_source = provenance.pop(key, None)
+                if previous_source is not None:
+                    discarded_options[key] = previous_source
+        for key in layer:
+            discarded_options.pop(key, None)
         route.update(layer)
         for key in layer:
             if key in _ROUTING_KEYS:
@@ -228,4 +255,6 @@ def resolve_route_fields(
     if route["provider"] in ("local-ollama", "cloud-ollama"):
         require(not re.match(r"^(gpt-[0-9]|o[1-9](?:-|$)|ft:gpt-[0-9])", route["model"], re.I),
                 "incompatible_model", f"Model is incompatible with the configured provider for {tool}/{stage}.", 3)
+    if discarded_options:
+        route["discarded_route_options"] = discarded_options
     return route, provenance

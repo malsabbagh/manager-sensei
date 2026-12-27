@@ -406,7 +406,7 @@ def resolve_effective_planning_workflow(
     method_pack: Path | str | None = None,
     persona_methods: dict[str, list[dict[str, Any]]] | None = None,
     env: dict[str, str] | None = None,
-    invocation_route: dict[str, str] | None = None,
+    invocation_route: dict[str, Any] | None = None,
     require_credentials: bool = True,
 ) -> EffectivePlanningWorkflow:
     """Build and strictly validate the ordered effective planning workflow before any model call."""
@@ -440,6 +440,7 @@ def resolve_effective_planning_workflow(
                 "prompt_version": pver,
                 "prompt_sha256": psha,
                 "route": routes[sid].public_summary(),
+                **({"route_options": settings} if (settings := routes[sid].options.public_summary()) else {}),
                 "qualified_skills": list(skills),
                 "reads": list(reads),
                 "deliver_to": None,
@@ -587,6 +588,7 @@ def resolve_effective_planning_workflow(
                 "prompt_version": pver,
                 "prompt_sha256": psha,
                 "route": routes[sid].public_summary(),
+                **({"route_options": settings} if (settings := routes[sid].options.public_summary()) else {}),
                 "qualified_skills": list(skills),
                 "reads": list(reads),
                 "deliver_to": None,
@@ -639,6 +641,7 @@ def resolve_effective_planning_workflow(
                 "prompt_version": pver,
                 "prompt_sha256": psha,
                 "route": routes[sid].public_summary(),
+                **({"route_options": settings} if (settings := routes[sid].options.public_summary()) else {}),
                 "qualified_skills": list(skills),
                 "reads": list(reads),
                 "deliver_to": deliver_to,
@@ -693,7 +696,7 @@ def explain_planner_workflow(
     method_pack: Path | str | None = None,
     persona_methods: dict[str, list[dict[str, Any]]] | None = None,
     env: dict[str, str] | None = None,
-    invocation_route: dict[str, str] | None = None,
+    invocation_route: dict[str, Any] | None = None,
     require_credentials: bool = False,
 ) -> dict[str, Any]:
     """Return a zero-call, non-secret explain view of the effective planning workflow."""
@@ -717,6 +720,9 @@ def explain_planner_workflow(
         "dependency_edges": {s.stage_id: list(s.dependencies) for s in wf.stages},
         "routes": {s.stage_id: s.route.public_summary() for s in wf.stages},
         "route_sources": {s.stage_id: dict(s.route.route_sources) for s in wf.stages},
+        "route_options": {s.stage_id: opts for s in wf.stages if (opts := s.route.options.public_summary())},
+        "discarded_route_options": {s.stage_id: dict(s.route.discarded_route_options)
+                                    for s in wf.stages if s.route.discarded_route_options},
         "credentials_checked": bool(require_credentials),
         "calls_made": 0,
         "delivery_authorized": False,

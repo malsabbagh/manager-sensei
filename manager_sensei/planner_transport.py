@@ -85,7 +85,9 @@ def _build_request_body(route: ResolvedStageRoute, messages: list[dict[str, str]
         body["temperature"] = 0
     # First-party OpenAI shares one configured route with reasoning models
     # that reject temperature overrides. This transport has a bounded
-    # response-byte policy, not an API completion-token budget.
+    # response-byte policy. Explicit, qualified native fields are applied
+    # separately; the adapter never invents a completion-token default.
+    body.update(route.options.request_fields)
     return body
 
 

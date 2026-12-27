@@ -69,6 +69,8 @@ def resolve_rehearsal_routes(
         legacy_stage_model="REVIEWSENSEI_MODEL",
         legacy_stage_provider="REVIEWSENSEI_PROVIDER",
     )
+    require(not ({"reasoning", "provider_options"} & set(review)), "unsupported_route_option",
+            "The pinned Review rehearsal child cannot preserve the requested reasoning/native options.", 3)
     for label, route in ((stage, coder), ("review/primary", review)):
         require(route["provider"] in _REHEARSAL_PROVIDERS, "unavailable_route",
                 f"The pinned rehearsal transport does not support the configured provider for {label}.", 3)
@@ -93,6 +95,8 @@ def route_evidence(route: ResolvedStageRoute, tool: str) -> dict[str, Any]:
         "provider": route.provider,
         "model": route.model,
         "route_sources": dict(route.route_sources),
+        **route.options.public_summary(),
+        **({"discarded_route_options": dict(route.discarded_route_options)} if route.discarded_route_options else {}),
     }
 
 

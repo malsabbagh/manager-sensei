@@ -15,6 +15,7 @@ from urllib.parse import urlparse
 
 from .core import COMMIT, HEX, Refusal, closed, require, sha
 from .llm_routing import load_repository_config, resolve_route_fields, validate_registered_stage_overrides
+from .provider_options import RouteOptions, resolve_route_options
 
 PLANNER_CONFIG_SCHEMA = "sensei.manager.planner-config/1.0"
 PRODUCT_INPUT_SCHEMA = "sensei.manager.product-input/1.0"
@@ -60,6 +61,7 @@ UPSTREAM_REF_FIELDS: tuple[str, ...] = (
 SUBJECT_FIELDS: tuple[str, ...] = ("repo", "base", "head")
 
 _ROUTE_KEYS: frozenset[str] = frozenset({
+    "reasoning", "provider_options",
     "provider",
     "model",
     "endpoint",
@@ -143,6 +145,8 @@ class ResolvedStageRoute:
     overridden: bool
     route_sources: tuple[tuple[str, str], ...] = ()
     routing_stage: str | None = None
+    options: RouteOptions = field(default_factory=RouteOptions)
+    discarded_route_options: tuple[tuple[str, str], ...] = ()
 
     def public_summary(self) -> dict[str, str]:
         """Return non-secret route metadata safe for receipts and diagnostics."""
@@ -333,7 +337,7 @@ def resolve_stage_routes(
     stage_route_overrides: dict[str, dict[str, Any]] | None = None,
     repository_config: dict[str, Any] | None = None,
     repository_root: Path | None = None,
-    invocation_route: dict[str, str] | None = None,
+    invocation_route: dict[str, Any] | None = None,
 ) -> dict[str, ResolvedStageRoute]:
     """Resolve and validate one effective route per planning stage with zero hidden fallback."""
     inner = _unwrap_planner_config(config)
@@ -457,6 +461,14 @@ def validate_effective_route(
         else:
             endpoint = spec["default_endpoint"]
     endpoint = _validate_endpoint(provider, str(endpoint), allow_custom_endpoint=allow_custom)
+    for key in ("reasoning", "provider_options"):
+        require(key not in effective or effective[key] is not None, "invalid_route_option",
+                f"Explicit {key} must not be null at stage {stage!r}.", 3)
+    options = resolve_route_options(
+        stage, provider, model,
+        first_party_openai=provider == "openai-compatible" and endpoint == OPENAI_FIRST_PARTY_ENDPOINT,
+        reasoning=effective.get("reasoning"), provider_options=effective.get("provider_options"),
+    )
 
     api_key_env = effective.get("api_key_env", spec["default_api_key_env"])
     if api_key_env is not None:
@@ -494,6 +506,8 @@ def validate_effective_route(
         overridden=overridden,
         route_sources=tuple(sorted(provenance.items())),
         routing_stage=routing_stage,
+        options=options,
+        discarded_route_options=tuple(sorted(effective.get("discarded_route_options", {}).items())),
     )
 
 
