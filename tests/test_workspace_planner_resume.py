@@ -13,6 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
+from unittest.mock import patch
 
 from initiative_fixtures import BASE_COMMIT as COMMIT_O, plan_with_git_source
 from manager_sensei.core import Refusal, canonical, sha
@@ -745,10 +746,11 @@ class WorkspacePlannerResumeTests(unittest.TestCase):
             clr_path = base / "clr.json"
             clr_path.write_text(json.dumps({"answers": []}), encoding="utf-8")
 
-            # 1. Missing --planner-config refused cleanly (exit 2).
-            miss_cfg = _run_cli("workspace", "resume", "--sensei-dir", str(ws_root), "--run-namespace", ns)
-            self.assertEqual(miss_cfg.returncode, 2)
-            self.assertEqual(json.loads(miss_cfg.stdout)["error"]["code"], "invalid_cli")
+            # 1. The native file is optional, but no configured route must fail closed.
+            with patch.dict("os.environ", {k: v for k, v in os.environ.items() if not k.startswith("SENSEI_")}, clear=True):
+                miss_cfg = _run_cli("workspace", "resume", "--sensei-dir", str(ws_root), "--run-namespace", ns)
+            self.assertEqual(miss_cfg.returncode, 3, miss_cfg.stdout + miss_cfg.stderr)
+            self.assertEqual(json.loads(miss_cfg.stdout)["error"]["code"], "unavailable_route")
 
             # 2. --handoff-id combined with planner flags refused (stage_mismatch).
             ov_neg_path = base / "neg-overlay.json"
