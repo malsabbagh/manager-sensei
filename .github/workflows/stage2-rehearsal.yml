@@ -29,13 +29,39 @@ jobs:
       - name: Verify the requested PR head
         run: python3 -I tools/verify_rehearsal.py stage2
       - uses: ./.github/actions/stage2-offline
+      - name: Admit live routes without credentials
+        id: routes
+        env:
+          SENSEI_REHEARSAL_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          SENSEI_STAGE_ROUTES: ${{ vars.SENSEI_STAGE_ROUTES }}
+          SENSEI_PROVIDER: ${{ vars.SENSEI_PROVIDER }}
+          SENSEI_MODEL: ${{ vars.SENSEI_MODEL }}
+          SENSEI_REASONING: ${{ vars.SENSEI_REASONING }}
+          SENSEI_MANAGER_PROVIDER: ${{ vars.SENSEI_MANAGER_PROVIDER }}
+          SENSEI_MANAGER_MODEL: ${{ vars.SENSEI_MANAGER_MODEL }}
+          SENSEI_MANAGER_REASONING: ${{ vars.SENSEI_MANAGER_REASONING }}
+          SENSEI_MANAGER_STAGE2_CODER_PROVIDER: ${{ vars.SENSEI_MANAGER_STAGE2_CODER_PROVIDER }}
+          SENSEI_MANAGER_STAGE2_CODER_MODEL: ${{ vars.SENSEI_MANAGER_STAGE2_CODER_MODEL }}
+          SENSEI_MANAGER_STAGE2_CODER_REASONING: ${{ vars.SENSEI_MANAGER_STAGE2_CODER_REASONING }}
+          SENSEI_REVIEW_PROVIDER: ${{ vars.SENSEI_REVIEW_PROVIDER }}
+          SENSEI_REVIEW_MODEL: ${{ vars.SENSEI_REVIEW_MODEL }}
+          SENSEI_REVIEW_REASONING: ${{ vars.SENSEI_REVIEW_REASONING }}
+          SENSEI_REVIEW_PRIMARY_PROVIDER: ${{ vars.SENSEI_REVIEW_PRIMARY_PROVIDER }}
+          SENSEI_REVIEW_PRIMARY_MODEL: ${{ vars.SENSEI_REVIEW_PRIMARY_MODEL }}
+          SENSEI_REVIEW_PRIMARY_REASONING: ${{ vars.SENSEI_REVIEW_PRIMARY_REASONING }}
+          REVIEWSENSEI_PROVIDER: ${{ vars.REVIEWSENSEI_PROVIDER }}
+          REVIEWSENSEI_MODEL: ${{ vars.REVIEWSENSEI_MODEL }}
+        run: python -I -m manager_sensei.hosted_rehearsal stage2
       - name: Recheck the PR head before inference
         run: python3 -I tools/verify_rehearsal.py stage2
       - name: Run Stage 2 end-to-end rehearsal (real Docker + Playwright + configured live routes)
         shell: bash
         env:
           QA_SENSEI_FIXTURE_SOURCE: ${{ github.workspace }}/stage2-src/qa
-          OLLAMA_API_KEY: ${{ secrets.OLLAMA_API_KEY }}
+          SENSEI_REHEARSAL_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          SENSEI_REHEARSAL_PLAN_SHA256: ${{ steps.routes.outputs.route_sha256 }}
+          OLLAMA_API_KEY: ${{ (steps.routes.outputs.coder_key == 'OLLAMA_API_KEY' || steps.routes.outputs.review_key == 'OLLAMA_API_KEY') && secrets.OLLAMA_API_KEY || '' }}
+          OPENAI_API_KEY: ${{ (steps.routes.outputs.coder_key == 'OPENAI_API_KEY' || steps.routes.outputs.review_key == 'OPENAI_API_KEY') && secrets.OPENAI_API_KEY || '' }}
           SENSEI_STAGE_ROUTES: ${{ vars.SENSEI_STAGE_ROUTES }}
           SENSEI_PROVIDER: ${{ vars.SENSEI_PROVIDER }}
           SENSEI_MODEL: ${{ vars.SENSEI_MODEL }}
@@ -62,9 +88,7 @@ jobs:
             --max-provider-calls 64 \
             --work-dir "$RUNNER_TEMP/stage2-work" \
             --output "$RUNNER_TEMP/stage2-report.json" || rc=$?
-          if [ -f "$RUNNER_TEMP/stage2-report.json" ]; then
-            cat "$RUNNER_TEMP/stage2-report.json"
-          fi
+          unset OLLAMA_API_KEY OPENAI_API_KEY
           if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; then
             exit "$rc"
           fi
@@ -90,6 +114,8 @@ jobs:
           print("STAGE2_LIVE_CI_VERIFIED", json.dumps(rep["metrics"], sort_keys=True))
           PY
       - name: Bind the live report to the current PR head
+        env:
+          SENSEI_REHEARSAL_PLAN_SHA256: ${{ steps.routes.outputs.route_sha256 }}
         run: python3 -I tools/verify_rehearsal.py stage2 --report "$RUNNER_TEMP/stage2-report.json"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()

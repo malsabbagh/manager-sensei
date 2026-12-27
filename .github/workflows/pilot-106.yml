@@ -57,12 +57,40 @@ jobs:
             . pilot106-src/code pilot106-src/qa pilot106-src/review
           python -m pip install "$RUNNER_TEMP/pilot106-wheels"/*.whl
           qa-sensei capabilities --profiles --json
+          # Allow unprivileged user namespaces for Playwright Chromium on Ubuntu 24.04 runners.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: Admit live routes without credentials
+        id: routes
+        env:
+          SENSEI_REHEARSAL_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          SENSEI_STAGE_ROUTES: ${{ vars.SENSEI_STAGE_ROUTES }}
+          SENSEI_PROVIDER: ${{ vars.SENSEI_PROVIDER }}
+          SENSEI_MODEL: ${{ vars.SENSEI_MODEL }}
+          SENSEI_REASONING: ${{ vars.SENSEI_REASONING }}
+          SENSEI_MANAGER_PROVIDER: ${{ vars.SENSEI_MANAGER_PROVIDER }}
+          SENSEI_MANAGER_MODEL: ${{ vars.SENSEI_MANAGER_MODEL }}
+          SENSEI_MANAGER_REASONING: ${{ vars.SENSEI_MANAGER_REASONING }}
+          SENSEI_MANAGER_PILOT_106_CODER_PROVIDER: ${{ vars.SENSEI_MANAGER_PILOT_106_CODER_PROVIDER }}
+          SENSEI_MANAGER_PILOT_106_CODER_MODEL: ${{ vars.SENSEI_MANAGER_PILOT_106_CODER_MODEL }}
+          SENSEI_MANAGER_PILOT_106_CODER_REASONING: ${{ vars.SENSEI_MANAGER_PILOT_106_CODER_REASONING }}
+          SENSEI_REVIEW_PROVIDER: ${{ vars.SENSEI_REVIEW_PROVIDER }}
+          SENSEI_REVIEW_MODEL: ${{ vars.SENSEI_REVIEW_MODEL }}
+          SENSEI_REVIEW_REASONING: ${{ vars.SENSEI_REVIEW_REASONING }}
+          SENSEI_REVIEW_PRIMARY_PROVIDER: ${{ vars.SENSEI_REVIEW_PRIMARY_PROVIDER }}
+          SENSEI_REVIEW_PRIMARY_MODEL: ${{ vars.SENSEI_REVIEW_PRIMARY_MODEL }}
+          SENSEI_REVIEW_PRIMARY_REASONING: ${{ vars.SENSEI_REVIEW_PRIMARY_REASONING }}
+          REVIEWSENSEI_PROVIDER: ${{ vars.REVIEWSENSEI_PROVIDER }}
+          REVIEWSENSEI_MODEL: ${{ vars.REVIEWSENSEI_MODEL }}
+        run: python -I -m manager_sensei.hosted_rehearsal pilot106
       - name: Recheck the PR head before inference
         run: python3 -I tools/verify_rehearsal.py pilot106
       - name: Run live #106 multi-story notes edit-and-restart pilot
         shell: bash
         env:
-          OLLAMA_API_KEY: ${{ secrets.OLLAMA_API_KEY }}
+          SENSEI_REHEARSAL_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          SENSEI_REHEARSAL_PLAN_SHA256: ${{ steps.routes.outputs.route_sha256 }}
+          OLLAMA_API_KEY: ${{ (steps.routes.outputs.coder_key == 'OLLAMA_API_KEY' || steps.routes.outputs.review_key == 'OLLAMA_API_KEY') && secrets.OLLAMA_API_KEY || '' }}
+          OPENAI_API_KEY: ${{ (steps.routes.outputs.coder_key == 'OPENAI_API_KEY' || steps.routes.outputs.review_key == 'OPENAI_API_KEY') && secrets.OPENAI_API_KEY || '' }}
           SENSEI_STAGE_ROUTES: ${{ vars.SENSEI_STAGE_ROUTES }}
           SENSEI_PROVIDER: ${{ vars.SENSEI_PROVIDER }}
           SENSEI_MODEL: ${{ vars.SENSEI_MODEL }}
@@ -83,17 +111,13 @@ jobs:
           REVIEWSENSEI_MODEL: ${{ vars.REVIEWSENSEI_MODEL }}
         run: |
           set -euo pipefail
-          # Allow unprivileged user namespaces for Playwright Chromium on Ubuntu 24.04 runners.
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           rc=0
           python examples/pilot-106/run_pilot_106.py \
             --live \
             --max-provider-calls 64 \
             --work-dir "$RUNNER_TEMP/pilot106-work" \
             --output "$RUNNER_TEMP/pilot106-report.json" || rc=$?
-          if [ -f "$RUNNER_TEMP/pilot106-report.json" ]; then
-            cat "$RUNNER_TEMP/pilot106-report.json"
-          fi
+          unset OLLAMA_API_KEY OPENAI_API_KEY
           if [ "$rc" -ne 0 ]; then
             exit "$rc"
           fi
@@ -117,6 +141,8 @@ jobs:
           print("PILOT_106_LIVE_ACCEPTED", json.dumps(rep["metrics"], sort_keys=True))
           PY
       - name: Bind the live report to the current PR head
+        env:
+          SENSEI_REHEARSAL_PLAN_SHA256: ${{ steps.routes.outputs.route_sha256 }}
         run: python3 -I tools/verify_rehearsal.py pilot106 --report "$RUNNER_TEMP/pilot106-report.json"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()

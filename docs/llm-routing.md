@@ -201,6 +201,22 @@ PR to ready can also trigger the separate ReviewSensei workflow.
   digest, PR, head SHA, event SHA and run ID. A changed head during an
   in-flight call invalidates the result and cannot undo provider usage.
 
+Each live job plans without credentials after installation. It checks the two
+repository routing files against the requested commit and binds the run ID,
+attempt, explicit inputs, both effective routes and their symbolic credential
+names to a SHA-256 digest. The hosted JSON bridge is limited to 16 KiB and the
+two registered Manager coder stages plus `review/primary`. The planner's own
+registry continues to handle planner and custom advice routes separately.
+
+Only the live step can receive the selected `OLLAMA_API_KEY` or
+`OPENAI_API_KEY` bindings. Execution checks the digest before reading either
+value. The coder transport and live Review child each receive their own selected
+binding. Git, Docker, Code, QA, inventory and envelope commands receive neither.
+The report verifier checks each recorded role against the plan and includes
+the digest in the head receipt. A missing binding or changed plan holds the
+run. These checks establish requested routes only. They do not attest upstream
+model use, an available account, App approval or successful live qualification.
+
 The live Stage 2 check retains the existing QA matrix, coverage and
 lineage checks. A completed rehearsal with findings still leaves
 unapproved stories unsettled. A provider refusal, missing live evidence,

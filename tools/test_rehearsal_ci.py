@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import yaml
 
-from verify_rehearsal import live_evidence, requested_head, verify_head
+from verify_rehearsal import live_evidence, requested_head, verify_head, verify_routes
 
 GITHUB = Path(__file__).resolve().parents[1] / ".github"
 HEAD = "a" * 40
@@ -64,6 +64,77 @@ class RehearsalCI(unittest.TestCase):
                 self.assertIn({"uses": "./.github/actions/stage2-offline"}, steps[:index])
                 self.assertIn('rep["qa_matrix"]["B_landed"]', steps[index]["run"])
                 self.assertIn('r["result_envelope"]["coverage_complete"]', steps[index]["run"])
+
+    def test_rehearsal_workflows_bind_only_admitted_names(self):
+        from manager_sensei.hosted_rehearsal import route_inputs
+
+        for workflow_name, kind, stage in (("stage2-rehearsal", "stage2", "stage2-coder"),
+                                           ("pilot-106", "pilot106", "pilot-106-coder")):
+            steps = workflow(workflow_name)["jobs"][workflow_name]["steps"]
+            live, = [i for i, step in enumerate(steps) if "--live" in step.get("run", "")]
+            plan = steps[live - 2]
+            self.assertEqual(plan["id"], "routes")
+            self.assertEqual(plan["run"], f"python -I -m manager_sensei.hosted_rehearsal {kind}")
+            fields = {key: "${{ vars." + key + " }}" for key in route_inputs(stage, {})}
+            fields["SENSEI_REHEARSAL_HEAD"] = "${{ github.event.pull_request.head.sha || github.sha }}"
+            self.assertEqual(plan["env"], fields)
+            receipt = {"SENSEI_REHEARSAL_PLAN_SHA256": "${{ steps.routes.outputs.route_sha256 }}"}
+            self.assertEqual(steps[live + 1]["env"], receipt)
+            if kind == "stage2":
+                fields["QA_SENSEI_FIXTURE_SOURCE"] = "${{ github.workspace }}/stage2-src/qa"
+            for key in ("OLLAMA_API_KEY", "OPENAI_API_KEY"):
+                fields[key] = ("${{ (steps.routes.outputs.coder_key == '" + key
+                               + "' || steps.routes.outputs.review_key == '" + key + "') && secrets." + key + " || '' }}")
+            self.assertEqual(steps[live]["env"], {**fields, **receipt})
+
+    def test_mixed_hosted_roles_are_frozen_and_evidence_must_match(self):
+        from manager_sensei.core import Refusal
+        from manager_sensei.hosted_rehearsal import LiveRehearsal, plan_hosted
+        from manager_sensei.rehearsal_routing import route_evidence
+
+        class NoKeys(dict):
+            def get(self, name, default=None):
+                if name.endswith("_KEY"):
+                    raise AssertionError("unexpected credential access")
+                return super().get(name, default)
+
+        root = GITHUB.parent
+        for kind, tool in (("stage2", "MANAGER"), ("pilot106", "REVIEW")):
+            env = NoKeys(GITHUB_ACTIONS="true", GITHUB_RUN_ATTEMPT="1", GITHUB_RUN_ID="27",
+                         SENSEI_REHEARSAL_HEAD=HEAD, SENSEI_PROVIDER="cloud-ollama", SENSEI_MODEL="test-cloud")
+            env[f"SENSEI_{tool}_PROVIDER"] = "openai-compatible"
+            env[f"SENSEI_{tool}_MODEL"] = "gpt-4.1-mini"
+            with self.subTest(kind=kind), patch("manager_sensei.hosted_rehearsal._checkout"), patch(
+                "urllib.request.urlopen", side_effect=AssertionError("no provider")
+            ):
+                plan = plan_hosted(kind, root, env)
+                env["SENSEI_REHEARSAL_PLAN_SHA256"] = plan.digest
+                for change in ({"GITHUB_RUN_ID": "28"}, {"SENSEI_MODEL": "changed"},
+                               {"SENSEI_STAGE_ROUTES": '{"review":{"unregistered":{"model":"m"}}}'},
+                               {"SENSEI_STAGE_ROUTES": " " * 16385}, {"GITHUB_RUN_ATTEMPT": "2"}):
+                    with self.assertRaises(Refusal):
+                        LiveRehearsal(kind, root, NoKeys({**env, **change}))
+                keys = {"OPENAI_API_KEY": "synthetic-first-party", "OLLAMA_API_KEY": "synthetic-cloud"}
+                source = {**env, **keys}
+                run = LiveRehearsal(kind, root, source)
+                source.clear()
+                coder, child = ("OPENAI_API_KEY", "OLLAMA_API_KEY") if tool == "MANAGER" else (
+                    "OLLAMA_API_KEY", "OPENAI_API_KEY")
+                self.assertEqual((plan.outputs()["coder_key"], plan.outputs()["review_key"]), (coder, child))
+                self.assertEqual(run.coder.transport._env, {coder: keys[coder]})
+                self.assertEqual(run.review.environment()[child], keys[child])
+                self.assertNotIn(coder, run.review.environment())
+                for key in keys.values():
+                    self.assertNotIn(key, str(run.redact({"nested": [key]})) + repr(run.review) + str(plan.outputs()))
+                code = route_evidence(plan.routes.coder, "manager")
+                review = route_evidence(plan.routes.review, "review")
+                report = {**run.receipt(), "coder_invocations": [{**code, "requested_model": code["model"]}],
+                          "reviews": {"r": {"mode": "actual", "llm_route": review}},
+                          "producer_profiles" if kind == "stage2" else "llm_routes": {"code": code, "review": review}}
+                verify_routes(kind, report, plan.digest)
+                report["reviews"]["r"]["llm_route"] = code
+                with self.assertRaises(SystemExit):
+                    verify_routes(kind, report, plan.digest)
 
     def test_ready_requires_same_repo_exact_label_and_fresh_head(self):
         env = {"GITHUB_EVENT_NAME": "pull_request", "GITHUB_REPOSITORY": REPO, "GITHUB_RUN_ATTEMPT": "1"}

@@ -35,9 +35,9 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from manager_sensei.core import Refusal
-from manager_sensei.planner_contracts import ResolvedStageRoute
+from manager_sensei.hosted_rehearsal import LiveRehearsal, ReviewInvocation, child_environment, redact_report
 from manager_sensei.rehearsal_routing import (
-    RehearsalCoder, resolve_rehearsal_routes, review_cli_route_args, route_evidence,
+    RehearsalCoder, review_cli_route_args, route_evidence,
 )
 
 DEFAULT_MAX_PROVIDER_CALLS = 64
@@ -77,21 +77,6 @@ def _write_json(path: Path, data: Any) -> Path:
     return path
 
 
-def _redact(value: Any) -> Any:
-    home = str(Path.home())
-    api_key = os.environ.get("OLLAMA_API_KEY", "")
-    if isinstance(value, str):
-        out = value.replace(home, "<HOME>") if home else value
-        if api_key and len(api_key) >= 8:
-            out = out.replace(api_key, "<REDACTED>")
-        return out
-    if isinstance(value, list):
-        return [_redact(v) for v in value]
-    if isinstance(value, dict):
-        return {k: _redact(v) for k, v in value.items()}
-    return value
-
-
 def _run_cmd(
     cmd: list[str],
     *,
@@ -102,7 +87,7 @@ def _run_cmd(
     return subprocess.run(
         cmd,
         cwd=str(cwd) if cwd else None,
-        env=env,
+        env=child_environment() if env is None else env,
         capture_output=True,
         text=True,
         timeout=timeout,
@@ -111,7 +96,7 @@ def _run_cmd(
 
 
 def _git(repo: Path, *args: str, binary: bool = False) -> Any:
-    env = os.environ.copy()
+    env = child_environment()
     env.update(
         {
             "GIT_AUTHOR_NAME": "Stage2 Rehearsal",
@@ -469,12 +454,13 @@ def _build_and_validate_review(
     work_dir: Path,
     review_id: str,
     live_llm: bool,
-    review_route: ResolvedStageRoute | None,
+    review: ReviewInvocation | None,
     budget: ProviderBudget,
 ) -> dict[str, Any]:
     """Run ReviewSensei inventory, live CLI review when selected, and closed envelope validation."""
-    if live_llm:
-        assert review_route is not None
+    if live_llm != (review is not None):
+        raise Refusal("invalid_rehearsal_plan", "Review binding does not match rehearsal mode.", 3)
+    review_route = review.route if review else None
     work_dir.mkdir(parents=True, exist_ok=True)
     patch_bytes = _git(
         repo, "diff", "--no-ext-diff", "--no-textconv", "--binary", base_sha, head_sha, "--",
@@ -553,15 +539,16 @@ def _build_and_validate_review(
                 "--allow-unqualified-profile",
             ],
             cwd=repo,
+            env=review.environment(),
             timeout=300,
         )
         exit_code = rev_proc.returncode
         if out_json.is_file():
             cli_doc = _parse_json_obj(out_json.read_text(encoding="utf-8"))
             child_result_present = True
-            raw_review_summary = str(cli_doc.get("summary") or "")[:300]
+            raw_review_summary = review.redact(str(cli_doc.get("summary") or ""))[:300]
             if exit_code != 0 and not raw_review_summary:
-                raw_review_summary = _redact((rev_proc.stderr or rev_proc.stdout)[:300])
+                raw_review_summary = review.redact(rev_proc.stderr or rev_proc.stdout)[:300]
             for idx, cm in enumerate(cli_doc.get("comments") or []):
                 if not isinstance(cm, dict):
                     continue
@@ -573,7 +560,7 @@ def _build_and_validate_review(
                 )
                 cpath = str(cm.get("path") or (inventory["paths"][0] if inventory["paths"] else "unknown"))[:4096]
                 cline = cm.get("line")
-                cbody = _redact(str(cm.get("body") or "")[:600])
+                cbody = review.redact(str(cm.get("body") or ""))[:600]
                 if is_blocking and cbody:
                     loc = f"{cpath}:{cline}" if cline is not None else cpath
                     blocking_feedback.append(f"{loc} [{sev}] {cbody}")
@@ -587,7 +574,7 @@ def _build_and_validate_review(
                     }
                 )
         else:
-            raw_review_summary = _redact((rev_proc.stderr or rev_proc.stdout)[:300])
+            raw_review_summary = review.redact(rev_proc.stderr or rev_proc.stdout)[:300]
 
     result_obj = {
         "commit": head_sha,
@@ -708,15 +695,15 @@ def _build_oci_archives(fixture_dir: Path, out_dir: Path, tag_prefix: str) -> tu
     ds_tar = out_dir / "ds.tar"
     subprocess.run(
         ["docker", "build", "-f", str(fixture_dir / "Dockerfile.app"), "-t", app_tag, str(fixture_dir)],
-        check=True, capture_output=True, text=True,
+        env=child_environment(), check=True, capture_output=True, text=True,
     )
     subprocess.run(
         ["docker", "build", "-f", str(fixture_dir / "Dockerfile.datastore"), "-t", ds_tag, str(fixture_dir)],
-        check=True, capture_output=True, text=True,
+        env=child_environment(), check=True, capture_output=True, text=True,
     )
-    subprocess.run(["docker", "save", "-o", str(app_tar), app_tag], check=True, capture_output=True, text=True)
-    subprocess.run(["docker", "save", "-o", str(ds_tar), ds_tag], check=True, capture_output=True, text=True)
-    subprocess.run(["docker", "rmi", "-f", app_tag, ds_tag], check=False, capture_output=True, text=True)
+    subprocess.run(["docker", "save", "-o", str(app_tar), app_tag], env=child_environment(), check=True, capture_output=True, text=True)
+    subprocess.run(["docker", "save", "-o", str(ds_tar), ds_tag], env=child_environment(), check=True, capture_output=True, text=True)
+    subprocess.run(["docker", "rmi", "-f", app_tag, ds_tag], env=child_environment(), check=False, capture_output=True, text=True)
     return app_tar, _sha256_file(app_tar), ds_tar, _sha256_file(ds_tar)
 
 
@@ -946,16 +933,18 @@ def run_stage_2_live(
     budget = ProviderBudget(max_calls=max_provider_calls)
     use_live = live_llm
     try:
-        routes = resolve_rehearsal_routes("stage2-coder", REPO_ROOT) if use_live else None
+        run = LiveRehearsal("stage2", REPO_ROOT) if use_live else None
     except Refusal as exc:
         return {
             "stage": 2, "stage2_status": "held_invalid_live_route", "recorded_at": _now_iso(),
             "delivery_authorized": False, "fabricated_passes": 0,
-            "error": {"code": exc.code, "message": exc.message},
+            "error": {"code": exc.code, "message": "Live route admission failed."},
             "metrics": {"provider_calls": 0, "max_provider_calls": max_provider_calls},
         }, 3
-    coder = RehearsalCoder(routes.coder) if routes else None
-    review_route = routes.review if routes else None
+    routes = run.plan.routes if run else None
+    coder = run.coder if run else None
+    review = run.review if run else None
+    redact = run.redact if run else redact_report
     code_bin = shutil.which("code-sensei")
     review_bin = shutil.which("review-sensei")
     qa_bin = shutil.which("qa-sensei")
@@ -1006,7 +995,7 @@ def run_stage_2_live(
             app_tar=app_tar, app_sha=app_sha, ds_tar=ds_tar, ds_sha=ds_sha, work_dir=root / "qa",
         )
         if qa_o["verdict"] != "failed" or qa_o["cleanup_status"] != "clean":
-            return _redact({
+            return redact({
                 "stage": 2, "stage2_status": "failed_baseline_witness", "recorded_at": _now_iso(),
                 "delivery_authorized": False, "qa_o": qa_o, "fabricated_passes": 0,
             }), 1
@@ -1134,7 +1123,7 @@ def run_stage_2_live(
                     work_dir=root / "reviews",
                     review_id=f"R-{story_id}-r{round_idx}" if round_idx > 1 else f"R-{story_id}",
                     live_llm=use_live,
-                    review_route=review_route,
+                    review=review,
                     budget=budget,
                 )
                 settled_state = "unsettled_review_not_approved"
@@ -1213,7 +1202,7 @@ def run_stage_2_live(
             work_dir=root / "reviews",
             review_id="R-int-OB",
             live_llm=use_live,
-            review_route=review_route,
+            review=review,
             budget=budget,
         )
         reviews["R-int-OB"] = {
@@ -1290,11 +1279,12 @@ def run_stage_2_live(
             },
             "producer_profiles": {
                 "code": {"mode": ev_mode, **(route_evidence(routes.coder, "manager") if routes else {"provider": "local-fixture", "model": "fixture-v1"})},
-                "review": {"mode": ev_mode, **(route_evidence(review_route, "review") if review_route else {"provider": "fixture", "model": "fixture-v1"})},
+                "review": {"mode": ev_mode, **(route_evidence(routes.review, "review") if routes else {"provider": "fixture", "model": "fixture-v1"})},
                 "qa": {"mode": "actual", "container_profile": "container-service/1", "browser_profile": "browser-journey/1"},
                 "build": {"mode": "actual", "profile": "sensei.code.build-receipt/1.0"},
                 "manager": {"mode": "actual", "profile": "cli:manager-sensei"},
             },
+            **(run.receipt() if run else {}),
             **({"coder_invocations": coder.attempts} if coder else {}),
             "stories": story_results,
             "reviews": reviews,
@@ -1315,15 +1305,16 @@ def run_stage_2_live(
                 "all_stories_settled": all_stories_settled,
             },
         }
-        return _redact(report), (0 if passed else 1)
+        return redact(report), (0 if passed else 1)
     except Exception as exc:
-        return _redact({
+        return redact({
             "stage": 2,
             "stage2_status": "failed_error",
             "recorded_at": _now_iso(),
             "delivery_authorized": False,
             "fabricated_passes": 0,
             "error": f"{type(exc).__name__}: {exc}",
+            **(run.receipt() if run else {}),
             **({"coder_invocations": coder.attempts} if coder else {}),
             "metrics": {
                 "provider_calls": budget.used,

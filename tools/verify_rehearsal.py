@@ -64,6 +64,21 @@ def live_evidence(kind, report):
               "Live pilot review evidence missing.")
 
 
+def verify_routes(kind, report, expected):
+    from manager_sensei.core import sha
+
+    check(re.fullmatch(r"[a-f0-9]{64}", expected) and report.get("route_sha256") == expected,
+          "Missing or stale rehearsal plan.")
+    profiles = report["producer_profiles" if kind == "stage2" else "llm_routes"]
+    code, review = ({k: v for k, v in profiles[role].items() if k != "mode"} for role in ("code", "review"))
+    check(sha({"context": report["route_context_sha256"], "code": code, "review": review}) == expected,
+          "Reported roles differ from the admitted rehearsal plan.")
+    check(all(all(call.get(k) == v for k, v in code.items()) and call["requested_model"] == code["model"]
+              for call in report["coder_invocations"]), "Coder attempts changed route.")
+    check(report["reviews"] and all(item["mode"] == "actual" and item["llm_route"] == review
+                                    for item in report["reviews"].values()), "Review attempts changed route.")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("kind", choices=("stage2", "pilot106"))
@@ -74,10 +89,12 @@ def main():
     print(f"Verified {args.kind} PR #{number} at {head}")
     if args.report:
         raw = args.report.read_bytes()
-        live_evidence(args.kind, json.loads(raw))
+        report = json.loads(raw)
+        live_evidence(args.kind, report)
+        verify_routes(args.kind, report, os.environ.get("SENSEI_REHEARSAL_PLAN_SHA256", ""))
         receipt = {"head_sha": head, "pr_number": number, "event_sha": os.environ["GITHUB_SHA"],
                    "run_id": os.environ["GITHUB_RUN_ID"], "kind": args.kind,
-                   "report_sha256": hashlib.sha256(raw).hexdigest()}
+                   "route_sha256": report["route_sha256"], "report_sha256": hashlib.sha256(raw).hexdigest()}
         args.report.with_suffix(".head.json").write_text(json.dumps(receipt, sort_keys=True) + "\n")
 
 

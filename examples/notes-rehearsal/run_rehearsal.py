@@ -8,7 +8,6 @@ import copy
 import hashlib
 import importlib.util
 import json
-import os
 import platform
 import shlex
 import shutil
@@ -29,6 +28,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from manager_sensei.core import behavior_digest, sha
+from manager_sensei.hosted_rehearsal import child_environment
 from manager_sensei.initiative_exec import InjectedCrash, advance_initiative, record_initiative_receipt
 from manager_sensei.initiative_plan import derive_story_native_plan
 from manager_sensei.initiative_profiles import (
@@ -70,11 +70,9 @@ def _parse_manager_cmd(raw: str | list[str] | None) -> list[str]:
 
 
 def _cli_env(manager_cmd: list[str]) -> dict[str, str]:
-    env = os.environ.copy()
+    env = child_environment()
     if manager_cmd == [sys.executable, "-m", "manager_sensei"] and (REPO_ROOT / "manager_sensei" / "__init__.py").is_file():
-        existing = env.get("PYTHONPATH", "")
-        parts = [str(REPO_ROOT)] + ([existing] if existing else [])
-        env["PYTHONPATH"] = os.pathsep.join(parts)
+        env["PYTHONPATH"] = str(REPO_ROOT)
     return env
 
 
@@ -137,7 +135,7 @@ class _Runner:
             cmd += ["--compare-datastore-id", compare_datastore_id]
         if fault:
             cmd += ["--fault", fault]
-        proc = subprocess.run(cmd, cwd=str(work_dir), capture_output=True, text=True, check=False)
+        proc = subprocess.run(cmd, cwd=str(work_dir), env=child_environment(), capture_output=True, text=True, check=False)
         return _parse_json(proc.stdout, proc.stderr), proc.returncode
 
 
@@ -688,7 +686,7 @@ def _probe_qa_v2_capabilities(qa_bin: str | None) -> dict[str, Any]:
     try:
         proc = subprocess.run(
             [qa_bin, "capabilities", "--profiles", "--json"],
-            capture_output=True,
+            env=child_environment(), capture_output=True,
             text=True,
             timeout=10,
             check=False,
@@ -726,9 +724,9 @@ def _probe_code_capabilities(code_bin: str | None) -> dict[str, Any]:
     if not code_bin:
         return out
     try:
-        br = subprocess.run([code_bin, "build-receipt", "--help"], capture_output=True, text=True, timeout=10, check=False)
+        br = subprocess.run([code_bin, "build-receipt", "--help"], env=child_environment(), capture_output=True, text=True, timeout=10, check=False)
         out["has_build_receipt"] = br.returncode == 0
-        rh = subprocess.run([code_bin, "requirement-handoff-policy", "--json"], capture_output=True, text=True, timeout=10, check=False)
+        rh = subprocess.run([code_bin, "requirement-handoff-policy", "--json"], env=child_environment(), capture_output=True, text=True, timeout=10, check=False)
         if rh.returncode == 0 and rh.stdout.strip():
             payload = json.loads(rh.stdout)
             data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
@@ -748,7 +746,7 @@ def _probe_review_capabilities(review_bin: str | None) -> dict[str, Any]:
     if not review_bin:
         return out
     try:
-        env_p = subprocess.run([review_bin, "envelope", "--help"], capture_output=True, text=True, timeout=10, check=False)
+        env_p = subprocess.run([review_bin, "envelope", "--help"], env=child_environment(), capture_output=True, text=True, timeout=10, check=False)
         out["has_envelopes"] = env_p.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return out

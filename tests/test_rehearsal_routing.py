@@ -107,6 +107,29 @@ llm:
                     self.assertEqual(held.exception.code, "unsupported_route_option")
                     send.assert_not_called()
 
+    def test_unqualified_review_key_is_refused_before_either_credential_lookup(self):
+        class Inputs(dict):
+            def get(self, name, default=None):
+                if name.endswith("_KEY"):
+                    raise AssertionError("credential lookup before all roles were admitted")
+                return super().get(name, default)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".reviewsensei.yml").write_text(
+                "schema: 1\ninference:\n  backend: openai-compatible\n  model: review-fixture\n"
+                "advanced:\n  endpoint:\n    credential_env: OLLAMA_API_KEY\n",
+                encoding="utf-8",
+            )
+            for stage in ("stage2-coder", "pilot-106-coder"):
+                with self.subTest(stage=stage):
+                    with self.assertRaises(Refusal) as refused:
+                        resolve_rehearsal_routes(stage, root, env=Inputs(
+                            SENSEI_MANAGER_PROVIDER="cloud-ollama",
+                            SENSEI_MANAGER_MODEL="code-fixture",
+                        ))
+                    self.assertEqual(refused.exception.code, "unavailable_route")
+
     def test_native_review_openai_explicit_pair_uses_its_qualified_endpoint(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -178,12 +201,59 @@ llm:
         self.assertEqual(request_body["temperature"], 0)
         self.assertEqual(request_body["response_format"], {"type": "json_object"})
 
+    def test_non_inference_children_have_no_provider_or_routing_environment(self):
+        ambient = {
+            "PATH": "/usr/bin", "LANG": "C", "OPENAI_API_KEY": "synthetic-coder",
+            "OLLAMA_API_KEY": "synthetic-review", "OTHER_API_KEY": "synthetic-unrelated",
+            "SENSEI_MODEL": "parent", "SENSEI_STAGE_ROUTES": "{}", "GITHUB_OUTPUT": "output",
+            "REVIEWSENSEI_MODEL": "child", "PYTHONPATH": "caller",
+        }
+        for script in ("notes-rehearsal/stage2_driver", "pilot-106/run_pilot_106"):
+            module = _module(f"examples/{script}.py")
+            with self.subTest(script=script), patch.dict("os.environ", ambient, clear=True), patch(
+                "subprocess.run"
+            ) as run:
+                module._run_cmd(["review-sensei", "plan"])
+                module._run_cmd(["code-sensei", "build-receipt"])
+                module._run_cmd(["qa-sensei", "capabilities"])
+                module._git(ROOT, "status")
+                self.assertEqual(run.call_count, 4)
+                for call in run.call_args_list:
+                    child = call.kwargs["env"]
+                    self.assertIsNotNone(child)
+                    self.assertEqual(child["PATH"], "/usr/bin")
+                    self.assertEqual(set(ambient).intersection(child), {"PATH", "LANG"})
+
+    def test_stale_hosted_plan_holds_both_live_drivers_before_calls(self):
+        ambient = {
+            "GITHUB_ACTIONS": "true", "SENSEI_REHEARSAL_PLAN_SHA256": "0" * 64,
+            "OLLAMA_API_KEY": "synthetic", "SENSEI_MANAGER_MODEL": "new",
+        }
+        stage = _module("examples/notes-rehearsal/stage2_driver.py")
+        pilot = _module("examples/pilot-106/run_pilot_106.py")
+        with patch.dict("os.environ", ambient, clear=True), patch.object(
+            pilot, "_check_live_prerequisites", return_value=(True, [], {})
+        ), patch("shutil.which", return_value=None), patch("urllib.request.urlopen") as send, patch(
+            "subprocess.run", side_effect=AssertionError("Unexpected process")
+        ):
+            for invoke in (
+                lambda: stage.run_stage_2_live(work_dir=None, manager_cmd=["unused"], live_llm=True),
+                lambda: pilot.run_pilot(live=True, work_dir=None, max_provider_calls=1),
+            ):
+                report, rc = invoke()
+                self.assertEqual(rc, 3)
+                self.assertEqual(report["error"]["code"], "invalid_rehearsal_plan")
+                self.assertEqual(report["metrics"]["provider_calls"], 0)
+            send.assert_not_called()
+
     def test_typed_live_failures_do_not_fallback_or_call(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             stage2 = _module("examples/notes-rehearsal/stage2_driver.py")
             pilot = _module("examples/pilot-106/run_pilot_106.py")
-            with patch("urllib.request.urlopen") as send, patch.object(stage2, "REPO_ROOT", root):
+            with patch.dict("os.environ", {}, clear=True), patch("urllib.request.urlopen") as send, patch.object(
+                stage2, "REPO_ROOT", root
+            ):
                 report, rc = stage2.run_stage_2_live(work_dir=None, manager_cmd=["unused"], live_llm=True)
                 self.assertEqual((rc, report["error"]["code"]), (3, "unavailable_route"))
                 self.assertEqual(report["metrics"]["provider_calls"], 0)
