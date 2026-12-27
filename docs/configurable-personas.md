@@ -67,8 +67,9 @@ Undeclared upstream fields are omitted from the outbound envelope.
   `advice/v1` stage hold before downstream execution. Targeted owner
   clarifications route to that stage and are recorded in
   `decision_references`. Overriding a stage's prompt, route, or skills
-  invalidates only that stage and downstream dependents; unaffected upstream
-  and sibling stages replay with zero calls.
+  changes the saved profile. Inspect the change with `plan-explain`, then
+  pass `--replan-changed-stages` with the prior draft to run the affected stage
+  and its dependents. Unaffected stages replay with zero calls.
 
 ## Zero-Call Inspection
 

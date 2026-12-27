@@ -98,6 +98,57 @@ rm -rf "$WORK"
 | Crash windows `1a`, `1b`, `2`, `3`, `4`, `5` | Restart across all five windows, concurrent dual resume on `4`, exact replay + mutated-bytes refusal on `5` | Converges with `0` replanning, `0` duplicate submissions, and `0` repeated checks. |
 | Offline readback | Producer/child workspace removed after receipt retention | `offline_readback` passes; `--require-current` refuses missing source. |
 
+## Live dispatch and feedback limits
+
+Stage 2 and the [#106 pilot](pilot-106.md) share the same Manager accounting.
+The default `--max-provider-calls 64` limits Manager dispatches. Each direct
+coder attempt and each Review launch consumes one slot. Additional upstream
+calls reported by the child reduce the remaining allowance. Before starting
+another attempt Manager reserves the next mandatory story and combined
+reviews. The minimum for two fresh stories is five dispatches.
+
+| Live graph | Story rounds | Coder attempts per round | Integrated rework rounds | Most dispatches before limits |
+| --- | ---: | ---: | ---: | ---: |
+| Stage 2 | 3 | 3 | 0 | 25 |
+| #106 | 4 | 2 | 2 | 39 |
+
+Use `--max-story-rounds` to change the number of rounds including the first.
+The pilot also accepts `--max-integrated-reworks`, including zero. A coder's
+`max_retries` changes its additional attempts within one round. The overall
+call allowance and independent role ceilings still apply. Each new candidate
+requires a fresh Review. The direct coder has a 180-second outer deadline and
+a 1 MiB response boundary. The Review subprocess has a 300-second outer
+deadline. Route timeouts can shorten these deadlines.
+
+The live report retains `metrics.provider_calls` in Manager dispatch units.
+Read `direct_attempts`, `direct_responses`, `child_launches` and
+`child_upstream_calls` separately. `known_upstream_calls` counts responses
+and measured child usage. `upstream_calls` is null when any usage is unknown.
+The pinned Review CLI cannot enforce an upstream spending cap through its
+live arguments. The request envelope reports remaining allowance within the
+protocol limit. A reported overrun stops further work. Manager never infers
+a single upstream call from a launch.
+
+Each required comment retains its complete redacted text and occurrence ID.
+The review history binds the request, result and outcome digests. Missing or
+partial output holds even after a zero process exit. An explicit empty list
+can pass only with complete matching coverage and the required verdict.
+
+Use `--max-coder-request-bytes` to bound the serialized request locally. By
+default Manager sends a single complete packet and sets no extra request
+ceiling. With a configured limit, an oversized packet holds unless
+`--allow-feedback-batches` explicitly permits whole-comment continuation.
+Each batch carries the previous candidate and records coverage IDs and the
+next position. Remaining attempts must cover the batches and subsequent
+reviews. A single finding that cannot fit with its required context holds
+intact. Partial files never count as a completed candidate.
+
+Hosted jobs retain their existing variable bridge. Use checked-in route
+settings or the existing structured `SENSEI_STAGE_ROUTES` input for operational
+fields. Local named operational environment variables are not automatically
+exported by Actions. The separate pinned native Review adapter rejects
+operational settings it cannot apply.
+
 ## Redacted metrics
 
 Each Stage 1 report separates execution counts and timing under `metrics`:

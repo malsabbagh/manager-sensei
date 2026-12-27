@@ -193,6 +193,8 @@ initiative validator):
 
 | Bound | Default |
 | --- | --- |
+| `max_handoffs` | `16` |
+| `per_task_attempts` | `1` |
 | `max_phases` | `8` |
 | `max_stories` | `16` |
 | `max_features` | `16` |
@@ -201,6 +203,20 @@ initiative validator):
 | `max_obligations` | `64` |
 | `MAX_BYTES` | `1048576` (1 MiB per input/artifact) |
 | `MAX_ARTIFACTS` | `16` (per receipt) |
+
+Supply positive overrides in the intake's `limits` object. The original
+top-level `max_handoffs` and `per_task_attempts` spellings remain valid.
+Conflicting values are refused. The intake can tighten `input_bytes`,
+`artifact_bytes` and `artifacts_per_receipt` within their protocol maxima.
+Receipt validation uses the plan revision that issued the request. Required
+artifacts must fit. Optional exclusions appear in the receipt.
+
+Model-based `single_story` planning accepts multiple requirements for one
+story. Explicit mapping worksheets retain their multi-story contract.
+`plan-explain --input request.json --json` shows the minimum handoffs,
+profiles, criteria and obligations, with the source of each bound. An
+impossible minimum holds before dispatch. A larger generated plan must
+still pass final validation and independent approval.
 
 Core validation rules:
 
@@ -244,7 +260,8 @@ optional `local_sanitizer` composition when installed), and requires an
 Planning grants no approvals.
 
 Use `manager-sensei initiative plan-explain --json` to inspect the selected
-routes without making calls. Pass the same planner config, overlay and
+routes and [operational limits](llm-routing.md#planner-budgets-and-completion)
+without making calls. Pass the same planner config, overlay and
 route flags you intend to use for the plan. The native JSON configuration
 is optional when the other sources supply all routes. Its `default`,
 `stages`, individual stage entries and `limits` must be objects when
@@ -264,4 +281,10 @@ manager-sensei initiative plan \
 Pass `--clarifications answers.json` to supply owner answers after a hold, and
 `--prior-draft draft.json` to reuse unaffected stage artifacts or replay a
 frozen valid draft with zero model calls and an identical
-`effective_plan_digest`.
+`effective_plan_digest`. A changed effective route, prompt profile, method
+selection, budget or incomplete replay record holds for inspection. Pass
+`--replan-changed-stages` with the draft only when a new call is intended.
+An answer to a recorded open question can resume the affected stage.
+`--plan-receipt-out` retains accounting for a dispatch hold as well as for a
+successful run. The receipt contains measured bytes, finish state and
+available usage without the raw provider answer.

@@ -310,4 +310,3 @@ class PlannerOperations(NativePlannerFixtureCase):
             run_model_planner(req, planner_config={**CFG, "limits": {"max_total_seconds": 120}}, transport=tx)
         self.assertEqual(caught.exception.code, "budget_exceeded")
         self.assertEqual([c["route"].timeout_seconds for c in tx.calls], [120, 1])
-
