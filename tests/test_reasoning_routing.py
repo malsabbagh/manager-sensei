@@ -71,7 +71,7 @@ class ReasoningRoutingTests(unittest.TestCase):
             self.assertIsNone(unset_route.options.reasoning)
             for selected, expected in ((route, "none"), (unset_route, None)):
                 body = b'{"choices":[{"message":{"content":"{}"}}]}'
-                with patch("urllib.request.urlopen", return_value=io.BytesIO(body)) as send:
+                with patch("urllib.request.OpenerDirector.open", return_value=io.BytesIO(body)) as send:
                     HttpStageTransport(env={}).call(selected, [{"role": "user", "content": "JSON."}],
                                                     max_response_bytes=2000)
                 wire = json.loads(send.call_args.args[0].data)
@@ -83,7 +83,7 @@ class ReasoningRoutingTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             for value, code in (("false", "invalid_llm_config"), ("turbo", "unsupported_route_option")):
-                with self.subTest(value=value), patch("urllib.request.urlopen") as send:
+                with self.subTest(value=value), patch("urllib.request.OpenerDirector.open") as send:
                     (root / ".sensei.yml").write_text(
                         "schema: 1\nllm:\n  default: {provider: openai-compatible, model: gpt-5.1, reasoning: "
                         + value + "}\n", encoding="utf-8",
@@ -99,7 +99,7 @@ class ReasoningRoutingTests(unittest.TestCase):
         }})
         route = routes["product"]
         self.assertEqual(dict(route.route_sources)["provider_options"], "invocation")
-        with patch("urllib.request.urlopen", return_value=io.BytesIO(
+        with patch("urllib.request.OpenerDirector.open", return_value=io.BytesIO(
             b'{"choices":[{"message":{"content":"{}"}}]}'
         )) as send:
             HttpStageTransport(env={}).call(route, [{"role": "user", "content": "JSON."}], max_response_bytes=2000)
@@ -123,7 +123,7 @@ class ReasoningRoutingTests(unittest.TestCase):
             ({"provider_options": {"openai-compatible": {"max_completion_tokens": True}}}, "invalid_route_option"),
         )
         for explicit, code in cases:
-            with self.subTest(explicit=explicit), patch("urllib.request.urlopen") as send:
+            with self.subTest(explicit=explicit), patch("urllib.request.OpenerDirector.open") as send:
                 with self.assertRaises(Refusal) as caught:
                     self.resolve(invocation=explicit)
                 self.assertEqual(caught.exception.code, code)
@@ -150,7 +150,7 @@ class ReasoningRoutingTests(unittest.TestCase):
 
     def test_rehearsal_child_rejects_unforwardable_options_before_coder(self):
         root = Path(__file__).resolve().parents[1]
-        with patch("urllib.request.urlopen") as send, self.assertRaises(Refusal) as caught:
+        with patch("urllib.request.OpenerDirector.open") as send, self.assertRaises(Refusal) as caught:
             resolve_rehearsal_routes("stage2-coder", root, env={"SENSEI_REVIEW_PRIMARY_REASONING": "low"})
         self.assertEqual(caught.exception.code, "unsupported_route_option")
         send.assert_not_called()

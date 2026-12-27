@@ -46,7 +46,7 @@ class RehearsalRoutingTests(unittest.TestCase):
                 stack.enter_context(patch.object(module, "LiveRehearsal", return_value=run))
                 stack.enter_context(patch.object(module.shutil, "which", return_value="fixture"))
                 blocked = stack.enter_context(patch("subprocess.run", side_effect=AssertionError("unexpected child")))
-                send = stack.enter_context(patch("urllib.request.urlopen", side_effect=AssertionError("unexpected send")))
+                send = stack.enter_context(patch("urllib.request.OpenerDirector.open", side_effect=AssertionError("unexpected send")))
                 if field == "pilot_status":
                     stack.enter_context(patch.object(module, "_check_live_prerequisites", return_value=(True, [], {})))
                     report, code = module.run_pilot(live=True, work_dir=None, max_provider_calls=4)
@@ -254,6 +254,46 @@ class RehearsalRoutingTests(unittest.TestCase):
                 self.assertNotIn("private-fragment", json.dumps(history))
                 self.assertEqual(receipt["verdict"], "approved" if status == "parsed" else "incomplete")
 
+    def test_review_files_have_independent_parse_limits_and_full_byte_identity(self):
+        import hashlib
+        from manager_sensei.core import MAX_BYTES
+        from manager_sensei.rehearsal_limits import ProviderBudget, read_review, review_output_paths
+        from test_native_receipt_adapters import _review_outcome, _review_result
+
+        candidate = _review_outcome() | {"provider_calls": 2}
+        request = {
+            "request_id": "R1",
+            "candidate": {"base_sha": candidate["base_sha"], "head_sha": candidate["head_sha"],
+                          "diff_sha256": "c" * 64},
+            "inventory": {"paths": ["src/app.py"], "hunks": [{"path": "src/app.py", "index": 0}]},
+        }
+        with tempfile.TemporaryDirectory() as td:
+            for oversized in (None, "result", "outcome"):
+                with self.subTest(oversized=oversized):
+                    budget = ProviderBudget()
+                    budget.consume("review", "R1")
+                    paths = review_output_paths(Path(td), "R1")
+                    files = {}
+                    for label, path, doc in zip(("result", "outcome"), paths,
+                                                (_review_result(comments=[]), candidate)):
+                        # Even the prefix is a complete, valid JSON document.
+                        raw = json.dumps(doc).encode().ljust(MAX_BYTES + int(label == oversized), b" ")
+                        files[label] = raw
+                        path.write_bytes(raw)
+                    with patch.object(Path, "read_bytes", side_effect=AssertionError("unbounded read")):
+                        receipt, *_ = read_review(request, result=paths[0], outcome=paths[1], exit_code=0,
+                                                  budget=budget, redact=str)
+                    history = budget.review_history[-1]
+                    for label, raw in files.items():
+                        item = history[label + "_artifact"]
+                        self.assertEqual(item["status"], "oversized" if label == oversized else "parsed")
+                        self.assertEqual(item["parse_limit_bytes"], MAX_BYTES)
+                        self.assertEqual(item["bytes"], len(raw))
+                        self.assertEqual(item["sha256"], hashlib.sha256(raw).hexdigest())
+                    self.assertEqual(history["upstream_calls"], None if oversized == "outcome" else 2)
+                    self.assertEqual(receipt["verdict"], "incomplete" if oversized else "approved")
+                    self.assertEqual(receipt["coverage_complete"], not oversized)
+
     def test_child_usage_is_not_inferred_from_launch_counts(self):
         for script in ("examples/notes-rehearsal/stage2_driver.py", "examples/pilot-106/run_pilot_106.py"):
             with self.subTest(script=script):
@@ -353,7 +393,7 @@ class RehearsalRoutingTests(unittest.TestCase):
         routes = resolve_rehearsal_routes("stage2-coder", ROOT, env=env)
         coder = RehearsalCoder(routes.coder, HttpStageTransport(env=env))
         reply = b'{"message":{"content":"{}"},"done_reason":"length","eval_count":50}'
-        with patch("urllib.request.urlopen", return_value=io.BytesIO(reply)) as send, self.assertRaises(Refusal):
+        with patch("urllib.request.OpenerDirector.open", return_value=io.BytesIO(reply)) as send, self.assertRaises(Refusal):
             coder.call(system_prompt="Return files", user_prompt="Fix", before_send=lambda: None, label="one")
         send.assert_called_once()
         attempt, = coder.attempts
@@ -470,7 +510,7 @@ llm:
                 ])
 
     def test_child_native_options_cannot_be_silently_dropped(self):
-        with tempfile.TemporaryDirectory() as td, patch("urllib.request.urlopen") as send:
+        with tempfile.TemporaryDirectory() as td, patch("urllib.request.OpenerDirector.open") as send:
             root = Path(td)
             for setting in ("reasoning: medium", "provider_options: {openai: {reasoning_effort: low}}"):
                 with self.subTest(setting=setting):
@@ -542,7 +582,7 @@ llm:
                 env["SENSEI_MANAGER_MODEL"] = "changed"
                 coder = RehearsalCoder(routes.coder, HttpStageTransport(env=env))
                 budget_charge = Mock()
-                with patch("urllib.request.urlopen", return_value=io.BytesIO(json.dumps(body).encode())) as send:
+                with patch("urllib.request.OpenerDirector.open", return_value=io.BytesIO(json.dumps(body).encode())) as send:
                     text, attempt = coder.call(
                         system_prompt="Return an object.", user_prompt="Produce one JSON object.",
                         before_send=budget_charge, label="fixture-attempt",
@@ -572,7 +612,7 @@ llm:
             "endpoint": "https://compatible.example/v1/chat/completions",
         }}, env=env, repository_config={})["product"]
         data = io.BytesIO(b'{"choices":[{"message":{"content":"{}"}}]}')
-        with patch("urllib.request.urlopen", return_value=data) as send:
+        with patch("urllib.request.OpenerDirector.open", return_value=data) as send:
             HttpStageTransport(env=env).call(route, [{"role": "user", "content": "Return JSON."}],
                                              max_response_bytes=2000)
         request_body = json.loads(send.call_args.args[0].data)
@@ -611,7 +651,7 @@ llm:
         pilot = _module("examples/pilot-106/run_pilot_106.py")
         with patch.dict("os.environ", ambient, clear=True), patch.object(
             pilot, "_check_live_prerequisites", return_value=(True, [], {})
-        ), patch("shutil.which", return_value=None), patch("urllib.request.urlopen") as send, patch(
+        ), patch("shutil.which", return_value=None), patch("urllib.request.OpenerDirector.open") as send, patch(
             "subprocess.run", side_effect=AssertionError("Unexpected process")
         ):
             for invoke in (
@@ -629,14 +669,14 @@ llm:
             root = Path(td)
             stage2 = _module("examples/notes-rehearsal/stage2_driver.py")
             pilot = _module("examples/pilot-106/run_pilot_106.py")
-            with patch.dict("os.environ", {}, clear=True), patch("urllib.request.urlopen") as send, patch.object(
+            with patch.dict("os.environ", {}, clear=True), patch("urllib.request.OpenerDirector.open") as send, patch.object(
                 stage2, "REPO_ROOT", root
             ):
                 report, rc = stage2.run_stage_2_live(work_dir=None, manager_cmd=["unused"], live_llm=True)
                 self.assertEqual((rc, report["error"]["code"]), (3, "unavailable_route"))
                 self.assertEqual(report["metrics"]["provider_calls"], 0)
                 send.assert_not_called()
-            with patch("urllib.request.urlopen") as send, patch.dict("os.environ", {}, clear=True), patch.object(
+            with patch("urllib.request.OpenerDirector.open") as send, patch.dict("os.environ", {}, clear=True), patch.object(
                 pilot, "_check_live_prerequisites", return_value=(True, [], {})
             ):
                 report, rc = pilot.run_pilot(live=True, work_dir=None, max_provider_calls=1)
@@ -661,7 +701,7 @@ llm:
             {"SENSEI_MANAGER_ADVICE_UNKNOWN_MODEL": "incorrect"},
             {"SENSEI_STAGE_ROUTES": '{"manager":{"advice-unknown":{"model":"incorrect"}}}'},
         ):
-            with patch("urllib.request.urlopen") as send, self.assertRaises(Refusal) as caught:
+            with patch("urllib.request.OpenerDirector.open") as send, self.assertRaises(Refusal) as caught:
                 resolve_stage_routes(base, env=env, repository_config={})
             self.assertEqual(caught.exception.code, "invalid_route_stage")
             send.assert_not_called()

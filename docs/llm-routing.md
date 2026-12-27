@@ -96,20 +96,21 @@ bytes. A read stops at the limit plus one detection byte. The receipt marks a
 prefix digest separately from a complete response digest. The transport uses
 the lesser of the per-call timeout and the remaining run time. Manager
 starts the per-call clock before writing the pre-send marker and carries
-the same absolute deadline through request setup. It rechecks time
-after recording the pre-send marker, immediately before opening the HTTP
-connection, between body reads and before accepting the response. If time
-expires before entering the HTTP client, the confirmed unsent attempt
-consumes no call or byte allowance.
+the same absolute deadline through request setup. If time expires before
+entering the HTTP client, the confirmed unsent attempt consumes no call or
+byte allowance.
 
-These deadlines govern dispatch and acceptance. Python's synchronous HTTP
-client uses socket inactivity timeouts. Name resolution, connection setup,
-header reads and a single blocking read can outlast the deadline. The
-command may therefore return later, but a late response cannot become an
-accepted plan. An interrupted body read retains its observed byte count
-and prefix digest. A workspace saves the wire evidence for complete bodies
-as well. Until the stage outcome is durable, recovery holds the attempt
-as `possibly_sent` and will not dispatch it again.
+Each socket read uses the time still available, including reads within a
+single header line, chunk size or trailer. A stream of small fragments
+cannot renew the wait. Manager checks the deadline again after recording
+the response evidence. The measured transport time excludes the journal
+write. A late write holds the run and preserves the measured usage.
+
+These deadlines govern dispatch and acceptance. Synchronous name resolution,
+connection setup and local storage can still return late. An interrupted
+body retains its observed byte count and prefix digest. Until the stage
+outcome is durable, recovery holds the attempt as `possibly_sent` and will
+not dispatch it again.
 
 Explicit truncation, incomplete bodies, empty output and invalid provider
 envelopes hold without automatic resubmission. A provider that omits its stop

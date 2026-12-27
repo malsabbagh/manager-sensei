@@ -23,7 +23,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .core import ID, Refusal, require, sha
+from .core import HEX, ID, Refusal, require, sha
 from .initiative_plan import (
     _baseline_plan,
     _make_limits,
@@ -437,13 +437,18 @@ def _replay_digest(record: dict[str, Any]) -> str:
     return sha({k: v for k, v in record.items() if k not in ("artifact", "replay_sha256")})
 
 
-def _has_replay_evidence(record: dict[str, Any]) -> bool:
+def _has_replay_evidence(record: dict[str, Any], *, optional: bool) -> bool:
     if record.get("replay_sha256") != _replay_digest(record):
         return False
     if record.get("status") == "optional_skipped":
-        return record.get("finish_reason") == "optional_skipped"
+        reason = record.get("reason")
+        return (optional and record.get("finish_reason") == "optional_skipped"
+                and isinstance(reason, str) and bool(reason) and reason not in _OPTIONAL_ADVICE_NON_SKIPPABLE_CODES)
     return (
         record.get("finish_reason") in ("stop", "not_reported")
+        and type(record.get("attempt")) is int and record["attempt"] > 0
+        and all(isinstance(record.get(key), str) and HEX.fullmatch(record[key])
+                for key in ("request_sha256", "response_sha256", "projected_fields_digest"))
         and isinstance(record.get("artifact"), dict)
         and record.get("artifact_sha256") == sha(record["artifact"])
     )
@@ -1277,7 +1282,8 @@ def run_model_planner(
         if prior_draft is None or (not completed and st.stage_id in pending_ids and st.stage_id not in reached):
             continue
         prior = prior_stages.get(st.stage_id)
-        valid_evidence = isinstance(prior, dict) and prior.get("stage") == st.stage_id and _has_replay_evidence(prior)
+        valid_evidence = (isinstance(prior, dict) and prior.get("stage") == st.stage_id
+                          and _has_replay_evidence(prior, optional=st.optional))
         method_changed = st.builtin and isinstance(prior, dict) and (
             prior.get("method_selection_sha256") != _method_selection_digest(workflow.method_selections.get(st.stage_id))
         )
@@ -1643,7 +1649,7 @@ def run_model_planner(
             if (
                 not isinstance(prior, dict)
                 or prior.get("route") != st.route.public_summary()
-                or not _has_replay_evidence(prior)
+                or not _has_replay_evidence(prior, optional=st.optional)
                 or prior.get("profile_sha256") != st.profile_sha256
                 or prior.get("execution_sha256") != st.route.execution_sha256(budget)
                 or prior.get("intake_limits_sha256") != intake_limits_sha

@@ -140,7 +140,13 @@ Each launch uses fresh result and outcome paths, including when a work
 directory and review ID are reused. The review history records each
 artifact's filename, parse status, measured byte count and digest of the
 exact bytes read. Missing and unreadable files have no digest. A malformed
-file retains its digest. If Review times out, Manager records the available
+file retains its digest. Manager streams both files to hash and count the
+entire contents. The local artifact limit applies independently to each
+JSON document. Above 1 MiB the file is marked `oversized`, the report
+records `parse_limit_bytes` and the review is incomplete. No prefix is
+parsed. A readable outcome can still supply measured usage when the result
+is oversized. An oversized outcome leaves upstream usage unknown.
+If Review times out, Manager records the available
 files and any reported usage with `timed_out: true` and no exit code.
 It retains complete redacted blocking comments for diagnosis, including
 repeated occurrences. Even complete files from that launch cannot authorize

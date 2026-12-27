@@ -32,7 +32,7 @@ class PlannerOperations(NativePlannerFixtureCase):
         env = {"SENSEI_PROVIDER": "openai-compatible", "SENSEI_MODEL": "gpt-5.1",
                "SENSEI_MANAGER_TIMEOUT_SECONDS": "4.75", "SENSEI_MANAGER_PM_MAX_RETRIES": "0",
                "SENSEI_STAGE_ROUTES": '{"manager":{"advice-audit":{"max_calls":1}}}'}
-        with patch("urllib.request.urlopen") as dispatch:
+        with patch("urllib.request.OpenerDirector.open") as dispatch:
             for overrides, tokens in [
                 ({}, 8200),
                 ({"SENSEI_MAX_OUTPUT_TOKENS": "8300"}, 8300),
@@ -60,7 +60,7 @@ class PlannerOperations(NativePlannerFixtureCase):
             ({}, {"max_output_tokens": 12, "provider_options": {"openai": {"max_completion_tokens": 13}}},
              "conflicting_route_options"),
         ):
-            with self.subTest(env=env, invocation=invocation), patch("urllib.request.urlopen") as send:
+            with self.subTest(env=env, invocation=invocation), patch("urllib.request.OpenerDirector.open") as send:
                 with self.assertRaises(Refusal) as caught:
                     resolve_stage_routes({}, env={**base, **env}, require_credentials=False, invocation_route=invocation)
                 self.assertEqual(caught.exception.code, reason)
@@ -204,7 +204,7 @@ class PlannerOperations(NativePlannerFixtureCase):
         cfg = {"default": {"provider": "openai-compatible", "model": "gpt-5.1",
                            "endpoint": "https://api.openai.com/v1/chat/completions",
                            "reasoning": "low", "max_output_tokens": 3300}}
-        with patch("urllib.request.urlopen", side_effect=[
+        with patch("urllib.request.OpenerDirector.open", side_effect=[
             io.BytesIO(json.dumps({"choices": [{"message": {"content": json.dumps(output)},
                                                "finish_reason": "stop"}]}).encode())
             for output in (brief, arch, _delivery(req, arch))
@@ -236,7 +236,7 @@ class PlannerOperations(NativePlannerFixtureCase):
             ({"message": {"content": "x" * 131073}}, "response_byte_limit"),
         ):
             with self.subTest(finish=finish), TemporaryDirectory() as td, patch(
-                "urllib.request.urlopen", return_value=io.BytesIO(json.dumps(body).encode())
+                "urllib.request.OpenerDirector.open", return_value=io.BytesIO(json.dumps(body).encode())
             ) as send:
                 journal = PlannerAttemptJournal(Path(td) / "attempts.json", binding={}, context_sha="a" * 64)
                 with self.assertRaises(Refusal) as caught:
@@ -303,6 +303,129 @@ class PlannerOperations(NativePlannerFixtureCase):
         self.assertEqual(rc, 0)
         self.assertEqual(len(tx.calls), 3)
 
+    def test_replay_requires_complete_typed_dispatch_evidence_after_rehash(self):
+        from manager_sensei.planner_orchestrator import _replay_digest
+
+        req = _request()
+        brief = _pm_brief(req)
+        arch = _arch(req, brief)
+        outputs = [brief, arch, _delivery(req, arch)]
+        first, rc = run_model_planner(req, planner_config=CFG, transport=ScriptedTransport(outputs))
+        self.assertEqual(rc, 0)
+        for field in ("request_sha256", "response_sha256", "projected_fields_digest", "attempt"):
+            for invalid in (None, True, 0, "x" * 64):
+                with self.subTest(field=field, invalid=invalid):
+                    draft = copy.deepcopy(first["draft"])
+                    record = draft["stages"]["architect"]
+                    if invalid is None:
+                        del record[field]
+                    else:
+                        record[field] = invalid
+                    record["replay_sha256"] = _replay_digest(record)
+                    tx = ScriptedTransport([])
+                    with self.assertRaises(Refusal) as caught:
+                        run_model_planner(req, planner_config=CFG, prior_draft=draft, transport=tx)
+                    self.assertEqual(caught.exception.code, "planner_replay_context_changed")
+                    self.assertEqual(tx.calls, [])
+        draft = copy.deepcopy(first["draft"])
+        record = draft["stages"]["architect"]
+        del record["response_sha256"]
+        record["replay_sha256"] = _replay_digest(record)
+        tx = ScriptedTransport(outputs[1:])
+        _, rc = run_model_planner(req, planner_config=CFG, prior_draft=draft, transport=tx,
+                                  replan_changed_stages=True)
+        self.assertEqual(rc, 0)
+        self.assertEqual([c["route"].stage for c in tx.calls], ["architect", "tech_lead"])
+
+    def test_per_call_acceptance_deadline_includes_wire_persistence(self):
+        now = [0.0]
+        config = dict(CFG, default=dict(CFG["default"], timeout_seconds=1))
+        req = _request()
+        tx = ScriptedTransport([_pm_brief(req)])
+        with TemporaryDirectory() as td, patch("time.monotonic", side_effect=lambda: now[0]):
+            journal = PlannerAttemptJournal(Path(td) / "attempts.json", binding={}, context_sha="a" * 64)
+            persist = journal._persist
+
+            def slow_persistence():
+                persist()
+                row = journal.doc["attempts"].get("product:1", {})
+                if row.get("state") == "possibly_sent" and "wire" in row:
+                    now[0] += 2
+
+            with patch.object(journal, "_persist", side_effect=slow_persistence), self.assertRaises(Refusal) as caught:
+                run_model_planner(req, planner_config=config, transport=tx, attempt_journal=journal)
+            self.assertEqual(caught.exception.code, "budget_exceeded")
+            self.assertEqual(len(tx.calls), 1)
+            row = json.loads(journal.path.read_text())["attempts"]["product:1"]
+            self.assertEqual(row["state"], "rejected")
+            self.assertEqual(row["wire"]["elapsed_seconds"], 0)
+            self.assertEqual(row["response_bytes"], row["wire"]["response_bytes"])
+            self.assertGreater(row["response_bytes"], 0)
+            self.assertNotIn("artifact", row)
+
+    def test_loopback_header_and_chunk_framing_cannot_renew_deadline(self):
+        import hashlib
+        import time
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from threading import Event, Thread
+
+        for framing in ("header", "chunk"):
+            stop, started, exhausted = Event(), Event(), Event()
+
+            class SlowResponse(BaseHTTPRequestHandler):
+                def do_POST(self):
+                    self.connection.settimeout(3)
+                    self.rfile.read(int(self.headers["Content-Length"]))
+                    try:
+                        self.wfile.write(b"HTTP/1.1 200 OK\r\n")
+                        if framing == "header":
+                            self.wfile.write(b"X-Progress: ")
+                        else:
+                            self.wfile.write(b"Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n1;progress=")
+                        started.set()
+                        # Keep a single readline() busy for far longer than the
+                        # budget, while every individual socket read is fast.
+                        for _ in range(45):
+                            if stop.wait(0.04):
+                                return
+                            self.wfile.write(b"x")
+                        exhausted.set()
+                    except OSError:
+                        pass  # Client closed at its deadline.
+
+            with (self.subTest(framing=framing), TemporaryDirectory() as td,
+                  HTTPServer(("127.0.0.1", 0), SlowResponse) as server):
+                server.timeout = 3
+                worker = Thread(target=server.handle_request)
+                endpoint = f"http://127.0.0.1:{server.server_port}/api/chat"
+                limits = {"max_total_seconds": 5, "stage_timeout_seconds": 0.5}
+                if framing == "chunk":
+                    limits = {"max_total_seconds": 0.5, "stage_timeout_seconds": 5}
+                config = {"default": dict(CFG["default"], endpoint=endpoint, allow_custom_endpoint=True), "limits": limits}
+                journal = PlannerAttemptJournal(Path(td) / "attempts.json", binding={}, context_sha="a" * 64)
+                worker.start()
+                try:
+                    before = time.monotonic()
+                    with patch.dict("os.environ", {"no_proxy": "127.0.0.1"}), self.assertRaises(Refusal) as caught:
+                        run_model_planner(_request(), planner_config=config,
+                                          transport=HttpStageTransport(env={}), attempt_journal=journal)
+                    elapsed = time.monotonic() - before
+                    self.assertTrue(started.is_set(), caught.exception)
+                    self.assertGreaterEqual(elapsed, 0.45)
+                    self.assertLess(elapsed, 1.25)
+                    self.assertFalse(exhausted.is_set())
+                    self.assertEqual(caught.exception.code, "planner_attempt_uncertain")
+                    self.assertEqual(journal.new_sends, 1)
+                    row = json.loads(journal.path.read_text())["attempts"]["product:1"]
+                    self.assertEqual(row["state"], "possibly_sent")
+                    if framing == "chunk":
+                        self.assertEqual(row["wire"]["response_sha256"], hashlib.sha256(b"abc").hexdigest())
+                        self.assertTrue(row["wire"]["response_is_prefix"])
+                finally:
+                    stop.set()
+                    worker.join(timeout=4)
+                    self.assertFalse(worker.is_alive())
+
     def test_http_request_setup_consumes_dispatch_time_before_any_send(self):
         from urllib.request import Request
 
@@ -316,7 +439,7 @@ class PlannerOperations(NativePlannerFixtureCase):
             with self.subTest(delay=delay), TemporaryDirectory() as td, patch(
                 "time.monotonic", side_effect=lambda: now[0],
             ), patch("urllib.request.Request", side_effect=build), patch(
-                "urllib.request.urlopen", return_value=io.BytesIO(b'{"done":false}'),
+                "urllib.request.OpenerDirector.open", return_value=io.BytesIO(b'{"done":false}'),
             ) as send:
                 journal = PlannerAttemptJournal(Path(td) / "attempts.json", binding={}, context_sha="a" * 64)
                 with self.assertRaises(Refusal) as caught:
@@ -351,7 +474,7 @@ class PlannerOperations(NativePlannerFixtureCase):
             def refused(expected, *flags):
                 for action in (["plan-explain"], ["plan", "--proposal-source", "model"]):
                     with self.subTest(action=action, expected=expected), patch(
-                        "urllib.request.urlopen", side_effect=AssertionError("unexpected dispatch"),
+                        "urllib.request.OpenerDirector.open", side_effect=AssertionError("unexpected dispatch"),
                     ) as send:
                         output = io.StringIO()
                         with redirect_stdout(output):
@@ -387,7 +510,7 @@ class PlannerOperations(NativePlannerFixtureCase):
             args = ["initiative", "plan", "--proposal-source", "model", "--input", str(req),
                     "--planner-config", str(cfg), "--plan-receipt-out", str(out), "--json"]
             output = io.StringIO()
-            with redirect_stdout(output), patch("urllib.request.urlopen", side_effect=AssertionError("dispatch")) as send:
+            with redirect_stdout(output), patch("urllib.request.OpenerDirector.open", side_effect=AssertionError("dispatch")) as send:
                 self.assertEqual(main(args), 3)
             self.assertEqual(json.loads(output.getvalue())["error"]["code"], "output_exists")
             send.assert_not_called()
@@ -410,7 +533,7 @@ class PlannerOperations(NativePlannerFixtureCase):
                 return io.BytesIO(b'{"message":{"content":"PRIVATE_OUTPUT"},"done_reason":"length"}')
 
             stream = io.StringIO()
-            with redirect_stdout(stream), patch("urllib.request.urlopen", side_effect=provider) as send:
+            with redirect_stdout(stream), patch("urllib.request.OpenerDirector.open", side_effect=provider) as send:
                 self.assertEqual(main(args), 3)
             send.assert_called_once()
             self.assertEqual(out.read_text(), "pre-existing evidence")
@@ -420,7 +543,7 @@ class PlannerOperations(NativePlannerFixtureCase):
             self.assertEqual(error["receipt"]["calls_made"], 1)
             self.assertEqual(error["receipt"]["budget"]["attempts"][0]["finish_reason"], "length")
             self.assertNotIn("PRIVATE_OUTPUT", stream.getvalue())
-            with redirect_stdout(io.StringIO()), patch("urllib.request.urlopen") as send:
+            with redirect_stdout(io.StringIO()), patch("urllib.request.OpenerDirector.open") as send:
                 self.assertEqual(main(args), 3)
             send.assert_not_called()
 
@@ -441,7 +564,7 @@ class PlannerOperations(NativePlannerFixtureCase):
                                               "done_reason": "stop"}).encode())
                        for doc in (brief, arch, _delivery(request, arch))]
             stream = io.StringIO()
-            with redirect_stdout(stream), patch("urllib.request.urlopen", side_effect=replies) as send, patch(
+            with redirect_stdout(stream), patch("urllib.request.OpenerDirector.open", side_effect=replies) as send, patch(
                 "manager_sensei.initiative_cli.write_render_exclusive", side_effect=OSError("storage unavailable"),
             ):
                 self.assertEqual(main(args), 4)
@@ -469,7 +592,7 @@ class PlannerOperations(NativePlannerFixtureCase):
             args = ["manager-sensei", "initiative", "plan", "--proposal-source", "model", "--input", str(req),
                     "--planner-config", str(cfg), "--plan-receipt-out", str(out), "--json"]
             with patch.object(sys, "argv", args), redirect_stdout(stream), patch(
-                "urllib.request.urlopen", return_value=io.BytesIO(partial)
+                "urllib.request.OpenerDirector.open", return_value=io.BytesIO(partial)
             ) as send:
                 self.assertEqual(main(), 3)
             send.assert_called_once()
@@ -493,30 +616,29 @@ class PlannerOperations(NativePlannerFixtureCase):
 
     def test_socket_wait_decreases_and_short_http_envelopes_cannot_pass(self):
         from types import SimpleNamespace
+        from manager_sensei.planner_transport import _DeadlineResponse
 
         now = [0.0]
-        waits = []
 
         class Stream(io.BytesIO):
-            fp = SimpleNamespace(raw=SimpleNamespace(_sock=SimpleNamespace(settimeout=waits.append)))
-
-            def read1(self, n):
+            def readinto(self, target):
                 now[0] += 1
-                chunk = super().read1(min(n, 30))
-                self.length -= len(chunk)
-                return chunk
+                return super().readinto(memoryview(target)[:30])
 
         route = resolve_stage_routes(CFG, env={}, require_credentials=False)["product"]
         raw = b'{"message": {"content": "{}"}, "done": true}'
         for remaining in (0, 12):
-            waits.clear()
-            stream = Stream(raw)
-            stream.length = len(raw) + remaining
-            with patch("time.monotonic", side_effect=lambda: now[0]), patch(
-                "urllib.request.urlopen", return_value=stream,
-            ):
-                result = HttpStageTransport(env={}).call(route, [], max_response_bytes=4096)
-            self.assertEqual(waits, [120, 119, 118])
+            waits = []
+            headers = f"HTTP/1.1 200 OK\r\nContent-Length: {len(raw) + remaining}\r\n\r\n"
+            stream = io.BufferedReader(Stream(headers.encode() + raw))
+            sock = SimpleNamespace(makefile=lambda mode: stream, settimeout=waits.append)
+            with patch("time.monotonic", side_effect=lambda: now[0]):
+                response = _DeadlineResponse(sock, deadline=now[0] + 120)
+                response.begin()
+                with patch("urllib.request.OpenerDirector.open", return_value=response):
+                    result = HttpStageTransport(env={}).call(route, [], max_response_bytes=4096)
+            self.assertGreaterEqual(len(waits), 3)
+            self.assertEqual(waits, [120 - i for i in range(len(waits))])
             self.assertEqual(result.response_bytes, len(raw))
             if remaining:
                 with self.assertRaises(Refusal):
@@ -596,7 +718,7 @@ class PlannerOperations(NativePlannerFixtureCase):
 
         for failure, tail in ((TimeoutError(), b""), (http.client.IncompleteRead(b"abc"), b"abc")):
             with self.subTest(error=type(failure)), TemporaryDirectory() as td, patch(
-                "urllib.request.urlopen", return_value=Interrupted(prefix),
+                "urllib.request.OpenerDirector.open", return_value=Interrupted(prefix),
             ) as send:
                 path = Path(td) / "attempts.json"
                 journal = PlannerAttemptJournal(path, binding={}, context_sha="a" * 64)

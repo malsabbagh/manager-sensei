@@ -293,7 +293,11 @@ Pass `--clarifications answers.json` to supply owner answers after a hold, and
 frozen valid draft with zero model calls and an identical
 `effective_plan_digest`. A changed effective route, prompt profile, method
 selection, budget, effective intake limit or incomplete replay record holds
-for inspection. Moving an unchanged limit between supported spellings
+for inspection. Each completed dispatch needs a positive integer attempt,
+a valid completion state and SHA-256 digests for the request, response,
+projected fields and artifact. Recomputing the record checksum cannot
+replace missing evidence. An optional skip records its reason separately.
+Moving an unchanged limit between supported spellings
 preserves replay. Pass
 `--replan-changed-stages` with the draft only when a new call is intended.
 An answer to a recorded open question can resume the affected stage with

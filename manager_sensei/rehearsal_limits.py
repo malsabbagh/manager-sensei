@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from .core import Refusal, sha
+from .core import MAX_BYTES, Refusal, sha
 from .planner_contracts import ResolvedStageRoute
 
 DEFAULT_MAX_PROVIDER_CALLS = 64
@@ -190,16 +190,24 @@ def review_output_paths(work_dir: Path, review_id: str) -> tuple[Path, Path]:
 
 def _read_object(path: Path) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     """Identify the exact launch bytes, including a malformed or partial file."""
-    artifact = {"name": path.name, "sha256": None, "bytes": None}
+    artifact = {"name": path.name, "sha256": None, "bytes": None, "parse_limit_bytes": MAX_BYTES}
+    digest, size, raw = hashlib.sha256(), 0, bytearray()
     try:
         if not path.is_file():
             return None, {**artifact, "status": "not_file" if path.exists() else "missing"}
-        raw = path.read_bytes()
+        with path.open("rb") as stream:
+            while chunk := stream.read(65536):
+                digest.update(chunk)
+                size += len(chunk)
+                if size <= MAX_BYTES:
+                    raw.extend(chunk)
     except FileNotFoundError:
         return None, {**artifact, "status": "missing"}
     except OSError:
         return None, {**artifact, "status": "unreadable"}
-    artifact.update(sha256=hashlib.sha256(raw).hexdigest(), bytes=len(raw))
+    artifact.update(sha256=digest.hexdigest(), bytes=size)
+    if size > MAX_BYTES:
+        return None, {**artifact, "status": "oversized"}
     try:
         value = json.loads(raw.decode("utf-8"))
     except (ValueError, RecursionError):
@@ -244,6 +252,10 @@ def read_review(
         expected_subject={"base_commit": candidate["base_sha"], "candidate_commit": candidate["head_sha"]},
         expected_diff_sha256=candidate["diff_sha256"],
     )
+    for label in ("result", "outcome"):
+        if evidence[f"{label}_artifact"]["status"] == "oversized":
+            receipt.update(verdict="incomplete", coverage_complete=False)
+            receipt.setdefault("reasons", []).append(f"{label}_artifact_oversized")
     timed_out = exit_code is None
     if timed_out:
         # The child can finish writing comments before it times out. Retain

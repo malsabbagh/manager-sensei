@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import http.client
+import io
 import json
 import os
 import re
@@ -26,6 +27,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import Any, Protocol
 
 from .core import Refusal, canonical, require, sha
@@ -145,6 +147,59 @@ class _DeadlineBeforeSend(Refusal):
         super().__init__("budget_exceeded", "The deadline expired before transmission. No request sent.", 3)
 
 
+class _DeadlineReader(io.RawIOBase):
+    """Apply the same deadline to every socket read, including HTTP framing."""
+
+    def __init__(self, raw, sock, deadline: float) -> None:
+        self._raw = raw
+        self._socket = sock
+        self._deadline = deadline
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer):
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError()
+        self._socket.settimeout(remaining)
+        return self._raw.readinto(buffer)
+
+    def close(self) -> None:
+        try:
+            self._raw.close()
+        finally:
+            super().close()
+
+
+class _DeadlineResponse(http.client.HTTPResponse):
+    def __init__(self, sock, *args, deadline: float, **kwargs) -> None:
+        super().__init__(sock, *args, **kwargs)
+        # Install before begin() parses the status and headers. A single
+        # buffered readline() may need many socket reads, also for chunk sizes.
+        self.fp = io.BufferedReader(_DeadlineReader(self.fp.detach(), sock, deadline))
+
+
+class _DeadlineHandler(urllib.request.HTTPHandler, urllib.request.HTTPSHandler):
+    """Keep urllib's standard handlers and scope the deadline to one opener."""
+
+    def __init__(self, deadline: float) -> None:
+        super().__init__()
+        self._deadline = deadline
+
+    def do_open(self, http_class, req, **kwargs):
+        def connection(*args, **options):
+            remaining = self._deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError()
+            options["timeout"] = min(options["timeout"], remaining)
+            conn = http_class(*args, **options)
+            conn.response_class = partial(_DeadlineResponse, deadline=self._deadline)
+            return conn
+
+        return super().do_open(connection, req, **kwargs)
+
+
 class HttpStageTransport:
     """Pure-stdlib HTTP JSON transport supporting Ollama and OpenAI-compatible APIs."""
 
@@ -179,24 +234,15 @@ class HttpStageTransport:
         buffer = bytearray()
         now = time.monotonic()
         deadline = route.dispatch_deadline if route.dispatch_deadline is not None else now + route.timeout_seconds
-        wait = min(route.timeout_seconds, deadline - now)
+        opener = urllib.request.build_opener(_DeadlineHandler(deadline))
+        wait = min(route.timeout_seconds, deadline - time.monotonic())
         if wait <= 0:
             raise _DeadlineBeforeSend()
         try:
-            with urllib.request.urlopen(req, timeout=wait) as resp:
-                # read1 yields between socket reads, so a trickling stream cannot
-                # renew the whole deadline by repeatedly returning small chunks.
+            with opener.open(req, timeout=wait) as resp:
                 while len(buffer) <= max_response_bytes:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
+                    if time.monotonic() >= deadline:
                         raise TimeoutError()
-                    # urllib uses the initial timeout as an inactivity timer.
-                    # Narrow each socket wait to the actual remaining deadline.
-                    # In-memory and already-closed responses have no socket.
-                    raw_stream = getattr(getattr(resp, "fp", None), "raw", None)
-                    sock = getattr(raw_stream, "_sock", None)
-                    if sock is not None:
-                        sock.settimeout(remaining)
                     chunk = resp.read1(min(65536, max_response_bytes + 1 - len(buffer)))
                     if not chunk:
                         break
@@ -478,8 +524,8 @@ def invoke_stage_call(
     if budget.response_returned is not None:
         budget.response_returned(evidence)
     budget.record_response(response_bytes=resp.response_bytes)
-    require(elapsed <= timeout and budget.remaining_seconds > 0, "budget_exceeded",
-            f"Stage {stage!r} returned {resp.response_bytes} bytes after its deadline "
+    require(time.monotonic() < window.deadline and budget.remaining_seconds > 0, "budget_exceeded",
+            f"Stage {stage!r} missed its deadline before accepting {resp.response_bytes} bytes "
             f"(finish reason {resp.completion()}). No automatic retry.", 3)
     resp.require_complete(stage)
 

@@ -33,7 +33,7 @@ class ProviderCapabilityConformance(unittest.TestCase):
         fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))
         catalog = json.loads(CATALOG.read_text(encoding="utf-8"))
         for row in fixture["wire"]:
-            with self.subTest(id=row["id"]), patch("urllib.request.urlopen") as send:
+            with self.subTest(id=row["id"]), patch("urllib.request.OpenerDirector.open") as send:
                 profile = catalog["profiles"][row["profile"]]
                 expect = row["expect"]
                 pair = {"provider": profile["provider_identity"]}
@@ -88,7 +88,7 @@ class ProviderCapabilityConformance(unittest.TestCase):
     def test_shared_resolution_vectors(self):
         fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))
         for row in fixture["resolution"]:
-            with self.subTest(id=row["id"]), patch("urllib.request.urlopen") as send:
+            with self.subTest(id=row["id"]), patch("urllib.request.OpenerDirector.open") as send:
                 if "layers_low_to_high" in row:
                     layers = [(layer["source"], {k: v for k, v in layer.items() if k != "source"})
                               for layer in row["layers_low_to_high"]]
