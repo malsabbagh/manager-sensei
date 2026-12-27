@@ -151,6 +151,41 @@ reasoning model needs qualification on those children separately. The older, sep
 native execution bridge is governed by its existing qualification policy and
 is not changed by these rehearsal overrides.
 
+## Rehearsal events and live evidence
+
+[CLI controls](../.github/workflows/ci.yml) run on push and ordinary PR
+events. The deterministic `stage2-offline` job checks real Docker and
+Playwright settlement with `--no-live-llm` and zero provider calls. It
+cannot supply the required `stage2-rehearsal` check. The #106 offline
+dry run also remains part of the normal test suite.
+
+Only request a hosted run after separately confirming approval and quota.
+Opening or updating a draft triggers neither hosted rehearsal. Moving a
+PR to ready can also trigger the separate ReviewSensei workflow.
+
+- [Stage 2](../.github/workflows/stage2-rehearsal.yml) accepts an explicit
+  dispatch on the PR branch with `pr_number` and `expected_head` (the full
+  40-character SHA). A newly introduced dispatch workflow must first
+  [exist on the default branch](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow).
+  For the first PR, apply the label `stage2-<full-head-sha>` to the
+  same-repository draft **before** deliberately marking it ready. Labeling
+  alone runs nothing. A ready event without that exact label fails before
+  inference. The live job reruns the offline settlement control first.
+- [Pilot #106](../.github/workflows/pilot-106.yml) has its own manual
+  dispatch with the same two inputs. It does not run on PR activity.
+- The workflows compare the local checkout to the requested head and
+  GitHub's public PR head ref at checkout, before inference, and before
+  accepting the report. They refuse an old run's retry. Request a fresh
+  run for a new head. The report's companion `.head.json` records its
+  digest, PR, head SHA, event SHA and run ID. A changed head during an
+  in-flight call invalidates the result and cannot undo provider usage.
+
+The live Stage 2 check retains the existing QA matrix, coverage and
+lineage checks. A completed rehearsal with findings still leaves
+unapproved stories unsettled. A provider refusal, missing live evidence,
+or a failed preflight cannot satisfy the required job. Neither rehearsal
+grants delivery, App approval or human approval.
+
 ## Reasoning and provider-native settings
 
 Add a portable `reasoning` value where you would configure the model. Local OS
