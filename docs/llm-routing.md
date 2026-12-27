@@ -94,8 +94,17 @@ Before dispatch the remaining run bytes must cover the measured request and
 the entire response reservation. Each response consumes only its measured
 bytes. A read stops at the limit plus one detection byte. The receipt marks a
 prefix digest separately from a complete response digest. The transport uses
-the lesser of the per-call timeout and the remaining run time. A late response
-cannot become an accepted plan.
+the lesser of the per-call timeout and the remaining run time. Manager
+rechecks the remaining time after recording the pre-send marker, between
+body reads and before accepting the response. If the time expires before
+transmission, the unsent attempt consumes no call or byte allowance.
+
+These deadlines govern dispatch and acceptance. Python's synchronous HTTP
+client uses socket inactivity timeouts. Name resolution, connection setup,
+header reads and a single blocking read can outlast the deadline. The
+command may therefore return later, but a late response cannot become an
+accepted plan. An interrupted body read retains its observed byte count
+and prefix digest. A workspace keeps the uncertain attempt on hold.
 
 Explicit truncation, incomplete bodies, empty output and invalid provider
 envelopes hold without automatic resubmission. A provider that omits its stop

@@ -192,15 +192,27 @@ class PlannerAttemptJournal:
         self._persist()
         response_seen = False
 
-        def before_send(call_index: int, request_bytes: int) -> None:
+        def before_send(call_index: int, request_bytes: int):
             entries[key].update(state="possibly_sent", call_index=call_index, request_bytes=request_bytes)
             self._persist()
             self.new_sends += 1
 
+            def not_sent() -> None:
+                # The prepared-refusal path below removes this entry durably.
+                entries[key] = {"state": "prepared"}
+                self.new_sends -= 1
+
+            return not_sent
+
         def response_returned(evidence: dict) -> None:
             nonlocal response_seen
-            response_seen = True
             entries[key]["wire"] = evidence
+            response_seen = evidence["finish_reason"] != "interrupted_http_body"
+            if not response_seen:
+                # A read failure is not a settled provider response. Retain
+                # observed bytes without changing the possibly_sent state.
+                entries[key]["response_bytes"] = evidence["response_bytes"]
+                self._persist()
 
         budget.before_dispatch = before_send
         budget.response_returned = response_returned

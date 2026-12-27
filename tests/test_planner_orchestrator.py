@@ -265,6 +265,30 @@ class TestPlannerOrchestrator(NativePlannerFixtureCase):
         self.assertIn('"max_handoffs":16', tx.calls[-1]["messages"][-1]["content"].replace(" ", ""))
         self.assertIn('"max_stories":1', tx.calls[-1]["messages"][-1]["content"].replace(" ", ""))
 
+    def test_each_required_criterion_reserves_an_independent_check(self) -> None:
+        req = _request(slice_mode="single_story", max_handoffs=6, limits={"max_obligations": 4})
+        req["requirements"].append("Record each tested path with an ordinal.")
+        tx = ScriptedTransport([])
+        with self.assertRaises(Refusal) as caught:
+            run_model_planner(req, planner_config=CFG, transport=tx)
+        self.assertEqual(caught.exception.code, "budget_exceeded")
+        self.assertIn("max_handoffs=6 (intake, minimum 7)", caught.exception.message)
+        self.assertIn("max_obligations=4 (limits, minimum 5)", caught.exception.message)
+        self.assertEqual(tx.calls, [])
+
+    def test_extra_product_criteria_recheck_capacity_before_architecture(self) -> None:
+        req = _request(max_handoffs=6)
+        brief = _pm_brief(req)
+        brief["criteria"].append(dict(brief["criteria"][0], criterion_id="C-extra",
+                                      observable_outcome="Repeated lines retain their hunk offsets."))
+        tx = ScriptedTransport([brief])
+        with self.assertRaises(Refusal) as caught:
+            run_model_planner(req, planner_config=CFG, transport=tx)
+        self.assertEqual(caught.exception.code, "budget_exceeded")
+        self.assertEqual(len(tx.calls), 1)
+        self.assertEqual(caught.exception.receipt["calls_made"], 1)
+        self.assertEqual(caught.exception.receipt["plan_limits"]["minimum"]["max_handoffs"], 7)
+
     def test_impossible_plan_or_inconsistent_limits_refuse_before_dispatch(self) -> None:
         for req, reason in (
             (_request(max_handoffs=4), "budget_exceeded"),
@@ -617,6 +641,18 @@ class TestPlannerOrchestrator(NativePlannerFixtureCase):
                 }
             ]
         }
+
+        # An answer only authorizes changes to the held stage's input.
+        changed = copy.deepcopy(CFG)
+        changed["stages"]["tech_lead"]["model"] = "different-tl-model"
+        with self.assertRaises(Refusal) as caught:
+            run_model_planner(req, planner_config=changed, transport=ScriptedTransport([]),
+                              prior_draft=run1["draft"], clarifications=clarification)
+        self.assertEqual(caught.exception.code, "planner_replay_context_changed")
+        accepted = ScriptedTransport([_delivery(req, arch)])
+        run_model_planner(req, planner_config=changed, transport=accepted, replan_changed_stages=True,
+                          prior_draft=run1["draft"], clarifications=clarification)
+        self.assertEqual([c["route"].model for c in accepted.calls], ["different-tl-model"])
 
         # Run 2a: returning the unrevised conflicted draft must NOT be accepted as resolved.
         tx2a = ScriptedTransport([conflicted])

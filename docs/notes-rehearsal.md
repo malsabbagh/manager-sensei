@@ -116,21 +116,26 @@ Use `--max-story-rounds` to change the number of rounds including the first.
 The pilot also accepts `--max-integrated-reworks`, including zero. A coder's
 `max_retries` changes its additional attempts within one round. The overall
 call allowance and independent role ceilings still apply. Each new candidate
-requires a fresh Review. The direct coder has a 180-second outer deadline and
-a 1 MiB response boundary. The Review subprocess has a 300-second outer
-deadline. Route timeouts can shorten these deadlines.
+requires a fresh Review. The direct coder has a 180-second response
+acceptance deadline and a 1 MiB response boundary. A synchronous HTTP
+operation can return late as described in [LLM routing](llm-routing.md).
+The Review subprocess has a 300-second timeout. Routes can shorten both.
 
 The live report retains `metrics.provider_calls` in Manager dispatch units.
 Read `direct_attempts`, `direct_responses`, `child_launches` and
 `child_upstream_calls` separately. `known_upstream_calls` counts responses
 and measured child usage. `upstream_calls` is null when any usage is unknown.
 The pinned Review CLI cannot enforce an upstream spending cap through its
-live arguments. The request envelope reports remaining allowance within the
-protocol limit. A reported overrun stops further work. Manager never infers
-a single upstream call from a launch.
+live arguments. Each request envelope records its own allowance within the
+protocol limit. The report lists these in `child_allowances`. Reported
+extra calls reduce both Review and Manager capacity. Exceeding the launch
+allowance stops further work even when the shared pool has space. Manager
+never infers a single upstream call from a launch.
 
 Each required comment retains its complete redacted text and occurrence ID.
-The review history binds the request, result and outcome digests. Missing or
+Each launch uses fresh result and outcome paths, including when a work
+directory and review ID are reused. The review history binds the request,
+result and outcome digests. Missing or
 partial output holds even after a zero process exit. An explicit empty list
 can pass only with complete matching coverage and the required verdict.
 

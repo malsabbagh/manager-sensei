@@ -73,7 +73,9 @@ class TransportResponse:
             "finish_reason": self.completion(),
             "response_bytes": self.response_bytes,
             "response_sha256": self.response_sha256 or hashlib.sha256(self.text.encode("utf-8")).hexdigest(),
-            "response_is_prefix": self.finish_reason in ("response_byte_limit", "incomplete_http_body"),
+            "response_is_prefix": self.finish_reason in (
+                "response_byte_limit", "incomplete_http_body", "interrupted_http_body",
+            ),
             "usage": {"prompt_tokens": self.prompt_tokens, "completion_tokens": self.completion_tokens,
                       "total_tokens": self.total_tokens, "cost_usd": self.cost_usd},
         }
@@ -168,11 +170,11 @@ class HttpStageTransport:
             method="POST",
         )
         deadline = time.monotonic() + route.timeout_seconds
+        buffer = bytearray()
         try:
             with urllib.request.urlopen(req, timeout=route.timeout_seconds) as resp:
                 # read1 yields between socket reads, so a trickling stream cannot
                 # renew the whole deadline by repeatedly returning small chunks.
-                buffer = bytearray()
                 while len(buffer) <= max_response_bytes:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
@@ -198,6 +200,11 @@ class HttpStageTransport:
                 3,
             ) from exc
         except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
+            if isinstance(exc, http.client.IncompleteRead):
+                buffer.extend(exc.partial[:max_response_bytes + 1 - len(buffer)])
+            if buffer:
+                return TransportResponse("", len(buffer), finish_reason="interrupted_http_body",
+                                         response_sha256=hashlib.sha256(buffer).hexdigest())
             raise Refusal(
                 "provider_transport_error",
                 f"Provider {route.provider!r} transport failed for stage {route.stage!r} ({type(exc).__name__}).",
@@ -425,11 +432,7 @@ def invoke_stage_call(
     request_bytes = len(wire_bytes)
 
     # Step 4: budget check + record attempt before transmission.
-    call_index = budget.record_attempt(request_bytes=request_bytes)
-    if budget.before_dispatch is not None:
-        budget.before_dispatch(call_index, request_bytes)
-    timeout = min(budget.remaining_seconds, route.timeout_seconds)
-    require(timeout > 0, "budget_exceeded", "No dispatch time remains.", 3)
+    call_index, timeout = budget.begin_dispatch(request_bytes=request_bytes, timeout_seconds=route.timeout_seconds)
     started = time.monotonic()
     evidence = {
         "stage": stage, "attempt": attempt, "call_index": call_index,

@@ -158,6 +158,27 @@ def planning_limits(request: dict[str, Any], *, single_story: bool = False) -> d
     return {"requested": requested, "effective": effective, "defaults": defaults, "sources": sources}
 
 
+def _model_plan_capacity(
+    bounds: dict[str, Any], *, criteria: int, baseline: bool, release: bool,
+) -> dict[str, Any]:
+    """Count the cheapest valid single-story plan before spending on another stage."""
+    # Each criterion needs a distinct independent check. Review and QA can
+    # cover different criteria, but both roles must appear even for one.
+    checks = max(2, criteria)
+    obligations = checks + 2 + int(release)  # continuity and feature integration
+    minimum = {
+        "max_handoffs": obligations + 1 + int(baseline),  # implementation
+        "max_profiles": 4,
+        "max_obligations": obligations,
+        "max_criteria": criteria + int(release),
+    }
+    insufficient = [
+        key for key, count in minimum.items()
+        if bounds["effective"][key] is not None and bounds["effective"][key] < count
+    ]
+    return {**bounds, "minimum": minimum, "insufficient": insufficient}
+
+
 def _normalize_request(
     request: dict[str, Any], *, mapped: bool = False, model_plan: bool = False,
 ) -> dict[str, Any]:
@@ -220,20 +241,11 @@ def _normalize_request(
         raise RequirementMappingRequired(request, supplied_requirements, "Map each outcome and any deferral explicitly.")
     bounds = planning_limits(request, single_story=model_plan and slice_mode == "single_story")
     if model_plan:
-        # One implementation, independent Review, QA and continuity per story,
-        # integration per feature, and any separate baseline/release checks.
-        release = int(bool(request.get("release_check_required", slice_mode == "multi_phase")))
-        baseline = int(bool(request.get("baseline_required", True)))
-        bounds["minimum"] = {
-            "max_handoffs": 4 + 1 + baseline + release,
-            "max_profiles": 4,
-            "max_obligations": 3 + 1 + release,
-            "max_criteria": len(supplied_requirements) + release,
-        }
-        bounds["insufficient"] = [
-            key for key, minimum in bounds["minimum"].items()
-            if bounds["effective"][key] is not None and bounds["effective"][key] < minimum
-        ]
+        bounds = _model_plan_capacity(
+            bounds, criteria=len(supplied_requirements),
+            baseline=bool(request.get("baseline_required", True)),
+            release=bool(request.get("release_check_required", slice_mode == "multi_phase")),
+        )
     return {
         "input_kind": input_kind,
         "initiative_id": initiative_id,

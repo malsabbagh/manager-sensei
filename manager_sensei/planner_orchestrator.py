@@ -28,6 +28,7 @@ from .initiative_plan import (
     _baseline_plan,
     _make_limits,
     _make_obligation,
+    _model_plan_capacity,
     _normalize_request,
     _policy_snapshot,
     _profile_set,
@@ -1005,13 +1006,22 @@ def run_model_planner(
             "non_skippable_advice_refusals": sorted(_OPTIONAL_ADVICE_NON_SKIPPABLE_CODES),
         }), budget)
     norm = _normalize_request(request, model_plan=True)
-    bounds = norm["plan_limits"]
-    if bounds["insufficient"]:
+
+    def check_capacity(bounds: dict[str, Any], *, after_product: bool = False) -> None:
+        if not bounds["insufficient"]:
+            return
         details = ", ".join(
             f"{key}={bounds['effective'][key]} ({bounds['sources'][key]}, minimum {bounds['minimum'][key]})"
             for key in bounds["insufficient"]
         )
-        raise Refusal("budget_exceeded", f"Insufficient plan capacity before dispatch: {details}.", 3)
+        refusal = Refusal("budget_exceeded", f"Insufficient plan capacity before dispatch: {details}.", 3)
+        if after_product:
+            hold = PlannerDispatchHold(refusal, stage="product", budget=budget)
+            hold.receipt["plan_limits"] = bounds
+            raise hold
+        raise refusal
+
+    check_capacity(norm["plan_limits"])
     # Normalize requirements to strings list if dict form was supplied.
     norm_reqs = list(norm["supplied_requirements"])
     norm["requirements"] = norm_reqs
@@ -1238,14 +1248,13 @@ def run_model_planner(
             if st.stage_id in needed:
                 needed.update(st.dependencies)
         stages_to_visit = tuple(st for st in workflow.stages if st.stage_id in needed)
-    # Check the complete frozen context before dispatching any new work. New
-    # owner answers and selected-stage resume explicitly request a fresh result.
+    # Answers change the stage input only. Changing a saved execution profile
+    # still needs an explicit replan or a resume targeting that stage.
     require(prior_draft is None or (
         isinstance(prior_draft, dict) and prior_draft.get("schema") == PLANNER_DRAFT_SCHEMA
         and isinstance(prior_draft.get("stages"), dict)
     ), "invalid_contract", "Expected a frozen planner draft with a stage map.")
     prior_stages = (prior_draft or {}).get("stages", {})
-    _, open_questions = _extract_prior_open_ids(prior_draft, extra_stages=advice_stage_ids)
     stale = set()
     for st in stages_to_visit:
         prior = prior_stages.get(st.stage_id)
@@ -1257,11 +1266,7 @@ def run_model_planner(
         )
         if (not valid_evidence or method_changed or prior.get("profile_sha256") != st.profile_sha256
                 or prior.get("execution_sha256") != st.route.execution_sha256(budget)):
-            answered = valid_evidence and any(
-                decision.get("question_id") in open_questions[st.stage_id]
-                for decision in stage_decisions[st.stage_id]
-            )
-            require(replan_changed_stages or resume_stage == st.stage_id or answered,
+            require(replan_changed_stages or resume_stage == st.stage_id,
                     "planner_replay_context_changed",
                     f"Stage {st.stage_id!r} has changed execution settings or incomplete replay evidence. "
                     "Review the settings and use --replan-changed-stages to allow new calls.", 3)
@@ -1452,6 +1457,12 @@ def run_model_planner(
             stage_artifacts["product"] = brief
             if brief["unresolved_questions"]:
                 return _hold_for_clarification("product", brief["unresolved_questions"])
+            # A completed brief can add mandatory checks beyond the input floor.
+            norm["plan_limits"] = _model_plan_capacity(
+                norm["plan_limits"], criteria=len(brief["criteria"]),
+                baseline=norm["baseline_required"], release=norm["release_check_required"],
+            )
+            check_capacity(norm["plan_limits"], after_product=True)
 
         elif sid == "architect":
             require(brief is not None, "missing_required_stage", "Stage 'product' must run before 'architect'.", 3)

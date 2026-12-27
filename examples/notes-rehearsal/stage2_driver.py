@@ -37,7 +37,8 @@ if str(REPO_ROOT) not in sys.path:
 from manager_sensei.core import Refusal
 from manager_sensei.hosted_rehearsal import LiveRehearsal, ReviewInvocation, child_environment, redact_report
 from manager_sensei.rehearsal_limits import (
-    DEFAULT_MAX_PROVIDER_CALLS, STAGE2_RETRIES, ProviderBudget, feedback_coverage, read_review, require_approved_review,
+    DEFAULT_MAX_PROVIDER_CALLS, STAGE2_RETRIES, ProviderBudget, feedback_coverage, read_review,
+    require_approved_review, review_output_paths,
 )
 from manager_sensei.rehearsal_routing import (
     RehearsalCoder, review_cli_route_args, route_evidence,
@@ -486,10 +487,9 @@ def _build_and_validate_review(
     native_import = None
     if live_llm:
         mode = "actual"
-        budget.consume("review", f"review-{review_id}")
+        out_json, out_outcome = review_output_paths(work_dir, review_id)
+        budget.consume("review", f"review-{review_id}", review_allowance=req_envelope["budget"]["max_calls"])
         cli_calls = 1
-        out_json = work_dir / f"{review_id}-cli-result.json"
-        out_outcome = work_dir / f"{review_id}-cli-outcome.json"
         rev_proc = _run_cmd(
             [
                 review_bin,

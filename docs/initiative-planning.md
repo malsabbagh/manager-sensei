@@ -214,9 +214,11 @@ artifacts must fit. Optional exclusions appear in the receipt.
 Model-based `single_story` planning accepts multiple requirements for one
 story. Explicit mapping worksheets retain their multi-story contract.
 `plan-explain --input request.json --json` shows the minimum handoffs,
-profiles, criteria and obligations, with the source of each bound. An
-impossible minimum holds before dispatch. A larger generated plan must
-still pass final validation and independent approval.
+profiles, criteria and obligations, with the source of each bound. Each
+criterion needs its own independent check. Even one criterion requires
+both Review and QA. Manager checks the minimum before dispatch and again
+after a completed product brief adds criteria. A larger generated plan
+must still pass final validation and independent approval.
 
 Core validation rules:
 
@@ -284,7 +286,8 @@ frozen valid draft with zero model calls and an identical
 `effective_plan_digest`. A changed effective route, prompt profile, method
 selection, budget or incomplete replay record holds for inspection. Pass
 `--replan-changed-stages` with the draft only when a new call is intended.
-An answer to a recorded open question can resume the affected stage.
+An answer to a recorded open question can resume the affected stage with
+its saved settings. Changing those settings still requires explicit replanning.
 `--plan-receipt-out` retains accounting for a dispatch hold as well as for a
 successful run. The receipt contains measured bytes, finish state and
 available usage without the raw provider answer.

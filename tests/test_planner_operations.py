@@ -294,6 +294,65 @@ class PlannerOperations(NativePlannerFixtureCase):
         self.assertEqual(message.count("TAIL"), 1)
         self.assertEqual(json.loads(message)["envelope"]["payload"]["repair_diagnostics"], diagnostic)
 
+    def test_deadline_expiring_while_marking_send_clears_only_unsent_attempt(self):
+        now = [0.0]
+        with TemporaryDirectory() as td, patch("time.monotonic", side_effect=lambda: now[0]):
+            journal = PlannerAttemptJournal(Path(td) / "attempts.json", binding={}, context_sha="a" * 64)
+            persist = journal._persist
+
+            def slow_marker():
+                persist()
+                if journal.doc["attempts"].get("architect:1", {}).get("state") == "possibly_sent":
+                    now[0] += 301
+
+            tx = ScriptedTransport([_pm_brief(_request())])
+            with patch.object(journal, "_persist", side_effect=slow_marker), self.assertRaises(Refusal) as caught:
+                run_model_planner(_request(), planner_config=CFG, transport=tx, attempt_journal=journal)
+            self.assertEqual(caught.exception.code, "budget_exceeded")
+            self.assertEqual([x["route"].stage for x in tx.calls], ["product"])
+            self.assertEqual(journal.new_sends, 1)
+            saved = json.loads(journal.path.read_text())["attempts"]
+            self.assertEqual(list(saved), ["product:1"])
+            self.assertEqual(saved["product:1"]["state"], "completed")
+            budget = caught.exception.receipt["budget"]
+            self.assertEqual(budget["calls_used"], 1)
+            self.assertEqual(budget["bytes_sent"], saved["product:1"]["request_bytes"])
+
+    def test_interrupted_read_charges_prefix_and_keeps_uncertain_attempt(self):
+        import hashlib
+        import http.client
+
+        prefix = b'{"message": {"content": "unpublished partial output'
+
+        class Interrupted(io.BytesIO):
+            def read1(self, n):
+                if self.tell():
+                    raise failure
+                return super().read1(n)
+
+        for failure, tail in ((TimeoutError(), b""), (http.client.IncompleteRead(b"abc"), b"abc")):
+            with self.subTest(error=type(failure)), TemporaryDirectory() as td, patch(
+                "urllib.request.urlopen", return_value=Interrupted(prefix),
+            ) as send:
+                path = Path(td) / "attempts.json"
+                journal = PlannerAttemptJournal(path, binding={}, context_sha="a" * 64)
+                with self.assertRaises(Refusal) as caught:
+                    run_model_planner(_request(), planner_config=CFG, transport=HttpStageTransport(env={}),
+                                      attempt_journal=journal)
+                self.assertEqual(caught.exception.code, "planner_attempt_uncertain")
+                row = json.loads(path.read_text())["attempts"]["product:1"]
+                self.assertEqual(row["state"], "possibly_sent")
+                self.assertNotIn("unpublished", path.read_text())
+                self.assertEqual(row["response_bytes"], len(prefix + tail))
+                self.assertEqual(row["wire"]["response_sha256"], hashlib.sha256(prefix + tail).hexdigest())
+                self.assertTrue(row["wire"]["response_is_prefix"])
+                self.assertEqual(caught.exception.receipt["budget"]["bytes_received"], len(prefix + tail))
+                with self.assertRaises(Refusal) as retry:
+                    run_model_planner(_request(), planner_config=CFG, transport=HttpStageTransport(env={}),
+                                      attempt_journal=PlannerAttemptJournal(path, binding={}, context_sha="a" * 64))
+                self.assertEqual(retry.exception.code, "planner_attempt_uncertain")
+                self.assertEqual(send.call_count, 1)
+
     def test_remaining_deadline_bounds_send_and_late_results_do_not_repair(self):
         now = [0.0]
         req = _request()
@@ -306,7 +365,15 @@ class PlannerOperations(NativePlannerFixtureCase):
                 return super().call(route, messages, **kwargs)
 
         tx = Delayed([brief, arch])
-        with patch("time.monotonic", side_effect=lambda: now[0]), self.assertRaises(Refusal) as caught:
-            run_model_planner(req, planner_config={**CFG, "limits": {"max_total_seconds": 120}}, transport=tx)
+        with TemporaryDirectory() as td, patch("time.monotonic", side_effect=lambda: now[0]):
+            journal = PlannerAttemptJournal(Path(td) / "attempts.json", binding={}, context_sha="a" * 64)
+            with self.assertRaises(Refusal) as caught:
+                run_model_planner(req, planner_config={**CFG, "limits": {"max_total_seconds": 120}},
+                                  transport=tx, attempt_journal=journal)
+            late = json.loads(journal.path.read_text())["attempts"]["architect:1"]
+            self.assertEqual(late["state"], "rejected")
+            self.assertEqual(late["refusal"]["code"], "budget_exceeded")
+            self.assertNotIn("artifact", late)
+            self.assertEqual(caught.exception.receipt["held_at_stage"], "architect")
         self.assertEqual(caught.exception.code, "budget_exceeded")
         self.assertEqual([c["route"].timeout_seconds for c in tx.calls], [120, 1])

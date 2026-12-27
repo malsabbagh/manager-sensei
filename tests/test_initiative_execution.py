@@ -179,6 +179,14 @@ class InitiativeExecutionFlowTests(unittest.TestCase):
                     record_initiative_receipt(j, command_id="rec", expected_seq=adv["seq"],
                                               handoff_id="H-base", receipt=dict(receipt, artifacts=artifacts))
                 self.assertEqual(caught.exception.code, "evidence_bound_exceeded")
+            # Leave one slot free to isolate the optional capture byte boundary.
+            for size, dropped in ((32, []), (33, ["preview"])):
+                preview = dict(artifact, kind="preview", bytes=size)
+                bounds = validate_evidence_bounds(
+                    dict(receipt, optional_captures=[preview]),
+                    limits=dict(plan["limits"], artifacts_per_receipt=2),
+                )
+                self.assertEqual(bounds["dropped_optional"], dropped)
             receipt["optional_captures"] = [dict(artifact, kind="preview", bytes=33)]
             accepted = record_initiative_receipt(j, command_id="rec", expected_seq=adv["seq"],
                                                  handoff_id="H-base", receipt=receipt)

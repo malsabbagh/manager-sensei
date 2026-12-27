@@ -299,10 +299,23 @@ class PlannerBudget:
             )
 
     def record_attempt(self, *, request_bytes: int) -> int:
+        index, _ = self.begin_dispatch(request_bytes=request_bytes, timeout_seconds=self.stage_timeout_seconds)
+        return index
+
+    def begin_dispatch(self, *, request_bytes: int, timeout_seconds: float) -> tuple[int, float]:
         self.check_before_call(request_bytes=request_bytes)
-        self.calls_used += 1
+        index = self.calls_used + 1
+        cancel = self.before_dispatch(index, request_bytes) if self.before_dispatch else None
+        # Persisting the marker can itself consume the last of the deadline.
+        # Only this pre-transport branch can confirm that nothing was sent.
+        timeout = min(self.remaining_seconds, timeout_seconds)
+        if timeout <= 0:
+            if cancel is not None:
+                cancel()
+            raise Refusal("budget_exceeded", "No dispatch time remains.", 3)
+        self.calls_used = index
         self.bytes_sent += request_bytes
-        return self.calls_used
+        return index, timeout
 
     def record_response(self, *, response_bytes: int) -> None:
         require(type(response_bytes) is int and response_bytes >= 0, "invalid_contract",

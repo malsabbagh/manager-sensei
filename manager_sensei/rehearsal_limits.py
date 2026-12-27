@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from .core import Refusal, sha
 from .planner_contracts import ResolvedStageRoute
@@ -35,6 +36,7 @@ class ProviderBudget:
         self.by_role: dict[str, int] = {}
         self.role_limits: dict[str, int] = {}
         self.child_usage: list[int | None] = []
+        self.child_allowances: list[int] = []
         self.review_history: list[dict[str, Any]] = []
         self.future_code = self.future_review = 0
         self.graph: dict[str, int] | None = None
@@ -67,13 +69,20 @@ class ProviderBudget:
         return sum(self.by_role.values())
 
     @property
+    def extra_review_calls(self) -> int:
+        return sum(max(0, n - 1) for n in self.child_usage if n is not None)
+
+    @property
     def remaining(self) -> int:
-        extra = sum(max(0, n - 1) for n in self.child_usage if n is not None)
-        return max(0, self.max_calls - self.used - extra)
+        return max(0, self.max_calls - self.used - self.extra_review_calls)
+
+    def _role_remaining(self, role: str) -> int:
+        charged = self.by_role.get(role, 0) + (self.extra_review_calls if role == "review" else 0)
+        return self.role_limits.get(role, self.max_calls) - charged
 
     def _check(self, code: int, review: int, label: str) -> None:
         for role, count in (("code", code), ("review", review)):
-            if self.by_role.get(role, 0) + count > self.role_limits.get(role, self.max_calls):
+            if count > self._role_remaining(role):
                 raise RuntimeError(f"Insufficient {role} allowance before {label} ({count} required).")
         if code + review > self.remaining:
             raise RuntimeError(f"Insufficient Manager budget before {label}: "
@@ -88,13 +97,19 @@ class ProviderBudget:
     def require_coder_capacity(self, attempts: int) -> None:
         self._check(attempts + self.future_code, self.future_review, "coder dispatch")
 
-    def consume(self, role: str, label: str | None = None) -> None:
+    def consume(self, role: str, label: str | None = None, *, review_allowance: int | None = None) -> None:
         if label is None:  # Original Stage 2 single-argument coder API.
             label, role = role, "code"
         if role == "code":
             self.require_coder_capacity(1)
         elif role == "review":
             self._check(self.future_code, max(1, self.future_review), label)
+            available = self.review_budget(None)["max_calls"]
+            if review_allowance is None:
+                review_allowance = available
+            if type(review_allowance) is not int or not 1 <= review_allowance <= available:
+                raise RuntimeError("Invalid or stale Review call allowance before launch.")
+            self.child_allowances.append(review_allowance)
             self.future_review = max(0, self.future_review - 1)
             self.child_usage.append(None)
         else:
@@ -106,7 +121,7 @@ class ProviderBudget:
         # does not support enforcing an upstream call ceiling.
         future = max(0, self.future_review - 1)
         available = min(self.remaining - self.future_code - future,
-                        self.role_limits.get("review", self.max_calls) - self.by_role.get("review", 0) - future)
+                        self._role_remaining("review") - future)
         if available < 1:
             raise RuntimeError("Insufficient Manager budget for Review and required follow-up.")
         return {"max_calls": min(available, 100), "max_retries": 0,
@@ -118,7 +133,11 @@ class ProviderBudget:
             self.child_usage[-1] = calls
 
     def check_settled_usage(self) -> None:
-        if self.used + sum(max(0, (n or 0) - 1) for n in self.child_usage) > self.max_calls:
+        for count, allowed in zip(self.child_usage, self.child_allowances, strict=True):
+            if count is not None and count > allowed:
+                raise RuntimeError(f"Reported child calls ({count}) exceeded the Review allowance ({allowed}). "
+                                   "Holding further work.")
+        if self.used + self.extra_review_calls > self.max_calls or self._role_remaining("review") < 0:
             raise RuntimeError("Reported child calls exceeded the remaining allowance. Holding further work.")
 
     def metrics(self, attempts: list[dict[str, Any]]) -> dict[str, Any]:
@@ -135,6 +154,7 @@ class ProviderBudget:
             "direct_attempts": direct, "direct_responses": answered,
             "unconfirmed_direct_attempts": direct - answered,
             "child_launches": len(self.child_usage), "child_upstream_calls": list(self.child_usage),
+            "child_allowances": list(self.child_allowances),
             "review_history": list(self.review_history),
             "children_with_unknown_usage": unknown, "known_upstream_calls": known,
             "upstream_calls": None if unknown or answered != direct else known,
@@ -157,6 +177,12 @@ def feedback_coverage(feedback: list[str], start: int = 0, end: int | None = Non
         "feedback_sha256": sha(ids), "total": len(ids), "ids": ids[start:stop],
         "start": start, "end": stop, "continuation": stop if stop < len(ids) else None,
     }
+
+
+def review_output_paths(work_dir: Path, review_id: str) -> tuple[Path, Path]:
+    """Keep previous evidence while isolating both native files for this launch."""
+    prefix = f"{review_id}-{uuid4().hex}"
+    return work_dir / f"{prefix}-cli-result.json", work_dir / f"{prefix}-cli-outcome.json"
 
 
 def _read_object(path: Path) -> dict[str, Any] | None:
@@ -208,7 +234,7 @@ def read_review(
         "outcome_sha256": sha(outcome_doc) if outcome_doc is not None else None,
         "verdict": receipt["verdict"], "coverage_complete": receipt["coverage_complete"],
         "feedback_coverage": feedback_coverage(feedback), "blocking_feedback": feedback,
-        "upstream_calls": budget.child_usage[-1],
+        "upstream_calls": budget.child_usage[-1], "allowance": budget.child_allowances[-1],
     })
     budget.check_settled_usage()
     summary = redact(str((result_doc or {}).get("summary") or ""))

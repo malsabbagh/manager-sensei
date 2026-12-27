@@ -137,6 +137,9 @@ def _fixture(base: Path, endpoint: str, *, overlay=None, max_calls=None, max_req
     args = [
         "workspace", "resume", "--sensei-dir", str(root), "--run-namespace", bound["run_namespace"],
         "--planner-config", str(config), "--clarifications", str(answers),
+        # The held draft used CFG. This recovery fixture deliberately switches
+        # to the loopback endpoint, timeout and run budget.
+        "--replan-changed-stages",
     ]
     if overlay:
         ov = base / "overlay.json"
@@ -315,6 +318,19 @@ class PlannerAttemptCrashTest(NativePlannerFixtureCase):
             self.assertEqual(data["calls_made"], 2)
             self.assertEqual(data["total_attempt_calls"], 5)
             self.assertEqual(server.counts, {"product": 3, "architect": 1, "tech_lead": 1})
+
+    def test_answer_cannot_silently_switch_to_the_loopback_route(self):
+        with TemporaryDirectory() as tmp, _LoopbackPlannerServer(_responses()) as server:
+            base = Path(tmp)
+            _, _, args = _fixture(base, server.endpoint)
+            args.remove("--replan-changed-stages")
+            held = _cli(*args, base=base)
+            self.assertEqual(held.returncode, 3, held.stdout + held.stderr)
+            self.assertEqual(json.loads(held.stdout)["error"]["code"], "planner_replay_context_changed")
+            self.assertEqual(server.counts, {})
+            resumed = _cli(*args, "--replan-changed-stages", base=base)
+            self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
+            self.assertEqual(server.counts, {"product": 1, "architect": 1, "tech_lead": 1})
 
     def test_accepted_repair_losing_response_holds_without_new_send(self):
         responses = _responses()

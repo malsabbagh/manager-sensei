@@ -64,6 +64,72 @@ class RehearsalRoutingTests(unittest.TestCase):
         self.assertEqual(budget.review_history[0]["upstream_calls"], 11)
         self.assertEqual(budget.remaining, 0)
 
+    def test_child_overrun_holds_even_when_manager_and_role_have_spare_capacity(self):
+        from manager_sensei.rehearsal_limits import ProviderBudget
+
+        budget = ProviderBudget(max_calls=10)
+        budget.role_limits["review"] = 3
+        budget.reserve_story(later_stories=1)
+        self.assertEqual(budget.review_budget(None)["max_calls"], 1)
+        budget.consume("review", "R1")
+        budget.record_child({"provider_calls": 2})
+        self.assertEqual(budget.remaining, 8)
+        with self.assertRaisesRegex(RuntimeError, "exceeded"):
+            budget.check_settled_usage()
+        self.assertEqual(budget.metrics([])["child_allowances"], [1])
+
+        # A within-limit multi-call report still consumes the role's share.
+        budget = ProviderBudget(max_calls=10)
+        budget.role_limits["review"] = 3
+        budget.consume("review", "R1")
+        budget.record_child({"provider_calls": 2})
+        budget.check_settled_usage()
+        self.assertEqual(budget.review_budget(None)["max_calls"], 1)
+        budget.consume("review", "R2")
+        budget.record_child({"provider_calls": 1})
+        budget.check_settled_usage()
+        with self.assertRaises(RuntimeError):
+            budget.consume("review", "R3")
+        self.assertEqual(budget.metrics([])["child_launches"], 2)
+
+    def test_each_review_launch_requires_its_own_result_and_outcome(self):
+        from types import SimpleNamespace
+        from test_native_receipt_adapters import _review_outcome, _review_result
+        from test_pilot_106 import _test_review_binding
+
+        for script, entry in (("examples/notes-rehearsal/stage2_driver.py", "_build_and_validate_review"),
+                              ("examples/pilot-106/run_pilot_106.py", "_run_review")):
+            with self.subTest(script=script), tempfile.TemporaryDirectory() as td:
+                module = _module(script)
+                diff = b"deterministic patch"
+                digest = module._sha256_bytes(diff)
+                inventory = {"diff_sha256": digest, "paths": ["src/app.py"], "hunks": [{"path": "src/app.py", "index": 0}]}
+                candidate = _review_outcome() | {"provider_calls": 1}
+                launches = []
+
+                def child(cmd, **kwargs):
+                    if "--output" in cmd:
+                        result, outcome = (Path(cmd[cmd.index(flag) + 1]) for flag in ("--output", "--outcome"))
+                        launches.append((result, outcome))
+                        if len(launches) in (1, 2):
+                            result.write_text(json.dumps(_review_result(comments=[])))
+                        if len(launches) in (1, 3):
+                            outcome.write_text(json.dumps(candidate))
+                    return SimpleNamespace(returncode=0, stdout=json.dumps({"inventory": inventory}), stderr="")
+
+                budget = module.ProviderBudget()
+                with patch.object(module, "_git", return_value=diff), patch.object(module, "_run_cmd", side_effect=child):
+                    for verdict in ("approved", "incomplete", "incomplete", "incomplete"):
+                        review = getattr(module, entry)(
+                            review_bin="review-sensei", repo=Path(td), base_sha=candidate["base_sha"],
+                            head_sha=candidate["head_sha"], diff_sha256=digest, policy_sha256="a" * 64,
+                            work_dir=Path(td), review_id="R-S1", live_llm=True,
+                            review=_test_review_binding("m"), budget=budget,
+                        )
+                        self.assertEqual(review["verdict"], verdict)
+                self.assertEqual(len({p for pair in launches for p in pair}), 8)
+                self.assertEqual(budget.metrics([])["child_upstream_calls"], [1, None, 1, None])
+
     def test_child_usage_is_not_inferred_from_launch_counts(self):
         for script in ("examples/notes-rehearsal/stage2_driver.py", "examples/pilot-106/run_pilot_106.py"):
             with self.subTest(script=script):
