@@ -61,13 +61,14 @@ class ReasoningRoutingTests(unittest.TestCase):
                 encoding="utf-8",
             )
             route = resolve_stage_routes({}, env={}, repository_root=path, require_credentials=False)["product"]
-            self.assertEqual(route.options.public_summary(), {
-                "reasoning": "off", "request_fields": {"reasoning_effort": "none"},
-            })
+            self.assertEqual(route.options.public_summary()["reasoning"], "off")
+            self.assertEqual(route.options.public_summary()["request_fields"], {"reasoning_effort": "none"})
+            self.assertEqual(route.options.capability_profile, "openai.chat.text.v1")
             config.write_text("schema: 1\nllm:\n  default: {provider: openai-compatible, model: gpt-5.1}\n",
                               encoding="utf-8")
             unset_route = resolve_stage_routes({}, env={}, repository_root=path, require_credentials=False)["product"]
-            self.assertEqual(unset_route.options.public_summary(), {})
+            self.assertEqual(unset_route.options.public_summary()["request_fields"], {})
+            self.assertIsNone(unset_route.options.reasoning)
             for selected, expected in ((route, "none"), (unset_route, None)):
                 body = b'{"choices":[{"message":{"content":"{}"}}]}'
                 with patch("urllib.request.urlopen", return_value=io.BytesIO(body)) as send:
@@ -106,8 +107,8 @@ class ReasoningRoutingTests(unittest.TestCase):
         self.assertEqual(wire["reasoning_effort"], "medium")
         self.assertEqual(wire["max_completion_tokens"], 2048)
         self.assertNotIn("max_tokens", wire)
-        route_native = self.resolve(invocation={"model": "gpt-5", "reasoning": "minimal"})["product"]
-        self.assertEqual(dict(route_native.options.request_fields), {"reasoning_effort": "minimal"})
+        route_native = self.resolve(invocation={"model": "gpt-6.3-astra", "reasoning": "xhigh"})["product"]
+        self.assertEqual(dict(route_native.options.request_fields), {"reasoning_effort": "xhigh"})
 
     def test_unsupported_options_never_dispatch_or_downgrade(self):
         cases = (

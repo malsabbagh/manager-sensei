@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .core import Refusal, load_bytes, parse, require
+from .provider_options import model_is_explicitly_incompatible
 
 _SCALAR_KEYS = ("provider", "model", "reasoning")
 _ROUTING_KEYS = frozenset((*_SCALAR_KEYS, "provider_options"))
@@ -209,24 +210,40 @@ def resolve_route_fields(
     route: dict[str, Any] = {}
     provenance: dict[str, str] = {}
     discarded_options: dict[str, str] = {}
+    tuple_bound: set[str] = set()
 
     def apply(layer: dict[str, Any], label: str, *, env_prefix: str | None = None) -> None:
-        if "provider" in layer and layer["provider"] != route.get("provider"):
+        if layer.get("provider") == "openai":
+            layer = {**layer, "provider": "openai-compatible"}
+        provider_changed = "provider" in layer and layer["provider"] != route.get("provider")
+        endpoint_changed = "endpoint" in layer and layer["endpoint"] != route.get("endpoint")
+        model_changed = "model" in layer and layer["model"] != route.get("model")
+        if provider_changed:
             # A lower-layer model and endpoint belong to its old provider.
             # Do not let a provider-only override redirect that old request.
             for key in ("model", "endpoint", "api_key_env", "allow_custom_endpoint"):
                 route.pop(key, None)
                 provenance.pop(key, None)
-        if any(key in layer and layer[key] != route.get(key) for key in ("model", "endpoint", "provider")):
+        if provider_changed or endpoint_changed or model_changed:
             # Route settings belong to one qualified provider/model/profile.
             # Changing that identity requires reasserting its options.
             for key in _MODEL_SCOPED_KEYS:
+                if key == "reasoning" and key not in tuple_bound and not (provider_changed or endpoint_changed):
+                    # Independent portable intent is not an old model-specific
+                    # setting. It may qualify for a replacement model.
+                    continue
+                tuple_bound.discard(key)
                 route.pop(key, None)
                 previous_source = provenance.pop(key, None)
                 if previous_source is not None:
                     discarded_options[key] = previous_source
         for key in layer:
             discarded_options.pop(key, None)
+        if "reasoning" in layer:
+            if {"provider", "model", "endpoint"} & set(layer):
+                tuple_bound.add("reasoning")
+            else:
+                tuple_bound.discard("reasoning")
         route.update(layer)
         for key in layer:
             if key in _ROUTING_KEYS:
@@ -252,9 +269,8 @@ def resolve_route_fields(
                 "unavailable_route", f"Configure an explicit {key} for live stage {tool}/{stage}.", 3)
     # A recognizable first-party OpenAI model name is not an Ollama model.
     # Unknown/custom IDs still go through the owning provider's validation.
-    if route["provider"] in ("local-ollama", "cloud-ollama"):
-        require(not re.match(r"^(gpt-[0-9]|o[1-9](?:-|$)|ft:gpt-[0-9])", route["model"], re.I),
-                "incompatible_model", f"Model is incompatible with the configured provider for {tool}/{stage}.", 3)
+    require(not model_is_explicitly_incompatible(route["provider"], route["model"]),
+            "incompatible_model", f"Model is incompatible with the configured provider for {tool}/{stage}.", 3)
     if discarded_options:
         route["discarded_route_options"] = discarded_options
     return route, provenance

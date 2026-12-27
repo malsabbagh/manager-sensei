@@ -15,7 +15,7 @@ from urllib.parse import urlparse
 
 from .core import COMMIT, HEX, Refusal, closed, require, sha
 from .llm_routing import load_repository_config, resolve_route_fields, validate_registered_stage_overrides
-from .provider_options import RouteOptions, resolve_route_options
+from .provider_options import RouteOptions, first_party_responses_endpoint, resolve_route_options
 
 PLANNER_CONFIG_SCHEMA = "sensei.manager.planner-config/1.0"
 PRODUCT_INPUT_SCHEMA = "sensei.manager.product-input/1.0"
@@ -461,12 +461,14 @@ def validate_effective_route(
         else:
             endpoint = spec["default_endpoint"]
     endpoint = _validate_endpoint(provider, str(endpoint), allow_custom_endpoint=allow_custom)
+    require(endpoint != first_party_responses_endpoint(), "unavailable_route",
+            f"Manager's planner transport uses Chat Completions, not Responses, at stage {stage!r}.", 3)
     for key in ("reasoning", "provider_options"):
         require(key not in effective or effective[key] is not None, "invalid_route_option",
                 f"Explicit {key} must not be null at stage {stage!r}.", 3)
     options = resolve_route_options(
         stage, provider, model,
-        first_party_openai=provider == "openai-compatible" and endpoint == OPENAI_FIRST_PARTY_ENDPOINT,
+        endpoint=endpoint,
         reasoning=effective.get("reasoning"), provider_options=effective.get("provider_options"),
     )
 

@@ -158,15 +158,17 @@ works if the selected adapter/model has a real off setting. In YAML, unquoted
 `off` remains text; boolean `false` is not a reasoning setting. Levels use exact
 capability mappings, not fuzzy model names or a fallback tier.
 
-For the first-party OpenAI Chat Completions adapter, this initial contract
-supports [`gpt-5.1`](https://developers.openai.com/api/docs/models/gpt-5.1)
-(`off` maps to `none`, plus `low`, `medium`, `high`) and
-[`gpt-5`](https://developers.openai.com/api/docs/models/gpt-5)
-(`minimal`, `low`, `medium`, `high`, but not `off`). Unsupported
-provider/endpoint/model combinations can still be selected without reasoning
-settings under their existing route contract; setting an unqualified option
-fails before a provider call. This contract does not assert account access or
-live model qualification.
+Manager consumes the same versioned, non-selecting provider capability
+metadata as the other Sensei CLIs. For Manager's first-party Chat Completions
+profile it explicitly admits [`gpt-6.2-sol`](https://developers.openai.com/api/docs/models/gpt-6.2-sol)
+at `medium` (shared minimum); [`gpt-6.3-astra`](https://developers.openai.com/api/docs/models/gpt-6.3-astra)
+at `low`, `medium`, `high`, or native `xhigh` but not `max`; and legacy
+[`gpt-5.1`](https://developers.openai.com/api/docs/models/gpt-5.1) at `off`
+(mapped to `none`), `low`, `medium`, or `high`. This transport does not use
+Responses or persistent reasoning. A model-only route does not acquire
+capability controls merely because its name is supplied. An unqualified
+reasoning option fails before a provider call; this metadata does not attest
+account access or a live provider result.
 
 Native settings are available in YAML or the invocation API only. At the
 selected scope, name only its provider and only adapter-declared settings:
@@ -182,16 +184,18 @@ llm:
           model: gpt-5.1
           reasoning: medium
           provider_options:
-            openai-compatible:
+            openai:
               max_completion_tokens: 4096
 ```
 
 The first-party adapter also accepts native `reasoning_effort` when supported by
 the exact model; it must agree with a simultaneously configured portable
 `reasoning` intent. A higher scope can replace the native option block.
-Changing provider, endpoint, or model clears lower-profile options; explain and
-reports identify discarded sources so the new route can explicitly reassert
-compatible settings. Effective options participate in the planner's frozen
+Changing provider, endpoint, or model clears lower tuple-bound options; explain
+and reports identify discarded sources. Standalone portable reasoning intent
+may carry over to a replacement model on the same adapter only if that model
+admits it. Explain and run evidence retain the actual profile and catalog digest
+for qualified settings. Effective options participate in the planner's frozen
 workflow identity. Existing pinned Review rehearsal child versions fail closed
 if asked to forward these settings; prefer a Manager-scoped override instead
 of a global reasoning setting in those rehearsals. Direct Manager planner/coder

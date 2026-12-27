@@ -1,0 +1,9 @@
+{
+  "schema": "sensei.manager.provider-model-compatibility/1",
+  "rules": [
+    {
+      "reject_for": ["cloud-ollama", "local-ollama"],
+      "model_pattern": "^(gpt-[0-9]|o[1-9](?:-|$)|ft:gpt-[0-9])"
+    }
+  ]
+}

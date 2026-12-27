@@ -17,3 +17,6 @@ manager-sensei = "manager_sensei.cli:main"
 
 [tool.setuptools]
 packages = ["manager_sensei"]
+
+[tool.setuptools.package-data]
+manager_sensei = ["data/*.json"]
