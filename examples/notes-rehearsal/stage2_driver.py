@@ -8,8 +8,8 @@ Coordinates the four installed peer CLIs without modifying ``manager_sensei/``:
 - ``manager-sensei`` (#79/#80 initiative journal, approvals, supersede, gates, offline readback)
 
 Never fabricates passes, never prints secret values, and always keeps
-``delivery_authorized: false``. Live LLM usage is capped by ``max_provider_calls``
-(default ``64``).
+``delivery_authorized: false``. Manager dispatches are capped by
+``max_provider_calls`` (default ``64``). Child usage is reconciled when reported.
 """
 from __future__ import annotations
 
@@ -36,11 +36,13 @@ if str(REPO_ROOT) not in sys.path:
 
 from manager_sensei.core import Refusal
 from manager_sensei.hosted_rehearsal import LiveRehearsal, ReviewInvocation, child_environment, redact_report
+from manager_sensei.rehearsal_limits import (
+    DEFAULT_MAX_PROVIDER_CALLS, STAGE2_RETRIES, ProviderBudget, feedback_coverage, read_review, require_approved_review,
+)
 from manager_sensei.rehearsal_routing import (
     RehearsalCoder, review_cli_route_args, route_evidence,
 )
 
-DEFAULT_MAX_PROVIDER_CALLS = 64
 QUALIFICATION_PLATFORM = "linux/amd64"
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
@@ -117,39 +119,11 @@ def _git(repo: Path, *args: str, binary: bool = False) -> Any:
     return proc.stdout if binary else proc.stdout.strip()
 
 
-def _parse_json_obj(raw: str) -> dict[str, Any]:
-    text = (raw or "").strip()
-    if not text:
-        return {}
-    try:
-        obj = json.loads(text)
-        return obj if isinstance(obj, dict) else {"value": obj}
-    except ValueError:
-        return {"raw_stdout": text[:4000]}
-
-
 def _pkg_version(name: str) -> str | None:
     try:
         return importlib.metadata.version(name)
     except importlib.metadata.PackageNotFoundError:
         return None
-
-
-class ProviderBudget:
-    """Hard cap on live LLM provider calls per Stage 2 CLI invocation."""
-
-    def __init__(self, max_calls: int = DEFAULT_MAX_PROVIDER_CALLS) -> None:
-        if type(max_calls) is not int or max_calls < 1:
-            raise ValueError("max_provider_calls must be a positive integer")
-        self.max_calls = max_calls
-        self.used = 0
-
-    def consume(self, label: str) -> None:
-        if self.used >= self.max_calls:
-            raise RuntimeError(
-                f"Provider call cap ({self.max_calls}) exhausted before {label}"
-            )
-        self.used += 1
 
 
 def _extract_python_code(text: str) -> str:
@@ -312,7 +286,7 @@ def _build_story_prompts(
             f"{context_src}```\n"
         )
     if review_feedback:
-        bullets = "\n".join(f"- {item}" for item in review_feedback[:8])
+        bullets = "\n".join(f"- {item}" for item in review_feedback)
         story_specific = (
             "- Preserve `created_at` on `ON CONFLICT(note_id) DO UPDATE` and update `updated_at`.\n"
             if story_id == "S1"
@@ -341,6 +315,7 @@ def _implement_story_files(
     coder: RehearsalCoder | None,
     budget: ProviderBudget,
     notes_app: Any,
+    current_files_override: dict[str, str] | None = None,
     review_feedback: list[str] | None = None,
     round_idx: int = 1,
     max_review_rounds: int = 3,
@@ -361,31 +336,17 @@ def _implement_story_files(
     check_fn = _run_dev_check_s1 if story_id == "S1" else _run_dev_check_s2
     context_rel = "src/storage/store.py" if story_id == "S1" else "src/storage/sqlite_store.py"
     context_src = (repo / context_rel).read_text(encoding="utf-8")
-    sys_prompt, base_user = _build_story_prompts(
-        story_id=story_id,
-        allowed_paths=allowed_paths,
-        context_src=context_src,
-        review_feedback=review_feedback,
-        round_idx=round_idx,
-        max_review_rounds=max_review_rounds,
-    )
 
-    last_err = ""
-    for attempt_idx in range(1, 4):
-        prompt = base_user if not last_err else (
-            f"{base_user}\nPrevious attempt failed verification with:\n{last_err}\nFix it."
+    def render(items: list[str], previous: dict[str, str] | None) -> tuple[str, str]:
+        system, user = _build_story_prompts(
+            story_id=story_id, allowed_paths=allowed_paths, context_src=context_src,
+            review_feedback=items, round_idx=round_idx, max_review_rounds=max_review_rounds,
         )
-        label = f"code-{story_id}-attempt-{attempt_idx}"
-        content, meta = coder.call(
-            system_prompt=sys_prompt, user_prompt=prompt,
-            before_send=lambda: budget.consume(label), label=label,
-        )
-        try:
-            files = _extract_json_files(content, allowed_paths)
-        except ValueError as exc:
-            last_err = str(exc)
-            attempts.append({"attempt": attempt_idx, "ok": False, "error": last_err, **meta})
-            continue
+        if previous is not None:
+            user += "\nPreserve earlier fixes in these current files:\n" + json.dumps(previous)
+        return system, user
+
+    def verify(files: dict[str, str]) -> tuple[bool, str]:
         backups: dict[str, str | None] = {}
         for rel, src in files.items():
             target = repo / rel
@@ -393,17 +354,22 @@ def _implement_story_files(
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(src, encoding="utf-8")
         ok, output = check_fn(repo)
-        attempts.append({"attempt": attempt_idx, "ok": ok, "error": None if ok else output[:500], **meta})
         if ok:
-            return files, "actual", attempts
+            return True, ""
         for rel, prev in backups.items():
             target = repo / rel
             if prev is None:
                 target.unlink(missing_ok=True)
             else:
                 target.write_text(prev, encoding="utf-8")
-        last_err = output[:1000]
-    raise RuntimeError(f"Live LLM implementation failed developer checks for {story_id}: {last_err}")
+        return False, output
+
+    files, attempts = coder.generate_files(
+        label=f"code-{story_id}-r{round_idx}", feedback=review_feedback or [], previous=current_files_override,
+        budget=budget, default_retries=STAGE2_RETRIES, render=render, decode=lambda raw: _extract_json_files(raw, allowed_paths),
+        verify=verify,
+    )
+    return files, "actual", attempts
 
 
 def _retain_blobs_in_code_store(
@@ -502,11 +468,7 @@ def _build_and_validate_review(
             "mode": "live" if live_llm else "fixture",
         },
         "policy_sha256": policy_sha256,
-        "budget": {
-            "max_calls": min(budget.max_calls, 100),
-            "max_retries": 0,
-            "timeout_seconds": 300,
-        },
+        "budget": budget.review_budget(review_route),
         "task_context_sha256": None,
     }
     req_path = _write_json(work_dir / f"{review_id}-request.json", req_envelope)
@@ -516,16 +478,18 @@ def _build_and_validate_review(
 
     findings: list[dict[str, Any]] = []
     blocking_feedback: list[str] = []
+    feedback_paths: list[str] = []
     exit_code = 0
     mode = "fixture"
     cli_calls = 0
     raw_review_summary = "deterministic offline review envelope"
-    child_result_present = False
+    native_import = None
     if live_llm:
         mode = "actual"
-        budget.consume(f"review-{review_id}")
+        budget.consume("review", f"review-{review_id}")
         cli_calls = 1
         out_json = work_dir / f"{review_id}-cli-result.json"
+        out_outcome = work_dir / f"{review_id}-cli-outcome.json"
         rev_proc = _run_cmd(
             [
                 review_bin,
@@ -535,46 +499,19 @@ def _build_and_validate_review(
                 "--head-sha", head_sha,
                 "--format", "json",
                 "--output", str(out_json),
+                "--outcome", str(out_outcome),
                 "--exit-semantics", "operational",
                 "--allow-unqualified-profile",
             ],
             cwd=repo,
             env=review.environment(),
-            timeout=300,
+            timeout=review_route.timeout_seconds,
         )
         exit_code = rev_proc.returncode
-        if out_json.is_file():
-            cli_doc = _parse_json_obj(out_json.read_text(encoding="utf-8"))
-            child_result_present = True
-            raw_review_summary = review.redact(str(cli_doc.get("summary") or ""))[:300]
-            if exit_code != 0 and not raw_review_summary:
-                raw_review_summary = review.redact(rev_proc.stderr or rev_proc.stdout)[:300]
-            for idx, cm in enumerate(cli_doc.get("comments") or []):
-                if not isinstance(cm, dict):
-                    continue
-                sev = str(cm.get("severity") or "medium").lower()
-                is_blocking = (
-                    bool(cm["blocking"])
-                    if "blocking" in cm
-                    else bool(cm.get("category") == "required_fix" or sev in ("critical", "high"))
-                )
-                cpath = str(cm.get("path") or (inventory["paths"][0] if inventory["paths"] else "unknown"))[:4096]
-                cline = cm.get("line")
-                cbody = review.redact(str(cm.get("body") or ""))[:600]
-                if is_blocking and cbody:
-                    loc = f"{cpath}:{cline}" if cline is not None else cpath
-                    blocking_feedback.append(f"{loc} [{sev}] {cbody}")
-                findings.append(
-                    {
-                        "fingerprint": str(cm.get("fingerprint") or f"{review_id}-{idx}")[:256],
-                        "path": cpath,
-                        "severity": sev[:32],
-                        "blocking": is_blocking,
-                        "status": "open" if is_blocking else "advisory",
-                    }
-                )
-        else:
-            raw_review_summary = review.redact(rev_proc.stderr or rev_proc.stdout)[:300]
+        native_import, raw_review_summary, findings, blocking_feedback, feedback_paths = read_review(
+            req_envelope, result=out_json, outcome=out_outcome, exit_code=exit_code,
+            budget=budget, redact=review.redact,
+        )
 
     result_obj = {
         "commit": head_sha,
@@ -583,6 +520,7 @@ def _build_and_validate_review(
         "inventory_diff_sha256": inventory["diff_sha256"],
         "mode": mode,
         "summary": raw_review_summary,
+        "feedback_sha256": feedback_coverage(blocking_feedback)["feedback_sha256"],
         "findings": findings,
     }
     outcome_obj = {
@@ -594,13 +532,15 @@ def _build_and_validate_review(
     result_bytes = _canonical_bytes(result_obj)
     outcome_bytes = _canonical_bytes(outcome_obj)
     unresolved_blocking = sum(1 for f in findings if f["blocking"] and f["status"] == "open")
-    if exit_code != 0 or (live_llm and not child_result_present):
-        coverage_complete = False
-        covered_paths: list[str] = []
-        covered_hunks = 0
-        ver_status = "incomplete"
-        verdict = "incomplete"
-        obligations = ["complete_coverage"]
+    if live_llm:
+        assert native_import is not None
+        unresolved_blocking = native_import["unresolved_blocking"]
+        verdict = native_import["verdict"]
+        coverage_complete = native_import["coverage_complete"] and verdict != "incomplete"
+        covered_paths = native_import["covered_paths"] if coverage_complete else []
+        covered_hunks = native_import["covered_hunks"] if coverage_complete else 0
+        ver_status = "verified" if coverage_complete else "incomplete"
+        obligations = [] if coverage_complete else ["complete_coverage"]
     else:
         coverage_complete = True
         covered_paths = list(inventory["paths"])
@@ -660,6 +600,8 @@ def _build_and_validate_review(
         "exit_code": exit_code,
         "unresolved_blocking": unresolved_blocking,
         "blocking_feedback": blocking_feedback,
+        "feedback_paths": feedback_paths,
+        "feedback_coverage": feedback_coverage(blocking_feedback),
         "covered_paths": covered_paths,
         "covered_hunks": covered_hunks,
         "request_sha256": res_envelope["request_sha256"],
@@ -926,11 +868,15 @@ def run_stage_2_live(
     work_dir: Path | None,
     manager_cmd: list[str],
     max_provider_calls: int = DEFAULT_MAX_PROVIDER_CALLS,
+    max_story_rounds: int = 3,
+    max_coder_request_bytes: int | None = None,
+    allow_feedback_batches: bool = False,
     live_llm: bool = False,
 ) -> tuple[dict[str, Any], int]:
     """Execute Stage 2 with real peers and an explicitly live or fixture route."""
     t_wall = time.monotonic()
-    budget = ProviderBudget(max_calls=max_provider_calls)
+    budget = ProviderBudget(max_calls=max_provider_calls, max_request_bytes=max_coder_request_bytes,
+                            allow_feedback_batches=allow_feedback_batches)
     use_live = live_llm
     try:
         run = LiveRehearsal("stage2", REPO_ROOT) if use_live else None
@@ -942,6 +888,8 @@ def run_stage_2_live(
             "metrics": {"provider_calls": 0, "max_provider_calls": max_provider_calls},
         }, 3
     routes = run.plan.routes if run else None
+    if routes:
+        budget.configure(routes.coder, routes.review, story_rounds=max_story_rounds)
     coder = run.coder if run else None
     review = run.review if run else None
     redact = run.redact if run else redact_report
@@ -1013,17 +961,20 @@ def run_stage_2_live(
         }
         ev_mode = "actual" if use_live else "fixture"
 
-        max_review_rounds = 3 if use_live else 1
+        max_review_rounds = max_story_rounds if use_live else 1
         for story_id, allowed_paths, check_id, criterion in (
             ("S1", ["src/storage/sqlite_store.py"], "CHK-store-unit", "C-store"),
             ("S2", ["src/service/app.py", "src/browser/ui.py"], "CHK-save-unit", "C-save"),
         ):
             review_feedback: list[str] | None = None
             all_llm_attempts: list[dict[str, Any]] = []
+            previous_files = None
             final_rev: dict[str, Any] | None = None
             final_entry: dict[str, Any] | None = None
             final_commit = prev_commit
             for round_idx in range(1, max_review_rounds + 1):
+                if use_live:
+                    budget.reserve_story(later_stories=int(story_id == "S1"))
                 if round_idx > 1:
                     _git(repo, "reset", "--hard", prev_commit)
                     _git(repo, "clean", "-fd")
@@ -1065,6 +1016,7 @@ def run_stage_2_live(
                     coder=coder,
                     budget=budget,
                     notes_app=notes_app,
+                    current_files_override=previous_files,
                     review_feedback=review_feedback,
                     round_idx=round_idx,
                     max_review_rounds=max_review_rounds,
@@ -1181,10 +1133,13 @@ def run_stage_2_live(
                     break
                 if rev["verdict"] == "changes_requested" and rev.get("blocking_feedback"):
                     review_feedback = rev["blocking_feedback"]
+                    previous_files = files
                 else:
                     break
 
             assert final_rev is not None and final_entry is not None
+            if use_live:
+                require_approved_review(final_rev)
             reviews[f"R-{story_id}"] = {k: v for k, v in final_rev.items() if not k.endswith("_bytes")}
             story_results[story_id] = final_entry
             commits["A" if story_id == "S1" else "B"] = final_commit
@@ -1205,6 +1160,8 @@ def run_stage_2_live(
             review=review,
             budget=budget,
         )
+        if use_live:
+            require_approved_review(rev3)
         reviews["R-int-OB"] = {
             **{k: v for k, v in rev3.items() if not k.endswith("_bytes")},
             "settlement_target": None,
@@ -1296,8 +1253,7 @@ def run_stage_2_live(
             "qa_matrix": {"O": qa_o, "B": qa_b, "faulty_memory": qa_bad, "B_landed": qa_land},
             "cleanup": {"disposable_repo_deleted": not repo.exists(), "status": "resolved"},
             "metrics": {
-                "provider_calls": budget.used,
-                "max_provider_calls": budget.max_calls,
+                **budget.metrics(coder.attempts if coder else []),
                 "wall_seconds": round(time.monotonic() - t_wall, 3),
                 "regressions_caught": int(qa_bad["verdict"] == "failed"),
                 "qa_ok": qa_ok,
@@ -1309,7 +1265,7 @@ def run_stage_2_live(
     except Exception as exc:
         return redact({
             "stage": 2,
-            "stage2_status": "failed_error",
+            "stage2_status": "held" if isinstance(exc, Refusal) else "failed_error",
             "recorded_at": _now_iso(),
             "delivery_authorized": False,
             "fabricated_passes": 0,
@@ -1317,11 +1273,10 @@ def run_stage_2_live(
             **(run.receipt() if run else {}),
             **({"coder_invocations": coder.attempts} if coder else {}),
             "metrics": {
-                "provider_calls": budget.used,
-                "max_provider_calls": budget.max_calls,
+                **budget.metrics(coder.attempts if coder else []),
                 "wall_seconds": round(time.monotonic() - t_wall, 3),
             },
-        }), 1
+        }), (3 if isinstance(exc, Refusal) else 1)
     finally:
         if owned is not None:
             owned.cleanup()

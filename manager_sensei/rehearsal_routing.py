@@ -7,14 +7,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from .core import Refusal, require
-from .llm_routing import load_repository_config, load_route_yaml, resolve_route_fields
+from .core import MAX_BYTES, Refusal, canonical, require, sha
+from .llm_routing import load_repository_config, load_route_yaml, resolve_call_pool, resolve_route_fields
 from .planner_contracts import (
     OPENAI_FIRST_PARTY_ENDPOINT, SUPPORTED_PROVIDERS, PlannerBudget, ResolvedStageRoute,
     validate_effective_route,
 )
-from .planner_transport import StageTransport
+from .planner_transport import StageTransport, _build_request_body
 from .privacy_sanitizer import SanitizerSession
+from .rehearsal_limits import ProviderBudget, feedback_coverage
 
 _REHEARSAL_STAGES = {"stage2-coder": "REVIEWSENSEI_CLOUD_MODEL", "pilot-106-coder": "PILOT_106_MODEL"}
 # The pinned Review children and direct rehearsal bridges support these two
@@ -124,8 +125,11 @@ def plan_rehearsal_routes(
         legacy_stage_model="REVIEWSENSEI_MODEL",
         legacy_stage_provider="REVIEWSENSEI_PROVIDER",
     )
-    require(not ({"reasoning", "provider_options"} & set(review)), "unsupported_route_option",
-            "The pinned Review rehearsal child cannot preserve the requested reasoning/native options.", 3)
+    require(not ({"reasoning", "provider_options", "max_output_tokens"} & set(review))
+            and not review.get("max_retries"), "unsupported_route_option",
+            "The pinned Review child cannot apply reasoning, output options or additional retries.", 3)
+    require(float(review.get("timeout_seconds", 300)).is_integer(), "invalid_route_option",
+            "The Review envelope requires a whole-second timeout.", 3)
     for label, route in ((stage, coder), ("review/primary", review)):
         require(route["provider"] in _REHEARSAL_PROVIDERS, "unavailable_route",
                 f"The pinned rehearsal transport does not support the configured provider for {label}.", 3)
@@ -133,7 +137,9 @@ def plan_rehearsal_routes(
                 "unavailable_route", f"The pinned rehearsal route for {label} requires the qualified first-party endpoint.", 3)
     # Preserve the current 180-second coder and 300-second Review boundaries.
     # This budget supplies validation settings, not a second charge ledger.
-    code_limits = PlannerBudget(max_total_seconds=180, stage_timeout_seconds=180)
+    pool, source = resolve_call_pool("manager", {}, shared, os.environ if env is None else env, None)
+    code_limits = PlannerBudget(max_total_seconds=180, stage_timeout_seconds=180,
+                                requested_max_calls=pool, requested_calls_source=source)
     return RehearsalRoutes(
         validate_effective_route(stage, coder, coder_sources, budget=code_limits, env=env, require_credentials=False),
         validate_effective_route(
@@ -154,6 +160,10 @@ def route_evidence(route: ResolvedStageRoute, tool: str) -> dict[str, Any]:
         "protocol": route.protocol,
         "endpoint": route.endpoint,
         "timeout_seconds": route.timeout_seconds,
+        "requested_timeout_seconds": route.requested_timeout_seconds,
+        "max_output_tokens": route.options.max_output_tokens,
+        "max_calls": route.max_calls, "run_max_calls": route.run_max_calls,
+        "max_retries": route.max_retries,
         **route.options.public_summary(),
         **({"discarded_route_options": dict(route.discarded_route_options)} if route.discarded_route_options else {}),
     }
@@ -176,14 +186,7 @@ class RehearsalCoder:
         self.sanitizer = SanitizerSession()
         self.attempts: list[dict[str, Any]] = []
 
-    def call(
-        self,
-        *,
-        system_prompt: str,
-        user_prompt: str,
-        before_send: Callable[[], None],
-        label: str,
-    ) -> tuple[str, dict[str, Any]]:
+    def _packet(self, system_prompt: str, user_prompt: str):
         packet, receipt = self.sanitizer.sanitize_outbound_packet(
             system_prompt=system_prompt, method_guidance=None,
             envelope={"user_prompt": user_prompt}, call_path=self.route.stage,
@@ -192,15 +195,42 @@ class RehearsalCoder:
             {"role": "system", "content": packet["system_prompt"]},
             {"role": "user", "content": packet["envelope"]["user_prompt"]},
         ]
-        before_send()
-        started = time.monotonic()
+        body = _build_request_body(self.route, messages)
+        return messages, receipt, len(canonical(body)), sha(body)
+
+    def call(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        before_send: Callable[[], None],
+        label: str,
+        max_request_bytes: int | None = None,
+        coverage: dict[str, Any] | None = None,
+    ) -> tuple[str, dict[str, Any]]:
+        messages, receipt, size, digest = self._packet(system_prompt, user_prompt)
+        require(max_request_bytes is None or size <= max_request_bytes, "budget_exceeded",
+                f"Coder request needs {size} bytes, limit {max_request_bytes}. No dispatch.", 3)
         evidence = {
             **route_evidence(self.route, "manager"), "label": label,
             "requested_model": self.route.model, "sanitization": receipt,
+            "request_sha256": digest, "request_bytes": size, "max_request_bytes": max_request_bytes,
+            "max_response_bytes": MAX_BYTES, "coverage": coverage,
         }
+        before_send()
+        started = time.monotonic()
         self.attempts.append(evidence)
         try:
-            result = self.transport.call(self.route, messages, max_response_bytes=1 << 20)
+            result = self.transport.call(self.route, messages, max_response_bytes=MAX_BYTES)
+            evidence.update(result.evidence())
+            evidence["attempt_sha256"] = sha({
+                "route": route_evidence(self.route, "manager"), "label": label, "request": digest,
+                "response": evidence["response_sha256"], "finish": evidence["finish_reason"],
+                "coverage": coverage, "max_request_bytes": max_request_bytes, "max_response_bytes": MAX_BYTES,
+            })
+            result.require_complete(self.route.stage)
+            require(time.monotonic() - started <= self.route.timeout_seconds, "budget_exceeded",
+                    "Coder response arrived after the dispatch deadline.", 3)
         except Refusal as exc:
             evidence.update(status="failed", error_code=exc.code, elapsed_ms=round((time.monotonic() - started) * 1000))
             raise
@@ -220,3 +250,94 @@ class RehearsalCoder:
             "cost_usd": result.cost_usd,
         })
         return result.text, evidence
+
+    def generate_files(
+        self, *, label: str, feedback: list[str], budget: ProviderBudget, default_retries: int,
+        render: Callable[[list[str], dict[str, str] | None], tuple[str, str]],
+        decode: Callable[[str], dict[str, str]],
+        verify: Callable[[dict[str, str]], tuple[bool, str]] | None = None,
+        previous: dict[str, str] | None = None,
+    ) -> tuple[dict[str, str], list[dict[str, Any]]]:
+        """Fit complete findings into the existing attempt pool. Keep partial files in memory."""
+        retries = self.route.max_retries if self.route.max_retries is not None else default_retries
+        allowance = min(1 + retries, budget.max_calls)
+        attempts: list[dict[str, Any]] = []
+        start, error = 0, ""
+
+        def prompts(first: int, end: int) -> tuple[str, str]:
+            system, user = render(feedback[first:end], previous)
+            if error:
+                user += f"\nPrevious attempt failed verification:\n{error}\nFix it."
+            return system, user
+
+        def fits(first: int, end: int) -> bool:
+            limit = budget.max_request_bytes
+            return limit is None or self._packet(*prompts(first, end))[2] <= limit
+
+        def partition(first: int) -> list[int]:
+            # Recompute after each replacement. The previous candidate is
+            # mandatory context and can change the next packet's capacity.
+            if fits(first, len(feedback)):
+                return [len(feedback)]
+            require(first < len(feedback), "budget_exceeded",
+                    "The full source and instructions exceed the configured coder request limit.", 3)
+            ends = []
+            while first < len(feedback):
+                left, right = first, len(feedback)
+                while left < right:
+                    mid = (left + right + 1) // 2
+                    if fits(first, mid):
+                        left = mid
+                    else:
+                        right = mid - 1
+                require(left > first, "feedback_item_too_large",
+                        f"Complete finding {first + 1} cannot fit with the required source. No partial send.", 3)
+                ends.append(left)
+                first = left
+            return ends
+
+        for number in range(1, allowance + 1):
+            budget.hold = feedback_coverage(feedback, 0, start)
+            budget.hold["pending_ids"] = feedback_coverage(feedback, start)["ids"]
+            ends = partition(start)
+            require(len(ends) == 1 or budget.allow_feedback_batches, "feedback_continuation_required",
+                    f"Complete feedback needs {len(ends)} batches. Explicitly allow continuation or enlarge the packet.", 3)
+            require(len(ends) <= allowance - number + 1, "budget_exceeded",
+                    "Whole feedback batches would exceed the remaining coder attempts.", 3)
+            try:
+                budget.require_coder_capacity(len(ends))
+            except RuntimeError as exc:
+                raise Refusal("budget_exceeded", str(exc), 3) from exc
+            end = ends[0]
+            system, user = prompts(start, end)
+            coverage = feedback_coverage(feedback, start, end)
+            coverage.update(max_manager_dispatches=budget.max_calls, round_attempts=allowance,
+                            remaining_dispatches=budget.remaining, reserved_coders=budget.future_code,
+                            reserved_reviews=budget.future_review)
+            name = f"{label}-a{number}"
+            raw, meta = self.call(
+                system_prompt=system, user_prompt=user, before_send=lambda: budget.consume("code", name),
+                label=name, max_request_bytes=budget.max_request_bytes, coverage=coverage,
+            )
+            attempts.append(meta)
+            meta.update(attempt=number, previous_candidate_sha256=sha(previous) if previous is not None else None)
+            try:
+                files = decode(raw)
+            except (ValueError, SyntaxError) as exc:
+                error = str(exc)
+                meta.update(ok=False, error_sha256=sha(error))
+                continue
+            meta["candidate_sha256"] = sha(files)
+            if end < len(feedback):
+                previous, start, error = files, end, ""
+                meta.update(ok=True, final_candidate=False)
+                continue
+            ok, error = verify(files) if verify else (True, "")
+            meta.update(ok=ok, final_candidate=ok)
+            if ok:
+                budget.hold = None
+                return files, attempts
+            previous = files
+            meta["error_sha256"] = sha(error)
+        raise Refusal("coder_attempts_exhausted", f"Coder attempts exhausted for {label}, "
+                      f"last diagnostic SHA-256 {sha(error)}.", 3)

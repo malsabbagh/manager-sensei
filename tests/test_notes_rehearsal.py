@@ -673,7 +673,7 @@ _, rem_s2 = dmod._build_story_prompts(
 )
 assert "Bounded remediation revision 2 of 3" in rem_s2
 assert "finding-0" in rem_s2 and "finding-7" in rem_s2
-assert "finding-8" not in rem_s2
+assert all(f"finding-{i}" in rem_s2 for i in range(12))
 assert "strictly production code" in rem_s2
 assert "strictly non-`:memory:`" in rem_s2
 print("STAGE2_PROMPTS_OK")

@@ -30,6 +30,194 @@ def _module(relative: str):
 
 
 class RehearsalRoutingTests(unittest.TestCase):
+    def test_round_limits_and_reconciliation_hold_preserve_review_evidence(self):
+        from manager_sensei.rehearsal_limits import ProviderBudget, read_review
+        from test_native_receipt_adapters import _review_outcome, _review_result
+
+        routes = resolve_rehearsal_routes("pilot-106-coder", ROOT, env={
+            "OLLAMA_API_KEY": "symbolic", "SENSEI_MANAGER_MAX_CALLS": "10",
+            "SENSEI_MANAGER_PILOT_106_CODER_MAX_RETRIES": "0", "SENSEI_REVIEW_PRIMARY_MAX_CALLS": "3",
+        })
+        budget = ProviderBudget(max_calls=16)
+        budget.configure(routes.coder, routes.review, story_rounds=2, integrated_reworks=1)
+        budget.reserve_story(later_stories=1)
+        self.assertEqual(budget.max_calls, 10)
+        self.assertEqual(budget.review_budget(routes.review)["max_calls"], 1)
+        graph = budget.metrics([])["rehearsal_graph"]
+        self.assertEqual((graph["story_rounds"], graph["integrated_reworks"], graph["coder_attempts_per_round"]),
+                         (2, 1, 1))
+        self.assertEqual(graph["max_dispatches_before_limits"], 14)
+        budget.consume("review", "review-1")
+        outcome = _review_outcome() | {"provider_calls": 11}
+        with tempfile.TemporaryDirectory() as td:
+            result_path = Path(td) / "result"
+            outcome_path = Path(td) / "outcome"
+            result_path.write_text(json.dumps(_review_result()))
+            outcome_path.write_text(json.dumps(outcome))
+            request = {
+                "request_id": "review-1",
+                "candidate": {"base_sha": outcome["base_sha"], "head_sha": outcome["head_sha"], "diff_sha256": "c" * 64},
+                "inventory": {"paths": ["src/app.py"], "hunks": [{"path": "src/app.py", "index": 0}]},
+            }
+            with self.assertRaisesRegex(RuntimeError, "exceeded"):
+                read_review(request, result=result_path, outcome=outcome_path, exit_code=0, budget=budget, redact=str)
+        self.assertEqual(budget.review_history[0]["upstream_calls"], 11)
+        self.assertEqual(budget.remaining, 0)
+
+    def test_child_usage_is_not_inferred_from_launch_counts(self):
+        for script in ("examples/notes-rehearsal/stage2_driver.py", "examples/pilot-106/run_pilot_106.py"):
+            with self.subTest(script=script):
+                budget = _module(script).ProviderBudget(max_calls=8)
+                budget.consume("code", "direct")
+                budget.consume("review", "review-1")
+                budget.record_child({"provider_calls": 3})
+                self.assertEqual(budget.remaining, 4)
+                self.assertEqual(budget.review_budget(None)["max_calls"], 4)
+                budget.consume("review", "review-2")
+                budget.record_child({})
+                metrics = budget.metrics([{"response_bytes": 47}])
+                self.assertEqual(metrics["provider_calls"], 3)
+                self.assertEqual(metrics["direct_attempts"], 1)
+                self.assertEqual(metrics["child_launches"], 2)
+                self.assertEqual(metrics["known_upstream_calls"], 4)
+                self.assertEqual(metrics["children_with_unknown_usage"], 1)
+                self.assertIsNone(metrics["upstream_calls"])
+                with self.assertRaises(RuntimeError):
+                    budget.reserve_story(later_stories=1)
+                self.assertEqual(budget.used, 3)
+
+    def test_stage2_requires_real_coverage_and_allows_explicit_zero_findings(self):
+        from types import SimpleNamespace
+        from test_native_receipt_adapters import _review_outcome, _review_result
+        from test_pilot_106 import _test_review_binding
+
+        stage = _module("examples/notes-rehearsal/stage2_driver.py")
+        diff = b"deterministic patch"
+        digest = stage._sha256_bytes(diff)
+        inventory = {"diff_sha256": digest, "paths": ["src/app.py"], "hunks": [{"path": "src/app.py", "index": 0}]}
+        candidate = _review_outcome()
+        body = "a" * 800 + " final condition"
+        blockers = [{"path": "src/app.py", "line": i, "severity": "high", "body": body} for i in range(12)]
+        for document, verdict in (
+            (_review_result(comments=[]), "approved"),
+            (_review_result(comments=blockers), "changes_requested"),
+            (_review_result(include_coverage=False), "incomplete"),
+            (_review_result(fully_reviewed=False), "incomplete"),
+            (_review_result() | {"comments": None}, "incomplete"),
+            (None, "incomplete"),
+        ):
+            with self.subTest(verdict=verdict), tempfile.TemporaryDirectory() as td:
+                def child(cmd, **kwargs):
+                    if "--output" in cmd:
+                        if document is not None:
+                            Path(cmd[cmd.index("--output") + 1]).write_text(json.dumps(document))
+                        Path(cmd[cmd.index("--outcome") + 1]).write_text(json.dumps(candidate | {"provider_calls": 2}))
+                    return SimpleNamespace(returncode=0, stdout=json.dumps({"inventory": inventory}), stderr="")
+
+                budget = stage.ProviderBudget()
+                with patch.object(stage, "_git", return_value=diff), patch.object(stage, "_run_cmd", side_effect=child):
+                    review = stage._build_and_validate_review(
+                        review_bin="review-sensei", repo=Path(td), base_sha=candidate["base_sha"],
+                        head_sha=candidate["head_sha"], diff_sha256=digest, policy_sha256="a" * 64,
+                        work_dir=Path(td), review_id="R-S1", live_llm=True,
+                        review=_test_review_binding("m"), budget=budget,
+                    )
+                self.assertEqual(review["verdict"], verdict)
+                self.assertEqual(budget.metrics([])["upstream_calls"], 2)
+                if verdict == "changes_requested":
+                    self.assertEqual(review["feedback_coverage"]["total"], 12)
+                    self.assertIn("final condition", review["blocking_feedback"][-1])
+
+    def test_stage2_repair_includes_failed_candidate_and_full_check_diagnostic(self):
+        from test_planner_orchestrator import ScriptedTransport
+
+        stage = _module("examples/notes-rehearsal/stage2_driver.py")
+        routes = resolve_rehearsal_routes("stage2-coder", ROOT, env={"OLLAMA_API_KEY": "symbolic"})
+        target = "src/storage/sqlite_store.py"
+        tx = ScriptedTransport([{target: "failed_candidate = 1"}, {target: "fixed = 1"}])
+        coder = RehearsalCoder(routes.coder, tx)
+        budget = stage.ProviderBudget(max_calls=6)
+        budget.configure(routes.coder, routes.review)
+        budget.reserve_story(later_stories=1)
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "src/storage").mkdir(parents=True)
+            (repo / "src/storage/store.py").write_text("class NoteStore: pass")
+            diagnostic = "analysis " * 240 + " REQUIRED_TAIL"
+            with patch.object(stage, "_run_dev_check_s1", side_effect=[(False, diagnostic), (True, "")]):
+                files, _, attempts = stage._implement_story_files(
+                    story_id="S1", repo=repo, allowed_paths=[target], live_llm=True,
+                    coder=coder, budget=budget, notes_app=None,
+                )
+            self.assertEqual((repo / target).read_text(), files[target])
+        prompt = tx.calls[-1]["messages"][1]["content"]
+        self.assertIn("REQUIRED_TAIL", prompt)
+        self.assertIn("failed_candidate", prompt)
+        self.assertEqual(attempts[0]["candidate_sha256"], attempts[1]["previous_candidate_sha256"])
+        self.assertEqual([a["ok"] for a in attempts], [False, True])
+        self.assertEqual(budget.remaining, 4)
+
+    def test_coder_holds_on_length_even_if_json_parses_and_reports_wire_usage(self):
+        env = {"SENSEI_MANAGER_PROVIDER": "cloud-ollama", "SENSEI_MANAGER_MODEL": "code-fixture",
+               "OLLAMA_API_KEY": "symbolic-ollama"}
+        routes = resolve_rehearsal_routes("stage2-coder", ROOT, env=env)
+        coder = RehearsalCoder(routes.coder, HttpStageTransport(env=env))
+        reply = b'{"message":{"content":"{}"},"done_reason":"length","eval_count":50}'
+        with patch("urllib.request.urlopen", return_value=io.BytesIO(reply)) as send, self.assertRaises(Refusal):
+            coder.call(system_prompt="Return files", user_prompt="Fix", before_send=lambda: None, label="one")
+        send.assert_called_once()
+        attempt, = coder.attempts
+        self.assertEqual(attempt["finish_reason"], "length")
+        self.assertEqual(attempt["response_bytes"], len(reply))
+        self.assertEqual(attempt["usage"]["completion_tokens"], 50)
+        self.assertEqual(attempt["status"], "failed")
+
+    def test_whole_finding_batches_bind_prior_files_ids_coverage_and_continuation(self):
+        from manager_sensei.rehearsal_limits import ProviderBudget
+        from test_planner_orchestrator import ScriptedTransport
+
+        routes = resolve_rehearsal_routes("stage2-coder", ROOT, env={"OLLAMA_API_KEY": "symbolic"})
+        feedback = ["α" * 500 + " FIRST_END", "β" * 500 + " SECOND_END"]
+
+        def render(items, previous):
+            return "Return complete files", "Replace " + json.dumps(previous) + "\n" + "\n".join(items)
+
+        tx = ScriptedTransport([{"f": "first-file"}, {"f": "second-file"}])
+        coder = RehearsalCoder(routes.coder, tx)
+        for capacity, allowed, slots, reason in (
+            (1500, False, 3, "feedback_continuation_required"),
+            (500, True, 3, "feedback_item_too_large"),
+            (1500, True, 1, "budget_exceeded"),
+        ):
+            with self.subTest(reason=reason):
+                budget = ProviderBudget(max_calls=slots, max_request_bytes=capacity, allow_feedback_batches=allowed)
+                with self.assertRaises(Refusal) as caught:
+                    coder.generate_files(label="story", feedback=feedback, budget=budget, default_retries=2,
+                                         render=render, decode=json.loads)
+                self.assertEqual(caught.exception.code, reason)
+                self.assertEqual((budget.used, len(tx.calls)), (0, 0))
+                self.assertEqual(budget.hold["continuation"], 0)
+                self.assertEqual(budget.hold["total"], 2)
+                self.assertEqual(len(budget.hold["pending_ids"]), 2)
+
+        budget = ProviderBudget(max_calls=2, max_request_bytes=1500, allow_feedback_batches=True)
+        files, attempts = coder.generate_files(label="story", feedback=feedback, budget=budget, default_retries=2,
+                                               render=render, decode=json.loads)
+        self.assertEqual(files, {"f": "second-file"})
+        self.assertEqual(budget.used, 2)
+        one, two = [c["messages"][1]["content"] for c in tx.calls]
+        self.assertIn("FIRST_END", one)
+        self.assertNotIn("SECOND_END", one)
+        self.assertIn("SECOND_END", two)
+        self.assertIn("first-file", two)
+        a, b = attempts
+        self.assertEqual(a["coverage"]["continuation"], 1)
+        self.assertIsNone(b["coverage"]["continuation"])
+        self.assertEqual(a["coverage"]["feedback_sha256"], b["coverage"]["feedback_sha256"])
+        self.assertNotEqual(a["coverage"]["ids"], b["coverage"]["ids"])
+        self.assertEqual(a["candidate_sha256"], b["previous_candidate_sha256"])
+        self.assertTrue(all(r["request_bytes"] <= 1500 and r["attempt_sha256"] for r in attempts))
+
     def test_example_import_does_not_expose_checkout_to_installed_tests(self):
         isolated = [p for p in sys.path if p != str(ROOT)]
         with patch.object(sys, "path", isolated.copy()):

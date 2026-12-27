@@ -758,6 +758,9 @@ def run_stage_2(
     manager_cmd: list[str] | None = None,
     *,
     max_provider_calls: int = 64,
+    max_story_rounds: int = 3,
+    max_coder_request_bytes: int | None = None,
+    allow_feedback_batches: bool = False,
     live_llm: bool = False,
 ) -> tuple[dict[str, Any], int]:
     """Stage 2 prerequisite probe + live execution when all peer prerequisites are qualified."""
@@ -816,6 +819,8 @@ def run_stage_2(
         work_dir=work_dir,
         manager_cmd=cmd,
         max_provider_calls=max_provider_calls,
+        max_story_rounds=max_story_rounds, max_coder_request_bytes=max_coder_request_bytes,
+        allow_feedback_batches=allow_feedback_batches,
         live_llm=live_llm,
     )
 
@@ -827,6 +832,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--manager-cmd")
     parser.add_argument("--output")
     parser.add_argument("--max-provider-calls", type=int, default=64)
+    parser.add_argument("--max-story-rounds", type=int, help="Maximum Stage 2 rounds per story, including the first (default 3).")
+    parser.add_argument("--max-coder-request-bytes", type=int, help="Local limit on the serialized coder request.")
+    parser.add_argument("--allow-feedback-batches", action="store_true",
+                        help="Allow whole-finding continuation within the existing attempt and call ceilings.")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--live-llm", dest="live_llm", action="store_true", default=None,
                       help="Explicitly enable live Stage 2 provider calls.")
@@ -837,6 +846,13 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("Stage 2 requires --live-llm or --no-live-llm")
     if args.stage == 1 and args.live_llm:
         parser.error("Stage 1 is deterministic and cannot use --live-llm")
+    if args.max_coder_request_bytes is not None and args.max_coder_request_bytes < 1:
+        parser.error("--max-coder-request-bytes must be >= 1")
+    if args.max_story_rounds is not None and args.max_story_rounds < 1:
+        parser.error("--max-story-rounds must be >= 1")
+    if args.stage == 1 and (args.allow_feedback_batches or args.max_coder_request_bytes is not None
+                            or args.max_story_rounds is not None):
+        parser.error("Coder settings are specific to Stage 2")
     if args.max_provider_calls < 1:
         parser.error("--max-provider-calls must be >= 1")
     wdir = Path(args.work_dir) if args.work_dir else None
@@ -845,7 +861,9 @@ def main(argv: list[str] | None = None) -> int:
         result, code = run_stage_1(wdir, mcmd)
     else:
         result, code = run_stage_2(
-            wdir, mcmd, max_provider_calls=args.max_provider_calls, live_llm=args.live_llm
+            wdir, mcmd, max_provider_calls=args.max_provider_calls, live_llm=args.live_llm,
+            max_coder_request_bytes=args.max_coder_request_bytes,
+            allow_feedback_batches=args.allow_feedback_batches, max_story_rounds=args.max_story_rounds or 3,
         )
     encoded = json.dumps(result, indent=2, sort_keys=True) + "\n"
     if args.output:

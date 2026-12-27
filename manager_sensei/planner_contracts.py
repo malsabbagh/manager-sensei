@@ -166,6 +166,7 @@ class ResolvedStageRoute:
     options: RouteOptions = field(default_factory=RouteOptions)
     discarded_route_options: tuple[tuple[str, str], ...] = ()
     requested_timeout_seconds: float | None = None
+    run_max_calls: int | None = None
     max_calls: int | None = None
     max_retries: int | None = None
 
@@ -630,6 +631,7 @@ def validate_effective_route(
         api_key_env=api_key_env,
         timeout_seconds=min(float(timeout), budget.max_total_seconds),
         requested_timeout_seconds=effective.get("timeout_seconds"),
+        run_max_calls=budget.requested_max_calls,
         max_calls=effective.get("max_calls"),
         max_retries=effective.get("max_retries"),
         overridden=overridden,
