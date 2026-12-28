@@ -100,8 +100,14 @@ the same absolute deadline through request setup, name resolution and
 every candidate address. Numeric endpoints need no lookup. For a hostname,
 a short-lived isolated resolver receives only the host and port. Manager
 stops and reaps it if the window expires. A timeout before any connection
-is established consumes no call or byte allowance. Once a send is uncertain,
-Manager keeps its charge and holds for reconciliation.
+is established consumes no call or byte allowance. After a connection
+opens, a timeout while writing headers or the body can leave delivery
+uncertain. Manager keeps that charge and holds for reconciliation.
+
+Optional advice can yield a call slot before dispatch when mandatory stages
+need the remaining capacity. After dispatch, an oversized or late response
+holds the plan with `budget_exceeded` even for optional advice. Manager
+records the observed bytes and completion evidence before raising the hold.
 
 Each socket read uses the time still available, including reads within a
 single header line, chunk size or trailer. A stream of small fragments

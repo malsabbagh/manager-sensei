@@ -265,6 +265,33 @@ class TestPlannerOrchestrator(NativePlannerFixtureCase):
         self.assertIn('"max_handoffs":16', tx.calls[-1]["messages"][-1]["content"].replace(" ", ""))
         self.assertIn('"max_stories":1', tx.calls[-1]["messages"][-1]["content"].replace(" ", ""))
 
+    def test_one_criterion_compiles_at_the_advertised_minimum(self) -> None:
+        req = _request(slice_mode="single_story", max_handoffs=6,
+                       limits={"max_obligations": 4, "max_profiles": 4, "max_criteria": 1})
+        brief = _pm_brief(req)
+        req["requirements"].pop()
+        brief["source_requirement_sha256"] = source_requirement_digest(req)
+        for field in ("requirements_echo", "outcomes", "criteria"):
+            brief[field].pop()
+        arch = _arch(req, brief)
+        arch["modules"][1]["criterion_ids"] = ["C-R1"]
+        arch["integration_obligations"][0]["criterion_ids"] = ["C-R1"]
+        delivery = _delivery(req, arch)
+        first, second = delivery["stories"]
+        for field in ("module_ids", "write_paths", "named_outputs"):
+            first[field].extend(second[field])
+        delivery["stories"] = [first]
+        for entry in delivery["features"] + delivery["integration_checks"]:
+            entry["criterion_ids"] = ["C-R1"]
+
+        tx = ScriptedTransport([brief, arch, delivery])
+        result, rc = run_model_planner(req, planner_config=CFG, transport=tx)
+        self.assertEqual(rc, 0, result.get("diagnostics"))
+        minimum = result["receipt"]["plan_limits"]["minimum"]
+        self.assertEqual(minimum["max_handoffs"], 6)
+        self.assertEqual(minimum["max_obligations"], len(result["plan"]["obligations"]))
+        self.assertEqual(len(tx.calls), 3)
+
     def test_each_required_criterion_reserves_an_independent_check(self) -> None:
         req = _request(slice_mode="single_story", max_handoffs=6, limits={"max_obligations": 4})
         req["requirements"].append("Record each tested path with an ordinal.")

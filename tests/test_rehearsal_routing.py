@@ -29,24 +29,29 @@ def _module(relative: str):
     return module
 
 
+def _offline_rehearsal(stack, module):
+    from types import SimpleNamespace
+
+    route = SimpleNamespace(provider="fixture", model="fixture", stage="stage2-coder",
+                            run_max_calls=None, max_calls=None, max_retries=None)
+    run = SimpleNamespace(plan=SimpleNamespace(routes=SimpleNamespace(coder=route, review=route)),
+                          coder=SimpleNamespace(attempts=[]), review=None, redact=lambda x: x, receipt=dict)
+    stack.enter_context(patch.object(module, "LiveRehearsal", return_value=run))
+    stack.enter_context(patch.object(module.shutil, "which", return_value="fixture"))
+    blocked = stack.enter_context(patch("subprocess.run", side_effect=AssertionError("unexpected child")))
+    send = stack.enter_context(patch("urllib.request.OpenerDirector.open", side_effect=AssertionError("unexpected send")))
+    return blocked, send
+
+
 class RehearsalRoutingTests(unittest.TestCase):
     def test_fresh_graph_budget_holds_both_reports_before_any_dispatch(self):
         from contextlib import ExitStack
-        from types import SimpleNamespace
 
         for script, field in (("examples/notes-rehearsal/stage2_driver.py", "stage2_status"),
                               ("examples/pilot-106/run_pilot_106.py", "pilot_status")):
             with self.subTest(script=script), ExitStack() as stack:
                 module = _module(script)
-                # Synthetic route only. No command, peer or network I/O is permitted.
-                route = SimpleNamespace(provider="fixture", model="fixture", stage="stage2-coder",
-                                        run_max_calls=None, max_calls=None, max_retries=None)
-                run = SimpleNamespace(plan=SimpleNamespace(routes=SimpleNamespace(coder=route, review=route)),
-                                      coder=SimpleNamespace(attempts=[]), review=None, redact=lambda x: x, receipt=dict)
-                stack.enter_context(patch.object(module, "LiveRehearsal", return_value=run))
-                stack.enter_context(patch.object(module.shutil, "which", return_value="fixture"))
-                blocked = stack.enter_context(patch("subprocess.run", side_effect=AssertionError("unexpected child")))
-                send = stack.enter_context(patch("urllib.request.OpenerDirector.open", side_effect=AssertionError("unexpected send")))
+                blocked, send = _offline_rehearsal(stack, module)
                 if field == "pilot_status":
                     stack.enter_context(patch.object(module, "_check_live_prerequisites", return_value=(True, [], {})))
                     entry, options = module.run_pilot, {"live": True}
@@ -114,6 +119,11 @@ class RehearsalRoutingTests(unittest.TestCase):
         from manager_sensei.rehearsal_limits import ProviderBudget
 
         budget = ProviderBudget(max_calls=5)
+        # A rework that cannot fit must leave all five slots available.
+        budget.reserve_story(later_stories=1, later_coders=1)
+        with self.assertRaisesRegex(Refusal, "Insufficient"):
+            budget.require_coder_capacity(2)
+        self.assertEqual((budget.used, budget.remaining), (0, 5))
         for index, later in enumerate((1, 0), start=1):
             budget.reserve_story(later_stories=later)
             budget.consume("code", f"S{index}")
@@ -446,6 +456,39 @@ class RehearsalRoutingTests(unittest.TestCase):
                     self.assertEqual(review["feedback_coverage"]["total"], 12)
                     self.assertIn("final condition", review["blocking_feedback"][-1])
 
+    def test_stage2_exhausted_story_holds_before_combined_review_or_delivery_qa(self):
+        from contextlib import ExitStack
+        from types import SimpleNamespace
+
+        stage = _module("examples/notes-rehearsal/stage2_driver.py")
+        child = SimpleNamespace(returncode=0, stdout='{"data":{"observed_postimages":[]}}')
+        with ExitStack() as stack:
+            blocked, send = _offline_rehearsal(stack, stage)
+            stack.enter_context(patch.object(stage, "_git", side_effect=lambda *a, **kw:
+                                             b"diff" if kw.get("binary") else "rev"))
+            stack.enter_context(patch.object(stage, "_run_cmd", return_value=child))
+            stack.enter_context(patch.object(stage, "_find_notes_service_fixtures", return_value=ROOT))
+            stack.enter_context(patch.object(stage, "_build_oci_archives", return_value=("app", "a", "ds", "b")))
+            qa = stack.enter_context(patch.object(stage, "_run_real_docker_playwright_case",
+                                                  return_value={"verdict": "failed", "cleanup_status": "clean"}))
+            stack.enter_context(patch.object(stage, "_implement_story_files", return_value=({}, "fixture", [])))
+            stack.enter_context(patch.object(stage, "_run_dev_check_s1", return_value=(True, "fixture")))
+            review = stack.enter_context(patch.object(stage, "_build_and_validate_review", return_value={
+                "review_id": "R-S1", "verdict": "changes_requested", "blocking_feedback": ["fix storage"],
+                "exit_code": 0,
+            }))
+            report, code = stage.run_stage_2_live(work_dir=None, manager_cmd=["fixture"],
+                                                  max_story_rounds=1, live_llm=True)
+        self.assertEqual((code, report["stage2_status"], report.get("error_code")),
+                         (3, "held", "unsettled_review"), report.get("error"))
+        self.assertFalse(report["delivery_authorized"])
+        review.assert_called_once()
+        self.assertEqual(review.call_args.kwargs["review_id"], "R-S1")
+        qa.assert_called_once()
+        self.assertEqual(qa.call_args.kwargs["stage"], "baseline")
+        blocked.assert_not_called()
+        send.assert_not_called()
+
     def test_stage2_repair_includes_failed_candidate_and_full_check_diagnostic(self):
         from test_planner_orchestrator import ScriptedTransport
 
@@ -629,6 +672,15 @@ class RehearsalRoutingTests(unittest.TestCase):
                 self.assertEqual(routes.review.stage, "primary")
                 self.assertEqual(routes.review.model, "deepseek-v4.1-flash:cloud")
                 self.assertEqual(dict(routes.review.route_sources)["model"], ".reviewsensei.yml:inference")
+
+    def test_review_timeout_is_validated_before_whole_second_check(self):
+        from manager_sensei.rehearsal_routing import plan_rehearsal_routes
+
+        for raw, code in (("not-a-number", "invalid_llm_config"), ("nan", "invalid_llm_config"),
+                          ("inf", "invalid_llm_config"), ("1.5", "invalid_route_option")):
+            with self.subTest(raw=raw), self.assertRaises(Refusal) as error:
+                plan_rehearsal_routes("stage2-coder", ROOT, env={"SENSEI_REVIEW_PRIMARY_TIMEOUT_SECONDS": raw})
+            self.assertEqual(error.exception.code, code)
 
     def test_shared_file_beats_review_native_but_coder_env_does_not_leak(self):
         with tempfile.TemporaryDirectory() as td:

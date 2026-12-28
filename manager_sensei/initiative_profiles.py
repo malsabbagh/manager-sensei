@@ -250,7 +250,11 @@ def qualify_qa_adapter(
 def validate_evidence_bounds(
     receipt: dict[str, Any], *, limits: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Enforce mandatory artifact count/size bounds separately from optional captures."""
+    """Apply count and size limits separately to mandatory and optional evidence.
+
+    A standalone check uses the protocol maximum for each omitted bound.
+    The journal passes both bounds from the plan that issued the handoff.
+    """
     require(type(receipt) is dict, "invalid_contract", "receipt must be an object.")
     limits = {} if limits is None else limits
     count_limit = limits.get("artifacts_per_receipt", MAX_ARTIFACTS)

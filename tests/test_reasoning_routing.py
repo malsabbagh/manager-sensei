@@ -110,6 +110,19 @@ class ReasoningRoutingTests(unittest.TestCase):
         route_native = self.resolve(invocation={"model": "gpt-6.3-astra", "reasoning": "xhigh"})["product"]
         self.assertEqual(dict(route_native.options.request_fields), {"reasoning_effort": "xhigh"})
 
+    def test_explain_names_the_winning_output_limit_source(self):
+        from manager_sensei.planner_personas import explain_planner_workflow
+        from test_planner_orchestrator import CFG
+
+        env = {"SENSEI_PROVIDER": "openai", "SENSEI_MODEL": "gpt-5.1",
+               "SENSEI_MAX_OUTPUT_TOKENS": "4321", "SENSEI_MANAGER_PM_MAX_OUTPUT_TOKENS": "1234"}
+        operations = explain_planner_workflow(CFG, env=env)["operations"]
+        for stage, key in (("product", "SENSEI_MANAGER_PM_MAX_OUTPUT_TOKENS"),
+                           ("architect", "SENSEI_MAX_OUTPUT_TOKENS")):
+            with self.subTest(stage=stage):
+                limit = operations[stage]["max_output_tokens"]
+                self.assertEqual((limit["effective"], limit["source"]), (int(env[key]), f"env:{key}"))
+
     def test_portable_output_limit_reaches_wire_and_conflicting_native_limit_refuses(self):
         for native in (None, 1234, 1235):
             invocation = {"max_output_tokens": 1234}

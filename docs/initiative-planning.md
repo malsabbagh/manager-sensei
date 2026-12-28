@@ -206,7 +206,10 @@ initiative validator):
 
 Supply positive overrides in the intake's `limits` object. The original
 top-level `max_handoffs` and `per_task_attempts` spellings remain valid.
-Conflicting values are refused. The intake can tighten `input_bytes`,
+Conflicting values are refused. Planning counts such as `max_handoffs`
+and `max_obligations` have positive integer defaults and no separate
+protocol maximum. Raising a count does not reserve space for a larger plan.
+The intake can tighten `input_bytes`,
 `artifact_bytes` and `artifacts_per_receipt` within their protocol maxima.
 The intake and the resulting plan must each fit `input_bytes`, measured
 as canonical UTF-8 JSON. Manager checks the intake before a provider

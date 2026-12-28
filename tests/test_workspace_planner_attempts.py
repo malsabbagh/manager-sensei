@@ -156,6 +156,21 @@ def _responses():
 
 
 class PlannerAttemptCrashTest(NativePlannerFixtureCase):
+    def test_bind_cannot_discard_in_memory_usage(self):
+        from manager_sensei.planner_contracts import PlannerBudget
+        from manager_sensei.workspace_planner_journal import PlannerAttemptJournal
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "attempts.json"
+            journal = PlannerAttemptJournal(path, binding={}, context_sha="context")
+            budget = PlannerBudget(calls_used=1, bytes_sent=42, attempts=[{"stage": "product"}])
+            with self.assertRaises(Refusal) as error:
+                journal.bind_workflow("workflow", budget)
+            self.assertEqual(error.exception.code, "planner_attempt_context_mismatch")
+            self.assertEqual((budget.calls_used, budget.bytes_sent, budget.attempts),
+                             (1, 42, [{"stage": "product"}]))
+            self.assertFalse(path.exists())
+
     def test_complete_wire_evidence_survives_crash_before_outcome(self):
         import hashlib
 

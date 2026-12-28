@@ -131,6 +131,12 @@ requires a fresh Review. The direct coder has a 180-second response
 acceptance deadline and a 1 MiB response boundary. A synchronous HTTP
 operation can return late as described in [LLM routing](llm-routing.md).
 The Review subprocess has a 300-second timeout. Routes can shorten both.
+If a story still needs changes after its final round, Manager returns
+`held` (exit 3) before continuing to combined review or delivery QA.
+Manager reads the final Review result and outcome. Explicit finish metadata
+must describe a completed answer. A tool request, truncation or content
+filter at that boundary leaves the review incomplete, even with no findings.
+Intermediate provider events do not establish the final verdict.
 
 The live report retains `metrics.provider_calls` in Manager dispatch units.
 Read `direct_attempts`, `direct_responses`, `child_launches` and

@@ -116,6 +116,12 @@ class PlannerAttemptJournal:
         self._prefix_position = 0
 
     def bind_workflow(self, workflow_sha: str, budget) -> None:
+        """Restore the durable prefix into a fresh budget before the first dispatch."""
+        require(
+            not (budget.calls_used or budget.bytes_sent or budget.bytes_received or budget.attempts),
+            "planner_attempt_context_mismatch",
+            "Cannot restore planner accounting over an already used budget.", 3,
+        )
         prior = self.doc.get("workflow_sha")
         require(
             prior is None or prior == workflow_sha, "planner_attempt_context_mismatch",
