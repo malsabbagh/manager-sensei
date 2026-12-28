@@ -21,6 +21,13 @@ original revision and accepts an explicit handoff ID. A failed sync
 after native recovery reports how many receipts the call promoted.
 Joint hosted recovery remains a separate qualification.
 
+## Planner guidance (#139)
+
+The planning overlay and named requests now share one method selection
+before planning. [Persona controls](docs/configurable-personas.md) check
+role-specific guidance, omissions, required requests and selective replay
+using scripted responses. New live model qualification remains separate.
+
 ## Project architecture alignment (#141–146)
 
 The [advisory architecture flow](docs/architecture-alignment.md) has local
