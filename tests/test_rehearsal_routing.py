@@ -324,9 +324,11 @@ class RehearsalRoutingTests(unittest.TestCase):
                           "diff_sha256": "c" * 64},
             "inventory": {"paths": ["src/app.py"], "hunks": [{"path": "src/app.py", "index": 0}]},
         }
-        with tempfile.TemporaryDirectory() as td:
-            for oversized in (None, "result", "outcome"):
-                with self.subTest(oversized=oversized):
+        with tempfile.TemporaryDirectory() as td, patch(
+            "manager_sensei.rehearsal_limits.MAX_REVIEW_HASH_BYTES", MAX_BYTES + 1,
+        ):
+            for oversized, excess in ((None, 0), ("result", 1), ("outcome", 1), ("result", 2), ("outcome", 2)):
+                with self.subTest(oversized=oversized, excess=excess):
                     budget = ProviderBudget()
                     budget.consume("review", "R1")
                     paths = review_output_paths(Path(td), "R1")
@@ -334,7 +336,7 @@ class RehearsalRoutingTests(unittest.TestCase):
                     for label, path, doc in zip(("result", "outcome"), paths,
                                                 (_review_result(comments=[]), candidate)):
                         # Even the prefix is a complete, valid JSON document.
-                        raw = json.dumps(doc).encode().ljust(MAX_BYTES + int(label == oversized), b" ")
+                        raw = json.dumps(doc).encode().ljust(MAX_BYTES + (excess if label == oversized else 0), b" ")
                         files[label] = raw
                         path.write_bytes(raw)
                     with patch.object(Path, "read_bytes", side_effect=AssertionError("unbounded read")):
@@ -345,12 +347,40 @@ class RehearsalRoutingTests(unittest.TestCase):
                         item = history[label + "_artifact"]
                         self.assertEqual(item["status"], "oversized" if label == oversized else "parsed")
                         self.assertEqual(item["parse_limit_bytes"], MAX_BYTES)
-                        self.assertEqual(item["bytes"], len(raw))
-                        self.assertEqual(item["sha256"], hashlib.sha256(raw).hexdigest())
+                        if len(raw) > MAX_BYTES + 1:
+                            self.assertIsNone(item["sha256"])
+                            self.assertIsNone(item["bytes"])
+                            self.assertIsNone(history[label + "_sha256"])
+                            self.assertEqual(item["hash_limit_bytes"], MAX_BYTES + 1)
+                            self.assertEqual(item["bytes_at_least"], MAX_BYTES + 2)
+                        else:
+                            self.assertEqual(item["bytes"], len(raw))
+                            self.assertEqual(item["sha256"], hashlib.sha256(raw).hexdigest())
                     self.assertEqual(history["upstream_calls"], None if oversized == "outcome" else 2)
                     self.assertEqual(history["usage_status"], "unknown" if oversized == "outcome" else "reported")
                     self.assertEqual(receipt["verdict"], "incomplete" if oversized else "approved")
                     self.assertEqual(receipt["coverage_complete"], not oversized)
+
+    def test_review_hashing_bounds_known_size_and_growth_after_open(self):
+        from types import SimpleNamespace
+        from manager_sensei import rehearsal_limits as limits
+
+        with tempfile.TemporaryDirectory() as td, patch.object(limits, "MAX_REVIEW_HASH_BYTES", 73):
+            path = Path(td) / "child-result.json"
+            path.write_bytes(b"{}".ljust(1024))
+            for advertised, expected_read in ((1024, 0), (12, 74)):
+                with (
+                    self.subTest(advertised=advertised),
+                    path.open("rb", buffering=0) as stream,
+                    patch.object(Path, "open", return_value=stream),
+                    patch("os.fstat", return_value=SimpleNamespace(st_size=advertised)),
+                    patch.object(stream, "read", wraps=stream.read) as read,
+                ):
+                    doc, artifact = limits._read_object(path)
+                    self.assertIsNone(doc)
+                    self.assertEqual(artifact["status"], "oversized")
+                    self.assertIsNone(artifact["sha256"])
+                    self.assertEqual(sum(call.args[0] for call in read.call_args_list), expected_read)
 
     def test_child_usage_is_not_inferred_from_launch_counts(self):
         for script in ("examples/notes-rehearsal/stage2_driver.py", "examples/pilot-106/run_pilot_106.py"):

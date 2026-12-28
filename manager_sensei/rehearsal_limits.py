@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,7 @@ from .core import MAX_BYTES, Refusal, sha
 from .planner_contracts import ResolvedStageRoute
 
 DEFAULT_MAX_PROVIDER_CALLS = 64
+MAX_REVIEW_HASH_BYTES = 64 * MAX_BYTES
 STAGE2_RETRIES = 2
 PILOT_RETRIES = 1
 
@@ -216,16 +218,24 @@ def review_output_paths(work_dir: Path, review_id: str) -> tuple[Path, Path]:
 
 
 def _read_object(path: Path) -> tuple[dict[str, Any] | None, dict[str, Any]]:
-    """Identify the exact launch bytes, including a malformed or partial file."""
+    """Hash complete launch files within the read limit. Never identify a prefix."""
     artifact = {"name": path.name, "sha256": None, "bytes": None, "parse_limit_bytes": MAX_BYTES}
+    over_limit = {**artifact, "status": "oversized", "hash_limit_bytes": MAX_REVIEW_HASH_BYTES,
+                  "bytes_at_least": MAX_REVIEW_HASH_BYTES + 1}
     digest, size, raw = hashlib.sha256(), 0, bytearray()
     try:
         if not path.is_file():
             return None, {**artifact, "status": "not_file" if path.exists() else "missing"}
-        with path.open("rb") as stream:
-            while chunk := stream.read(65536):
-                digest.update(chunk)
+        with path.open("rb", buffering=0) as stream:
+            if os.fstat(stream.fileno()).st_size > MAX_REVIEW_HASH_BYTES:
+                return None, over_limit
+            # A child can still append after fstat. Probe at most one extra
+            # byte, including when a valid JSON prefix ends at the limit.
+            while chunk := stream.read(min(65536, MAX_REVIEW_HASH_BYTES + 1 - size)):
                 size += len(chunk)
+                if size > MAX_REVIEW_HASH_BYTES:
+                    return None, over_limit
+                digest.update(chunk)
                 if size <= MAX_BYTES:
                     raw.extend(chunk)
     except FileNotFoundError:

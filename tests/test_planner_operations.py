@@ -496,7 +496,14 @@ class PlannerOperations(NativePlannerFixtureCase):
     def test_http_transport_rejects_redirects_without_a_second_request(self):
         from dataclasses import replace
         from email.message import Message
+        from http.client import HTTPSConnection
+        from urllib.request import build_opener, HTTPSHandler
         from urllib.response import addinfourl
+
+        def checked_opener(*handlers):
+            opener = build_opener(*handlers)
+            self.assertEqual(sum(isinstance(h, HTTPSHandler) for h in opener.handlers), 1)
+            return opener
 
         route = replace(resolve_stage_routes(CFG, env={}, require_credentials=False)["product"],
                         endpoint="https://planner.invalid/api/chat", api_key_env="FIXTURE_KEY")
@@ -509,13 +516,20 @@ class PlannerOperations(NativePlannerFixtureCase):
                 reply = addinfourl(io.BytesIO(), headers, route.endpoint, code=status)
                 reply.msg = "Redirect"
                 with (self.subTest(status=status, location=location), reply,
-                      patch("manager_sensei.planner_transport._DeadlineHandler.do_open",
+                      patch("urllib.request.build_opener", side_effect=checked_opener),
+                      patch("urllib.request.AbstractHTTPHandler.do_open",
                             side_effect=[reply, AssertionError("unexpected second request")]) as send):
                     with self.assertRaises(Refusal) as caught:
                         transport.call(route, [], max_response_bytes=4096)
                     self.assertEqual(caught.exception.code, "provider_http_error")
                     send.assert_called_once()
-                    request = send.call_args.args[1]
+                    make_connection, request = send.call_args.args
+                    connection = make_connection(request.host, **send.call_args.kwargs)
+                    try:
+                        self.assertIsInstance(connection, HTTPSConnection)
+                        self.assertIsNone(connection.sock)
+                    finally:
+                        connection.close()
                     self.assertEqual(request.full_url, route.endpoint)
                     self.assertEqual(request.get_method(), "POST")
                     self.assertEqual(request.get_header("Authorization"), "Bearer fixture-only")
