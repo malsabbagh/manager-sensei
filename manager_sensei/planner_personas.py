@@ -361,8 +361,9 @@ def _resolve_builtin_methods(
     selected = selection["selected"]
     if selected:
         guidance_by_stage[stage_id] = selected
-    reference_keys = ("skill_id", "version", "persona", "content_sha256",
-                      "effective_text_sha256", "qualification_sha256", "context_bytes")
+    # The selector already enforced the context budget and checked the effective
+    # text. Stage copies only need receiver, replay and public reference fields.
+    reference_keys = ("skill_id", "version", "persona", "content_sha256", "qualification_sha256")
     references = {
         "schema": selection["schema"],
         "persona": selection["persona"],

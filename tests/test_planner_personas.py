@@ -292,10 +292,14 @@ class TestPlannerPersonas(NativePlannerFixtureCase):
                 workflow = resolve_effective_planning_workflow(**kwargs)
                 stage = workflow.stage_map()["tech_lead"]
                 selected, = stage.method_selection["selected"]
-                self.assertNotIn("text", selected)
+                self.assertEqual(set(selected), {
+                    "skill_id", "version", "persona", "content_sha256", "qualification_sha256",
+                })
                 self.assertEqual(selected["skill_id"], skill)
                 self.assertEqual(selected["content_sha256"], hashlib.sha256(text.encode()).hexdigest())
-                self.assertNotIn("text", json.loads(asdict(stage)["_selection_bytes"])["selected"][0])
+                self.assertEqual(json.loads(asdict(stage)["_selection_bytes"])["selected"], [selected])
+                public, = stage.public_summary()["method_guidance"]["selected"]
+                self.assertEqual(public, {k: selected[k] for k in ("skill_id", "version", "content_sha256")})
                 req = _request()
                 brief = _pm_brief(req)
                 arch = _arch(req, brief)
