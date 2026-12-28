@@ -28,7 +28,7 @@ class ExplicitRouteCLI(unittest.TestCase):
     def invoke(self, *args, env=None):
         with patch.dict(os.environ, env or {}, clear=True), patch.object(
             sys, "argv", ["manager-sensei", "initiative", *args, "--json"]
-        ), patch("sys.stdout", new_callable=io.StringIO) as out, patch("urllib.request.urlopen") as send:
+        ), patch("sys.stdout", new_callable=io.StringIO) as out, patch("urllib.request.OpenerDirector.open") as send:
             rc = main()
             send.assert_not_called()
             return rc, json.loads(out.getvalue())

@@ -191,6 +191,40 @@ class TestNativeReviewAdapter(unittest.TestCase):
         self.assertEqual(res["covered_hunks"], 1)
         self.assertEqual(res["reasons"], [])
 
+    def test_review_preserves_complete_blocking_text_and_distinguishes_missing_findings(self):
+        body = "a" * 750 + " decisive tail"
+        complete = _review_result(comments=[{"severity": "high", "path": "src/app.py", "body": body}])
+        result = import_native_review_receipt(result_doc=complete, outcome_doc=_review_outcome(), exit_code=0)
+        self.assertEqual(result["findings"][0]["body"], body)
+        for broken in (dict(complete, comments=None), dict(complete, comments=[{"severity": "high", "body": ""}]),
+                       dict(complete, finish_reason="length")):
+            with self.subTest(keys=list(broken)):
+                result = import_native_review_receipt(result_doc=broken, outcome_doc=_review_outcome(), exit_code=0)
+                self.assertEqual(result["verdict"], "incomplete")
+        zero = import_native_review_receipt(result_doc=_review_result(comments=[]),
+                                            outcome_doc=_review_outcome(), exit_code=0)
+        self.assertEqual(zero["verdict"], "approved")
+        for partial in ({"done": False}, {"finish_reason": "length"}, {"done_reason": "length"}):
+            result = import_native_review_receipt(result_doc=_review_result(comments=[]),
+                                                  outcome_doc=_review_outcome() | partial, exit_code=0)
+            self.assertEqual(result["verdict"], "incomplete")
+        long_id = "fingerprint-" + "a" * 270
+        complete["comments"][0]["fingerprint"] = long_id
+        findings = import_native_review_receipt(result_doc=complete, outcome_doc=_review_outcome())["findings"]
+        self.assertEqual(findings[0]["fingerprint"], long_id)
+
+    def test_incomplete_finish_metadata_overrides_zero_findings(self) -> None:
+        for reason in ("response_byte_limit", "incomplete_http_body", "interrupted_http_body",
+                       "invalid_envelope", "tool_calls", "content_filter"):
+            for where in ("result", "outcome"):
+                with self.subTest(reason=reason, where=where):
+                    result, outcome = _review_result(), _review_outcome()
+                    target = result if where == "result" else outcome
+                    target["finish_reason"] = reason
+                    receipt = import_native_review_receipt(result_doc=result, outcome_doc=outcome, exit_code=0)
+                    self.assertEqual(receipt["verdict"], "incomplete")
+                    self.assertIn("incomplete_provider_output", receipt["reasons"])
+
     def test_absent_verdict_with_exit_zero_fails_closed(self) -> None:
         res = import_native_review_receipt(
             result_doc=_review_result(),

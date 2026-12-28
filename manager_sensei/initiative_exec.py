@@ -449,6 +449,7 @@ def advance_initiative(
             "handoff_id": handoff_id, "step": step, "story_id": story_id, "story_revision": story_rev,
             "obligation_id": resolved_ob_id, "role": role, "purpose": purpose,
             "logical_task_id": logical_task_id, "subject": subject,
+            "plan_revision": meta["active_revision"],
         }
         new_seq, ts = _bump_seq(journal)
         journal.db.execute(
@@ -584,7 +585,24 @@ def _validate_receipt_binding(
         require(rec_stage == gate_stage, "receipt_mismatch", f"Receipt gate_stage {rec_stage!r} != expected {gate_stage!r}.", 3)
 
     from .initiative_profiles import validate_evidence_bounds, verify_build_provenance
-    validate_evidence_bounds(receipt)
+    # A pre-revision handoff can outlive its issuing plan. Recover that plan
+    # from the last revision event before dispatch, never from today's limits.
+    if "plan_revision" in req_doc:
+        revision = req_doc["plan_revision"]
+    else:
+        event = journal.db.execute(
+            "SELECT payload_json FROM event WHERE seq < ? AND kind IN "
+            "('initiative.admit.v1', 'initiative.approve.v1', 'initiative.supersede.v1') "
+            "ORDER BY seq DESC LIMIT 1", (hrow["created_seq"],),
+        ).fetchone()
+        require(event is not None, "journal_corrupt", "Handoff has no issuing revision event.", 3)
+        revision = json.loads(event["payload_json"]).get("plan_revision")
+    require(type(revision) is int and revision > 0, "journal_corrupt", "Invalid handoff plan revision.", 3)
+    row = journal.db.execute("SELECT plan_json FROM plan_revision WHERE plan_revision=?", (revision,)).fetchone()
+    require(row is not None, "journal_corrupt", "Handoff plan revision is missing.", 3)
+    limits = json.loads(row["plan_json"])["limits"]
+    bounds = validate_evidence_bounds(receipt, limits=limits)
+    info = {"dropped_optional": bounds["dropped_optional"]} if bounds["dropped_optional"] else {}
     if hrow["purpose"] in _RELEASE_PURPOSES and isinstance(receipt.get("build_provenance"), dict):
         bp = receipt["build_provenance"]
         res = verify_build_provenance(
@@ -594,8 +612,8 @@ def _validate_receipt_binding(
             expected_stage=gate_stage,
         )
         if isinstance(res, dict):
-            return {"artifact_match": res.get("artifact_match"), "lineage_status": res.get("lineage_status")}
-    return {}
+            info.update(artifact_match=res.get("artifact_match"), lineage_status=res.get("lineage_status"))
+    return info
 
 
 def _promote_receipt_locked(

@@ -39,6 +39,14 @@ class RouteOptions:
     capability_profile: str | None = None
     capability_catalog_sha256: str | None = None
 
+    @property
+    def max_output_tokens(self) -> int | None:
+        if self.capability_profile is None:
+            return None
+        catalog, _ = _packaged_data("capabilities.json")
+        field = catalog["profiles"][self.capability_profile]["output_budget_field"]
+        return dict(self.request_fields).get(field)
+
     def public_summary(self) -> dict[str, Any]:
         if self.capability_profile is None:
             return {}
@@ -58,6 +66,7 @@ def resolve_route_options(
     endpoint: str,
     reasoning: Any = None,
     provider_options: Any = None,
+    max_output_tokens: int | None = None,
 ) -> RouteOptions:
     """Select options with a closed, known wire mapping; absence is not 'off'."""
     catalog, catalog_sha = _packaged_data("capabilities.json")
@@ -65,13 +74,13 @@ def resolve_route_options(
     is_match = provider == "openai-compatible" and endpoint == profile["endpoint"]
     capability = next((row for row in catalog["models"]
                        if row["model"] == model and row["profile"] == _OPENAI_CHAT), None) if is_match else None
-    if reasoning is None and provider_options is None:
+    if reasoning is None and provider_options is None and max_output_tokens is None:
         return RouteOptions(
             capability_profile=_OPENAI_CHAT if capability else None,
             capability_catalog_sha256=catalog_sha if capability else None,
         )
     require(capability is not None, "unsupported_route_option",
-            f"No reasoning/native-option capability is qualified for stage {stage!r} and its selected route.", 3)
+            f"No reasoning or output option capability is qualified for stage {stage!r} and its selected route.", 3)
     effort_field, budget_field = profile["effort_field"], profile["output_budget_field"]
     accepted_efforts = capability["native_efforts"]
     native: dict[str, Any] = {}
@@ -87,6 +96,12 @@ def resolve_route_options(
         require(type(limit) is int and limit > 0,
                 "invalid_route_option", f"{budget_field} must be a positive integer at stage {stage!r}.", 3)
         wire[budget_field] = limit
+    if max_output_tokens is not None:
+        require(type(max_output_tokens) is int and max_output_tokens > 0, "invalid_route_option",
+                f"max_output_tokens must be a positive integer at stage {stage!r}.", 3)
+        require(budget_field not in native or native[budget_field] == max_output_tokens, "conflicting_route_options",
+                f"Native {budget_field} conflicts with max_output_tokens at stage {stage!r}.", 3)
+        wire[budget_field] = max_output_tokens
     if effort_field in native:
         effort = native[effort_field]
         require(isinstance(effort, str) and effort in accepted_efforts,

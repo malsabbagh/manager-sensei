@@ -244,6 +244,110 @@ class ScriptedTransport:
 
 
 class TestPlannerOrchestrator(NativePlannerFixtureCase):
+    def test_resume_and_mapping_use_the_same_ordered_source_requirements(self) -> None:
+        from manager_sensei.initiative_plan import _normalize_request
+
+        req = _request(max_handoffs=None)
+        mapped = _normalize_request(req, mapped=True)
+        resumed = _normalize_request(req, model_plan=True)
+        for normalized in (mapped, resumed):
+            self.assertEqual(normalized["supplied_requirements"], req["requirements"])
+            normalized["requirements"] = list(normalized["supplied_requirements"])
+            self.assertEqual(source_requirement_digest(normalized), source_requirement_digest(req))
+        brief = _pm_brief(req)
+        arch = _arch(req, brief)
+        tx = ScriptedTransport([brief, arch, _delivery(req, arch)])
+        result, rc = run_model_planner(req, planner_config=CFG, transport=tx)
+        self.assertEqual(rc, 0, result.get("diagnostics"))
+        self.assertIsNone(result["receipt"]["plan_limits"]["effective"]["max_handoffs"])
+        self.assertIsNone(result["plan"]["limits"]["max_handoffs"])
+        replay, rc = run_model_planner(req, planner_config=CFG, prior_draft=result["draft"], transport=tx)
+        self.assertEqual((rc, replay["receipt"]["calls_made"], len(tx.calls)), (0, 0, 3))
+
+    def test_single_story_model_intake_and_authored_plan_limits(self) -> None:
+        req = _request(slice_mode="single_story", limits={"artifact_bytes": 256, "artifacts_per_receipt": 2})
+        del req["max_handoffs"]
+        brief = _pm_brief(req)
+        arch = _arch(req, brief)
+        delivery = _delivery(req, arch)
+        first, second = delivery["stories"]
+        for field in ("criterion_ids", "module_ids", "independent_checks", "write_paths", "named_outputs"):
+            first[field].extend(second[field])
+        delivery["stories"] = [first]
+        tx = ScriptedTransport([brief, arch, delivery])
+        result, rc = run_model_planner(req, planner_config=CFG, transport=tx)
+        self.assertEqual(rc, 0, result.get("diagnostics"))
+        self.assertEqual(len(result["plan"]["stories"]), 1)
+        limits = result["plan"]["limits"]
+        self.assertEqual((limits["artifact_bytes"], limits["artifacts_per_receipt"]), (256, 2))
+        self.assertEqual(limits["max_stories"], 1)
+        self.assertEqual(result["receipt"]["plan_limits"]["sources"]["max_handoffs"], "native_default")
+        self.assertIn('"max_handoffs":16', tx.calls[-1]["messages"][-1]["content"].replace(" ", ""))
+        self.assertIn('"max_stories":1', tx.calls[-1]["messages"][-1]["content"].replace(" ", ""))
+
+    def test_one_criterion_compiles_at_the_advertised_minimum(self) -> None:
+        req = _request(slice_mode="single_story", max_handoffs=6,
+                       limits={"max_obligations": 4, "max_profiles": 4, "max_criteria": 1})
+        brief = _pm_brief(req)
+        req["requirements"].pop()
+        brief["source_requirement_sha256"] = source_requirement_digest(req)
+        for field in ("requirements_echo", "outcomes", "criteria"):
+            brief[field].pop()
+        arch = _arch(req, brief)
+        arch["modules"][1]["criterion_ids"] = ["C-R1"]
+        arch["integration_obligations"][0]["criterion_ids"] = ["C-R1"]
+        delivery = _delivery(req, arch)
+        first, second = delivery["stories"]
+        for field in ("module_ids", "write_paths", "named_outputs"):
+            first[field].extend(second[field])
+        delivery["stories"] = [first]
+        for entry in delivery["features"] + delivery["integration_checks"]:
+            entry["criterion_ids"] = ["C-R1"]
+
+        tx = ScriptedTransport([brief, arch, delivery])
+        result, rc = run_model_planner(req, planner_config=CFG, transport=tx)
+        self.assertEqual(rc, 0, result.get("diagnostics"))
+        minimum = result["receipt"]["plan_limits"]["minimum"]
+        self.assertEqual(minimum["max_handoffs"], 6)
+        self.assertEqual(minimum["max_obligations"], len(result["plan"]["obligations"]))
+        self.assertEqual(len(tx.calls), 3)
+
+    def test_each_required_criterion_reserves_an_independent_check(self) -> None:
+        req = _request(slice_mode="single_story", max_handoffs=6, limits={"max_obligations": 4})
+        req["requirements"].append("Record each tested path with an ordinal.")
+        tx = ScriptedTransport([])
+        with self.assertRaises(Refusal) as caught:
+            run_model_planner(req, planner_config=CFG, transport=tx)
+        self.assertEqual(caught.exception.code, "budget_exceeded")
+        self.assertIn("max_handoffs=6 (intake, minimum 7)", caught.exception.message)
+        self.assertIn("max_obligations=4 (limits, minimum 5)", caught.exception.message)
+        self.assertEqual(tx.calls, [])
+
+    def test_extra_product_criteria_recheck_capacity_before_architecture(self) -> None:
+        req = _request(max_handoffs=6)
+        brief = _pm_brief(req)
+        brief["criteria"].append(dict(brief["criteria"][0], criterion_id="C-extra",
+                                      observable_outcome="Repeated lines retain their hunk offsets."))
+        tx = ScriptedTransport([brief])
+        with self.assertRaises(Refusal) as caught:
+            run_model_planner(req, planner_config=CFG, transport=tx)
+        self.assertEqual(caught.exception.code, "budget_exceeded")
+        self.assertEqual(len(tx.calls), 1)
+        self.assertEqual(caught.exception.receipt["calls_made"], 1)
+        self.assertEqual(caught.exception.receipt["plan_limits"]["minimum"]["max_handoffs"], 7)
+
+    def test_impossible_plan_or_inconsistent_limits_refuse_before_dispatch(self) -> None:
+        for req, reason in (
+            (_request(max_handoffs=4), "budget_exceeded"),
+            (_request(limits={"max_handoffs": 6}), "invalid_budget"),
+            (_request(limits={"artifact_bytes": 1048577}), "invalid_budget"),
+            (_request(limits={"max_features": False}), "invalid_budget"),
+        ):
+            with self.subTest(req=req):
+                with self.assertRaises(Refusal) as caught:
+                    run_model_planner(req, planner_config=CFG, transport=ScriptedTransport([]))
+                self.assertEqual(caught.exception.code, reason)
+
     def test_clean_three_call_run_and_zero_call_frozen_replay(self) -> None:
         req = _request()
         brief = _pm_brief(req)
@@ -410,9 +514,12 @@ class TestPlannerOrchestrator(NativePlannerFixtureCase):
         self.assertEqual(len(tx_pm.calls), 3)
         self.assertEqual(replan_pm["receipt"]["reused_stages"], [])
 
-        # Tampered prior draft artifact is invalidated cleanly.
+        # Explicitly replan a changed artifact. An ordinary replay must hold.
         tampered_draft = copy.deepcopy(first["draft"])
         tampered_draft["stages"]["architect"]["artifact"]["summary"] = "tampered!"
+        with self.assertRaises(Refusal) as mismatch:
+            run_model_planner(req, planner_config=CFG, transport=ScriptedTransport([]), prior_draft=tampered_draft)
+        self.assertEqual(mismatch.exception.code, "planner_replay_context_changed")
         tx_tamp = ScriptedTransport([arch, delivery])
         res_tamp, rc4 = run_model_planner(
             req,
@@ -420,6 +527,7 @@ class TestPlannerOrchestrator(NativePlannerFixtureCase):
             transport=tx_tamp,
             trusted_profiles=KNOWN_INITIATIVE_PROFILES,
             prior_draft=tampered_draft,
+            replan_changed_stages=True,
         )
         self.assertEqual(rc4, 0)
         self.assertEqual(len(tx_tamp.calls), 2)
@@ -433,6 +541,7 @@ class TestPlannerOrchestrator(NativePlannerFixtureCase):
             req,
             planner_config=cfg_route,
             transport=tx_route,
+            replan_changed_stages=True,
             trusted_profiles=KNOWN_INITIATIVE_PROFILES,
             prior_draft=first["draft"],
         )
@@ -530,7 +639,7 @@ class TestPlannerOrchestrator(NativePlannerFixtureCase):
 
         # Invalid compiled plan (e.g. tight max_handoffs) must NOT report status="replayed".
         tight = copy.deepcopy(req)
-        tight["max_handoffs"] = 1
+        tight["max_handoffs"] = 7  # One story could fit, the returned two-story plan cannot.
         res_bad, rc_bad = run_model_planner(
             tight,
             planner_config=CFG,
@@ -579,6 +688,33 @@ class TestPlannerOrchestrator(NativePlannerFixtureCase):
                 }
             ]
         }
+
+        # A hold permits genuinely unvisited stages, never a second unapproved
+        # send for a missing prerequisite or a lost record of the hold itself.
+        for missing in ("product", "architect", "tech_lead", "all"):
+            draft = copy.deepcopy(run1["draft"])
+            if missing == "all":
+                draft["stages"].clear()
+            else:
+                del draft["stages"][missing]
+            tx = ScriptedTransport([])
+            with self.subTest(missing=missing):
+                with self.assertRaises(Refusal) as caught:
+                    run_model_planner(req, planner_config=CFG, transport=tx, prior_draft=draft)
+                self.assertEqual(caught.exception.code, "planner_replay_context_changed")
+                self.assertEqual(tx.calls, [])
+
+        # An answer only authorizes changes to the held stage's input.
+        changed = copy.deepcopy(CFG)
+        changed["stages"]["tech_lead"]["model"] = "different-tl-model"
+        with self.assertRaises(Refusal) as caught:
+            run_model_planner(req, planner_config=changed, transport=ScriptedTransport([]),
+                              prior_draft=run1["draft"], clarifications=clarification)
+        self.assertEqual(caught.exception.code, "planner_replay_context_changed")
+        accepted = ScriptedTransport([_delivery(req, arch)])
+        run_model_planner(req, planner_config=changed, transport=accepted, replan_changed_stages=True,
+                          prior_draft=run1["draft"], clarifications=clarification)
+        self.assertEqual([c["route"].model for c in accepted.calls], ["different-tl-model"])
 
         # Run 2a: returning the unrevised conflicted draft must NOT be accepted as resolved.
         tx2a = ScriptedTransport([conflicted])
@@ -1007,7 +1143,14 @@ class TestPlannerOrchestrator(NativePlannerFixtureCase):
                 prior_draft=malformed_held,
                 clarifications={"answers": [{"question_id": "OTHER-99", "scope": "tech_lead", "answer": "Unrelated."}]},
             )
-        self.assertEqual(ctx_malf.exception.code, "malformed_stage_output")
+        self.assertEqual(ctx_malf.exception.code, "planner_replay_context_changed")
+        # Even an internally consistent receipt cannot replace domain validation.
+        from manager_sensei.planner_orchestrator import _replay_digest
+        row = malformed_held["stages"]["tech_lead"]
+        row["replay_sha256"] = _replay_digest(row)
+        with self.assertRaises(Refusal) as invalid:
+            run_model_planner(req, planner_config=CFG, transport=ScriptedTransport([]), prior_draft=malformed_held)
+        self.assertEqual(invalid.exception.code, "malformed_stage_output")
 
 
 if __name__ == "__main__":

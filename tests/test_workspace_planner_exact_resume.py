@@ -23,8 +23,8 @@ def _snapshot(root: Path) -> dict[str, bytes]:
     return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()}
 
 
-def _bind(root, req, steps, **kwargs):
-    result, _ = run_model_planner(req, planner_config=CFG, transport=ScriptedTransport(steps), **kwargs)
+def _bind(root, req, steps, *, planner_config=CFG, **kwargs):
+    result, _ = run_model_planner(req, planner_config=planner_config, transport=ScriptedTransport(steps), **kwargs)
     return bind_manager_run(
         root, repository_id=req["repository"], native_run_id="exact-planner-resume",
         planner_draft=result["draft"], planner_receipt=result["receipt"], planner_source_request=req,
@@ -41,14 +41,16 @@ class PlannerExactResumeTest(NativePlannerFixtureCase):
         }]
         with TemporaryDirectory() as tmp:
             root = Path(tmp) / "ws"
-            bound = _bind(root, req, [brief])
             pm = _pm_brief(req)
             arch = _arch(req, pm)
             with _LoopbackPlannerServer({
                 "product": pm, "architect": arch, "tech_lead": _delivery(req, arch),
             }) as server:
+                # Exercise selector errors with an unchanged execution profile.
+                settings = _loopback_config(server.endpoint)
+                bound = _bind(root, req, [brief], planner_config=settings)
                 cfg = Path(tmp) / "cfg.json"
-                cfg.write_text(json.dumps(_loopback_config(server.endpoint)))
+                cfg.write_text(json.dumps(settings))
                 answers = Path(tmp) / "answers.json"
                 answers.write_text(json.dumps({"answers": [{
                     "question_id": "Q1", "scope": "product", "owner": "owner", "answer": "Yes",

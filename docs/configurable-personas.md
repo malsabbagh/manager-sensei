@@ -26,7 +26,8 @@ non-symlink file):
   (`architect` or `tech_lead`), `kind` (`"advice/v1"`), `reads` (non-empty list
   of unique named ports), `deliver_to` (`architect.advice` or
   `tech_lead.advice`), and optional `role`, `prompt`, `prompt_version`,
-  `route`, `qualified_skills`, `optional` (boolean).
+  `route` and `optional` (boolean). Omit `qualified_skills` on a custom
+  advisory stage or set it to `[]`.
 
 Allowed typed ports (`PRODUCED_PORTS`):
 
@@ -67,8 +68,9 @@ Undeclared upstream fields are omitted from the outbound envelope.
   `advice/v1` stage hold before downstream execution. Targeted owner
   clarifications route to that stage and are recorded in
   `decision_references`. Overriding a stage's prompt, route, or skills
-  invalidates only that stage and downstream dependents; unaffected upstream
-  and sibling stages replay with zero calls.
+  changes the saved profile. Inspect the change with `plan-explain`, then
+  pass `--replan-changed-stages` with the prior draft to run the affected stage
+  and its dependents. Unaffected stages replay with zero calls.
 
 ### Optional guidance for a planning role
 
@@ -86,8 +88,14 @@ Use `--method-pack examples/skill-methods/pack` with this overlay on either
 ```
 
 Only Tech Lead has this [reviewed method](planner-methods.md). Product,
-Architect and advice specialists cannot inherit it. The optional
-`--persona-methods` JSON object accepts a built-in stage or its persona name
+Architect and advice specialists cannot inherit it. Earlier versions
+accepted skill names on custom `advice/v1` stages without sending the
+method body. A nonempty `add[].qualified_skills` now stops before any
+call with `unauthorized_persona_skill` (exit 3). Remove the list or use
+`[]`. To send the example method to Tech Lead, put it under
+`overrides.tech_lead.qualified_skills` as shown above and supply the pack.
+
+The optional `--persona-methods` JSON object accepts a built-in stage or its persona name
 (for example `tech_lead` or `planner_tech_lead`) once per role. Each value
 is a list of objects with `skill_id` and an optional boolean `required`.
 Unknown keys, including specialist names and debug fields, are rejected
@@ -99,22 +107,30 @@ An overlay's `qualified_skills` replaces the role's optional list, including
 must remain present and pass verification before the first call. With no
 pack, optional requests report `pack_not_provided` and use the base prompt.
 Only selected IDs appear in the effective profile's `qualified_skills`.
-Inspect `method_guidance` for selected references or omissions. Replay
-compares ordered method references and sorted omission IDs and reasons.
-It ignores explanatory prose. Only a stage receipt can record guidance
-observed in an outbound request. Neither output includes the method text.
+In `plan-explain`, inspect `methods.<stage>` for the selected byte count
+and context limit. The stage's `method_guidance` lists selected references
+and omissions. If no methods were requested, explain omits these entries.
+An executed stage still records empty `selected`, `observed` and `omitted`
+lists in its receipt. Only the receipt reports guidance observed in the
+outbound request. Neither output includes method text.
 
-Frozen drafts store a digest per role. The planner validates the current
-selection against that role and compares the stored digest with its stable
-references. A historical v1 digest can be reused with matching references
-and no current omissions. A missing qualification digest or a newly omitted
-request requires fresh evidence. The [compatibility fixture](../fixtures/planner/default-v1.json)
-pins the default and named-method draft, messages and receipt from the
-previous implementation, excluding elapsed time from receipt comparison.
-The [complete named draft](../fixtures/planner/named-v1.json) is scripted
-test data captured from that pinned commit. Its canonical digest is checked
-before and after replay. The historical selector included a qualification
-digest even though the public stage receipt omits it.
+Replay compares each role's ordered method references and sorted omission
+IDs and reasons. Explanatory prose does not affect the comparison. A v1
+method digest is compatible only when the references match and there are
+no current omissions. The planner also checks the stage profile, route,
+budget, effective intake limits, input and response evidence. Missing or
+changed evidence stops replay with `planner_replay_context_changed` before
+any call. Inspect the settings and the original draft first. Use
+`--replan-changed-stages` only when you intend to fund new calls for
+affected stages and their dependents.
+
+The [v1 digests](../fixtures/planner/default-v1.json) and
+[original named draft](../fixtures/planner/named-v1.json) preserve the
+old scripted run. The draft has matching method references but lacks
+the execution evidence required for replay. The
+[current fixtures](../fixtures/planner/runtime-v2.json) pin the messages,
+drafts and complete receipts for both default and named profiles using a
+fixed clock. Both complete drafts replay unchanged with zero calls.
 
 ## Zero-Call Inspection
 

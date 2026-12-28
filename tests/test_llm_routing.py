@@ -41,7 +41,7 @@ class ManagerRoutingTests(unittest.TestCase):
 
     def test_provider_change_rejects_inherited_incompatible_model_without_call(self):
         native = {"default": _local("only-local")}
-        with patch("urllib.request.urlopen") as dispatch, self.assertRaises(Refusal) as caught:
+        with patch("urllib.request.OpenerDirector.open") as dispatch, self.assertRaises(Refusal) as caught:
             resolve_stage_routes(native, env={"SENSEI_PROVIDER": "openai-compatible"},
                                  repository_config={})
         self.assertEqual(caught.exception.code, "unavailable_route")
@@ -49,7 +49,7 @@ class ManagerRoutingTests(unittest.TestCase):
 
     def test_env_only_selects_explicit_first_party_profile_without_network(self):
         env = {"SENSEI_PROVIDER": "openai-compatible", "SENSEI_MODEL": "operator-chosen"}
-        with patch("urllib.request.urlopen") as dispatch:
+        with patch("urllib.request.OpenerDirector.open") as dispatch:
             routes = resolve_stage_routes({}, env=env, require_credentials=False, repository_config={})
         dispatch.assert_not_called()
         for route in routes.values():
@@ -69,7 +69,7 @@ class ManagerRoutingTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "ambiguous_route_stage")
 
     def test_missing_route_has_typed_error_and_no_dispatch(self):
-        with patch("urllib.request.urlopen") as dispatch, self.assertRaises(Refusal) as caught:
+        with patch("urllib.request.OpenerDirector.open") as dispatch, self.assertRaises(Refusal) as caught:
             resolve_stage_routes({}, env={}, repository_config={})
         self.assertEqual(caught.exception.code, "unavailable_route")
         dispatch.assert_not_called()
@@ -95,7 +95,7 @@ class ManagerRoutingTests(unittest.TestCase):
             "tech_lead": "deepseek-v4.1-flash:1214",
             "integration_specialist": "deepseek-v4.1-flash:1214",
         }
-        with patch("urllib.request.urlopen") as send:
+        with patch("urllib.request.OpenerDirector.open") as send:
             picked = resolve_stage_routes({}, env={}, repository_root=root,
                                           extra_stages=("integration_specialist",), require_credentials=False)
             self.assertEqual({sid: route.model for sid, route in picked.items()}, expected)
@@ -134,10 +134,10 @@ class SharedManagerConformance(unittest.TestCase):
 
         fixture = Path(__file__).parent / "fixtures/llm-routing/route-conformance-v1.json"
         vectors = json.loads(fixture.read_text(encoding="utf-8"))["vectors"]
-        urlopen = "urllib.request.urlopen"
+        open_request = "urllib.request.OpenerDirector.open"
         for row in vectors:
             name, expected = row["id"], row["expect"]
-            with self.subTest(vector=name), patch(urlopen) as dispatch:
+            with self.subTest(vector=name), patch(open_request) as dispatch:
                 if row.get("live") is False:
                     request = fixture.parents[3] / "examples/initiative/small-fix-request.json"
                     result = build_initiative_plan(json.loads(request.read_text()), trusted_profiles=KNOWN_INITIATIVE_PROFILES)

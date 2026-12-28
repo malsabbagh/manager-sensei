@@ -6,6 +6,9 @@ across all four independently installed Sensei CLIs on `ubuntu-latest`
 (`linux/x86_64`) without mocking peer CLIs, Docker, Playwright, or LLM
 calls.
 
+See [dispatch accounting and complete feedback](notes-rehearsal.md#live-dispatch-and-feedback-limits)
+for the pilot's limits and opt-in continuation controls.
+
 ## Accepted live run
 
 - **Candidate commit:** `bd4d51dfa571da552449e456b1b243d996ca98a3` (PR #147,

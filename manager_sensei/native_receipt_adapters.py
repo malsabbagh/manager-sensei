@@ -236,11 +236,17 @@ def import_native_review_receipt(
     # 4. Findings & ReviewVerdict inspection.
     findings: list[dict[str, Any]] = []
     blocking_count = 0
+    for report in (result_doc, outcome_doc):
+        if not isinstance(report, dict):
+            continue
+        if (any(key in report and report[key] != "stop" for key in ("finish_reason", "done_reason"))
+                or ("done" in report and report["done"] is not True)):
+            reasons.append("incomplete_provider_output")
     if isinstance(result_doc, dict):
         raw_comments = result_doc.get("comments")
-        if raw_comments is not None and not isinstance(raw_comments, list):
+        if not isinstance(raw_comments, list):
             reasons.append("invalid_comments_shape")
-        elif isinstance(raw_comments, list):
+        else:
             for idx, cm in enumerate(raw_comments):
                 if not isinstance(cm, dict):
                     reasons.append("invalid_comment_entry")
@@ -256,14 +262,16 @@ def import_native_review_receipt(
                     is_blocking = bool(cm.get("category") == "required_fix" or sev in ("critical", "high"))
                 if is_blocking:
                     blocking_count += 1
+                    if not isinstance(cm.get("body"), str) or not cm["body"].strip():
+                        reasons.append("missing_blocking_feedback")
                 findings.append({
-                    "fingerprint": str(cm.get("fingerprint") or f"finding-{idx}")[:256],
-                    "path": str(cm.get("path") or "unknown")[:4096],
+                    "fingerprint": str(cm.get("fingerprint") or f"finding-{idx}"),
+                    "path": str(cm.get("path") or "unknown"),
                     "line": cm.get("line"),
-                    "severity": sev[:32],
+                    "severity": sev,
                     "blocking": is_blocking,
                     "status": "open" if is_blocking else "advisory",
-                    "body": str(cm.get("body") or "")[:600],
+                    "body": str(cm.get("body") or ""),
                 })
 
         rv = result_doc.get("review_verdict")

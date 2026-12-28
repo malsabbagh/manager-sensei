@@ -71,7 +71,7 @@ class ReasoningRoutingTests(unittest.TestCase):
             self.assertIsNone(unset_route.options.reasoning)
             for selected, expected in ((route, "none"), (unset_route, None)):
                 body = b'{"choices":[{"message":{"content":"{}"}}]}'
-                with patch("urllib.request.urlopen", return_value=io.BytesIO(body)) as send:
+                with patch("urllib.request.OpenerDirector.open", return_value=io.BytesIO(body)) as send:
                     HttpStageTransport(env={}).call(selected, [{"role": "user", "content": "JSON."}],
                                                     max_response_bytes=2000)
                 wire = json.loads(send.call_args.args[0].data)
@@ -83,7 +83,7 @@ class ReasoningRoutingTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             for value, code in (("false", "invalid_llm_config"), ("turbo", "unsupported_route_option")):
-                with self.subTest(value=value), patch("urllib.request.urlopen") as send:
+                with self.subTest(value=value), patch("urllib.request.OpenerDirector.open") as send:
                     (root / ".sensei.yml").write_text(
                         "schema: 1\nllm:\n  default: {provider: openai-compatible, model: gpt-5.1, reasoning: "
                         + value + "}\n", encoding="utf-8",
@@ -99,7 +99,7 @@ class ReasoningRoutingTests(unittest.TestCase):
         }})
         route = routes["product"]
         self.assertEqual(dict(route.route_sources)["provider_options"], "invocation")
-        with patch("urllib.request.urlopen", return_value=io.BytesIO(
+        with patch("urllib.request.OpenerDirector.open", return_value=io.BytesIO(
             b'{"choices":[{"message":{"content":"{}"}}]}'
         )) as send:
             HttpStageTransport(env={}).call(route, [{"role": "user", "content": "JSON."}], max_response_bytes=2000)
@@ -109,6 +109,50 @@ class ReasoningRoutingTests(unittest.TestCase):
         self.assertNotIn("max_tokens", wire)
         route_native = self.resolve(invocation={"model": "gpt-6.3-astra", "reasoning": "xhigh"})["product"]
         self.assertEqual(dict(route_native.options.request_fields), {"reasoning_effort": "xhigh"})
+
+    def test_explain_names_the_winning_output_limit_source(self):
+        from manager_sensei.planner_personas import explain_planner_workflow
+        from test_planner_orchestrator import CFG
+
+        env = {"SENSEI_PROVIDER": "openai", "SENSEI_MODEL": "gpt-5.1",
+               "SENSEI_MAX_OUTPUT_TOKENS": "4321", "SENSEI_MANAGER_PM_MAX_OUTPUT_TOKENS": "1234"}
+        operations = explain_planner_workflow(CFG, env=env)["operations"]
+        for stage, key in (("product", "SENSEI_MANAGER_PM_MAX_OUTPUT_TOKENS"),
+                           ("architect", "SENSEI_MAX_OUTPUT_TOKENS")):
+            with self.subTest(stage=stage):
+                limit = operations[stage]["max_output_tokens"]
+                self.assertEqual((limit["effective"], limit["source"]), (int(env[key]), f"env:{key}"))
+
+    def test_portable_output_limit_reaches_wire_and_conflicting_native_limit_refuses(self):
+        for native in (None, 1234, 1235):
+            invocation = {"max_output_tokens": 1234}
+            if native is not None:
+                invocation["provider_options"] = {"openai": {"max_completion_tokens": native}}
+            with self.subTest(native=native), patch("urllib.request.OpenerDirector.open", return_value=io.BytesIO(
+                b'{"choices":[{"message":{"content":"{}"}}]}'
+            )) as send:
+                if native == 1235:
+                    with self.assertRaises(Refusal) as error:
+                        self.resolve(invocation=invocation)
+                    self.assertEqual(error.exception.code, "conflicting_route_options")
+                    send.assert_not_called()
+                    continue
+                route = self.resolve(invocation=invocation)["product"]
+                HttpStageTransport(env={}).call(route, [{"role": "user", "content": "JSON."}], max_response_bytes=2000)
+                send.assert_called_once()
+                wire = json.loads(send.call_args.args[0].data)
+                self.assertEqual(wire["max_completion_tokens"], 1234)
+                self.assertNotIn("max_output_tokens", wire)
+
+    def test_portable_limit_cannot_hide_a_different_native_field(self):
+        with patch("urllib.request.urlopen") as direct, patch("urllib.request.OpenerDirector.open") as send:
+            with self.assertRaises(Refusal) as error:
+                self.resolve(invocation={
+                    "max_output_tokens": 1234, "provider_options": {"openai": {"max_tokens": 5678}},
+                })
+            self.assertEqual(error.exception.code, "unsupported_route_option")
+            direct.assert_not_called()
+            send.assert_not_called()
 
     def test_unsupported_options_never_dispatch_or_downgrade(self):
         cases = (
@@ -123,7 +167,7 @@ class ReasoningRoutingTests(unittest.TestCase):
             ({"provider_options": {"openai-compatible": {"max_completion_tokens": True}}}, "invalid_route_option"),
         )
         for explicit, code in cases:
-            with self.subTest(explicit=explicit), patch("urllib.request.urlopen") as send:
+            with self.subTest(explicit=explicit), patch("urllib.request.OpenerDirector.open") as send:
                 with self.assertRaises(Refusal) as caught:
                     self.resolve(invocation=explicit)
                 self.assertEqual(caught.exception.code, code)
@@ -150,7 +194,7 @@ class ReasoningRoutingTests(unittest.TestCase):
 
     def test_rehearsal_child_rejects_unforwardable_options_before_coder(self):
         root = Path(__file__).resolve().parents[1]
-        with patch("urllib.request.urlopen") as send, self.assertRaises(Refusal) as caught:
+        with patch("urllib.request.OpenerDirector.open") as send, self.assertRaises(Refusal) as caught:
             resolve_rehearsal_routes("stage2-coder", root, env={"SENSEI_REVIEW_PRIMARY_REASONING": "low"})
         self.assertEqual(caught.exception.code, "unsupported_route_option")
         send.assert_not_called()

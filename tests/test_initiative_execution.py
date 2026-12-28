@@ -165,6 +165,93 @@ class InitiativeProfileAndProvenanceTests(unittest.TestCase):
 
 
 class InitiativeExecutionFlowTests(unittest.TestCase):
+    def test_legacy_handoff_uses_issuing_revision_not_later_limits(self):
+        from manager_sensei.core import canonical
+        from manager_sensei.initiative_exec import _append_event, _bump_seq
+        from manager_sensei.initiative_schema import with_computed_digests
+
+        # Model an imported legacy journal. The current supersede command
+        # cannot edit artifact limits or supersede a running handoff.
+        def append_legacy_revision(journal, revision, size, count):
+            with journal._write_transaction():
+                plan, meta = journal._active_plan_locked()
+                parent = meta["active_revision_digest"]
+                plan.update(plan_revision=revision, parent_revision_digest=parent)
+                plan["limits"].update(artifact_bytes=size, artifacts_per_receipt=count)
+                seq, ts = _bump_seq(journal)
+                plan["history"]["recorded_at"] = ts
+                saved = with_computed_digests(plan)
+                eff, rev = saved["history"]["effective_plan_digest"], saved["history"]["revision_digest"]
+                journal.db.execute("INSERT INTO plan_revision VALUES (?, ?, ?, ?, ?, ?)",
+                                   (revision, parent, eff, rev, canonical(saved).decode(), ts))
+                journal.db.execute("UPDATE initiative_meta SET active_revision=?, active_effective_digest=?, "
+                                   "active_revision_digest=? WHERE id=1", (revision, eff, rev))
+                _append_event(journal, seq, f"legacy-{revision}", "initiative.supersede.v1",
+                              {"plan_revision": revision, "effective_plan_digest": eff, "revision_digest": rev}, ts)
+                return seq
+
+        with TemporaryDirectory() as tmp, closing(InitiativeJournal(Path(tmp) / "j.db", create=True)) as j:
+            plan = json.loads((EXAMPLES / "notes-initiative-plan.json").read_text(encoding="utf-8"))
+            plan["limits"].update(artifact_bytes=24, artifacts_per_receipt=1)
+            plan = plan_with_git_source(plan, Path(tmp) / "checkout")
+            j.admit(plan, "cmd-admit", expected_seq=0, trusted_profiles=KNOWN_INITIATIVE_PROFILES)
+            seq = append_legacy_revision(j, 2, 32, 2)
+            advance_initiative(j, command_id="adv", expected_seq=seq, handoff_id="H-base", step="baseline")
+            legacy = json.loads(j.db.execute("SELECT request_json FROM handoff WHERE handoff_id='H-base'").fetchone()[0])
+            self.assertEqual(legacy.pop("plan_revision"), 2)
+            j.db.execute("UPDATE handoff SET request_json=?, request_digest=? WHERE handoff_id='H-base'",
+                         (canonical(legacy).decode(), sha(legacy)))
+            seq = append_legacy_revision(j, 3, 16, 1)
+            self.assertEqual([j.get_revision(i)["limits"]["artifact_bytes"] for i in (1, 2, 3)], [24, 32, 16])
+            self.assertEqual(j.active_plan()[0]["plan_revision"], 3)
+            receipt = _rcpt("qa", "H-base", ob="OB-baseline", purpose="qualify_route", gate_stage="baseline")
+            receipt["artifacts"].append({"kind": "details", "bytes": 16, "sha256": "f" * 64})
+            receipt["artifacts"][0]["bytes"] = 33
+            with self.assertRaises(Refusal) as caught:
+                record_initiative_receipt(j, command_id="too-large", expected_seq=seq,
+                                          handoff_id="H-base", receipt=receipt)
+            self.assertEqual(caught.exception.code, "evidence_bound_exceeded")
+            receipt["artifacts"][0]["bytes"] = 32
+            saved = record_initiative_receipt(j, command_id="fits-issuing-plan", expected_seq=seq,
+                                              handoff_id="H-base", receipt=receipt)
+            self.assertEqual(saved["receipt_sha256"], sha(receipt))
+
+    def test_receipt_honors_authored_artifact_bounds_before_promotion(self):
+        with TemporaryDirectory() as tmp, closing(InitiativeJournal(Path(tmp) / "j.db", create=True)) as j:
+            plan = json.loads((EXAMPLES / "notes-initiative-plan.json").read_text(encoding="utf-8"))
+            plan["limits"].update(artifact_bytes=32, artifacts_per_receipt=1)
+            plan = plan_with_git_source(plan, Path(tmp) / "checkout")
+            j.admit(plan, "cmd-admit", expected_seq=0, trusted_profiles=KNOWN_INITIATIVE_PROFILES)
+            adv = advance_initiative(j, command_id="adv", expected_seq=1, handoff_id="H-base", step="baseline")
+            receipt = _rcpt("qa", "H-base", ob="OB-baseline", purpose="qualify_route", gate_stage="baseline")
+            artifact = receipt["artifacts"][0]
+            for artifacts in ([dict(artifact, bytes=33)], [artifact, artifact]):
+                with self.subTest(artifacts=artifacts), self.assertRaises(Refusal) as caught:
+                    record_initiative_receipt(j, command_id="rec", expected_seq=adv["seq"],
+                                              handoff_id="H-base", receipt=dict(receipt, artifacts=artifacts))
+                self.assertEqual(caught.exception.code, "evidence_bound_exceeded")
+            # Leave one slot free to isolate the optional capture byte boundary.
+            for size, dropped in ((32, []), (33, ["preview"])):
+                preview = dict(artifact, kind="preview", bytes=size)
+                bounds = validate_evidence_bounds(
+                    dict(receipt, optional_captures=[preview]),
+                    limits=dict(plan["limits"], artifacts_per_receipt=2),
+                )
+                self.assertEqual(bounds["dropped_optional"], dropped)
+            preview = dict(artifact, kind="preview", bytes=32)
+            optional = [dict(preview, kind="too_big", bytes=33), preview, dict(preview, kind="overflow")]
+            bounds = validate_evidence_bounds(
+                dict(receipt, optional_captures=optional), limits=dict(plan["limits"], artifacts_per_receipt=2),
+            )
+            self.assertEqual(bounds["dropped_optional"], ["too_big", "overflow"])
+            self.assertEqual(bounds["optional_captures"], [preview])
+            self.assertEqual(bounds["optional_count"], 1)
+            receipt["optional_captures"] = [preview]
+            accepted = record_initiative_receipt(j, command_id="rec", expected_seq=adv["seq"],
+                                                 handoff_id="H-base", receipt=receipt)
+            self.assertEqual(accepted["dropped_optional"], ["preview"])
+            self.assertEqual(accepted["outcome"], "passed")
+
     def test_explicit_child_approval_requires_the_override_commit(self):
         with TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "initiative.sqlite"

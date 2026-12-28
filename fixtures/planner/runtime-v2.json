@@ -1,0 +1,13 @@
+{
+  "v1_fixture_sha256": "530913dad8392ac9122cb0d2baf661beb360616fc5e7506e9884184682ba6836",
+  "shipped": {
+    "draft_sha256": "8ea0dd03a87372f47c8e3027833165eee60a67332db406d8e5277bd3e66b1ab2",
+    "receipt_sha256": "dbe7f2ad4eb66d9a9dc4495d4fdb2540c084dc74fe68fe2dd088eb98d21bc246",
+    "messages_sha256": "782a598a76733d4510c8b7cad8fac724735f37db010249acee6e7b188684ddbb"
+  },
+  "named": {
+    "draft_sha256": "33176f26621ddbc0480a4365037f4741b2b9abfd8ede6f8aa8849113c17f1d79",
+    "receipt_sha256": "060ebe521a95abe3e1a7708569e6c924a796b236fa49206d76080dd03afb1286",
+    "messages_sha256": "b716d746f1d7c2e0bca222ffca9544460bca694363ee4a97a87a510e80ed6fee"
+  }
+}

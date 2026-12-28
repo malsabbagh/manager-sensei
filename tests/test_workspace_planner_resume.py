@@ -21,7 +21,7 @@ from native_planner_fixture import NativePlannerFixtureCase, source_cli_env
 from manager_sensei.core import Refusal, canonical, sha
 from manager_sensei.initiative_schema import KNOWN_INITIATIVE_PROFILES
 from manager_sensei.planner_contracts import ADVICE_OUTPUT_SCHEMA
-from manager_sensei.planner_orchestrator import PLANNER_DRAFT_SCHEMA, run_model_planner
+from manager_sensei.planner_orchestrator import run_model_planner
 from manager_sensei.planner_personas import (
     DEFAULT_PLANNING_RECIPE_ID,
     PERSONA_OVERLAY_SCHEMA,
@@ -158,6 +158,7 @@ class _LoopbackPlannerServer:
         self.responses = responses
         self.lock = threading.Lock()
         self.calls: list[dict[str, Any]] = []
+        self.response_bodies: list[bytes] = []
         self.counts: dict[str, int] = {}
         server = self
 
@@ -187,6 +188,8 @@ class _LoopbackPlannerServer:
                     "eval_count": 34,
                 }
                 encoded = json.dumps(resp_obj).encode("utf-8")
+                with server.lock:
+                    server.response_bodies.append(encoded)
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(encoded)))
@@ -217,6 +220,19 @@ class _LoopbackPlannerServer:
 
 
 class WorkspacePlannerResumeTests(NativePlannerFixtureCase):
+    def _product_only_draft(self, req, brief):
+        # Use the actual partial planner output. Deleting Architect from a
+        # later hold would describe lost evidence, not unfinished work.
+        result, code = run_model_planner(
+            req, planner_config=CFG, trusted_profiles=KNOWN_INITIATIVE_PROFILES,
+            transport=ScriptedTransport([brief]), resume_stage="product",
+        )
+        self.assertEqual(code, 0)
+        draft = result["draft"]
+        self.assertEqual(list(draft["stages"]), ["product"])
+        self.assertEqual(draft["pending_stages"], ["architect", "tech_lead"])
+        return draft
+
     def test_capabilities_includes_dynamic_persona_stage(self) -> None:
         caps = manager_workspace_capabilities()
         validate_capability_matrix(caps)
@@ -506,7 +522,7 @@ class WorkspacePlannerResumeTests(NativePlannerFixtureCase):
                 srv.responses["integration_specialist"] = adv_v2
                 prompt_file.write_text("Review cross-boundary rename serialization v2 (stricter).", encoding="utf-8")
 
-                res_prompt = _run_cli(
+                prompt_args = (
                     "workspace", "resume",
                     "--sensei-dir", str(ws_root),
                     "--run-namespace", ns,
@@ -514,6 +530,11 @@ class WorkspacePlannerResumeTests(NativePlannerFixtureCase):
                     "--persona-overlay", str(ov_path),
                     "--clarifications", str(clr_path),
                 )
+                held = _run_cli(*prompt_args)
+                self.assertEqual(held.returncode, 3, held.stdout + held.stderr)
+                self.assertEqual(json.loads(held.stdout)["error"]["code"], "planner_replay_context_changed")
+                self.assertEqual(srv.calls, [])
+                res_prompt = _run_cli(*prompt_args, "--replan-changed-stages")
                 self.assertEqual(res_prompt.returncode, 0, res_prompt.stdout + res_prompt.stderr)
                 d_prompt = json.loads(res_prompt.stdout)["data"]
                 self.assertEqual(d_prompt["revision"], 3)
@@ -651,31 +672,7 @@ class WorkspacePlannerResumeTests(NativePlannerFixtureCase):
             arch_ok = _arch(req, brief)
             deliv = _delivery(req, arch_ok)
 
-            # Bind a synthetic interrupted draft with ONLY product completed.
-            partial_draft = {
-                "schema": PLANNER_DRAFT_SCHEMA,
-                "source_requirement_sha256": source_requirement_digest(req),
-                "stage_order": ["product", "architect", "tech_lead"],
-                "stages": {
-                    "product": {
-                        "artifact": brief,
-                        "artifact_sha256": sha(brief),
-                        "input_digest": sha(req),  # overwritten below via run_model_planner
-                        "route": {"provider": "local-ollama", "model": "pm-model"},
-                        "method_selection_sha256": sha({"selected": [], "omitted": []}),
-                    }
-                },
-                "compiled_plan": None,
-                "effective_plan_digest": None,
-            }
-            # Get authentic product stage record with real input_digest.
-            res_p, _ = run_model_planner(
-                req,
-                planner_config=CFG,
-                trusted_profiles=KNOWN_INITIATIVE_PROFILES,
-                transport=ScriptedTransport([brief, arch_held]),
-            )
-            partial_draft["stages"]["product"] = res_p["draft"]["stages"]["product"]
+            partial_draft = self._product_only_draft(req, brief)
 
             bound = bind_manager_run(
                 ws_root,
@@ -763,6 +760,7 @@ class WorkspacePlannerResumeTests(NativePlannerFixtureCase):
                 ("--planner-request", str(req_path)),
                 ("--clarifications", str(clr_path)),
                 ("--persona-overlay", str(ov_neg_path)),
+                ("--replan-changed-stages",),
             ):
                 comb = _run_cli(
                     "workspace", "resume",
@@ -791,6 +789,7 @@ class WorkspacePlannerResumeTests(NativePlannerFixtureCase):
                 ("--planner-request", str(req_path)),
                 ("--clarifications", str(clr_path)),
                 ("--persona-overlay", str(ov_neg_path)),
+                ("--replan-changed-stages",),
             ):
                 bad_init = _run_cli(
                     "workspace", "resume",
@@ -989,20 +988,7 @@ class WorkspacePlannerResumeTests(NativePlannerFixtureCase):
                     "trade_off": "Strictness vs flexibility.",
                 }
             ]
-            res_p, _ = run_model_planner(
-                req,
-                planner_config=CFG,
-                trusted_profiles=KNOWN_INITIATIVE_PROFILES,
-                transport=ScriptedTransport([brief, arch_held]),
-            )
-            partial_only_product = {
-                "schema": PLANNER_DRAFT_SCHEMA,
-                "source_requirement_sha256": source_requirement_digest(req),
-                "stage_order": ["product", "architect", "tech_lead"],
-                "stages": {"product": res_p["draft"]["stages"]["product"]},
-                "compiled_plan": None,
-                "effective_plan_digest": None,
-            }
+            partial_only_product = self._product_only_draft(req, brief)
             bound_dedup = bind_manager_run(
                 ws_root,
                 repository_id=req["repository"],

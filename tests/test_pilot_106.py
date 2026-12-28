@@ -148,6 +148,8 @@ class TestPilot106(unittest.TestCase):
 
     def test_live_service_review_gets_exact_candidate_evidence_but_can_still_block(self) -> None:
         from types import SimpleNamespace
+        from test_native_receipt_adapters import _review_outcome, _review_result
+
         mod = _load_pilot_module()
         with TemporaryDirectory() as td:
             root = Path(td)
@@ -182,30 +184,30 @@ class TestPilot106(unittest.TestCase):
                     }))
                 if "envelope" not in cmd:
                     live_commands.append(cmd)
-                    Path(cmd[cmd.index("--output") + 1]).write_text('{"summary":"Review still blocks"}')
-                    Path(cmd[cmd.index("--outcome") + 1]).write_text('{}')
+                    path = "src/service/app.py"
+                    result = _review_result(comments=[{
+                        "path": path, "line": 111, "severity": "high", "blocking": True,
+                        "fingerprint": "f" * 64, "body": "Independent reviewer reports a blocker.",
+                    }])
+                    result["summary"] = "Review still blocks"
+                    result["coverage"]["enumerated_paths"] = [path]
+                    for kind in ("files", "hunks"):
+                        result["coverage"][kind][0]["path"] = path
+                    outcome = _review_outcome(base_sha=base, head_sha=candidate)
+                    Path(cmd[cmd.index("--output") + 1]).write_text(json.dumps(result))
+                    Path(cmd[cmd.index("--outcome") + 1]).write_text(json.dumps(outcome))
                 return SimpleNamespace(returncode=0, stderr="", stdout="{}")
 
-            native_review = {
-                "verdict": "changes_requested",
-                "coverage_complete": True,
-                "covered_paths": ["src/service/app.py"],
-                "covered_hunks": 1,
-                "unresolved_blocking": 1,
-                "findings": [{"path": "src/service/app.py", "line": 111, "severity": "high",
-                              "blocking": True, "status": "open", "fingerprint": "f" * 64,
-                              "body": "Independent reviewer reports a blocker."}],
-            }
             work = root / "reviews"
-            with patch.object(mod, "_run_cmd", side_effect=fake_cli), patch(
-                "manager_sensei.native_receipt_adapters.import_native_review_receipt",
-                return_value=native_review,
-            ):
+            budget = mod.ProviderBudget()
+            with patch.object(mod, "_run_cmd", side_effect=fake_cli):
                 result = mod._run_review(
                     review_bin="review-sensei", repo=repo, base_sha=base, head_sha=candidate,
                     diff_sha256=digest, policy_sha256="a" * 64, work_dir=work,
-                    review_id="R-test", live_llm=True, review=_test_review_binding("fixture"), budget=mod.ProviderBudget(),
+                    review_id="R-test", live_llm=True, review=_test_review_binding("fixture"), budget=budget,
                 )
+            self.assertEqual(budget.review_history[0]["reasons"], [])
+            self.assertEqual(budget.review_history[0]["verdict"], "changes_requested")
             evidence = json.loads((work / "R-test-s2-upstream-status.json").read_text())
             request = json.loads((work / "R-test-request.json").read_text())
             self.assertEqual((evidence["candidate_commit"], evidence["candidate_tree"]), (candidate, tree))

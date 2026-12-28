@@ -2297,6 +2297,7 @@ def resume_manager_run(
     clarifications: dict[str, Any] | None = None,
     persona_overlay: dict[str, Any] | Path | str | None = None,
     inline_prompts: dict[str, str] | None = None,
+    replan_changed_stages: bool = False,
     transport: Any = None,
     env: dict[str, str] | None = None,
     trusted_profiles: dict[str, dict[str, Any]] | None = None,
@@ -2346,7 +2347,7 @@ def resume_manager_run(
 
     # Reject stage_id or planner inputs that do not match the bound store kind (RS-FF5B2B).
     store_kind = locator.get("store_kind")
-    has_planner_args = any(
+    has_planner_args = replan_changed_stages or any(
         v is not None for v in (planner_request, planner_config, clarifications, persona_overlay, inline_prompts)
     )
     if has_planner_args and store_kind != "planner_draft":
@@ -2421,7 +2422,7 @@ def resume_manager_run(
             from .planner_stages import source_requirement_digest
 
             try:
-                norm_req = _normalize_request(planner_request, mapped=True)
+                norm_req = _normalize_request(planner_request, model_plan=True)
                 norm_req["requirements"] = list(norm_req["supplied_requirements"])
                 supplied_src_sha = source_requirement_digest(norm_req)
             except Refusal:
@@ -2519,6 +2520,7 @@ def resume_manager_run(
                 "request": planner_request, "config": planner_config, "clarifications": clarifications,
                 "overlay": actual_overlay_sha, "inline_prompts": incoming_inline_sha,
                 "trusted_profiles": trusted_profiles, "selected_stage": stage_id,
+                **({"replan_changed_stages": True} if replan_changed_stages else {}),
             }),
         )
         synced: dict[str, Any] | None = None
@@ -2546,6 +2548,7 @@ def resume_manager_run(
                 inline_prompts=inline_prompts,
                 clarifications=clarifications,
                 prior_draft=prior_draft,
+                replan_changed_stages=replan_changed_stages,
                 resume_stage=stage_id.removeprefix("planner:") if stage_id is not None else None,
                 attempt_journal=journal,
             )

@@ -618,8 +618,8 @@ b.consume("call-2")
 try:
     b.consume("call-3")
     raise AssertionError("expected cap enforcement")
-except RuntimeError:
-    pass
+except dmod.Refusal as exc:
+    assert (exc.code, exc.exit_code) == ("budget_exceeded", 3)
 print("STAGE2_PEER_PROBE_OK")
 """
         proc = subprocess.run(
@@ -635,7 +635,7 @@ print("STAGE2_PEER_PROBE_OK")
     def test_stage_2_story_prompt_contracts_and_bounded_remediation(self) -> None:
         driver_path = str(REPO_ROOT / "examples" / "notes-rehearsal" / "stage2_driver.py")
         probe_code = """
-import importlib.util, sys
+import importlib.util, re, sys
 
 dspec = importlib.util.spec_from_file_location("stage2_driver_prompts", sys.argv[1])
 assert dspec and dspec.loader
@@ -672,8 +672,7 @@ _, rem_s2 = dmod._build_story_prompts(
     max_review_rounds=3,
 )
 assert "Bounded remediation revision 2 of 3" in rem_s2
-assert "finding-0" in rem_s2 and "finding-7" in rem_s2
-assert "finding-8" not in rem_s2
+assert re.findall(r"finding-[0-9]+", rem_s2) == feedback
 assert "strictly production code" in rem_s2
 assert "strictly non-`:memory:`" in rem_s2
 print("STAGE2_PROMPTS_OK")

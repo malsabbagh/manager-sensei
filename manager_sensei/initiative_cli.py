@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 
 from .core import Refusal, load, require
@@ -28,6 +29,16 @@ def _add_common_flags(cmd: argparse.ArgumentParser) -> None:
     cmd.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
 
+def _add_planner_route_flags(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--llm-provider", help="Override every model-backed planner stage for this invocation.")
+    p.add_argument("--llm-model", help="Override the model for every model-backed planner stage for this invocation.")
+    p.add_argument("--llm-reasoning", help="Override the reasoning intent for qualified model-backed planner stages.")
+    p.add_argument("--llm-max-output-tokens", type=int, help="Explicit output allowance on qualified routes.")
+    p.add_argument("--llm-timeout-seconds", type=float, help="Per-call timeout within the run deadline.")
+    p.add_argument("--llm-max-calls", type=int, help="Request a shared call pool within any explicit run ceiling.")
+    p.add_argument("--llm-max-retries", type=int, help="Repair attempts per stage within the shared pool.")
+
+
 def register_initiative_parser(sub) -> None:
     """Register `manager-sensei initiative <subcommand>` on the root subparsers."""
     init_cmd = sub.add_parser(
@@ -48,14 +59,14 @@ def register_initiative_parser(sub) -> None:
         default="deterministic",
     )
     p.add_argument("--planner-config", help="JSON config defining default/per-stage routes and budgets for --proposal-source model.")
-    p.add_argument("--llm-provider", help="Override every model-backed planner stage for this invocation.")
-    p.add_argument("--llm-model", help="Override the model for every model-backed planner stage for this invocation.")
-    p.add_argument("--llm-reasoning", help="Override the reasoning intent for qualified model-backed planner stages.")
+    _add_planner_route_flags(p)
     p.add_argument("--persona-overlay", help="Optional path to a closed sensei.manager.persona-overlay/1 JSON file.")
     p.add_argument("--method-pack", help="Optional path to a reviewed method pack directory for persona guidance.")
     p.add_argument("--persona-methods", help="Optional JSON file declaring per-persona requested methods.")
     p.add_argument("--clarifications", help="Optional JSON file containing owner answers to prior interview questions.")
     p.add_argument("--prior-draft", help="Optional JSON file containing a frozen prior planner draft for partial replan or zero-call replay.")
+    p.add_argument("--replan-changed-stages", action="store_true", default=None,
+                   help="Permit new calls for changed routes, budgets or incomplete evidence in --prior-draft.")
     p.add_argument("--plan-receipt-out", help="Optional path to write the non-sensitive planner run receipt (created exclusively).")
     p.add_argument("--trusted-profiles")
     p.add_argument("--render-out")
@@ -63,9 +74,8 @@ def register_initiative_parser(sub) -> None:
     p = init_sub.add_parser("plan-explain", help="Explain the effective planning persona graph and routes without making model calls.")
     _add_common_flags(p)
     p.add_argument("--planner-config", help="Optional native JSON planner routes and budgets.")
-    p.add_argument("--llm-provider", help="Override every model-backed planner stage for this invocation.")
-    p.add_argument("--llm-model", help="Override the model for every model-backed planner stage for this invocation.")
-    p.add_argument("--llm-reasoning", help="Override the reasoning intent for qualified model-backed planner stages.")
+    p.add_argument("--input", help="Show effective plan limits and minimum capacity for this intake.")
+    _add_planner_route_flags(p)
     p.add_argument("--persona-overlay", help="Optional path to a closed sensei.manager.persona-overlay/1 JSON file.")
     p.add_argument("--method-pack", help="Optional path to a reviewed method pack directory.")
     p.add_argument("--persona-methods", help="Optional JSON file declaring per-persona requested methods.")
@@ -266,30 +276,21 @@ def _cmd_plan(args) -> tuple[dict, int]:
         args.persona_methods,
         args.clarifications,
         args.prior_draft,
+        args.replan_changed_stages,
         args.plan_receipt_out,
-        args.llm_provider,
-        args.llm_model,
-        args.llm_reasoning,
+        _planner_invocation_route(args),
     )
     if args.proposal_source == "model":
         from .core import canonical
+        from .planner_contracts import PlannerDispatchHold, PlannerReceiptWriteError
         from .planner_orchestrator import run_model_planner
 
         planner_cfg = load(args.planner_config) if args.planner_config is not None else {}
         persona_methods = _load_optional(args.persona_methods)
         clarifications = _load_optional(args.clarifications)
         prior_draft = _load_optional(args.prior_draft)
-        result, exit_code = run_model_planner(
-            request,
-            planner_config=planner_cfg,
-            trusted_profiles=trusted_profiles,
-            invocation_route=_planner_invocation_route(args),
-            persona_overlay=args.persona_overlay,
-            method_pack=args.method_pack,
-            persona_methods=persona_methods,
-            clarifications=clarifications,
-            prior_draft=prior_draft,
-        )
+        require(not args.replan_changed_stages or prior_draft is not None, "invalid_cli",
+                "--replan-changed-stages requires --prior-draft.")
         model_protected = _protected_paths(
             args.input,
             args.trusted_profiles,
@@ -299,12 +300,45 @@ def _cmd_plan(args) -> tuple[dict, int]:
             args.clarifications,
             args.prior_draft,
         )
-        if args.plan_receipt_out:
-            write_render_exclusive(
-                args.plan_receipt_out,
-                canonical(result["receipt"]).decode("utf-8") + "\n",
-                protected_paths=model_protected,
+
+        if args.plan_receipt_out and os.path.lexists(args.plan_receipt_out):
+            raise Refusal("output_exists", "The requested plan receipt already exists. No dispatch.", 3)
+
+        def write_receipt(receipt: dict) -> Refusal | None:
+            if not args.plan_receipt_out:
+                return None
+            try:
+                write_render_exclusive(
+                    args.plan_receipt_out, canonical(receipt).decode("utf-8") + "\n",
+                    protected_paths=model_protected,
+                )
+            except Refusal as exc:
+                return exc
+            except OSError:
+                return Refusal("local_operation_failed", "Could not save the plan receipt. Preserve the CLI result.", 4)
+            return None
+
+        try:
+            result, exit_code = run_model_planner(
+                request,
+                planner_config=planner_cfg,
+                trusted_profiles=trusted_profiles,
+                invocation_route=_planner_invocation_route(args),
+                persona_overlay=args.persona_overlay,
+                method_pack=args.method_pack,
+                persona_methods=persona_methods,
+                clarifications=clarifications,
+                prior_draft=prior_draft,
+                replan_changed_stages=bool(args.replan_changed_stages),
             )
+        except PlannerDispatchHold as exc:
+            failure = write_receipt(exc.receipt)
+            if failure is not None:
+                exc.receipt_write_error = {"code": failure.code, "message": failure.message}
+            raise
+        failure = write_receipt(result["receipt"])
+        if failure is not None:
+            raise PlannerReceiptWriteError(failure, result)
         if result.get("valid") and isinstance(result.get("plan"), dict):
             summary = render_summary_markdown(result["plan"])
             result["summary_markdown"] = summary
@@ -328,7 +362,7 @@ def _cmd_plan(args) -> tuple[dict, int]:
     require(
         all(flag is None for flag in model_only_flags),
         "invalid_cli",
-        "Planner flags (--planner-config, --persona-overlay, --method-pack, --persona-methods, --clarifications, --prior-draft, --plan-receipt-out, --llm-provider, --llm-model, --llm-reasoning) require --proposal-source model.",
+        "Planner flags (--planner-config, --persona-overlay, --method-pack, --persona-methods, --clarifications, --prior-draft, --plan-receipt-out, --llm-*) require --proposal-source model.",
         2,
     )
     source = (
@@ -596,8 +630,10 @@ def _cmd_gate(args) -> tuple[dict, int]:
     return result, exit_code
 
 
-def _planner_invocation_route(args) -> dict[str, str] | None:
-    values = {"provider": args.llm_provider, "model": args.llm_model, "reasoning": args.llm_reasoning}
+def _planner_invocation_route(args) -> dict[str, str | int | float] | None:
+    from .llm_routing import OPERATION_KEYS
+
+    values = {key: getattr(args, f"llm_{key}") for key in ("provider", "model", "reasoning", *OPERATION_KEYS)}
     return {k: v for k, v in values.items() if v is not None} or None
 
 
@@ -608,6 +644,7 @@ def _cmd_plan_explain(args) -> tuple[dict, int]:
     persona_methods = _load_optional(args.persona_methods)
     result = explain_planner_workflow(
         planner_cfg,
+        request=_load_optional(args.input),
         persona_overlay=args.persona_overlay,
         method_pack=args.method_pack,
         persona_methods=persona_methods,

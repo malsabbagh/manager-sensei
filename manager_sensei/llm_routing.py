@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
@@ -15,7 +16,8 @@ from typing import Any
 from .core import Refusal, load_bytes, parse, require
 from .provider_options import model_is_explicitly_incompatible
 
-_SCALAR_KEYS = ("provider", "model", "reasoning")
+OPERATION_KEYS = ("max_output_tokens", "timeout_seconds", "max_calls", "max_retries")
+_SCALAR_KEYS = ("provider", "model", "reasoning", *OPERATION_KEYS)
 _ROUTING_KEYS = frozenset((*_SCALAR_KEYS, "provider_options"))
 _MODEL_SCOPED_KEYS = ("reasoning", "provider_options")
 _TOOLS = frozenset({"manager", "code", "qa", "review"})
@@ -54,12 +56,21 @@ def validate_registered_stage_overrides(
         for stage, pair in table.items():
             require(stage in ids, "invalid_route_stage", f"{name} specifies an unregistered {tool} stage: {stage!r}.", 3)
             _pair(pair, f"{name}:{tool}:{stage}", allow_native=name != "SENSEI_STAGE_ROUTES")
-    expression = re.compile(rf"SENSEI_{tool.upper()}_(.+)_(?:PROVIDER|MODEL|REASONING)\Z")
+    suffix = "|".join(k.upper() for k in _SCALAR_KEYS)
+    expression = re.compile(rf"SENSEI_{tool.upper()}_(.+)_(?:{suffix})\Z")
     for key in env:
         match = expression.fullmatch(key)
         if match and env[key].strip():
             require(match[1] in suffixes, "invalid_route_stage",
                     f"{key} does not identify a registered {tool} stage.", 3)
+
+
+def validate_operation(key: str, value: Any, where: str) -> None:
+    if key == "timeout_seconds":
+        valid = type(value) in (int, float) and 0 < value <= sys.float_info.max
+    else:
+        valid = type(value) is int and value >= (0 if key == "max_retries" else 1)
+    require(valid, "invalid_llm_config", f"Invalid {key} at {where}.", 2)
 
 
 def _pair(value: Any, where: str, *, allow_native: bool = True) -> dict[str, Any]:
@@ -68,7 +79,10 @@ def _pair(value: Any, where: str, *, allow_native: bool = True) -> dict[str, Any
             "invalid_llm_config", f"{where} contains an unsupported route field.", 2)
     out: dict[str, Any] = {}
     for key, item in value.items():
-        if key == "provider_options":
+        if key in OPERATION_KEYS:
+            validate_operation(key, item, where)
+            out[key] = item
+        elif key == "provider_options":
             require(isinstance(item, dict) and bool(item),
                     "invalid_llm_config", f"{where}.{key} must map providers to native options.", 2)
             out[key] = item
@@ -125,7 +139,7 @@ def load_route_yaml(path: Path) -> Any:
         raise Refusal("invalid_llm_config", "Unable to read the selected UTF-8 YAML configuration.", 2) from exc
 
 
-def _yaml_layers(config: dict[str, Any], tool: str, stage: str) -> list[tuple[str, dict[str, Any]]]:
+def _yaml_layers(config: dict[str, Any], tool: str, stage: str | None) -> list[tuple[str, dict[str, Any]]]:
     if not config:
         return []
     require(type(config.get("schema")) is int and config["schema"] == 1,
@@ -142,16 +156,49 @@ def _yaml_layers(config: dict[str, Any], tool: str, stage: str) -> list[tuple[st
     stages = selected.get("stages", {})
     require(isinstance(stages, dict), "invalid_llm_config", "llm.tools stages must be a mapping.", 2)
     check_stage_ids(stages)
-    return [(name, _pair(raw, name)) for name, raw in (
+    layers = [
         (".sensei.yml:llm.default", llm.get("default", {})),
         (f".sensei.yml:llm.tools.{tool}.default", selected.get("default", {})),
-        (f".sensei.yml:llm.tools.{tool}.stages.{stage}", stages.get(stage, {})),
-    )]
+    ]
+    if stage is not None:
+        layers.append((f".sensei.yml:llm.tools.{tool}.stages.{stage}", stages.get(stage, {})))
+    return [(name, _pair(raw, name)) for name, raw in layers]
 
 
-def _env_pair(env: Mapping[str, str], prefix: str) -> dict[str, str]:
-    return {field: val for field in _SCALAR_KEYS
-            if (val := env.get(f"{prefix}_{field.upper()}", "").strip())}
+def _env_pair(env: Mapping[str, str], prefix: str) -> dict[str, Any]:
+    fields: dict[str, Any] = {}
+    for key in _SCALAR_KEYS:
+        name = f"{prefix}_{key.upper()}"
+        raw = env.get(name, "").strip()
+        if not raw:
+            continue
+        if key in OPERATION_KEYS:
+            try:
+                value = float(raw) if key == "timeout_seconds" else int(raw, 10)
+            except (ValueError, OverflowError) as exc:
+                raise Refusal("invalid_llm_config", f"Invalid numeric option {name}.", 2) from exc
+            validate_operation(key, value, name)
+            fields[key] = value
+        else:
+            fields[key] = raw
+    return fields
+
+
+def resolve_call_pool(
+    tool: str, native: dict[str, Any], repository_config: dict[str, Any], env: Mapping[str, str],
+    invocation: dict[str, Any] | None,
+) -> tuple[int | None, str | None]:
+    """Only run-wide layers select the shared pool. A stage may narrow its own share."""
+    layers = [("planner.default", native), *_yaml_layers(repository_config, tool, None)]
+    for prefix in ("SENSEI", f"SENSEI_{tool.upper()}"):
+        layers.append((f"env:{prefix}_MAX_CALLS", _env_pair(env, prefix)))
+    if invocation is not None:
+        layers.append(("invocation", invocation))
+    for source, fields in reversed(layers):
+        if "max_calls" in fields:
+            validate_operation("max_calls", fields["max_calls"], source)
+            return fields["max_calls"], source
+    return None, None
 
 
 def _structured_scope(env: Mapping[str, str], tool: str) -> dict[str, Any]:
@@ -173,7 +220,7 @@ def _structured_scope(env: Mapping[str, str], tool: str) -> dict[str, Any]:
     return stages
 
 
-def _structured_stage(env: Mapping[str, str], tool: str, stage: str) -> dict[str, str]:
+def _structured_stage(env: Mapping[str, str], tool: str, stage: str) -> dict[str, Any]:
     stages = _structured_scope(env, tool)
     return _pair(stages.get(stage, {}), f"SENSEI_STAGE_ROUTES.{tool}.{stage}", allow_native=False)
 
@@ -213,6 +260,9 @@ def resolve_route_fields(
     tuple_bound: set[str] = set()
 
     def apply(layer: dict[str, Any], label: str, *, env_prefix: str | None = None) -> None:
+        for key in OPERATION_KEYS:
+            if key in layer:
+                validate_operation(key, layer[key], label)
         if layer.get("provider") == "openai":
             layer = {**layer, "provider": "openai-compatible"}
         provider_changed = "provider" in layer and layer["provider"] != route.get("provider")

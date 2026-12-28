@@ -11,6 +11,7 @@ import unittest
 from dataclasses import asdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from native_planner_fixture import NativePlannerFixtureCase, source_cli_env
 
@@ -109,6 +110,45 @@ def _wire_payload(call: dict) -> dict:
 
 
 class TestPlannerPersonas(NativePlannerFixtureCase):
+    def _assert_replay_held(self, req: dict, draft: dict, **options) -> None:
+        before = sha(draft)
+        transport = ScriptedTransport([])
+        with self.assertRaises(Refusal) as error:
+            run_model_planner(req, prior_draft=draft, transport=transport, **options)
+        self.assertEqual(error.exception.code, "planner_replay_context_changed")
+        self.assertIn("--replan-changed-stages", str(error.exception))
+        self.assertEqual(transport.calls, [])
+        self.assertEqual(sha(draft), before)
+
+    def test_qualified_overlay_skill_uses_real_selector_and_receipt(self) -> None:
+        skill = "pstack.principle-prove-it-works"
+        pack = Path(__file__).resolve().parents[1] / "examples" / "skill-methods" / "pack"
+        overlay = {
+            "schema": PERSONA_OVERLAY_SCHEMA,
+            "recipe": DEFAULT_PLANNING_RECIPE_ID,
+            "overrides": {"tech_lead": {"qualified_skills": [skill]}},
+        }
+        explanation = explain_planner_workflow(CFG, persona_overlay=overlay, method_pack=pack)
+        self.assertEqual(explanation["calls_made"], 0)
+        methods = explanation["methods"]["tech_lead"]
+        selected, = methods["selected"]
+        self.assertEqual(selected["skill_id"], skill)
+        self.assertNotIn("text", selected)
+        self.assertEqual(methods["selected_bytes"], selected["context_bytes"])
+        self.assertEqual(methods["max_context_bytes"], 4096)
+        no_pack = explain_planner_workflow(CFG, persona_overlay=overlay)
+        self.assertEqual(no_pack["methods"]["tech_lead"]["omitted"][0]["reason"], "pack_not_provided")
+        req = _request()
+        brief = _pm_brief(req)
+        arch = _arch(req, brief)
+        tx = ScriptedTransport([brief, arch, _delivery(req, arch)])
+        result, rc = run_model_planner(req, planner_config=CFG, transport=tx,
+                                       persona_overlay=overlay, method_pack=pack)
+        self.assertEqual(rc, 0, result.get("diagnostics"))
+        self.assertIn(skill, json.dumps(tx.calls[-1]["messages"]))
+        self.assertNotIn(skill, json.dumps(tx.calls[0]["messages"]))
+        self.assertIn(skill, json.dumps(result["receipt"]["stage_receipts"][-1]))
+
     def test_default_three_persona_parity_and_no_overlay_leak(self) -> None:
         req = _request()
         brief = _pm_brief(req)
@@ -174,10 +214,12 @@ class TestPlannerPersonas(NativePlannerFixtureCase):
 
         # An explicit empty overlay wins even if the named request remains.
         overlay["overrides"]["tech_lead"]["qualified_skills"] = []
+        named = {"planner_tech_lead": [{"skill_id": skill}]}
+        self._assert_replay_held(req, result["draft"], persona_methods=named, **kwargs)
         cleared = ScriptedTransport([delivery])
         changed, code = run_model_planner(
             req, transport=cleared, prior_draft=result["draft"],
-            persona_methods={"planner_tech_lead": [{"skill_id": skill}]}, **kwargs,
+            persona_methods=named, replan_changed_stages=True, **kwargs,
         )
         self.assertEqual((code, changed["receipt"]["executed_stages"]), (0, ["tech_lead"]))
         self.assertNotIn(skill, json.dumps(cleared.calls[0]["messages"]))
@@ -222,9 +264,11 @@ class TestPlannerPersonas(NativePlannerFixtureCase):
             req, planner_config=CFG, persona_overlay=overlay, prior_draft=result["draft"], transport=ScriptedTransport([]),
         )
         self.assertEqual((rc, replay["receipt"]["calls_made"]), (0, 0))
+        pack = Path(__file__).resolve().parents[1] / "examples/skill-methods/pack"
+        self._assert_replay_held(req, result["draft"], planner_config=CFG, persona_overlay=overlay, method_pack=pack)
         restored, rc = run_model_planner(
             req, planner_config=CFG, persona_overlay=overlay, prior_draft=result["draft"],
-            method_pack=Path(__file__).resolve().parents[1] / "examples/skill-methods/pack",
+            method_pack=pack, replan_changed_stages=True,
             transport=ScriptedTransport([_delivery(req, arch)]),
         )
         self.assertEqual((rc, restored["receipt"]["executed_stages"]), (0, ["tech_lead"]))
@@ -364,16 +408,22 @@ class TestPlannerPersonas(NativePlannerFixtureCase):
         self.assertEqual(_method_selection_digests(stage.stage_id, stage.method_selection)[0], records["tech_lead"]["method_selection_sha256"])
         stale = copy.deepcopy(out["draft"])
         stale["stages"]["tech_lead"]["method_selection_sha256"] = records["architect"]["method_selection_sha256"]
-        repaired, rc = run_model_planner(req, prior_draft=stale, transport=ScriptedTransport([_delivery(req, arch)]), **kwargs)
+        self._assert_replay_held(req, stale, **kwargs)
+        repaired, rc = run_model_planner(
+            req, prior_draft=stale, transport=ScriptedTransport([_delivery(req, arch)]),
+            replan_changed_stages=True, **kwargs,
+        )
         self.assertEqual((rc, repaired["receipt"]["executed_stages"]), (0, ["tech_lead"]))
         with self.assertRaises(Refusal) as err:
             explain_planner_workflow(CFG, persona_overlay=overlay, persona_methods={"integration_specialist": []})
         self.assertEqual(err.exception.code, "invalid_contract")
 
     def test_replay_packaged_and_named_profiles_from_the_previous_main(self) -> None:
-        # Captured twice against the pinned pre-fix source with this same scripted chain.
         root = Path(__file__).resolve().parents[1]
-        fixture = json.loads((root / "fixtures/planner/default-v1.json").read_text(encoding="utf-8"))
+        fixtures = root / "fixtures/planner"
+        original = json.loads((fixtures / "default-v1.json").read_text(encoding="utf-8"))
+        current = json.loads((fixtures / "runtime-v2.json").read_text(encoding="utf-8"))
+        self.assertEqual(sha(original), current["v1_fixture_sha256"])
         req = _request()
         brief = _pm_brief(req)
         arch = _arch(req, brief)
@@ -386,35 +436,56 @@ class TestPlannerPersonas(NativePlannerFixtureCase):
                     args["persona_methods"] = {"planner_tech_lead": [
                         {"skill_id": "pstack.principle-prove-it-works", "required": True},
                     ]}
-                golden = fixture[case]
+                golden = current[case]
+                workflow = resolve_effective_planning_workflow(CFG, require_credentials=False, **args)
                 tx = ScriptedTransport([brief, arch, delivery])
-                created, rc = run_model_planner(req, planner_config=CFG, transport=tx, **args)
+                # Keep the fixture deterministic without freezing unrelated
+                # clocks in the process. Deadline tests advance time separately.
+                with patch("manager_sensei.planner_contracts.time") as budget_time, patch(
+                    "manager_sensei.planner_transport.time", new=budget_time,
+                ):
+                    budget_time.monotonic.return_value = 100.0
+                    created, rc = run_model_planner(req, planner_config=CFG, transport=tx, **args)
                 self.assertEqual(rc, 0)
-                receipt = copy.deepcopy(created["receipt"])
-                # Validate the route evidence added after the pinned v1 fixture
-                # separately, then compare every field of the original receipt.
-                routes = receipt.pop("executed_routes")
+                receipt, prior = created["receipt"], created["draft"]
+                routes = receipt["executed_routes"]
                 self.assertEqual(set(routes), set(receipt["executed_stages"]))
-                del receipt["budget"]["elapsed_seconds"]
-                for stage in receipt["stage_receipts"]:
-                    route = routes[stage["stage"]]
-                    self.assertEqual({k: route[k] for k in ("provider", "model")}, stage["requested_route"])
+                self.assertEqual(receipt["budget"]["elapsed_seconds"], 0)
+                payload = json.loads(next(m["content"] for m in tx.calls[0]["messages"] if m["role"] == "user"))
+                self.assertEqual(payload["envelope"]["payload"]["plan_limits"], receipt["plan_limits"]["effective"])
+                for stage, row in zip(workflow.stages, receipt["stage_receipts"], strict=True):
+                    sid = stage.stage_id
+                    self.assertEqual(sid, row["stage"])
+                    route = routes[sid]
+                    self.assertEqual({k: route[k] for k in ("provider", "model")}, row["requested_route"])
                     self.assertEqual(set(route["sources"]), {"provider", "model"})
-                    del stage["elapsed_seconds"]
-                self.assertEqual(sha(receipt), golden["receipt_without_elapsed_sha256"])
+                    self.assertEqual(row["elapsed_seconds"], 0)
+                    record = prior["stages"][sid]
+                    digests = _method_selection_digests(sid, stage.method_selection)
+                    self.assertIn(original[case]["method_selection_sha256"][sid], digests)
+                    self.assertEqual(record["method_selection_sha256"], digests[0])
+                    self.assertEqual(record["profile_sha256"], stage.profile_sha256)
+                    self.assertEqual(record["intake_limits_sha256"], sha(receipt["plan_limits"]["effective"]))
+                    for field in ("profile_sha256", "execution_sha256", "request_sha256", "response_sha256",
+                                  "projected_fields_digest", "finish_reason", "attempt"):
+                        self.assertEqual(record[field], row[field], (sid, field))
+                self.assertEqual(sha(receipt), golden["receipt_sha256"])
                 self.assertEqual(sha([c["messages"] for c in tx.calls]), golden["messages_sha256"])
-                # The named draft was serialized by the pinned pre-change build.
-                # Its old digest values are inputs, never computed by this code.
-                prior = created["draft"] if case == "shipped" else json.loads(
-                    (root / "fixtures/planner/named-v1.json").read_text(encoding="utf-8")
-                )
-                self.assertEqual({sid: rec["method_selection_sha256"] for sid, rec in prior["stages"].items()},
-                                 golden["method_selection_sha256"])
                 self.assertEqual(sha(prior), golden["draft_sha256"])
+                if case == "named":
+                    # The original draft has valid method references but lacks
+                    # execution evidence. Never synthesize it or resend a call.
+                    old = json.loads((fixtures / "named-v1.json").read_text(encoding="utf-8"))
+                    self.assertEqual(sha(old), original[case]["draft_sha256"])
+                    self.assertEqual({s: r["method_selection_sha256"] for s, r in old["stages"].items()},
+                                     original[case]["method_selection_sha256"])
+                    self._assert_replay_held(req, old, planner_config=CFG, **args)
+                replay = ScriptedTransport([])
                 replayed, rc = run_model_planner(
-                    req, planner_config=CFG, transport=ScriptedTransport([]), prior_draft=prior, **args,
+                    req, planner_config=CFG, transport=replay, prior_draft=prior, **args,
                 )
                 self.assertEqual((rc, replayed["receipt"]["calls_made"]), (0, 0))
+                self.assertEqual(replay.calls, [])
                 self.assertEqual(sha(replayed["draft"]), golden["draft_sha256"])
                 self.assertEqual(sha(prior), golden["draft_sha256"])
 
@@ -473,8 +544,11 @@ class TestPlannerPersonas(NativePlannerFixtureCase):
                 else:
                     record["method_selection_sha256"] = digest
                 before = sha(stale)
+                self._assert_replay_held(req, stale, **kwargs)
                 transport = ScriptedTransport([delivery])
-                repaired, rc = run_model_planner(req, transport=transport, prior_draft=stale, **kwargs)
+                repaired, rc = run_model_planner(
+                    req, transport=transport, prior_draft=stale, replan_changed_stages=True, **kwargs,
+                )
                 self.assertEqual((rc, repaired["receipt"]["executed_stages"]), (0, ["tech_lead"]))
                 self.assertEqual(repaired["receipt"]["reused_stages"], ["product", "architect"])
                 self.assertEqual(len(transport.calls), 1)
@@ -738,6 +812,7 @@ class TestPlannerPersonas(NativePlannerFixtureCase):
             inline_prompts=inline_v1,
             prior_draft=r1["draft"],
             transport=t_tl,
+            replan_changed_stages=True,
             env={"OLLAMA_API_KEY": "k"},
         )
         self.assertEqual(code_tl, 0, r_tl.get("diagnostics"))
@@ -747,6 +822,13 @@ class TestPlannerPersonas(NativePlannerFixtureCase):
         # 4) Override specialist prompt -> specialist + tech_lead rerun (2 calls; PM/Arch reused)
         inline_v2 = {"prompts/spec.md": "Check cross-module integration v2 (stricter)."}
         adv_v2 = _advice(req, "integration_specialist", summary="ADVICE_V2_UPDATED")
+        for updated_overlay, prompts in ((overlay, inline_v2), (copy.deepcopy(overlay), inline_v1)):
+            if updated_overlay is not overlay:
+                updated_overlay["add"][0]["role"] = "Domain Analyst"
+            with self.assertRaises(Refusal) as changed:
+                run_model_planner(req, planner_config=cfg, persona_overlay=updated_overlay, inline_prompts=prompts,
+                                  prior_draft=r1["draft"], transport=ScriptedTransport([]), env={"OLLAMA_API_KEY": "k"})
+            self.assertEqual(changed.exception.code, "planner_replay_context_changed")
         t_sp = ScriptedTransport([adv_v2, delivery])
         r_sp, code_sp = run_model_planner(
             req,
@@ -756,6 +838,7 @@ class TestPlannerPersonas(NativePlannerFixtureCase):
             inline_prompts=inline_v2,
             prior_draft=r1["draft"],
             transport=t_sp,
+            replan_changed_stages=True,
             env={"OLLAMA_API_KEY": "k"},
         )
         self.assertEqual(code_sp, 0, r_sp.get("diagnostics"))

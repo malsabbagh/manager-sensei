@@ -17,16 +17,21 @@ with zero conversation history:
 """
 from __future__ import annotations
 
+import hashlib
+import http.client
+import io
 import json
 import os
 import re
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import partial
 from typing import Any, Protocol
 
 from .core import Refusal, canonical, require, sha
+from .planner_connection import connect_before_deadline
 from .planner_contracts import (
     OPENAI_FIRST_PARTY_ENDPOINT,
     STAGE_INPUT_SCHEMAS,
@@ -53,6 +58,41 @@ class TransportResponse:
     completion_tokens: int | None = None
     total_tokens: int | None = None
     cost_usd: float | None = None
+    finish_reason: str = "not_reported"
+    response_sha256: str | None = None
+
+    def completion(self) -> str:
+        if self.finish_reason not in ("stop", "not_reported"):
+            return self.finish_reason
+        return self.finish_reason if self.text.strip() else "empty"
+
+    def require_complete(self, stage: str) -> None:
+        reason = self.completion()
+        require(reason in ("stop", "not_reported"), "incomplete_stage_output",
+                f"Stage {stage!r} returned {self.response_bytes} bytes with finish reason {reason}. "
+                "Output is incomplete. No automatic retry.", 3)
+
+    def evidence(self) -> dict[str, Any]:
+        return {
+            "finish_reason": self.completion(),
+            "response_bytes": self.response_bytes,
+            "response_sha256": self.response_sha256 or hashlib.sha256(self.text.encode("utf-8")).hexdigest(),
+            "response_is_prefix": self.finish_reason in (
+                "response_byte_limit", "incomplete_http_body", "interrupted_http_body",
+            ),
+            "usage": {"prompt_tokens": self.prompt_tokens, "completion_tokens": self.completion_tokens,
+                      "total_tokens": self.total_tokens, "cost_usd": self.cost_usd},
+        }
+
+
+def _finish_reason(record: dict[str, Any], key: str) -> str:
+    # Only allow protocol vocabulary into receipts, never provider free text.
+    if key not in record:
+        return "not_reported"
+    reason = record[key]
+    if reason in ("stop", "length", "max_tokens", "content_filter", "tool_calls", "function_call", "error"):
+        return reason
+    return "incomplete"
 
 
 class StageTransport(Protocol):
@@ -102,6 +142,81 @@ def _extract_cost_or_none(value: Any) -> float | None:
     return None
 
 
+class _DeadlineBeforeSend(Refusal):
+    """Issued only when the request could not yet have reached a provider."""
+
+    def __init__(self) -> None:
+        super().__init__("budget_exceeded", "The deadline expired before transmission. No request sent.", 3)
+
+
+class _DeadlineReader(io.RawIOBase):
+    """Apply the same deadline to every socket read, including HTTP framing."""
+
+    def __init__(self, raw, sock, deadline: float) -> None:
+        self._raw = raw
+        self._socket = sock
+        self._deadline = deadline
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer):
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError()
+        self._socket.settimeout(remaining)
+        return self._raw.readinto(buffer)
+
+    def close(self) -> None:
+        try:
+            self._raw.close()
+        finally:
+            super().close()
+
+
+class _DeadlineResponse(http.client.HTTPResponse):
+    def __init__(self, sock, *args, deadline: float, **kwargs) -> None:
+        super().__init__(sock, *args, **kwargs)
+        # Install before begin() parses the status and headers. A single
+        # buffered readline() may need many socket reads, also for chunk sizes.
+        self.fp = io.BufferedReader(_DeadlineReader(self.fp.detach(), sock, deadline))
+
+
+class _DeadlineHandler(urllib.request.HTTPHandler, urllib.request.HTTPSHandler):
+    """Keep urllib's standard handlers and scope the deadline to one opener."""
+
+    def __init__(self, deadline: float) -> None:
+        super().__init__()
+        self._deadline = deadline
+        self._connected = False
+
+    def _connect(self, address, timeout, source_address=None):
+        try:
+            sock = connect_before_deadline(address, timeout, source_address, deadline=self._deadline)
+        except TimeoutError as exc:
+            if not self._connected:
+                raise _DeadlineBeforeSend() from exc
+            raise
+        self._connected = True
+        return sock
+
+    def do_open(self, http_class, req, **kwargs):
+        def connection(*args, **options):
+            conn = http_class(*args, **options)
+            conn._create_connection = self._connect
+            conn.response_class = partial(_DeadlineResponse, deadline=self._deadline)
+            return conn
+
+        return super().do_open(connection, req, **kwargs)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A charged dispatch authorizes only its configured provider endpoint."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 class HttpStageTransport:
     """Pure-stdlib HTTP JSON transport supporting Ollama and OpenAI-compatible APIs."""
 
@@ -133,46 +248,60 @@ class HttpStageTransport:
             headers=headers,
             method="POST",
         )
+        buffer = bytearray()
+        now = time.monotonic()
+        deadline = route.dispatch_deadline if route.dispatch_deadline is not None else now + route.timeout_seconds
+        opener = urllib.request.build_opener(_DeadlineHandler(deadline), _NoRedirect())
+        wait = min(route.timeout_seconds, deadline - time.monotonic())
+        if wait <= 0:
+            raise _DeadlineBeforeSend()
         try:
-            with urllib.request.urlopen(req, timeout=route.timeout_seconds) as resp:
-                raw = resp.read(max_response_bytes + 1)
+            with opener.open(req, timeout=wait) as resp:
+                while len(buffer) <= max_response_bytes:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError()
+                    chunk = resp.read1(min(65536, max_response_bytes + 1 - len(buffer)))
+                    if not chunk:
+                        break
+                    buffer.extend(chunk)
+                raw = bytes(buffer)
+                remaining_body = getattr(resp, "length", None)
         except urllib.error.HTTPError as exc:
+            exc.close()
             raise Refusal(
                 "provider_http_error",
                 f"Provider {route.provider!r} returned HTTP {exc.code} for stage {route.stage!r}.",
                 3,
             ) from exc
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
+            if isinstance(exc, http.client.IncompleteRead):
+                buffer.extend(exc.partial[:max_response_bytes + 1 - len(buffer)])
+            if buffer:
+                return TransportResponse("", len(buffer), finish_reason="interrupted_http_body",
+                                         response_sha256=hashlib.sha256(buffer).hexdigest())
             raise Refusal(
                 "provider_transport_error",
                 f"Provider {route.provider!r} transport failed for stage {route.stage!r} ({type(exc).__name__}).",
                 3,
             ) from exc
 
+        digest = hashlib.sha256(raw).hexdigest()
         if len(raw) > max_response_bytes:
-            raise Refusal(
-                "budget_exceeded",
-                f"Stage {route.stage!r} response exceeded max_response_bytes ({max_response_bytes}).",
-                3,
-            )
+            return TransportResponse("", len(raw), finish_reason="response_byte_limit", response_sha256=digest)
+        if isinstance(remaining_body, int) and remaining_body > 0:
+            return TransportResponse("", len(raw), finish_reason="incomplete_http_body", response_sha256=digest)
         try:
             parsed = json.loads(raw.decode("utf-8"))
-        except (ValueError, UnicodeError) as exc:
-            raise Refusal(
-                "malformed_stage_output",
-                f"Provider {route.provider!r} returned invalid JSON envelope for stage {route.stage!r}.",
-                3,
-            ) from exc
-
+        except (ValueError, UnicodeError, RecursionError):
+            parsed = None
         if not isinstance(parsed, dict):
-            raise Refusal(
-                "malformed_stage_output",
-                f"Provider {route.provider!r} returned non-object envelope for stage {route.stage!r}.",
-                3,
-            )
+            return TransportResponse("", len(raw), finish_reason="invalid_envelope", response_sha256=digest)
 
         observed_model = parsed.get("model") if isinstance(parsed.get("model"), str) else None
         if route.protocol == "ollama":
+            finish = _finish_reason(parsed, "done_reason")
+            if "done" in parsed and parsed["done"] is not True:
+                finish = "incomplete"
             msg = parsed.get("message")
             content = msg.get("content") if isinstance(msg, dict) else None
             p_tok = _extract_int_or_none(parsed.get("prompt_eval_count"))
@@ -182,6 +311,7 @@ class HttpStageTransport:
         else:
             choices = parsed.get("choices")
             first = choices[0] if isinstance(choices, list) and choices else None
+            finish = _finish_reason(first, "finish_reason") if isinstance(first, dict) else "missing_choice"
             msg = first.get("message") if isinstance(first, dict) else None
             content = msg.get("content") if isinstance(msg, dict) else None
             usage = parsed.get("usage") if isinstance(parsed.get("usage"), dict) else {}
@@ -192,14 +322,10 @@ class HttpStageTransport:
                 tot_tok = p_tok + c_tok
             cost = _extract_cost_or_none(usage.get("cost")) or _extract_cost_or_none(usage.get("cost_usd"))
 
-        if not isinstance(content, str) or not content.strip():
-            raise Refusal(
-                "malformed_stage_output",
-                f"Provider {route.provider!r} returned empty content for stage {route.stage!r}.",
-                3,
-            )
         return TransportResponse(
-            text=content,
+            text=content if isinstance(content, str) else "",
+            finish_reason=finish,
+            response_sha256=digest,
             response_bytes=len(raw),
             observed_model=observed_model,
             observed_provider=route.provider if observed_model else None,
@@ -290,7 +416,10 @@ def _build_user_message(sanitized_packet: dict[str, Any]) -> str:
     payload: dict[str, Any] = {"envelope": sanitized_packet["envelope"]}
     if sanitized_packet.get("method_guidance"):
         payload["method_guidance"] = sanitized_packet["method_guidance"]
-    if sanitized_packet.get("repair_diagnostics"):
+    # The normal envelope already binds the projected diagnostics in its
+    # request digest. Keep the separate field only for callers without it.
+    if (sanitized_packet.get("repair_diagnostics")
+            and "repair_diagnostics" not in sanitized_packet["envelope"].get("payload", {})):
         payload["repair_diagnostics"] = sanitized_packet["repair_diagnostics"]
     return canonical(payload).decode("utf-8")
 
@@ -376,16 +505,46 @@ def invoke_stage_call(
     wire_bytes = canonical(_build_request_body(route, messages))
     request_bytes = len(wire_bytes)
 
-    # Step 4: budget check + record attempt before transmission.
-    call_index = budget.record_attempt(request_bytes=request_bytes)
-    if budget.before_dispatch is not None:
-        budget.before_dispatch(call_index, request_bytes)
-    started = time.monotonic()
-    resp = transport.call(route, messages, max_response_bytes=budget.max_response_bytes)
-    if budget.response_returned is not None:
-        budget.response_returned()
+    # Compute durable evidence before reserving the send. The HTTP adapter
+    # receives the absolute deadline so preparation cannot renew its timeout.
+    evidence = {
+        "stage": stage, "attempt": attempt,
+        "execution_sha256": route.execution_sha256(budget),
+        "request_sha256": hashlib.sha256(wire_bytes).hexdigest(), "request_bytes": request_bytes,
+        "message_content_bytes": sum(len(m["content"].encode("utf-8")) for m in messages),
+        "projected_fields_digest": projected_fields_digest,
+        "reserved_response_bytes": budget.max_response_bytes,
+        "finish_reason": "unknown", "elapsed_seconds": 0.0,
+    }
+    window = budget.begin_dispatch(request_bytes=request_bytes, timeout_seconds=route.timeout_seconds)
+    started = window.started
+    timeout = window.deadline - started
+    evidence.update(call_index=window.index, dispatch_timeout_seconds=timeout)
+    budget.attempts.append(evidence)
+    try:
+        remaining = window.deadline - time.monotonic()
+        if remaining <= 0:
+            raise _DeadlineBeforeSend()
+        dispatch_route = replace(route, timeout_seconds=remaining, dispatch_deadline=window.deadline)
+        resp = transport.call(dispatch_route, messages, max_response_bytes=budget.max_response_bytes)
+    except _DeadlineBeforeSend:
+        budget.attempts.pop()
+        window.cancel_unsent()
+        raise
+    except Refusal as exc:
+        evidence.update(error_code=exc.code, elapsed_seconds=round(time.monotonic() - started, 4))
+        if isinstance(exc.__cause__, urllib.error.HTTPError):
+            evidence["http_status"] = exc.__cause__.code
+        raise
     elapsed = max(0.0, time.monotonic() - started)
+    evidence.update(elapsed_seconds=round(elapsed, 4), **resp.evidence())
+    if budget.response_returned is not None:
+        budget.response_returned(evidence)
     budget.record_response(response_bytes=resp.response_bytes)
+    require(time.monotonic() < window.deadline and budget.remaining_seconds > 0, "budget_exceeded",
+            f"Stage {stage!r} missed its deadline before accepting {resp.response_bytes} bytes "
+            f"(finish reason {resp.completion()}). No automatic retry.", 3)
+    resp.require_complete(stage)
 
     # Step 5: parse strict JSON object output.
     parsed_output = _parse_json_object(resp.text, stage=stage)
@@ -396,6 +555,8 @@ def invoke_stage_call(
         else None
     )
     limitations: list[str] = []
+    if resp.finish_reason == "not_reported":
+        limitations.append("provider_did_not_report_finish_reason")
     if observed_route is None:
         limitations.append("provider_did_not_report_observed_model")
     if resp.cost_usd is None:
@@ -405,12 +566,9 @@ def invoke_stage_call(
 
     receipt = {
         "schema": STAGE_RECEIPT_SCHEMA,
-        "stage": stage,
         "input_schema": input_schema if input_schema is not None else STAGE_INPUT_SCHEMAS[stage],
         "output_schema": output_schema if output_schema is not None else STAGE_OUTPUT_SCHEMAS[stage],
         "operation_id": operation_id,
-        "attempt": attempt,
-        "call_index": call_index,
         "subject": dict(envelope["subject"]),
         "requested_route": route.public_summary(),
         "observed_route": observed_route,
@@ -423,19 +581,10 @@ def invoke_stage_call(
         "input_digest": envelope["request_digest"],
         "output_digest": sha(parsed_output),
         "projected_fields": list(projected_fields),
-        "projected_fields_digest": projected_fields_digest,
         "predecessor_digests": [ref["artifact_digest"] for ref in envelope["upstream"]],
         "sanitizer": sanitizer_receipt,
         "calls": 1,
-        "usage": {
-            "prompt_tokens": resp.prompt_tokens,
-            "completion_tokens": resp.completion_tokens,
-            "total_tokens": resp.total_tokens,
-            "cost_usd": resp.cost_usd,
-        },
-        "elapsed_seconds": round(elapsed, 4),
-        "request_bytes": request_bytes,
-        "response_bytes": resp.response_bytes,
+        **evidence,
         "status": "ok",
         "limitations": limitations,
     }

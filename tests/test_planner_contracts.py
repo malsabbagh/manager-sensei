@@ -356,7 +356,7 @@ class TestPlannerProjectionsAndTransport(NativePlannerFixtureCase):
 
     def test_offline_mode_makes_zero_transport_calls(self) -> None:
         req = json.loads((Path(__file__).resolve().parents[1] / "examples/initiative/small-fix-request.json").read_text())
-        with patch("urllib.request.urlopen") as mock_url:
+        with patch("urllib.request.OpenerDirector.open") as mock_url:
             plan = build_initiative_plan(req, trusted_profiles=KNOWN_INITIATIVE_PROFILES)
             self.assertEqual(plan["schema"], "sensei.manager.initiative.plan/1.0")
             mock_url.assert_not_called()

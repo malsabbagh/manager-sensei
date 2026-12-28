@@ -193,6 +193,8 @@ initiative validator):
 
 | Bound | Default |
 | --- | --- |
+| `max_handoffs` | `16` |
+| `per_task_attempts` | `1` |
 | `max_phases` | `8` |
 | `max_stories` | `16` |
 | `max_features` | `16` |
@@ -201,6 +203,34 @@ initiative validator):
 | `max_obligations` | `64` |
 | `MAX_BYTES` | `1048576` (1 MiB per input/artifact) |
 | `MAX_ARTIFACTS` | `16` (per receipt) |
+
+Supply positive overrides in the intake's `limits` object. The original
+top-level `max_handoffs` and `per_task_attempts` spellings remain valid.
+Conflicting values are refused. Planning counts such as `max_handoffs`
+and `max_obligations` have positive integer defaults and no separate
+protocol maximum. Set `max_handoffs` to JSON `null` for an unbounded
+handoff count. Raising a count does not reserve space for a larger plan.
+The intake can tighten `input_bytes`,
+`artifact_bytes` and `artifacts_per_receipt` within their protocol maxima.
+The intake and the resulting plan must each fit `input_bytes`, measured
+as canonical UTF-8 JSON. Manager checks the intake before a provider
+call. The file transport also enforces its separate 1 MiB read bound.
+
+Receipt validation uses the plan revision that issued the request. For
+older handoffs without a revision field, Manager looks up the last plan
+revision event before the handoff. Required artifacts claim the available
+slots first and must fit. Valid optional captures fill the remaining slots
+in receipt order. Missing, malformed, oversized and excess captures appear
+in `dropped_optional`.
+
+Model-based `single_story` planning accepts multiple requirements for one
+story. Explicit mapping worksheets retain their multi-story contract.
+`plan-explain --input request.json --json` shows the minimum handoffs,
+profiles, criteria and obligations, with the source of each bound. Each
+criterion needs its own independent check. Even one criterion requires
+both Review and QA. Manager checks the minimum before dispatch and again
+after a completed product brief adds criteria. A larger generated plan
+must still pass final validation and independent approval.
 
 Core validation rules:
 
@@ -244,7 +274,8 @@ optional `local_sanitizer` composition when installed), and requires an
 Planning grants no approvals.
 
 Use `manager-sensei initiative plan-explain --json` to inspect the selected
-routes without making calls. Pass the same planner config, overlay and
+routes and [operational limits](llm-routing.md#planner-budgets-and-completion)
+without making calls. Pass the same planner config, overlay and
 route flags you intend to use for the plan. The native JSON configuration
 is optional when the other sources supply all routes. Its `default`,
 `stages`, individual stage entries and `limits` must be objects when
@@ -264,4 +295,29 @@ manager-sensei initiative plan \
 Pass `--clarifications answers.json` to supply owner answers after a hold, and
 `--prior-draft draft.json` to reuse unaffected stage artifacts or replay a
 frozen valid draft with zero model calls and an identical
-`effective_plan_digest`.
+`effective_plan_digest`. A changed effective route, prompt profile, method
+selection, budget, effective intake limit or incomplete replay record holds
+for inspection. Each completed dispatch needs a positive integer attempt,
+the selected route and prompt, a valid completion state and SHA-256 digests
+for the projected input, request, response, projected fields and artifact.
+Recomputing the record checksum cannot replace missing evidence. An optional
+skip records its reason separately. Moving an unchanged limit between
+supported spellings preserves replay. Pass `--replan-changed-stages` with
+the draft only when a new call is intended.
+An answer to a recorded open question can resume the affected stage with
+its saved settings. Changing those settings still requires explicit replanning.
+A partial draft lists the stages still pending. A missing stage can run
+without a new opt-in only if it is pending and no retained result or hold
+depends on it. Older drafts without that list require explicit replanning
+for missing stages. A compiled draft must account for every stage.
+
+`--plan-receipt-out` retains accounting for a dispatch hold as well as for a
+successful run. The receipt contains measured bytes, finish state and
+available usage without the raw provider answer. Non-finite durations
+and totals derived from them appear as `null`. An existing directory
+entry, including a dangling symlink, stops the command before dispatch.
+If the exclusive write fails later,
+the CLI retains the original hold in `error`, with `error.receipt` and
+`error.receipt_write_error`. For an already returned planner result,
+the CLI reports the write failure and keeps the result in `data`.
+Preserve that response before considering any further calls.

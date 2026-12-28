@@ -37,9 +37,11 @@ from .planner_contracts import (
     ResolvedStageRoute,
     STAGE_INPUT_SCHEMAS,
     STAGE_OUTPUT_SCHEMAS,
-    resolve_stage_routes,
+    PlannerBudget,
+    resolve_planner_routes,
 )
 from .planner_methods import (
+    DEFAULT_MAX_CONTEXT_BYTES,
     PLANNER_PERSONA_DECISIONS,
     STAGE_TO_PERSONA,
     method_omission_references,
@@ -205,6 +207,7 @@ class EffectivePlanningWorkflow:
     overlay_sha256: str | None
     overlay_used: bool
     stages: tuple[ResolvedPersonaStage, ...]
+    budget: PlannerBudget
 
     @property
     def stage_ids(self) -> tuple[str, ...]:
@@ -337,13 +340,14 @@ def _resolve_builtin_methods(
     require(not (stage_id in named and persona in named), "invalid_contract",
             f"Specify only one method list for {stage_id!r}.", 2)
     requested = named.get(persona, named.get(stage_id, []))
-    require(isinstance(requested, list), "invalid_contract", f"Expected a method list for {stage_id!r}.", 2)
+    require(isinstance(requested, list), "invalid_contract", f"Expected a method list for persona {stage_id!r}.", 2)
     for req in requested:
         require(
             isinstance(req, dict) and set(req) <= {"skill_id", "required"}
             and isinstance(req.get("skill_id"), str) and req["skill_id"].strip()
             and isinstance(req.get("required", False), bool),
-            "invalid_contract", "A method requires a skill_id and an optional boolean required flag.", 2,
+            "invalid_contract",
+            f"Each method for persona {stage_id!r} needs a nonempty skill_id and may include a boolean required flag.", 2,
         )
     if "qualified_skills" in override:
         skills = _validate_skills_list(override["qualified_skills"], stage_id=stage_id)
@@ -497,8 +501,9 @@ def resolve_planning_workflow_for_transport(
         require(isinstance(persona_methods, dict) and set(persona_methods) <= allowed,
                 "invalid_contract", "Expected method lists keyed by known planning persona or stage.", 2)
     if persona_overlay is None:
-        routes = resolve_stage_routes(planner_config, env=env, require_credentials=require_credentials,
-                                      invocation_route=invocation_route)
+        routes, budget = resolve_planner_routes(
+            planner_config, env=env, require_credentials=require_credentials, invocation_route=invocation_route,
+        )
         stages_out: list[ResolvedPersonaStage] = []
         for idx, sid in enumerate(PLANNER_STAGES):
             pver, ptxt = _BUILTIN_PROMPTS[sid]
@@ -520,6 +525,7 @@ def resolve_planning_workflow_for_transport(
                 "prompt_version": pver,
                 "prompt_sha256": psha,
                 "route": routes[sid].public_summary(),
+                "execution_sha256": routes[sid].execution_sha256(budget),
                 **({"route_options": settings} if (settings := routes[sid].options.public_summary()) else {}),
                 "qualified_skills": list(skills),
                 "reads": list(reads),
@@ -553,6 +559,7 @@ def resolve_planning_workflow_for_transport(
             overlay_sha256=None,
             overlay_used=False,
             stages=tuple(stages_out),
+            budget=budget,
         ), guidance_by_stage
 
     if inline_prompts is not None:
@@ -619,7 +626,7 @@ def resolve_planning_workflow_for_transport(
             require(isinstance(spec["route"], dict), "invalid_persona_overlay", f"Specialist {spec['id']!r}.route must be an object.", 2)
             stage_route_overrides[spec["id"]] = spec["route"]
 
-    routes = resolve_stage_routes(
+    routes, budget = resolve_planner_routes(
         planner_config,
         env=env,
         require_credentials=require_credentials,
@@ -660,6 +667,7 @@ def resolve_planning_workflow_for_transport(
                 "prompt_version": pver,
                 "prompt_sha256": psha,
                 "route": routes[sid].public_summary(),
+                "execution_sha256": routes[sid].execution_sha256(budget),
                 **({"route_options": settings} if (settings := routes[sid].options.public_summary()) else {}),
                 "qualified_skills": list(skills),
                 "reads": list(reads),
@@ -711,9 +719,11 @@ def resolve_planning_workflow_for_transport(
             prof_sha = sha({
                 "stage_id": sid,
                 "kind": ADVICE_KIND,
+                "role": role,
                 "prompt_version": pver,
                 "prompt_sha256": psha,
                 "route": routes[sid].public_summary(),
+                "execution_sha256": routes[sid].execution_sha256(budget),
                 **({"route_options": settings} if (settings := routes[sid].options.public_summary()) else {}),
                 "qualified_skills": list(skills),
                 "reads": list(reads),
@@ -747,12 +757,33 @@ def resolve_planning_workflow_for_transport(
         overlay_sha256=overlay_sha,
         overlay_used=True,
         stages=tuple(stages_out),
+        budget=budget,
     ), guidance_by_stage
+
+
+def _method_summary(selection: dict[str, Any], guidance: list[dict[str, Any]]) -> dict[str, Any]:
+    """Report sizes from the selected prompt inputs without exposing method text."""
+    selected = [
+        {
+            "skill_id": ref["skill_id"],
+            "version": ref["version"],
+            "content_sha256": ref["content_sha256"],
+            "context_bytes": item["context_bytes"],
+        }
+        for ref, item in zip(selection["selected"], guidance, strict=True)
+    ]
+    return {
+        "max_context_bytes": DEFAULT_MAX_CONTEXT_BYTES,
+        "selected_bytes": sum(item["context_bytes"] for item in selected),
+        "selected": selected,
+        "omitted": method_omission_references(selection["omitted"]),
+    }
 
 
 def explain_planner_workflow(
     planner_config: dict[str, Any],
     *,
+    request: dict[str, Any] | None = None,
     persona_overlay: dict[str, Any] | Path | str | None = None,
     inline_prompts: dict[str, str] | None = None,
     method_pack: Path | str | None = None,
@@ -762,7 +793,7 @@ def explain_planner_workflow(
     require_credentials: bool = False,
 ) -> dict[str, Any]:
     """Return a zero-call, non-secret explain view of the effective planning workflow."""
-    wf = resolve_effective_planning_workflow(
+    wf, guidance_by_stage = resolve_planning_workflow_for_transport(
         planner_config,
         persona_overlay=persona_overlay,
         inline_prompts=inline_prompts,
@@ -772,8 +803,25 @@ def explain_planner_workflow(
         invocation_route=invocation_route,
         require_credentials=require_credentials,
     )
+    from .initiative_plan import _normalize_request, planning_limits
+
+    bounds = planning_limits({}) if request is None else _normalize_request(request, model_plan=True)["plan_limits"]
+    mandatory = sum(not stage.optional for stage in wf.stages)
     return {
         "schema": EFFECTIVE_PLANNING_WORKFLOW_SCHEMA,
+        "operations": {s.stage_id: s.route.operations(wf.budget) for s in wf.stages},
+        "methods": {
+            stage.stage_id: _method_summary(selection, guidance_by_stage.get(stage.stage_id, []))
+            for stage in wf.stages if (selection := stage.method_selection) is not None
+        },
+        "budget": {
+            **wf.budget.explain(),
+            "mandatory_calls": mandatory,
+            "optional_stages": [s.stage_id for s in wf.stages if s.optional],
+            "optional_and_repair_calls": max(0, wf.budget.max_calls - mandatory),
+            "missing_mandatory_calls": max(0, mandatory - wf.budget.max_calls),
+        },
+        "plan_limits": bounds,
         "recipe_id": wf.recipe_id,
         "overlay_used": wf.overlay_used,
         "overlay_sha256": wf.overlay_sha256,

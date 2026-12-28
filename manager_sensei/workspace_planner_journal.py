@@ -116,6 +116,12 @@ class PlannerAttemptJournal:
         self._prefix_position = 0
 
     def bind_workflow(self, workflow_sha: str, budget) -> None:
+        """Restore the durable prefix into a fresh budget before the first dispatch."""
+        require(
+            not (budget.calls_used or budget.bytes_sent or budget.bytes_received or budget.attempts),
+            "planner_attempt_context_mismatch",
+            "Cannot restore planner accounting over an already used budget.", 3,
+        )
         prior = self.doc.get("workflow_sha")
         require(
             prior is None or prior == workflow_sha, "planner_attempt_context_mismatch",
@@ -154,6 +160,7 @@ class PlannerAttemptJournal:
         budget.calls_used = len(sent)
         budget.bytes_sent = sum(row["request_bytes"] for _, _, row in sent)
         budget.bytes_received = sum(row.get("response_bytes", 0) for _, _, row in sent)
+        budget.attempts = [row["wire"] for _, _, row in sent if "wire" in row]
 
     def _persist(self) -> None:
         _write(self.path, self.doc)
@@ -191,14 +198,28 @@ class PlannerAttemptJournal:
         self._persist()
         response_seen = False
 
-        def before_send(call_index: int, request_bytes: int) -> None:
-            entries[key].update(state="possibly_sent", call_index=call_index, request_bytes=request_bytes)
+        def before_send(call_index: int, request_bytes: int):
+            # Each launch starts with a fresh marker. Only this launch's
+            # response callback can attach wire evidence to it.
+            entries[key] = {"state": "possibly_sent", "call_index": call_index, "request_bytes": request_bytes}
             self._persist()
             self.new_sends += 1
 
-        def response_returned() -> None:
+            def not_sent() -> None:
+                # The prepared-refusal path below removes this entry durably.
+                entries[key] = {"state": "prepared"}
+                self.new_sends -= 1
+
+            return not_sent
+
+        def response_returned(evidence: dict) -> None:
             nonlocal response_seen
-            response_seen = True
+            entries[key]["wire"] = evidence
+            response_seen = evidence["finish_reason"] != "interrupted_http_body"
+            # Preserve the observed wire identity before classification. A
+            # durable outcome is still required to settle this possibly_sent call.
+            entries[key]["response_bytes"] = evidence["response_bytes"]
+            self._persist()
 
         budget.before_dispatch = before_send
         budget.response_returned = response_returned
@@ -254,6 +275,8 @@ class PlannerAttemptJournal:
                 "call_index": saved["call_index"], "request_bytes": saved["request_bytes"],
                 "response_bytes": saved["response_bytes"],
             }
+            if "wire" in saved:
+                row.update(saved["wire"])
             if state == "completed":
                 row.update(artifact_sha256=sha(saved["artifact"]), receipt_sha256=sha(saved["receipt"]))
             else:

@@ -106,6 +106,105 @@ rm -rf "$WORK"
 | Crash windows `1a`, `1b`, `2`, `3`, `4`, `5` | Restart across all five windows, concurrent dual resume on `4`, exact replay + mutated-bytes refusal on `5` | Converges with `0` replanning, `0` duplicate submissions, and `0` repeated checks. |
 | Offline readback | Producer/child workspace removed after receipt retention | `offline_readback` passes; `--require-current` refuses missing source. |
 
+## Live dispatch and feedback limits
+
+Stage 2 and the [#106 pilot](pilot-106.md) share the same Manager accounting.
+The default `--max-provider-calls 64` limits Manager dispatches. Each direct
+coder attempt and each Review launch consumes one slot. Additional upstream
+calls reported by the child reduce the remaining allowance. Before starting
+another attempt Manager reserves the next mandatory story and combined
+reviews. The minimum for two fresh stories is five dispatches. Each
+driver checks that minimum before preparing its disposable repository.
+An insufficient allowance returns `held` with `budget_exceeded` and exit
+code 3. The initial reservation consumes no calls.
+
+| Live graph | Story rounds | Coder attempts per round | Integrated rework rounds | Most dispatches before limits |
+| --- | ---: | ---: | ---: | ---: |
+| Stage 2 | 3 | 3 | 0 | 25 |
+| #106 | 4 | 2 | 2 | 39 |
+
+Use `--max-story-rounds` to change the number of rounds including the first.
+The pilot also accepts `--max-integrated-reworks`, including zero. A coder's
+`max_retries` changes its additional attempts within one round. The overall
+call allowance and independent role ceilings still apply. Each new candidate
+requires a fresh Review. The direct coder has a 180-second response
+acceptance deadline and a 1 MiB response boundary. A synchronous HTTP
+operation can return late as described in [LLM routing](llm-routing.md).
+The Review subprocess has a 300-second timeout. Routes can shorten both.
+If a story still needs changes after its final round, Manager returns
+`held` (exit 3) before continuing to combined review or delivery QA.
+The report identifies the unsettled story, round, commit and verdict.
+Manager removes its own temporary checkout. An explicit `--work-dir`
+retains evidence for inspection and does not authorize delivery.
+Manager reads the final Review result and outcome. Explicit finish metadata
+must describe a completed answer. A tool request, truncation or content
+filter at that boundary leaves the review incomplete, even with no findings.
+Intermediate provider events do not establish the final verdict.
+
+The live report retains `metrics.provider_calls` in Manager dispatch units.
+Read `direct_attempts`, `direct_responses`, `child_launches` and
+`child_upstream_calls` separately. `known_upstream_calls` counts responses
+and measured child usage. `upstream_calls` is null when any usage is unknown.
+The pinned Review CLI cannot enforce an upstream spending cap through its
+live arguments. Each request envelope records its own allowance within the
+protocol limit. The report lists these in `child_allowances`. Reported
+extra calls reduce both Review and Manager capacity. Exceeding the launch
+allowance stops further work even when the shared pool has space. Manager
+never infers a single upstream call from a launch.
+
+Each Review history entry records `usage_status` as `reported`, `unknown`
+or `exceeded`. A hold with unreported usage also shows
+`children_with_unknown_usage` at the top of the report. Timeouts and
+accounting refusals after reconciliation expose the redacted entry on
+`ReviewEvidenceHold.review_evidence`. An overrun raises its subclass
+`ReviewUsageHold` with the same redacted `review_evidence` held in
+`metrics.review_history`. The record includes the allowance, reported calls,
+coverage, verdict, reasons and feedback. A launch can settle only once,
+including when the child did not report its upstream usage.
+
+Each required comment retains its complete redacted text and occurrence ID.
+Each launch uses fresh result and outcome paths, including when a work
+directory and review ID are reused. The review history records each
+artifact’s filename and parse status. For each readable file up to 64 MiB,
+Manager records the exact byte count and digest, even for malformed JSON.
+Missing and unreadable files have no digest. Files above 1 MiB are
+`oversized` and leave the review incomplete. Manager never parses a prefix.
+Above 64 MiB it stops reading, records `hash_limit_bytes` and `bytes_at_least`,
+and leaves the digest and exact byte count unset. These limits apply to each
+file separately. A readable outcome can still supply measured usage when the result
+is oversized. An oversized outcome leaves upstream usage unknown.
+If Review times out, Manager records the available
+files and any reported usage with `timed_out: true` and no exit code.
+It retains complete redacted blocking comments for diagnosis, including
+repeated occurrences. Even complete files from that launch cannot authorize
+continuation.
+Missing or partial output holds even after a zero
+process exit. An explicit empty list can pass only with complete matching
+coverage and the required verdict.
+
+Use `--max-coder-request-bytes` to bound the serialized request locally. By
+default Manager sends a single complete packet and sets no extra request
+ceiling. With a configured limit, an oversized packet holds unless
+`--allow-feedback-batches` explicitly permits whole-comment continuation.
+Sizing uses a separate copy of the current task session for each candidate.
+Only an admitted dispatch advances the session, and it sends the exact
+messages measured for that candidate. Rejected probes consume no calls.
+Each batch carries the previous candidate and records coverage IDs and the
+next position. Remaining attempts must cover the batches and subsequent
+reviews. A single finding that cannot fit with its required context holds
+intact. Partial files never count as a completed candidate.
+`pending_feedback` identifies findings that still need a replacement.
+Its `dispatches` count starts at zero, including on a preflight refusal,
+and advances when the caller spends a coder slot. An intermediate candidate
+moves the continuation to the next whole finding. Only a verified final
+candidate clears the pending record.
+
+Hosted jobs retain their existing variable bridge. Use checked-in route
+settings or the existing structured `SENSEI_STAGE_ROUTES` input for operational
+fields. Local named operational environment variables are not automatically
+exported by Actions. The separate pinned native Review adapter rejects
+operational settings it cannot apply.
+
 ## Redacted metrics
 
 Each Stage 1 report separates execution counts and timing under `metrics`:

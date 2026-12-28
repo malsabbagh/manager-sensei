@@ -30,6 +30,109 @@ capabilities supply provider-owned endpoints, not provider/model defaults.
 Incomplete or incompatible routes and required credentials that are not supplied
 hold the live command before any model call. None switches to fixture mode.
 
+## Planner budgets and completion
+
+The following operational fields use the route precedence above. A change to
+the provider or model preserves these independent requests. Manager validates
+the final adapter before spending. Set a value on the narrowest applicable
+scope when the independent Review child cannot use it.
+
+| Field | Planner invocation | Meaning when unset |
+| --- | --- | --- |
+| `max_output_tokens` | `--llm-max-output-tokens` | Omit the provider wire field. The upstream allowance is unknown. |
+| `timeout_seconds` | `--llm-timeout-seconds` | Use the planner stage timeout, 120 seconds by default. |
+| `max_calls` | `--llm-max-calls` | Share six attempts across the graph by default. |
+| `max_retries` | `--llm-max-retries` | Allow one repair of a correctable stage output within the remaining pool. Zero disables repair. |
+
+For example, use `SENSEI_MANAGER_ARCHITECT_TIMEOUT_SECONDS=75` for one
+stage or `SENSEI_MANAGER_MAX_RETRIES=0` for all Manager stages. The same
+fields work in `SENSEI_STAGE_ROUTES`, including registered advice stages.
+This example augments an existing route configuration.
+
+```yaml
+schema: 1
+llm:
+  tools:
+    manager:
+      default:
+        max_calls: 6
+        max_retries: 1
+      stages:
+        architect:
+          timeout_seconds: 75
+          max_calls: 1
+```
+
+A tool-wide or global call allowance selects the shared pool. A stage can
+limit its own attempts within that pool. An explicit native
+`limits.max_calls` remains a hard run ceiling. All attempts count, including
+answers rejected during validation. Manager reserves the downstream mandatory
+stages before offering a slot to optional advice or a repair. For example, a
+fresh graph of three required roles and four required specialists holds before
+the first call with the default six. An optional specialist with no available
+slot records `required_calls_reserved`.
+
+Only a qualified adapter can set an output cap. The first-party Chat profile
+maps `max_output_tokens` to `max_completion_tokens`. Conflicting portable and
+native values or an unsupported profile hold before dispatch. Manager makes
+no assumption about model context length or bytes per token.
+
+### Local planner limits
+
+The native planner JSON `limits` object also accepts the following fields.
+
+| Field | Default | Enforcement |
+| --- | --- | --- |
+| `max_request_bytes` | 131072 | Full serialized provider body after sanitization, including wrapper and method guidance |
+| `context_headroom_bytes` | 0 | Local space kept free inside the request ceiling |
+| `max_response_bytes` | 131072 | Reserved per send for the full provider envelope, including usage and reasoning metadata |
+| `max_total_bytes` | 524288 | Cumulative request and response bytes across attempts |
+| `stage_timeout_seconds` | 120 | Default per-call deadline in seconds |
+| `max_total_seconds` | 300 | Elapsed run time, including time awaiting workspace resume |
+
+Before dispatch the remaining run bytes must cover the measured request and
+the entire response reservation. Each response consumes only its measured
+bytes. A read stops at the limit plus one detection byte. The receipt marks a
+prefix digest separately from a complete response digest. The transport uses
+the lesser of the per-call timeout and the remaining run time. Manager
+starts the per-call clock before writing the pre-send marker and carries
+the same absolute deadline through request setup, name resolution and
+every candidate address. Numeric endpoints need no lookup. For a hostname,
+a short-lived isolated resolver receives only the host and port. Manager
+stops and reaps it if the window expires. A timeout before any connection
+is established consumes no call or byte allowance. After a connection
+opens, a timeout while writing headers or the body can leave delivery
+uncertain. Manager keeps that charge and holds for reconciliation.
+
+Optional advice can yield a call slot before dispatch when mandatory stages
+need the remaining capacity. After dispatch, an oversized or late response
+holds the plan with `budget_exceeded` even for optional advice. Manager
+records the observed bytes and completion evidence before raising the hold.
+
+Each socket read uses the time still available, including reads within a
+single header line, chunk size or trailer. A stream of small fragments
+cannot renew the wait. Manager checks the deadline again after recording
+the response evidence. The measured transport time excludes the journal
+write. A late write holds the run and preserves the measured usage.
+
+The deadline governs dispatch and acceptance. OS scheduling, process
+startup, socket cleanup or a local write can delay the command's return.
+An interrupted body retains its observed byte count and prefix digest.
+Until the stage outcome is durable, recovery holds the attempt as
+`possibly_sent` and will not dispatch it again.
+
+Explicit truncation, incomplete bodies, empty output and invalid provider
+envelopes hold without automatic resubmission. A provider that omits its stop
+reason is recorded as `not_reported`. Normal schema and evidence checks still
+apply. An uncertain send stays held for reconciliation. Keep its journal.
+
+Use `manager-sensei initiative plan-explain --input request.json --json`
+with the intended route flags and files to inspect requested values, effective
+limits, sources, method selections and minimum fresh calls without dispatch.
+The [planning guide](initiative-planning.md) covers intake limits and replay.
+The [rehearsal guide](notes-rehearsal.md#live-dispatch-and-feedback-limits)
+describes independent coder and child accounting.
+
 ## Manager stage names
 
 | Role | Stable route ID | Environment stage suffix |
