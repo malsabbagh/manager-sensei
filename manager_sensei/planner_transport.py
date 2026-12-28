@@ -40,6 +40,7 @@ from .planner_contracts import (
     PlannerBudget,
     ResolvedStageRoute,
 )
+from .planner_methods import method_omission_references
 from .privacy_sanitizer import SanitizerSession
 
 _JSON_FENCE_RE = re.compile(r"^```(?:json)?\s*\n([\s\S]*?)\n```\s*$", re.IGNORECASE)
@@ -457,7 +458,7 @@ def _extract_method_receipt(
     return {
         "selected": selected,
         "observed": observed,
-        "omitted": list(omitted_methods or ()),
+        "omitted": method_omission_references(omitted_methods),
     }
 
 

@@ -26,7 +26,8 @@ non-symlink file):
   (`architect` or `tech_lead`), `kind` (`"advice/v1"`), `reads` (non-empty list
   of unique named ports), `deliver_to` (`architect.advice` or
   `tech_lead.advice`), and optional `role`, `prompt`, `prompt_version`,
-  `route`, `qualified_skills`, `optional` (boolean).
+  `route` and `optional` (boolean). Omit `qualified_skills` on a custom
+  advisory stage or set it to `[]`.
 
 Allowed typed ports (`PRODUCED_PORTS`):
 
@@ -70,6 +71,66 @@ Undeclared upstream fields are omitted from the outbound envelope.
   changes the saved profile. Inspect the change with `plan-explain`, then
   pass `--replan-changed-stages` with the prior draft to run the affected stage
   and its dependents. Unaffected stages replay with zero calls.
+
+### Optional guidance for a planning role
+
+Use `--method-pack examples/skill-methods/pack` with this overlay on either
+`initiative plan-explain` or `initiative plan --proposal-source model`.
+
+```json
+{
+  "schema": "sensei.manager.persona-overlay/1",
+  "recipe": "manager.planning/1",
+  "overrides": {
+    "tech_lead": {"qualified_skills": ["pstack.principle-prove-it-works"]}
+  }
+}
+```
+
+Only Tech Lead has this [reviewed method](planner-methods.md). Product,
+Architect and advice specialists cannot inherit it. Earlier versions
+accepted skill names on custom `advice/v1` stages without sending the
+method body. A nonempty `add[].qualified_skills` now stops before any
+call with `unauthorized_persona_skill` (exit 3). Remove the list or use
+`[]`. To send the example method to Tech Lead, put it under
+`overrides.tech_lead.qualified_skills` as shown above and supply the pack.
+
+The optional `--persona-methods` JSON object accepts a built-in stage or its persona name
+(for example `tech_lead` or `planner_tech_lead`) once per role. Each value
+is a list of objects with `skill_id` and an optional boolean `required`.
+Unknown keys, including specialist names and debug fields, are rejected
+before transport. If an overlay retains a skill named as both required and
+optional, the required request takes precedence in either order.
+
+An overlay's `qualified_skills` replaces the role's optional list, including
+`[]` to clear it. Omitting the field keeps the named list. A required request
+must remain present and pass verification before the first call. With no
+pack, optional requests report `pack_not_provided` and use the base prompt.
+Only selected IDs appear in the effective profile's `qualified_skills`.
+In `plan-explain`, inspect `methods.<stage>` for the selected byte count
+and context limit. The stage's `method_guidance` lists selected references
+and omissions. If no methods were requested, explain omits these entries.
+An executed stage still records empty `selected`, `observed` and `omitted`
+lists in its receipt. Only the receipt reports guidance observed in the
+outbound request. Neither output includes method text.
+
+Replay compares each role's ordered method references and sorted omission
+IDs and reasons. Explanatory prose does not affect the comparison. A v1
+method digest is compatible only when the references match and there are
+no current omissions. The planner also checks the stage profile, route,
+budget, effective intake limits, input and response evidence. Missing or
+changed evidence stops replay with `planner_replay_context_changed` before
+any call. Inspect the settings and the original draft first. Use
+`--replan-changed-stages` only when you intend to fund new calls for
+affected stages and their dependents.
+
+The [v1 digests](../fixtures/planner/default-v1.json) and
+[original named draft](../fixtures/planner/named-v1.json) preserve the
+old scripted run. The draft has matching method references but lacks
+the execution evidence required for replay. The
+[current fixtures](../fixtures/planner/runtime-v2.json) pin the messages,
+drafts and complete receipts for both default and named profiles using a
+fixed clock. Both complete drafts replay unchanged with zero calls.
 
 ## Zero-Call Inspection
 

@@ -191,10 +191,9 @@ SENSEI_MANAGER_PROVIDER=openai-compatible SENSEI_MANAGER_MODEL=gpt-4.1-mini \
   manager-sensei initiative plan-explain --json
 ```
 
-The model shown is illustrative, not a newly qualified live route. Set the
-existing `OPENAI_API_KEY` OS environment binding or approved workflow secret
-before executing a separately authorized live run; the zero-call explain
-requires neither. A project-wide provider+model pair uses `SENSEI_PROVIDER`
+The model shown is illustrative. A separately authorized local live run
+requires the existing `OPENAI_API_KEY` environment binding. The zero-call
+explain command needs no key. A project-wide provider+model pair uses `SENSEI_PROVIDER`
 and `SENSEI_MODEL` instead, but only where the consuming adapter is qualified.
 
 ## Example configuration
@@ -218,9 +217,7 @@ llm:
 ```
 
 Use existing provider credential environment bindings separately. Never set
-credentials in this file or in a GitHub repository variable. Rehearsal callers
-explicitly map non-secret GitHub `vars` into the matching environment names; they
-do not export the Variables or Secrets contexts wholesale. `SENSEI_STAGE_ROUTES`
+credentials in this file or in a GitHub repository variable. `SENSEI_STAGE_ROUTES`
 is an optional bounded JSON object for hosted environments that cannot export
 dynamic stage variable names (for example
 `{"manager":{"advice-storage":{"model":"your-model"}}}`). This is the same
@@ -271,59 +268,28 @@ The child still needs separate live qualification for the proposed use.
 
 ## Rehearsal events and live evidence
 
-[CLI controls](../.github/workflows/ci.yml) run on push and ordinary PR
-events. The deterministic `stage2-offline` job checks real Docker and
-Playwright settlement with `--no-live-llm` and zero provider calls. It
-cannot supply the required `stage2-rehearsal` check. The #106 offline
-dry run also remains part of the normal test suite.
+[CLI controls](../.github/workflows/ci.yml) run on pushes and pull requests.
+The `stage2-offline` job runs Docker and Playwright with `--no-live-llm`.
+It checks settlement and zero provider calls before uploading
+`stage2-offline-report`. The test suite also runs the [#106 pilot](pilot-106.md)
+in offline dry-run mode, including its negative controls.
 
-Only request a hosted run after separately confirming approval and quota.
-Opening or updating a draft triggers neither hosted rehearsal. Moving a
-PR to ready can also trigger the separate ReviewSensei workflow.
+Manager CI has no automatic or manually dispatched live LLM rehearsals.
+Live provider qualification is **not run**. A passing offline report proves
+only the deterministic checks. The separate [ReviewSensei workflow](../.github/workflows/review-sensei-review.yml)
+continues to review pull requests.
 
-- [Stage 2](../.github/workflows/stage2-rehearsal.yml) accepts an explicit
-  dispatch on the PR branch with `pr_number` and `expected_head` (the full
-  40-character SHA). A newly introduced dispatch workflow must first
-  [exist on the default branch](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow).
-  For the first PR, apply the label `stage2-<full-head-sha>` to the
-  same-repository draft **before** deliberately marking it ready. Labeling
-  alone runs nothing. A ready event without that exact label fails before
-  inference. The live job reruns the offline settlement control first.
-- [Pilot #106](../.github/workflows/pilot-106.yml) has its own manual
-  dispatch with the same two inputs. It does not run on PR activity.
-- The workflows compare the local checkout to the requested head and
-  GitHub's public PR head ref at checkout, before inference, and before
-  accepting the report. They refuse an old run's retry. Request a fresh
-  run for a new head. The report's companion `.head.json` records its
-  digest, PR, head SHA, event SHA and run ID. A changed head during an
-  in-flight call invalidates the result and cannot undo provider usage.
-
-Each live job plans without credentials after installation. It checks the two
-repository routing files against the requested commit and binds the run ID,
-attempt, explicit inputs, both effective routes and their symbolic credential
-names to a SHA-256 digest. The hosted JSON bridge is limited to 16 KiB and the
-two registered Manager coder stages plus `review/primary`. The planner's own
-registry continues to handle planner and custom advice routes separately.
-
-Only the live step can receive the selected `OLLAMA_API_KEY` or
-`OPENAI_API_KEY` bindings. Execution checks the digest before reading either
-value. The coder transport and live Review child each receive their own selected
-binding. Git, Docker, Code, QA, inventory and envelope commands receive neither.
-The report verifier checks each recorded role against the plan and includes
-the digest in the head receipt. A missing binding or changed plan holds the
-run. These checks establish requested routes only. They do not attest upstream
-model use, an available account, App approval or successful live qualification.
-
-The live Stage 2 check retains the existing QA matrix, coverage and
-lineage checks. A completed rehearsal with findings still leaves
-unapproved stories unsettled. A provider refusal, missing live evidence,
-or a failed preflight cannot satisfy the required job. Neither rehearsal
-grants delivery, App approval or human approval.
+Live runs require a separate local decision about cost, quota and the
+configured routes. The [Stage 2 runner](notes-rehearsal.md#setup-execution-and-teardown)
+accepts `--live-llm`. The [#106 runner](../examples/pilot-106/run_pilot_106.py)
+accepts `--live`. Inspect the resulting report for provider usage, coverage
+and unsettled findings. Neither a rehearsal nor a historical receipt grants
+delivery or approval on a new head.
 
 ## Reasoning and provider-native settings
 
-Add a portable `reasoning` value where you would configure the model. Local OS
-environment and mapped non-secret GitHub variables use the parallel names
+Add a portable `reasoning` value where you would configure the model. Local
+environment variables use the parallel names
 `SENSEI_REASONING`, `SENSEI_MANAGER_REASONING`, and
 `SENSEI_MANAGER_<STAGE>_REASONING`. Planner callers can pass
 `--llm-reasoning`. Unset makes no reasoning request; explicit `off` only
