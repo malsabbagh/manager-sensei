@@ -7,8 +7,9 @@ December 16, 2026. The native pilot and the original operator workflow are alpha
 [Model routing](docs/llm-routing.md) now supports explicit provider, model
 and reasoning settings per tool and registered stage. Local checks cover
 the installed CLI, typed refusals and the two pinned Review children in
-zero-call mode. Push and draft PR controls run deterministic checks.
-Live Stage 2 evidence and ReviewSensei approval remain required. Prior
+zero-call mode. Push and PR controls run deterministic checks, including
+offline Stage 2 and the #106 dry run. Live LLM rehearsals are local only.
+ReviewSensei approval remains required. Prior
 #106 receipts apply only to their recorded candidates. The checked-in
 Manager route has no new live qualification.
 
