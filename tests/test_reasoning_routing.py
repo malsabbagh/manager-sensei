@@ -144,6 +144,16 @@ class ReasoningRoutingTests(unittest.TestCase):
                 self.assertEqual(wire["max_completion_tokens"], 1234)
                 self.assertNotIn("max_output_tokens", wire)
 
+    def test_portable_limit_cannot_hide_a_different_native_field(self):
+        with patch("urllib.request.urlopen") as direct, patch("urllib.request.OpenerDirector.open") as send:
+            with self.assertRaises(Refusal) as error:
+                self.resolve(invocation={
+                    "max_output_tokens": 1234, "provider_options": {"openai": {"max_tokens": 5678}},
+                })
+            self.assertEqual(error.exception.code, "unsupported_route_option")
+            direct.assert_not_called()
+            send.assert_not_called()
+
     def test_unsupported_options_never_dispatch_or_downgrade(self):
         cases = (
             ({"reasoning": "off", "model": "gpt-5"}, "unsupported_route_option"),

@@ -331,14 +331,30 @@ class RehearsalCoder:
             assert chosen is not None
             return count, chosen[0], chosen[1]
 
+        # Pending means no accepted replacement yet. A preflight hold must
+        # retain the unsent tail just as a rejected attempt does.
+        all_feedback = feedback_coverage(feedback)
+
+        def record_progress() -> None:
+            budget.hold = {
+                **all_feedback, "ids": all_feedback["ids"][:start], "end": start, "continuation": start,
+                "pending_ids": all_feedback["ids"][start:], "dispatches": len(attempts),
+            } if feedback else None
+
+        def charge(name: str) -> None:
+            budget.consume("code", name)
+            if budget.hold is not None:
+                budget.hold["dispatches"] += 1
+
+        record_progress()
         for number in range(1, allowance + 1):
-            budget.hold = feedback_coverage(feedback, 0, start)
-            budget.hold["pending_ids"] = feedback_coverage(feedback, start)["ids"]
             count, end, packet = partition(start)
             require(count == 1 or budget.allow_feedback_batches, "feedback_continuation_required",
                     f"Complete feedback needs {count} batches. Explicitly allow continuation or enlarge the packet.", 3)
             require(count <= allowance - number + 1, "budget_exceeded",
                     "Whole feedback batches would exceed the remaining coder attempts.", 3)
+            # Check remaining role and run capacity including reserved
+            # subsequent coders, individual reviews and the combined review.
             budget.require_coder_capacity(count)
             coverage = feedback_coverage(feedback, start, end)
             coverage.update(max_manager_dispatches=budget.max_calls, round_attempts=allowance,
@@ -346,7 +362,7 @@ class RehearsalCoder:
                             reserved_reviews=budget.future_review)
             name = f"{label}-a{number}"
             raw, meta = self._dispatch(
-                packet, before_send=lambda: budget.consume("code", name),
+                packet, before_send=lambda: charge(name),
                 label=name, max_request_bytes=budget.max_request_bytes, coverage=coverage,
             )
             attempts.append(meta)
@@ -365,6 +381,7 @@ class RehearsalCoder:
             meta["candidate_sha256"] = sha(files)
             if end < len(feedback):
                 previous, start, error = files, end, ""
+                record_progress()
                 meta.update(ok=True, final_candidate=False)
                 continue
             ok, error = verify(files) if verify else (True, "")

@@ -18,12 +18,16 @@ STAGE2_RETRIES = 2
 PILOT_RETRIES = 1
 
 
-class ReviewUsageHold(Refusal):
-    """A settled child exceeded its allowance. Keep its redacted evidence."""
+class ReviewEvidenceHold(Refusal):
+    """A stop after reading child output retains its redacted evidence."""
 
     def __init__(self, error: Refusal, evidence: dict[str, Any]) -> None:
         super().__init__(error.code, str(error), error.exit_code)
         self.review_evidence = evidence
+
+
+class ReviewUsageHold(ReviewEvidenceHold):
+    """A settled child exceeded its allowance."""
 
 
 class ProviderBudget:
@@ -330,11 +334,12 @@ def read_review(
         budget.check_settled_usage()
     except Refusal as exc:
         if exc.code != "budget_exceeded":
-            raise
+            raise ReviewEvidenceHold(exc, entry) from exc
         entry["usage_status"] = "exceeded"
         raise ReviewUsageHold(exc, entry) from exc
     if timed_out:
-        raise Refusal("review_timeout", "Review timed out. Holding further work without retry.", 3)
+        timeout = Refusal("review_timeout", "Review timed out. Holding further work without retry.", 3)
+        raise ReviewEvidenceHold(timeout, entry)
     summary = redact(str((result_doc or {}).get("summary") or ""))
     return receipt, summary, findings, feedback, paths
 

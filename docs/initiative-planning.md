@@ -208,7 +208,8 @@ Supply positive overrides in the intake's `limits` object. The original
 top-level `max_handoffs` and `per_task_attempts` spellings remain valid.
 Conflicting values are refused. Planning counts such as `max_handoffs`
 and `max_obligations` have positive integer defaults and no separate
-protocol maximum. Raising a count does not reserve space for a larger plan.
+protocol maximum. Set `max_handoffs` to JSON `null` for an unbounded
+handoff count. Raising a count does not reserve space for a larger plan.
 The intake can tighten `input_bytes`,
 `artifact_bytes` and `artifacts_per_receipt` within their protocol maxima.
 The intake and the resulting plan must each fit `input_bytes`, measured
@@ -312,7 +313,8 @@ for missing stages. A compiled draft must account for every stage.
 
 `--plan-receipt-out` retains accounting for a dispatch hold as well as for a
 successful run. The receipt contains measured bytes, finish state and
-available usage without the raw provider answer. An existing directory
+available usage without the raw provider answer. Non-finite durations
+and totals derived from them appear as `null`. An existing directory
 entry, including a dangling symlink, stops the command before dispatch.
 If the exclusive write fails later,
 the CLI retains the original hold in `error`, with `error.receipt` and

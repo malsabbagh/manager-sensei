@@ -99,7 +99,7 @@ def resolve_route_options(
     if max_output_tokens is not None:
         require(type(max_output_tokens) is int and max_output_tokens > 0, "invalid_route_option",
                 f"max_output_tokens must be a positive integer at stage {stage!r}.", 3)
-        require(wire.get(budget_field, max_output_tokens) == max_output_tokens, "conflicting_route_options",
+        require(budget_field not in native or native[budget_field] == max_output_tokens, "conflicting_route_options",
                 f"Native {budget_field} conflicts with max_output_tokens at stage {stage!r}.", 3)
         wire[budget_field] = max_output_tokens
     if effort_field in native:

@@ -6,6 +6,7 @@ with zero hidden fallback, and hard call/byte/time budget accounting.
 """
 from __future__ import annotations
 
+import math
 import os
 import sys
 import time
@@ -365,22 +366,31 @@ class PlannerBudget:
             )
 
     def snapshot(self) -> dict[str, Any]:
+        # An unavailable timing measurement must not make a charged hold
+        # impossible to serialize. Keep all byte, call and completion evidence.
+        def seconds(value: float) -> float | None:
+            return round(value, 4) if math.isfinite(value) else None
+
         elapsed = self.elapsed_seconds
         active = sum(row["elapsed_seconds"] for row in self.attempts)
+        attempts = [dict(row) for row in self.attempts]
+        for row in attempts:
+            if not math.isfinite(row["elapsed_seconds"]):
+                row["elapsed_seconds"] = None
         return {
             **self.explain(),
             "calls_used": self.calls_used,
-            "attempts": list(self.attempts),
+            "attempts": attempts,
             "remaining_calls": self.max_calls - self.calls_used,
             "remaining_bytes": self.max_total_bytes - self.total_bytes,
             "bytes_sent": self.bytes_sent,
             "bytes_received": self.bytes_received,
             "total_bytes": self.total_bytes,
-            "remaining_seconds": round(self.remaining_seconds, 4),
-            "restored_wall_seconds": round(self.restored_elapsed_seconds, 4),
-            "elapsed_seconds": round(elapsed, 4),
-            "observed_call_seconds": round(active, 4),
-            "other_wall_seconds": round(max(0.0, elapsed - active), 4),
+            "remaining_seconds": seconds(self.remaining_seconds),
+            "restored_wall_seconds": seconds(self.restored_elapsed_seconds),
+            "elapsed_seconds": seconds(elapsed),
+            "observed_call_seconds": seconds(active),
+            "other_wall_seconds": seconds(max(0.0, elapsed - active)) if math.isfinite(active) else None,
         }
 
 

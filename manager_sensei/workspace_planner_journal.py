@@ -199,7 +199,9 @@ class PlannerAttemptJournal:
         response_seen = False
 
         def before_send(call_index: int, request_bytes: int):
-            entries[key].update(state="possibly_sent", call_index=call_index, request_bytes=request_bytes)
+            # Each launch starts with a fresh marker. Only this launch's
+            # response callback can attach wire evidence to it.
+            entries[key] = {"state": "possibly_sent", "call_index": call_index, "request_bytes": request_bytes}
             self._persist()
             self.new_sends += 1
 

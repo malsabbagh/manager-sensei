@@ -439,9 +439,12 @@ class TestPlannerPersonas(NativePlannerFixtureCase):
                 golden = current[case]
                 workflow = resolve_effective_planning_workflow(CFG, require_credentials=False, **args)
                 tx = ScriptedTransport([brief, arch, delivery])
-                # Freeze the clock so the fixture covers every timing field,
-                # including the remaining run budget and individual attempts.
-                with patch("time.monotonic", return_value=100.0):
+                # Keep the fixture deterministic without freezing unrelated
+                # clocks in the process. Deadline tests advance time separately.
+                with patch("manager_sensei.planner_contracts.time") as budget_time, patch(
+                    "manager_sensei.planner_transport.time", new=budget_time,
+                ):
+                    budget_time.monotonic.return_value = 100.0
                     created, rc = run_model_planner(req, planner_config=CFG, transport=tx, **args)
                 self.assertEqual(rc, 0)
                 receipt, prior = created["receipt"], created["draft"]

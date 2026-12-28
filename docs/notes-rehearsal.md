@@ -133,6 +133,9 @@ operation can return late as described in [LLM routing](llm-routing.md).
 The Review subprocess has a 300-second timeout. Routes can shorten both.
 If a story still needs changes after its final round, Manager returns
 `held` (exit 3) before continuing to combined review or delivery QA.
+The report identifies the unsettled story, round, commit and verdict.
+Manager removes its own temporary checkout. An explicit `--work-dir`
+retains evidence for inspection and does not authorize delivery.
 Manager reads the final Review result and outcome. Explicit finish metadata
 must describe a completed answer. A tool request, truncation or content
 filter at that boundary leaves the review incomplete, even with no findings.
@@ -151,7 +154,9 @@ never infers a single upstream call from a launch.
 
 Each Review history entry records `usage_status` as `reported`, `unknown`
 or `exceeded`. A hold with unreported usage also shows
-`children_with_unknown_usage` at the top of the report. An overrun raises
+`children_with_unknown_usage` at the top of the report. Timeouts and
+accounting refusals after reconciliation expose the redacted entry on
+`ReviewEvidenceHold.review_evidence`. An overrun raises its subclass
 `ReviewUsageHold` with the same redacted `review_evidence` held in
 `metrics.review_history`. The record includes the allowance, reported calls,
 coverage, verdict, reasons and feedback. A launch can settle only once,
@@ -188,6 +193,11 @@ Each batch carries the previous candidate and records coverage IDs and the
 next position. Remaining attempts must cover the batches and subsequent
 reviews. A single finding that cannot fit with its required context holds
 intact. Partial files never count as a completed candidate.
+`pending_feedback` identifies findings that still need a replacement.
+Its `dispatches` count starts at zero, including on a preflight refusal,
+and advances when the caller spends a coder slot. An intermediate candidate
+moves the continuation to the next whole finding. Only a verified final
+candidate clears the pending record.
 
 Hosted jobs retain their existing variable bridge. Use checked-in route
 settings or the existing structured `SENSEI_STAGE_ROUTES` input for operational

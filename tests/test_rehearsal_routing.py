@@ -107,6 +107,14 @@ class RehearsalRoutingTests(unittest.TestCase):
             }
             with self.assertRaisesRegex(Refusal, "exceeded") as caught:
                 read_review(request, result=result_path, outcome=outcome_path, exit_code=0, budget=budget, redact=str)
+            broken = ProviderBudget()
+            broken.consume("review", "review-1")
+            refusal = Refusal("internal_budget_state", "ledger mismatch", 3)
+            with patch.object(broken, "check_settled_usage", side_effect=refusal), self.assertRaises(Refusal) as bad:
+                read_review(request, result=result_path, outcome=outcome_path, exit_code=0, budget=broken, redact=str)
+            self.assertEqual(bad.exception.code, "internal_budget_state")
+            self.assertEqual(bad.exception.review_evidence, broken.review_history[0])
+            self.assertEqual(bad.exception.review_evidence["usage_status"], "reported")
         self.assertEqual(budget.review_history[0]["upstream_calls"], 11)
         self.assertEqual(caught.exception.code, "budget_exceeded")
         self.assertEqual(caught.exception.review_evidence, budget.metrics([])["review_history"][0])
@@ -231,6 +239,7 @@ class RehearsalRoutingTests(unittest.TestCase):
                     self.assertEqual(caught.exception.code, "review_timeout")
                     self.assertEqual(budget.metrics([])["child_upstream_calls"], [2])
                     [row] = budget.review_history
+                    self.assertEqual(caught.exception.review_evidence, row)
                     self.assertEqual(row["verdict"], "incomplete")
                     self.assertFalse(row["coverage_complete"])
                     self.assertTrue(row["timed_out"])
@@ -271,11 +280,15 @@ class RehearsalRoutingTests(unittest.TestCase):
                             result.write_text(json.dumps(_review_result(comments=[])))
                         if len(launches) in (1, 3):
                             outcome.write_text(json.dumps(candidate))
+                        if len(launches) in (5, 6):
+                            field = "head_sha" if len(launches) == 5 else "base_sha"
+                            result.write_text(json.dumps(_review_result(comments=[])))
+                            outcome.write_text(json.dumps(candidate | {field: "e" * 40}))
                     return SimpleNamespace(returncode=0, stdout=json.dumps({"inventory": inventory}), stderr="")
 
                 budget = module.ProviderBudget()
                 with patch.object(module, "_git", return_value=diff), patch.object(module, "_run_cmd", side_effect=child):
-                    for verdict in ("approved", "incomplete", "incomplete", "incomplete"):
+                    for verdict in ("approved", "incomplete", "incomplete", "incomplete", "incomplete", "incomplete"):
                         review = getattr(module, entry)(
                             review_bin="review-sensei", repo=Path(td), base_sha=candidate["base_sha"],
                             head_sha=candidate["head_sha"], diff_sha256=digest, policy_sha256="a" * 64,
@@ -283,8 +296,10 @@ class RehearsalRoutingTests(unittest.TestCase):
                             review=_test_review_binding("m"), budget=budget,
                         )
                         self.assertEqual(review["verdict"], verdict)
-                self.assertEqual(len({p for pair in launches for p in pair}), 8)
-                self.assertEqual(budget.metrics([])["child_upstream_calls"], [1, None, 1, None])
+                self.assertEqual(len({p for pair in launches for p in pair}), 12)
+                self.assertEqual(budget.metrics([])["child_upstream_calls"], [1, None, 1, None, 1, 1])
+                self.assertIn("subject_mismatch_candidate_commit", budget.review_history[-2]["reasons"])
+                self.assertIn("subject_mismatch_base_commit", budget.review_history[-1]["reasons"])
 
     def test_review_history_distinguishes_missing_partial_and_complete_file_bytes(self):
         import hashlib
@@ -482,6 +497,10 @@ class RehearsalRoutingTests(unittest.TestCase):
         self.assertEqual((code, report["stage2_status"], report.get("error_code")),
                          (3, "held", "unsettled_review"), report.get("error"))
         self.assertFalse(report["delivery_authorized"])
+        self.assertEqual(report["unsettled_candidate"], {
+            "story_id": "S1", "round": 1, "commit": "rev", "verdict": "changes_requested",
+            "settled_state": "unsettled_review_not_approved",
+        })
         review.assert_called_once()
         self.assertEqual(review.call_args.kwargs["review_id"], "R-S1")
         qa.assert_called_once()
@@ -634,12 +653,38 @@ class RehearsalRoutingTests(unittest.TestCase):
                 self.assertEqual(budget.hold["continuation"], 0)
                 self.assertEqual(budget.hold["total"], 2)
                 self.assertEqual(len(budget.hold["pending_ids"]), 2)
+                self.assertEqual(budget.hold["dispatches"], 0)
+
+        # A combined review, both story reviews and the later coder must
+        # still fit after every batch, even when retries would allow more.
+        reserved = ProviderBudget(max_calls=5, max_request_bytes=1500, allow_feedback_batches=True)
+        reserved.reserve_story(later_stories=1)
+        with self.assertRaises(Refusal) as held:
+            coder.generate_files(label="story", feedback=feedback, budget=reserved, default_retries=2,
+                                 render=render, decode=json.loads)
+        self.assertEqual(held.exception.code, "budget_exceeded")
+        self.assertEqual((reserved.remaining, len(tx.calls)), (5, 0))
+
+        # The first candidate changes the available space for the second
+        # packet. Only the second finding should still need a candidate.
+        growing = ScriptedTransport([{"f": "x" * 1500}])
+        partial = ProviderBudget(max_calls=2, max_request_bytes=1500, allow_feedback_batches=True)
+        partial_coder = RehearsalCoder(routes.coder, growing)
+        with self.assertRaises(Refusal) as held:
+            partial_coder.generate_files(label="story", feedback=feedback, budget=partial,
+                                         default_retries=2, render=render, decode=json.loads)
+        self.assertEqual(held.exception.code, "feedback_item_too_large")
+        self.assertEqual((partial.hold["continuation"], partial.hold["dispatches"]), (1, 1))
+        self.assertEqual(len(partial.hold["pending_ids"]), 1)
+        self.assertEqual(partial.hold["ids"], partial_coder.attempts[0]["coverage"]["ids"])
+        self.assertEqual(len(growing.calls), 1)
 
         budget = ProviderBudget(max_calls=2, max_request_bytes=1500, allow_feedback_batches=True)
         files, attempts = coder.generate_files(label="story", feedback=feedback, budget=budget, default_retries=2,
                                                render=render, decode=json.loads)
         self.assertEqual(files, {"f": "second-file"})
         self.assertEqual(budget.used, 2)
+        self.assertIsNone(budget.hold)
         one, two = [c["messages"][1]["content"] for c in tx.calls]
         self.assertIn("FIRST_END", one)
         self.assertNotIn("SECOND_END", one)

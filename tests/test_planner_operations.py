@@ -427,6 +427,20 @@ class PlannerOperations(NativePlannerFixtureCase):
                     worker.join(timeout=4)
                     self.assertFalse(worker.is_alive())
 
+    def test_malformed_resolver_result_is_a_lookup_error_before_connect(self):
+        import socket
+        import time
+        from manager_sensei.planner_connection import connect_before_deadline
+
+        with patch("manager_sensei.planner_connection.subprocess.Popen") as launch, patch("socket.socket") as connect:
+            resolver = launch.return_value.__enter__.return_value
+            resolver.poll.return_value = resolver.returncode = 0
+            for raw in (b"", b"[[", b"null", b"[[2, 1]]", b"\xff"):
+                resolver.communicate.return_value = (raw, None)
+                with self.subTest(raw=raw), self.assertRaises(socket.gaierror):
+                    connect_before_deadline(("fixture.invalid", 80), 2, deadline=time.monotonic() + 2)
+            connect.assert_not_called()
+
     def test_stalled_resolver_is_reaped_before_any_provider_send(self):
         import time
         from manager_sensei import planner_connection
@@ -656,6 +670,28 @@ class PlannerOperations(NativePlannerFixtureCase):
                 self.assertEqual(main(args), 3)
             send.assert_not_called()
 
+    def test_dispatch_hold_preserves_evidence_when_duration_is_not_finite(self):
+        from manager_sensei.core import canonical
+        from manager_sensei.planner_contracts import PlannerDispatchHold
+
+        for value in (float("inf"), float("nan")):
+            with self.subTest(duration=value):
+                budget = build_planner_budget()
+                budget.record_attempt(request_bytes=45)
+                budget.attempts.append({"stage": "product", "elapsed_seconds": value,
+                                        "finish_reason": "interrupted_http_body", "response_bytes": 19})
+                budget.record_response(response_bytes=19)
+                hold = PlannerDispatchHold(Refusal("planner_attempt_uncertain", "hold", 3),
+                                           stage="product", budget=budget)
+                receipt = json.loads(canonical(hold.receipt))
+                self.assertEqual((receipt["reason"], receipt["calls_made"]), ("planner_attempt_uncertain", 1))
+                evidence = receipt["budget"]
+                self.assertIsNone(evidence["observed_call_seconds"])
+                self.assertIsNone(evidence["other_wall_seconds"])
+                self.assertIsNone(evidence["attempts"][0]["elapsed_seconds"])
+                self.assertEqual(evidence["attempts"][0]["finish_reason"], "interrupted_http_body")
+                self.assertEqual((evidence["bytes_sent"], evidence["bytes_received"]), (45, 19))
+
     def test_completed_plan_remains_available_if_receipt_storage_fails(self):
         from contextlib import redirect_stdout
         from manager_sensei.cli import main
@@ -819,6 +855,29 @@ class PlannerOperations(NativePlannerFixtureCase):
             budget = caught.exception.receipt["budget"]
             self.assertEqual(budget["calls_used"], 1)
             self.assertEqual(budget["bytes_sent"], saved["product:1"]["request_bytes"])
+
+    def test_write_timeout_keeps_charge_and_does_not_reuse_prior_wire(self):
+        with TemporaryDirectory() as td:
+            path = Path(td) / "attempts.json"
+            journal = PlannerAttemptJournal(path, binding={}, context_sha="a" * 64)
+            journal.doc["attempts"]["product:1"] = {
+                "state": "prepared", "wire": {"response_sha256": "a" * 64}, "response_bytes": 42,
+            }
+            with patch("urllib.request.OpenerDirector.open", side_effect=TimeoutError("write")) as send:
+                with self.assertRaises(Refusal) as caught:
+                    run_model_planner(_request(), planner_config=CFG, transport=HttpStageTransport(env={}),
+                                      attempt_journal=journal)
+            send.assert_called_once()
+            self.assertEqual(caught.exception.code, "planner_attempt_uncertain")
+            held = caught.exception.receipt["budget"]
+            self.assertEqual((held["calls_used"], held["bytes_received"]), (1, 0))
+            saved = json.loads(path.read_text())["attempts"]["product:1"]
+            self.assertEqual(saved["state"], "possibly_sent")
+            self.assertGreater(saved["request_bytes"], 0)
+            self.assertEqual(held["bytes_sent"], saved["request_bytes"])
+            self.assertNotIn("wire", saved)
+            self.assertNotIn("response_bytes", saved)
+            self.assertEqual(journal.receipts(), [])
 
     def test_interrupted_read_charges_prefix_and_keeps_uncertain_attempt(self):
         import hashlib

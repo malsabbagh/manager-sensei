@@ -48,7 +48,18 @@ def _addresses(host: str, port: int, deadline: float) -> list:
                 resolver.kill()
         if resolver.returncode:
             raise socket.gaierror("Name resolution failed")
-    return json.loads(data)
+    try:
+        rows = json.loads(data)
+    except (ValueError, RecursionError) as exc:
+        raise socket.gaierror("Invalid name resolution result") from exc
+    if not isinstance(rows, list) or not all(
+        isinstance(row, list) and len(row) == 5 and all(type(n) is int for n in row[:3])
+        and isinstance(row[4], list) and len(row[4]) in (2, 4)
+        and isinstance(row[4][0], str) and all(type(n) is int for n in row[4][1:])
+        for row in rows
+    ):
+        raise socket.gaierror("Invalid name resolution result")
+    return rows
 
 
 def connect_before_deadline(address, timeout, source_address=None, *, deadline: float) -> socket.socket:

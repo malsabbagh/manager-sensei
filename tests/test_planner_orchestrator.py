@@ -244,6 +244,26 @@ class ScriptedTransport:
 
 
 class TestPlannerOrchestrator(NativePlannerFixtureCase):
+    def test_resume_and_mapping_use_the_same_ordered_source_requirements(self) -> None:
+        from manager_sensei.initiative_plan import _normalize_request
+
+        req = _request(max_handoffs=None)
+        mapped = _normalize_request(req, mapped=True)
+        resumed = _normalize_request(req, model_plan=True)
+        for normalized in (mapped, resumed):
+            self.assertEqual(normalized["supplied_requirements"], req["requirements"])
+            normalized["requirements"] = list(normalized["supplied_requirements"])
+            self.assertEqual(source_requirement_digest(normalized), source_requirement_digest(req))
+        brief = _pm_brief(req)
+        arch = _arch(req, brief)
+        tx = ScriptedTransport([brief, arch, _delivery(req, arch)])
+        result, rc = run_model_planner(req, planner_config=CFG, transport=tx)
+        self.assertEqual(rc, 0, result.get("diagnostics"))
+        self.assertIsNone(result["receipt"]["plan_limits"]["effective"]["max_handoffs"])
+        self.assertIsNone(result["plan"]["limits"]["max_handoffs"])
+        replay, rc = run_model_planner(req, planner_config=CFG, prior_draft=result["draft"], transport=tx)
+        self.assertEqual((rc, replay["receipt"]["calls_made"], len(tx.calls)), (0, 0, 3))
+
     def test_single_story_model_intake_and_authored_plan_limits(self) -> None:
         req = _request(slice_mode="single_story", limits={"artifact_bytes": 256, "artifacts_per_receipt": 2})
         del req["max_handoffs"]

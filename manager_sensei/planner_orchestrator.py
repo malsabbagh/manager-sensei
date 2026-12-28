@@ -1344,8 +1344,7 @@ def run_model_planner(
         required = 0
         for future in stages_to_visit[index + 1:]:
             saved = prior_stages.get(future.stage_id)
-            if (saved is not None and not changed.intersection(future.dependencies)
-                    and saved.get("route") == future.route.public_summary()
+            if (not changed.intersection(future.dependencies) and _matches_stage(future, saved)
                     and saved.get("input_digest") == _project_input(future, projected)["request_digest"]):
                 if saved.get("status") != "optional_skipped":
                     projected[future.stage_id] = saved["artifact"]

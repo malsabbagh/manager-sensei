@@ -900,6 +900,7 @@ def run_stage_2_live(
 
     owned = tempfile.TemporaryDirectory(prefix="ms-81-s2-") if work_dir is None else None
     root = Path(owned.name) if owned is not None else Path(work_dir).resolve()
+    unsettled_candidate = None
     root.mkdir(parents=True, exist_ok=True)
     try:
         from examples.notes_rehearsal import notes_app  # type: ignore[import-not-found]
@@ -1067,6 +1068,10 @@ def run_stage_2_live(
                     raise RuntimeError(f"code-sensei freeze failed for {story_id} r{round_idx}: {frz_proc.stderr or frz_proc.stdout}")
                 frozen = json.loads(frz_proc.stdout)["data"]
 
+                unsettled_candidate = {
+                    "story_id": story_id, "round": round_idx, "commit": curr_commit,
+                    "verdict": "unavailable", "settled_state": "unsettled_review_not_approved",
+                }
                 rev = _build_and_validate_review(
                     review_bin=review_bin,
                     repo=repo,
@@ -1081,6 +1086,7 @@ def run_stage_2_live(
                     budget=budget,
                 )
                 settled_state = "unsettled_review_not_approved"
+                unsettled_candidate["verdict"] = rev["verdict"]
                 if rev["verdict"] == "approved":
                     rcpt_sha, res_sha, out_sha = _retain_blobs_in_code_store(
                         code_state,
@@ -1142,6 +1148,7 @@ def run_stage_2_live(
             assert final_rev is not None and final_entry is not None
             if use_live:
                 require_approved_review(final_rev)
+            unsettled_candidate = None
             reviews[f"R-{story_id}"] = {k: v for k, v in final_rev.items() if not k.endswith("_bytes")}
             story_results[story_id] = final_entry
             commits["A" if story_id == "S1" else "B"] = final_commit
@@ -1272,6 +1279,7 @@ def run_stage_2_live(
             "delivery_authorized": False,
             "fabricated_passes": 0,
             "error": f"{type(exc).__name__}: {exc}",
+            **({"unsettled_candidate": unsettled_candidate} if unsettled_candidate is not None else {}),
             **({"error_code": exc.code} if isinstance(exc, Refusal) else {}),
             **budget.hold_details(),
             **(run.receipt() if run else {}),
