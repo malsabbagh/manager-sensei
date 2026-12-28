@@ -34,58 +34,38 @@ class RehearsalCI(unittest.TestCase):
             for forbidden in ("secrets.", "--live", "stage2-rehearsal", "pilot-106"):
                 self.assertNotIn(forbidden, text)
 
-    def test_live_job_requires_explicit_event_and_retains_real_checks(self):
-        for name, kind in (("stage2-rehearsal", "stage2"), ("pilot-106", "pilot106")):
-            doc = workflow(name)
-            self.assertEqual(doc["permissions"], {"contents": "read"})
-            triggers = doc["on"]
-            self.assertEqual(set(triggers), {"workflow_dispatch", "pull_request"} if kind == "stage2"
-                             else {"workflow_dispatch"})
-            if kind == "stage2":
-                self.assertEqual(triggers["pull_request"], {"types": ["ready_for_review"]})
-            for field in ("pr_number", "expected_head"):
-                self.assertEqual(triggers["workflow_dispatch"]["inputs"][field]["required"], "true")
-            job = doc["jobs"][name]
-            self.assertEqual(job["name"], name)
-            for key in ("if", "needs", "continue-on-error"):
-                self.assertNotIn(key, job)
-            steps = job["steps"]
-            self.assertEqual(steps[0]["with"]["ref"], "${{ github.event.pull_request.head.sha || github.sha }}")
-            self.assertEqual(len([s for s in steps if "secrets." in str(s)]), 1)
-            index, = [i for i, s in enumerate(steps) if "--live" in s.get("run", "")]
-            self.assertNotIn("if", steps[index])
-            self.assertNotIn("continue-on-error", steps[index])
-            guard = f"python3 -I tools/verify_rehearsal.py {kind}"
-            self.assertEqual(steps[1]["run"], guard)
-            self.assertEqual(steps[index - 1]["run"], guard)
-            self.assertTrue(steps[index + 1]["run"].startswith(guard + " --report "))
-            self.assertIn(".head.json", steps[-1]["with"]["path"])
-            if kind == "stage2":
-                self.assertIn({"uses": "./.github/actions/stage2-offline"}, steps[:index])
-                self.assertIn('rep["qa_matrix"]["B_landed"]', steps[index]["run"])
-                self.assertIn('r["result_envelope"]["coverage_complete"]', steps[index]["run"])
+    def test_no_live_rehearsal_entrypoint_even_on_manual_dispatch(self):
+        paths = list((GITHUB / "workflows").glob("*.y*ml"))
+        paths.extend((GITHUB / "actions").rglob("action.y*ml"))
+        for path in paths:
+            with self.subTest(path=path.relative_to(GITHUB)):
+                document = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
+                jobs = document.get("jobs", {})
+                for name in ("stage2-rehearsal", "pilot-106"):
+                    self.assertNotEqual(path.stem, name)
+                    self.assertNotIn(name, jobs)
+                steps = [step for job in jobs.values() for step in job.get("steps", [])]
+                steps.extend(document.get("runs", {}).get("steps", []))
+                for step in steps:
+                    command = step.get("run", "")
+                    self.assertNotIn("--live-llm", command)
+                    if "run_pilot_106.py" in command:
+                        self.assertNotRegex(command, r"(?<![\w-])--live(?![\w-])")
+                    if step.get("uses", "").startswith("actions/upload-artifact@"):
+                        self.assertNotIn(step["with"].get("name"),
+                                         ("stage2-rehearsal-report", "pilot-106-report"))
 
-    def test_rehearsal_workflows_bind_only_admitted_names(self):
-        from manager_sensei.hosted_rehearsal import route_inputs
-
-        for workflow_name, kind, stage in (("stage2-rehearsal", "stage2", "stage2-coder"),
-                                           ("pilot-106", "pilot106", "pilot-106-coder")):
-            steps = workflow(workflow_name)["jobs"][workflow_name]["steps"]
-            live, = [i for i, step in enumerate(steps) if "--live" in step.get("run", "")]
-            plan = steps[live - 2]
-            self.assertEqual(plan["id"], "routes")
-            self.assertEqual(plan["run"], f"python -I -m manager_sensei.hosted_rehearsal {kind}")
-            fields = {key: "${{ vars." + key + " }}" for key in route_inputs(stage, {})}
-            fields["SENSEI_REHEARSAL_HEAD"] = "${{ github.event.pull_request.head.sha || github.sha }}"
-            self.assertEqual(plan["env"], fields)
-            receipt = {"SENSEI_REHEARSAL_PLAN_SHA256": "${{ steps.routes.outputs.route_sha256 }}"}
-            self.assertEqual(steps[live + 1]["env"], receipt)
-            if kind == "stage2":
-                fields["QA_SENSEI_FIXTURE_SOURCE"] = "${{ github.workspace }}/stage2-src/qa"
-            for key in ("OLLAMA_API_KEY", "OPENAI_API_KEY"):
-                fields[key] = ("${{ (steps.routes.outputs.coder_key == '" + key
-                               + "' || steps.routes.outputs.review_key == '" + key + "') && secrets." + key + " || '' }}")
-            self.assertEqual(steps[live]["env"], {**fields, **receipt})
+    def test_offline_settlement_and_report_remain_mandatory_in_ci(self):
+        job = workflow("ci")["jobs"]["stage2-offline"]
+        for item in (job, *job["steps"]):
+            self.assertNotIn("continue-on-error", item)
+        self.assertNotIn("if", job)
+        settlement, = (s for s in job["steps"] if s.get("uses") == "./.github/actions/stage2-offline")
+        self.assertNotIn("if", settlement)
+        upload, = (s for s in job["steps"] if s.get("uses", "").startswith("actions/upload-artifact@"))
+        self.assertEqual(upload["with"]["name"], "stage2-offline-report")
+        self.assertEqual(upload["with"]["path"], "${{ runner.temp }}/stage2-offline-report.json")
+        self.assertEqual(upload["with"]["if-no-files-found"], "error")
 
     def test_mixed_hosted_roles_are_frozen_and_evidence_must_match(self):
         from manager_sensei.core import Refusal

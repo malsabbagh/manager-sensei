@@ -103,9 +103,9 @@ native approval for that candidate. CI on these fixtures grants no live authorit
 ## Unified M2 live lock (`m2-live-lock` CI job)
 
 The automatic workflow runs `native-pilot`, `keyed-typed-transfer`,
-`stage2-offline` and the unified four-wheel `m2-live-lock` job. The
-[required live Stage 2 rehearsal](llm-routing.md#rehearsal-events-and-live-evidence)
-has a separate trigger. The M2 job runs `tests/qualify_m2_live_lock.py`
+`stage2-offline` and the unified four-wheel `m2-live-lock` job. These checks
+use fixtures for model responses. [Live LLM rehearsals](llm-routing.md#rehearsal-events-and-live-evidence)
+run only when separately requested outside CI. The M2 job runs `tests/qualify_m2_live_lock.py`
 with zero skips:
 
 | Product | Pinned revision | Role in `m2-live-lock` | Standalone CI run (`#21`) |
