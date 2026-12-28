@@ -463,8 +463,8 @@ def resolve_effective_planning_workflow(
     invocation_route: dict[str, Any] | None = None,
     require_credentials: bool = True,
 ) -> EffectivePlanningWorkflow:
-    """Build and strictly validate the ordered effective planning workflow before any model call."""
-    workflow, _ = _resolve_workflow_for_transport(
+    """Return the validated workflow without the transport's method bodies."""
+    workflow, _ = resolve_planning_workflow_for_transport(
         planner_config, persona_overlay=persona_overlay, inline_prompts=inline_prompts,
         method_pack=method_pack, persona_methods=persona_methods, env=env,
         invocation_route=invocation_route,
@@ -473,18 +473,23 @@ def resolve_effective_planning_workflow(
     return workflow
 
 
-def _resolve_workflow_for_transport(
+def resolve_planning_workflow_for_transport(
     planner_config: dict[str, Any],
     *,
-    persona_overlay: dict[str, Any] | Path | str | None,
-    inline_prompts: dict[str, str] | None,
-    method_pack: Path | str | None,
-    persona_methods: dict[str, list[dict[str, Any]]] | None,
-    env: dict[str, str] | None,
-    invocation_route: dict[str, Any] | None,
-    require_credentials: bool,
+    persona_overlay: dict[str, Any] | Path | str | None = None,
+    inline_prompts: dict[str, str] | None = None,
+    method_pack: Path | str | None = None,
+    persona_methods: dict[str, list[dict[str, Any]]] | None = None,
+    env: dict[str, str] | None = None,
+    invocation_route: dict[str, Any] | None = None,
+    require_credentials: bool = True,
 ) -> tuple[EffectivePlanningWorkflow, dict[str, list[dict[str, Any]]]]:
-    """Resolve once and keep method bodies local to the planner invocation."""
+    """Validate and resolve the workflow and its per-stage guidance in one pass.
+
+    Explain and execution share this resolver. The second result contains
+    method bodies for this invocation's prompts only. Use the workflow's
+    stage summaries for receipts and explain output.
+    """
     guidance_by_stage: dict[str, list[dict[str, Any]]] = {}
     if persona_methods is not None:
         allowed = set(STAGE_TO_PERSONA) | set(STAGE_TO_PERSONA.values())
@@ -800,4 +805,5 @@ __all__ = [
     "explain_planner_workflow",
     "load_persona_overlay",
     "resolve_effective_planning_workflow",
+    "resolve_planning_workflow_for_transport",
 ]

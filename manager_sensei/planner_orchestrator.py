@@ -59,7 +59,7 @@ from .planner_projections import (
 from .planner_personas import (
     ADVICE_KIND,
     ResolvedPersonaStage,
-    _resolve_workflow_for_transport,
+    resolve_planning_workflow_for_transport,
 )
 from .planner_stages import (
     _check_no_prompt_override_or_approval,
@@ -970,7 +970,7 @@ def run_model_planner(
 ) -> tuple[dict[str, Any], int]:
     """Run the validated persona planning workflow with repair, clarification holds, selective replan, and zero-call replay."""
     available_profiles = trusted_profiles if trusted_profiles is not None else KNOWN_INITIATIVE_PROFILES
-    workflow, guidance_by_stage = _resolve_workflow_for_transport(
+    workflow, guidance_by_stage = resolve_planning_workflow_for_transport(
         planner_config,
         persona_overlay=persona_overlay,
         inline_prompts=inline_prompts,

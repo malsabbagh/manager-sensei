@@ -25,6 +25,7 @@ from manager_sensei.planner_personas import (
     PERSONA_OVERLAY_SCHEMA,
     explain_planner_workflow,
     resolve_effective_planning_workflow,
+    resolve_planning_workflow_for_transport,
 )
 from manager_sensei.planner_projections import project_advice_input
 from manager_sensei.planner_stages import source_requirement_digest, validate_advice_output
@@ -181,6 +182,24 @@ class TestPlannerPersonas(NativePlannerFixtureCase):
         self.assertEqual((code, changed["receipt"]["executed_stages"]), (0, ["tech_lead"]))
         self.assertNotIn(skill, json.dumps(cleared.calls[0]["messages"]))
         self.assertEqual(changed["receipt"]["stage_receipts"][0]["method_guidance"]["selected"], [])
+
+    def test_transport_and_explain_agree_on_every_receiving_stage(self) -> None:
+        skill = "pstack.principle-prove-it-works"
+        pack = Path(__file__).resolve().parents[1] / "examples/skill-methods/pack"
+        for source, options in (
+            ("named", {"persona_methods": {"tech_lead": [{"skill_id": skill}]}}),
+            ("overlay", {"persona_overlay": _specialist_overlay(tl_override={"qualified_skills": [skill]})}),
+        ):
+            with self.subTest(source=source):
+                workflow, guidance = resolve_planning_workflow_for_transport(CFG, method_pack=pack, **options)
+                explained = explain_planner_workflow(CFG, method_pack=pack, **options)
+                self.assertEqual([stage.public_summary() for stage in workflow.stages], explained["stages"])
+                self.assertEqual({sid for sid, items in guidance.items() if items}, {"tech_lead"})
+                for stage in workflow.stages:
+                    selection = stage.method_selection or {"selected": []}
+                    self.assertEqual(tuple(item["skill_id"] for item in selection["selected"]), stage.qualified_skills)
+                    self.assertEqual(tuple(item["skill_id"] for item in guidance.get(stage.stage_id, [])),
+                                     stage.qualified_skills)
 
     def test_skill_omissions_and_named_requirements_are_preflighted(self) -> None:
         skill = "pstack.principle-prove-it-works"
@@ -439,13 +458,24 @@ class TestPlannerPersonas(NativePlannerFixtureCase):
         delivery = _delivery(req, arch)
         result, rc = run_model_planner(req, transport=ScriptedTransport([brief, arch, delivery]), **kwargs)
         self.assertEqual(rc, 0)
-        stale = copy.deepcopy(result["draft"])
         prior = {"persona": "planner_tech_lead",
                  "selected": [{k: selected[k] for k in ("skill_id", "version", "content_sha256")}]}
-        stale["stages"]["tech_lead"]["method_selection_sha256"] = sha(prior)
-        repaired, rc = run_model_planner(req, transport=ScriptedTransport([delivery]), prior_draft=stale, **kwargs)
-        self.assertEqual((rc, repaired["receipt"]["executed_stages"]), (0, ["tech_lead"]))
-        self.assertEqual(repaired["draft"], result["draft"])
+        for case, digest in (("older shape", sha(prior)), ("malformed", "not-a-digest"), ("missing", None)):
+            with self.subTest(case=case):
+                stale = copy.deepcopy(result["draft"])
+                record = stale["stages"]["tech_lead"]
+                if digest is None:
+                    del record["method_selection_sha256"]
+                else:
+                    record["method_selection_sha256"] = digest
+                before = sha(stale)
+                transport = ScriptedTransport([delivery])
+                repaired, rc = run_model_planner(req, transport=transport, prior_draft=stale, **kwargs)
+                self.assertEqual((rc, repaired["receipt"]["executed_stages"]), (0, ["tech_lead"]))
+                self.assertEqual(repaired["receipt"]["reused_stages"], ["product", "architect"])
+                self.assertEqual(len(transport.calls), 1)
+                self.assertEqual(repaired["draft"], result["draft"])
+                self.assertEqual(sha(stale), before)
 
     def test_skills_cannot_borrow_a_different_receiver_or_hide_malformed_requests(self) -> None:
         skill = "pstack.principle-prove-it-works"
