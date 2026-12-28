@@ -143,6 +143,14 @@ extra calls reduce both Review and Manager capacity. Exceeding the launch
 allowance stops further work even when the shared pool has space. Manager
 never infers a single upstream call from a launch.
 
+Each Review history entry records `usage_status` as `reported`, `unknown`
+or `exceeded`. A hold with unreported usage also shows
+`children_with_unknown_usage` at the top of the report. An overrun raises
+`ReviewUsageHold` with the same redacted `review_evidence` held in
+`metrics.review_history`. The record includes the allowance, reported calls,
+coverage, verdict, reasons and feedback. A launch can settle only once,
+including when the child did not report its upstream usage.
+
 Each required comment retains its complete redacted text and occurrence ID.
 Each launch uses fresh result and outcome paths, including when a work
 directory and review ID are reused. The review history records each
@@ -167,6 +175,9 @@ Use `--max-coder-request-bytes` to bound the serialized request locally. By
 default Manager sends a single complete packet and sets no extra request
 ceiling. With a configured limit, an oversized packet holds unless
 `--allow-feedback-batches` explicitly permits whole-comment continuation.
+Sizing uses a separate copy of the current task session for each candidate.
+Only an admitted dispatch advances the session, and it sends the exact
+messages measured for that candidate. Rejected probes consume no calls.
 Each batch carries the previous candidate and records coverage IDs and the
 next position. Remaining attempts must cover the batches and subsequent
 reviews. A single finding that cannot fit with its required context holds

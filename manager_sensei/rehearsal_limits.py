@@ -16,6 +16,14 @@ STAGE2_RETRIES = 2
 PILOT_RETRIES = 1
 
 
+class ReviewUsageHold(Refusal):
+    """A settled child exceeded its allowance. Keep its redacted evidence."""
+
+    def __init__(self, error: Refusal, evidence: dict[str, Any]) -> None:
+        super().__init__(error.code, str(error), error.exit_code)
+        self.review_evidence = evidence
+
+
 class ProviderBudget:
     """Count Manager actions and reconcile separately reported Review usage.
 
@@ -39,6 +47,8 @@ class ProviderBudget:
         self.role_limits: dict[str, int] = {}
         self.child_usage: list[int | None] = []
         self.child_allowances: list[int] = []
+        # None can also mean a completed launch with no usage report.
+        self._review_pending = False
         self.review_history: list[dict[str, Any]] = []
         self.future_code = self.future_review = 0
         self.graph: dict[str, int] | None = None
@@ -83,6 +93,7 @@ class ProviderBudget:
         return self.role_limits.get(role, self.max_calls) - charged
 
     def _check(self, code: int, review: int, label: str) -> None:
+        self.check_settled_usage()
         for role, count in (("code", code), ("review", review)):
             if count > self._role_remaining(role):
                 raise Refusal("budget_exceeded", f"Insufficient {role} allowance before {label} ({count} required).", 3)
@@ -114,11 +125,13 @@ class ProviderBudget:
             self.child_allowances.append(review_allowance)
             self.future_review = max(0, self.future_review - 1)
             self.child_usage.append(None)
+            self._review_pending = True
         else:
             raise ValueError("Unknown rehearsal role")
         self.by_role[role] = self.by_role.get(role, 0) + 1
 
     def review_budget(self, route: ResolvedStageRoute | None) -> dict[str, int]:
+        self.check_settled_usage()
         # The pinned CLI validates this envelope independently. Its live argv
         # does not support enforcing an upstream call ceiling.
         future = max(0, self.future_review - 1)
@@ -129,12 +142,22 @@ class ProviderBudget:
         return {"max_calls": min(available, 100), "max_retries": 0,
                 "timeout_seconds": int(route.timeout_seconds) if route else 300}
 
+    def _check_review_state(self, *, pending: bool) -> None:
+        if not (len(self.child_usage) == len(self.child_allowances) == self.by_role.get("review", 0)):
+            raise Refusal("internal_budget_state", "Review launch, allowance and usage counts disagree.", 3)
+        missing_slot = pending and (not self.child_usage or self.child_usage[-1] is not None)
+        if self._review_pending != pending or missing_slot:
+            raise Refusal("internal_budget_state", "Expected one outcome per pending Review launch.", 3)
+
     def record_child(self, outcome: dict[str, Any] | None) -> None:
+        self._check_review_state(pending=True)
         calls = outcome.get("provider_calls") if isinstance(outcome, dict) else None
         if type(calls) is int and calls >= 0:
             self.child_usage[-1] = calls
+        self._review_pending = False
 
     def check_settled_usage(self) -> None:
+        self._check_review_state(pending=False)
         for count, allowed in zip(self.child_usage, self.child_allowances, strict=True):
             if count is not None and count > allowed:
                 raise Refusal("budget_exceeded", f"Reported child calls ({count}) exceeded the Review allowance "
@@ -142,6 +165,10 @@ class ProviderBudget:
         if self.used + self.extra_review_calls > self.max_calls or self._role_remaining("review") < 0:
             raise Refusal("budget_exceeded",
                           "Reported child calls exceeded the remaining allowance. Holding further work.", 3)
+
+    def hold_details(self) -> dict[str, int]:
+        unknown = self.child_usage.count(None)
+        return {"children_with_unknown_usage": unknown} if unknown else {}
 
     def metrics(self, attempts: list[dict[str, Any]]) -> dict[str, Any]:
         direct = self.by_role.get("code", 0)
@@ -280,12 +307,22 @@ def read_review(
             feedback.append(redact(f"{loc} [{item['severity']}] {item['body']}"))
             paths.append(item["path"])
         findings.append({k: item[k] for k in ("fingerprint", "path", "severity", "blocking", "status")})
-    budget.review_history.append({
+    entry = {
         **evidence, "exit_code": exit_code, "timed_out": timed_out,
         "verdict": receipt["verdict"], "coverage_complete": receipt["coverage_complete"],
+        "reasons": [redact(reason) for reason in receipt["reasons"]],
+        "covered_hunks": receipt["covered_hunks"], "unresolved_blocking": receipt["unresolved_blocking"],
+        "usage_status": "unknown" if evidence["upstream_calls"] is None else "reported",
         "feedback_coverage": feedback_coverage(feedback), "blocking_feedback": feedback,
-    })
-    budget.check_settled_usage()
+    }
+    budget.review_history.append(entry)
+    try:
+        budget.check_settled_usage()
+    except Refusal as exc:
+        if exc.code != "budget_exceeded":
+            raise
+        entry["usage_status"] = "exceeded"
+        raise ReviewUsageHold(exc, entry) from exc
     if timed_out:
         raise Refusal("review_timeout", "Review timed out. Holding further work without retry.", 3)
     summary = redact(str((result_doc or {}).get("summary") or ""))

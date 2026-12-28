@@ -110,6 +110,27 @@ class ReasoningRoutingTests(unittest.TestCase):
         route_native = self.resolve(invocation={"model": "gpt-6.3-astra", "reasoning": "xhigh"})["product"]
         self.assertEqual(dict(route_native.options.request_fields), {"reasoning_effort": "xhigh"})
 
+    def test_portable_output_limit_reaches_wire_and_conflicting_native_limit_refuses(self):
+        for native in (None, 1234, 1235):
+            invocation = {"max_output_tokens": 1234}
+            if native is not None:
+                invocation["provider_options"] = {"openai": {"max_completion_tokens": native}}
+            with self.subTest(native=native), patch("urllib.request.OpenerDirector.open", return_value=io.BytesIO(
+                b'{"choices":[{"message":{"content":"{}"}}]}'
+            )) as send:
+                if native == 1235:
+                    with self.assertRaises(Refusal) as error:
+                        self.resolve(invocation=invocation)
+                    self.assertEqual(error.exception.code, "conflicting_route_options")
+                    send.assert_not_called()
+                    continue
+                route = self.resolve(invocation=invocation)["product"]
+                HttpStageTransport(env={}).call(route, [{"role": "user", "content": "JSON."}], max_response_bytes=2000)
+                send.assert_called_once()
+                wire = json.loads(send.call_args.args[0].data)
+                self.assertEqual(wire["max_completion_tokens"], 1234)
+                self.assertNotIn("max_output_tokens", wire)
+
     def test_unsupported_options_never_dispatch_or_downgrade(self):
         cases = (
             ({"reasoning": "off", "model": "gpt-5"}, "unsupported_route_option"),

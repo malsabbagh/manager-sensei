@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import time
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -176,6 +177,15 @@ def review_cli_route_args(route: ResolvedStageRoute) -> list[str]:
     return args + ["--base-url", route.endpoint.removesuffix(endpoint_suffix)]
 
 
+@dataclass(frozen=True, repr=False)
+class _CoderPacket:
+    messages: list[dict[str, str]]
+    receipt: dict[str, Any]
+    size: int
+    digest: str
+    session: SanitizerSession
+
+
 class RehearsalCoder:
     """One frozen route and task sanitizer for initial attempts and rework."""
 
@@ -186,8 +196,10 @@ class RehearsalCoder:
         self.sanitizer = SanitizerSession()
         self.attempts: list[dict[str, Any]] = []
 
-    def _packet(self, system_prompt: str, user_prompt: str):
-        packet, receipt = self.sanitizer.sanitize_outbound_packet(
+    def _packet(self, system_prompt: str, user_prompt: str, session: SanitizerSession) -> _CoderPacket:
+        # A size probe must not advance the task's session or a sibling probe.
+        trial = deepcopy(session)
+        packet, receipt = trial.sanitize_outbound_packet(
             system_prompt=system_prompt, method_guidance=None,
             envelope={"user_prompt": user_prompt}, call_path=self.route.stage,
         )
@@ -196,7 +208,7 @@ class RehearsalCoder:
             {"role": "user", "content": packet["envelope"]["user_prompt"]},
         ]
         body = _build_request_body(self.route, messages)
-        return messages, receipt, len(canonical(body)), sha(body)
+        return _CoderPacket(messages, receipt, len(canonical(body)), sha(body), trial)
 
     def call(
         self,
@@ -208,20 +220,30 @@ class RehearsalCoder:
         max_request_bytes: int | None = None,
         coverage: dict[str, Any] | None = None,
     ) -> tuple[str, dict[str, Any]]:
-        messages, receipt, size, digest = self._packet(system_prompt, user_prompt)
+        return self._dispatch(
+            self._packet(system_prompt, user_prompt, self.sanitizer), before_send=before_send,
+            label=label, max_request_bytes=max_request_bytes, coverage=coverage,
+        )
+
+    def _dispatch(
+        self, packet: _CoderPacket, *, before_send: Callable[[], None], label: str,
+        max_request_bytes: int | None, coverage: dict[str, Any] | None,
+    ) -> tuple[str, dict[str, Any]]:
+        size, digest = packet.size, packet.digest
         require(max_request_bytes is None or size <= max_request_bytes, "budget_exceeded",
                 f"Coder request needs {size} bytes, limit {max_request_bytes}. No dispatch.", 3)
         evidence = {
             **route_evidence(self.route, "manager"), "label": label,
-            "requested_model": self.route.model, "sanitization": receipt,
+            "requested_model": self.route.model, "sanitization": packet.receipt,
             "request_sha256": digest, "request_bytes": size, "max_request_bytes": max_request_bytes,
             "max_response_bytes": MAX_BYTES, "coverage": coverage,
         }
         before_send()
+        self.sanitizer = packet.session
         started = time.monotonic()
         self.attempts.append(evidence)
         try:
-            result = self.transport.call(self.route, messages, max_response_bytes=MAX_BYTES)
+            result = self.transport.call(self.route, packet.messages, max_response_bytes=MAX_BYTES)
             evidence.update(result.evidence())
             evidence["attempt_sha256"] = sha({
                 "route": route_evidence(self.route, "manager"), "label": label, "request": digest,
@@ -258,7 +280,12 @@ class RehearsalCoder:
         verify: Callable[[dict[str, str]], tuple[bool, str]] | None = None,
         previous: dict[str, str] | None = None,
     ) -> tuple[dict[str, str], list[dict[str, Any]]]:
-        """Fit complete findings into the existing attempt pool. Keep partial files in memory."""
+        """Fit complete findings into the existing attempt pool.
+
+        Decoders return a nonempty path-to-source map or signal bad model
+        output with ValueError or SyntaxError. Unexpected callback errors
+        stop the run without funding another request.
+        """
         retries = self.route.max_retries if self.route.max_retries is not None else default_retries
         allowance = min(1 + retries, budget.max_calls)
         attempts: list[dict[str, Any]] = []
@@ -270,56 +297,67 @@ class RehearsalCoder:
                 user += f"\nPrevious attempt failed verification:\n{error}\nFix it."
             return system, user
 
-        def fits(first: int, end: int) -> bool:
-            limit = budget.max_request_bytes
-            return limit is None or self._packet(*prompts(first, end))[2] <= limit
-
-        def partition(first: int) -> list[int]:
+        def partition(first: int) -> tuple[int, int, _CoderPacket]:
             # Recompute after each replacement. The previous candidate is
             # mandatory context and can change the next packet's capacity.
-            if fits(first, len(feedback)):
-                return [len(feedback)]
+            limit = budget.max_request_bytes
+            session = self.sanitizer
+            whole = self._packet(*prompts(first, len(feedback)), session)
+            if limit is None or whole.size <= limit:
+                return 1, len(feedback), whole
             require(first < len(feedback), "budget_exceeded",
                     "The full source and instructions exceed the configured coder request limit.", 3)
-            ends = []
+            count = 0
+            chosen = None
             while first < len(feedback):
-                left, right = first, len(feedback)
+                # The first full range was already measured and rejected.
+                left = first
+                right = len(feedback) - 1 if chosen is None else len(feedback)
+                best = None
                 while left < right:
                     mid = (left + right + 1) // 2
-                    if fits(first, mid):
-                        left = mid
+                    proposal = self._packet(*prompts(first, mid), session)
+                    if proposal.size <= limit:
+                        left, best = mid, proposal
                     else:
                         right = mid - 1
-                require(left > first, "feedback_item_too_large",
-                        f"Complete finding {first + 1} cannot fit with the required source. No partial send.", 3)
-                ends.append(left)
-                first = left
-            return ends
+                if best is None:
+                    raise Refusal("feedback_item_too_large",
+                                  f"Complete finding {first + 1} cannot fit with the required source. No partial send.", 3)
+                if chosen is None:
+                    chosen = (left, best)
+                first, session = left, best.session
+                count += 1
+            assert chosen is not None
+            return count, chosen[0], chosen[1]
 
         for number in range(1, allowance + 1):
             budget.hold = feedback_coverage(feedback, 0, start)
             budget.hold["pending_ids"] = feedback_coverage(feedback, start)["ids"]
-            ends = partition(start)
-            require(len(ends) == 1 or budget.allow_feedback_batches, "feedback_continuation_required",
-                    f"Complete feedback needs {len(ends)} batches. Explicitly allow continuation or enlarge the packet.", 3)
-            require(len(ends) <= allowance - number + 1, "budget_exceeded",
+            count, end, packet = partition(start)
+            require(count == 1 or budget.allow_feedback_batches, "feedback_continuation_required",
+                    f"Complete feedback needs {count} batches. Explicitly allow continuation or enlarge the packet.", 3)
+            require(count <= allowance - number + 1, "budget_exceeded",
                     "Whole feedback batches would exceed the remaining coder attempts.", 3)
-            budget.require_coder_capacity(len(ends))
-            end = ends[0]
-            system, user = prompts(start, end)
+            budget.require_coder_capacity(count)
             coverage = feedback_coverage(feedback, start, end)
             coverage.update(max_manager_dispatches=budget.max_calls, round_attempts=allowance,
                             remaining_dispatches=budget.remaining, reserved_coders=budget.future_code,
                             reserved_reviews=budget.future_review)
             name = f"{label}-a{number}"
-            raw, meta = self.call(
-                system_prompt=system, user_prompt=user, before_send=lambda: budget.consume("code", name),
+            raw, meta = self._dispatch(
+                packet, before_send=lambda: budget.consume("code", name),
                 label=name, max_request_bytes=budget.max_request_bytes, coverage=coverage,
             )
             attempts.append(meta)
             meta.update(attempt=number, previous_candidate_sha256=sha(previous) if previous is not None else None)
             try:
                 files = decode(raw)
+                if not isinstance(files, dict) or not files or not all(
+                    isinstance(path, str) and path.strip() and isinstance(content, str)
+                    for path, content in files.items()
+                ):
+                    raise ValueError("Expected a nonempty mapping of file paths to source strings.")
             except (ValueError, SyntaxError) as exc:
                 error = str(exc)
                 meta.update(ok=False, error_sha256=sha(error))

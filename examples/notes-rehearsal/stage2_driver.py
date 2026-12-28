@@ -1273,6 +1273,7 @@ def run_stage_2_live(
             "fabricated_passes": 0,
             "error": f"{type(exc).__name__}: {exc}",
             **({"error_code": exc.code} if isinstance(exc, Refusal) else {}),
+            **budget.hold_details(),
             **(run.receipt() if run else {}),
             **({"coder_invocations": coder.attempts} if coder else {}),
             "metrics": {

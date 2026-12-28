@@ -49,16 +49,25 @@ class RehearsalRoutingTests(unittest.TestCase):
                 send = stack.enter_context(patch("urllib.request.OpenerDirector.open", side_effect=AssertionError("unexpected send")))
                 if field == "pilot_status":
                     stack.enter_context(patch.object(module, "_check_live_prerequisites", return_value=(True, [], {})))
-                    report, code = module.run_pilot(live=True, work_dir=None, max_provider_calls=4)
+                    entry, options = module.run_pilot, {"live": True}
                 else:
-                    report, code = module.run_stage_2_live(live_llm=True, work_dir=None, manager_cmd=["fixture"],
-                                                          max_provider_calls=4)
+                    entry, options = module.run_stage_2_live, {"live_llm": True, "manager_cmd": ["fixture"]}
+                report, code = entry(work_dir=None, max_provider_calls=4, **options)
                 self.assertEqual((report[field], code), ("held", 3), report.get("error"))
                 self.assertEqual(report["error_code"], "budget_exceeded")
                 self.assertIn("5 required", report["error"])
                 self.assertEqual(report["metrics"]["provider_calls"], 0)
                 self.assertEqual(report["metrics"]["child_launches"], 0)
                 self.assertFalse(report["delivery_authorized"])
+                self.assertNotIn("children_with_unknown_usage", report)
+                prior = module.ProviderBudget(max_calls=4)
+                prior.consume("review", "R1")
+                prior.record_child(None)
+                with patch.object(module, "ProviderBudget", return_value=prior):
+                    held, code = entry(work_dir=None, max_provider_calls=4, **options)
+                self.assertEqual((held[field], code, held["children_with_unknown_usage"]), ("held", 3, 1))
+                self.assertEqual(held["metrics"]["child_upstream_calls"], [None])
+                self.assertIsNone(held["metrics"]["upstream_calls"])
                 blocked.assert_not_called()
                 send.assert_not_called()
 
@@ -91,10 +100,58 @@ class RehearsalRoutingTests(unittest.TestCase):
                 "candidate": {"base_sha": outcome["base_sha"], "head_sha": outcome["head_sha"], "diff_sha256": "c" * 64},
                 "inventory": {"paths": ["src/app.py"], "hunks": [{"path": "src/app.py", "index": 0}]},
             }
-            with self.assertRaisesRegex(Refusal, "exceeded"):
+            with self.assertRaisesRegex(Refusal, "exceeded") as caught:
                 read_review(request, result=result_path, outcome=outcome_path, exit_code=0, budget=budget, redact=str)
         self.assertEqual(budget.review_history[0]["upstream_calls"], 11)
+        self.assertEqual(caught.exception.code, "budget_exceeded")
+        self.assertEqual(caught.exception.review_evidence, budget.metrics([])["review_history"][0])
+        self.assertEqual(caught.exception.review_evidence["allowance"], 1)
+        self.assertEqual(caught.exception.review_evidence["usage_status"], "exceeded")
+        self.assertIn("reasons", caught.exception.review_evidence)
         self.assertEqual(budget.remaining, 0)
+
+    def test_exact_story_boundary_keeps_next_story_and_combined_review(self):
+        from manager_sensei.rehearsal_limits import ProviderBudget
+
+        budget = ProviderBudget(max_calls=5)
+        for index, later in enumerate((1, 0), start=1):
+            budget.reserve_story(later_stories=later)
+            budget.consume("code", f"S{index}")
+            self.assertEqual(budget.review_budget(None)["max_calls"], 1)
+            budget.consume("review", f"R{index}", review_allowance=1)
+            budget.record_child({"provider_calls": 1})
+            budget.check_settled_usage()
+            self.assertEqual((budget.future_code, budget.future_review), (later, later + 1))
+            self.assertEqual(budget.remaining, later * 2 + 1)
+            with self.assertRaisesRegex(Refusal, "Insufficient"):
+                budget.require_coder_capacity(1)
+        budget.consume("review", "combined")
+        budget.record_child({"provider_calls": 1})
+        budget.check_settled_usage()
+        self.assertEqual((budget.used, budget.remaining), (5, 0))
+
+    def test_review_accounting_rejects_missing_duplicate_and_misaligned_launches(self):
+        from manager_sensei.rehearsal_limits import ProviderBudget
+
+        budget = ProviderBudget()
+        with self.assertRaises(Refusal) as missing:
+            budget.record_child({"provider_calls": 1})
+        self.assertEqual(missing.exception.code, "internal_budget_state")
+        budget.consume("review", "R1")
+        with self.assertRaises(Refusal) as overlap:
+            budget.consume("review", "R2")
+        self.assertEqual(overlap.exception.code, "internal_budget_state")
+        self.assertEqual(budget.used, 1)
+        budget.record_child({})
+        with self.assertRaises(Refusal) as duplicate:
+            budget.record_child({"provider_calls": 1})
+        self.assertEqual(duplicate.exception.code, "internal_budget_state")
+        self.assertEqual(budget.child_usage, [None])
+        self.assertEqual(budget.hold_details(), {"children_with_unknown_usage": 1})
+        budget.child_allowances.clear()
+        with self.assertRaises(Refusal) as misaligned:
+            budget.check_settled_usage()
+        self.assertEqual(misaligned.exception.code, "internal_budget_state")
 
     def test_child_overrun_holds_even_when_manager_and_role_have_spare_capacity(self):
         from manager_sensei.rehearsal_limits import ProviderBudget
@@ -291,6 +348,7 @@ class RehearsalRoutingTests(unittest.TestCase):
                         self.assertEqual(item["bytes"], len(raw))
                         self.assertEqual(item["sha256"], hashlib.sha256(raw).hexdigest())
                     self.assertEqual(history["upstream_calls"], None if oversized == "outcome" else 2)
+                    self.assertEqual(history["usage_status"], "unknown" if oversized == "outcome" else "reported")
                     self.assertEqual(receipt["verdict"], "incomplete" if oversized else "approved")
                     self.assertEqual(receipt["coverage_complete"], not oversized)
 
@@ -401,6 +459,80 @@ class RehearsalRoutingTests(unittest.TestCase):
         self.assertEqual(attempt["response_bytes"], len(reply))
         self.assertEqual(attempt["usage"]["completion_tokens"], 50)
         self.assertEqual(attempt["status"], "failed")
+
+    def test_coder_sizing_only_commits_the_exact_dispatched_packet(self):
+        from manager_sensei.core import canonical, sha
+        from manager_sensei.planner_transport import _build_request_body
+        from manager_sensei.rehearsal_limits import ProviderBudget
+        from test_planner_orchestrator import ScriptedTransport
+
+        class StatefulSession:
+            def __init__(self):
+                self.count = 0
+
+            def sanitize_outbound_packet(self, *, system_prompt, envelope, **kwargs):
+                self.count += 1
+                prompt = f"pass-{self.count} " + envelope["user_prompt"]
+                return {"system_prompt": system_prompt, "envelope": {"user_prompt": prompt}}, {"pass": self.count}
+
+        route = resolve_rehearsal_routes("stage2-coder", ROOT, env={"OLLAMA_API_KEY": "symbolic"}).coder
+        tx = ScriptedTransport([{"f": "first"}, {"f": "second"}])
+        coder = RehearsalCoder(route, tx)
+        coder.sanitizer = StatefulSession()
+        render = Mock(side_effect=lambda items, prev: ("Files", " ".join(items)))
+        options = dict(label="story", feedback=["A" * 900, "B" * 900], render=render,
+                       decode=json.loads, default_retries=1)
+        blocked = ProviderBudget(max_calls=1, max_request_bytes=1400, allow_feedback_batches=True)
+        with self.assertRaises(Refusal):
+            coder.generate_files(budget=blocked, **options)
+        self.assertEqual((blocked.used, coder.sanitizer.count, tx.calls), (0, 0, []))
+        budget = ProviderBudget(max_calls=2, max_request_bytes=1400, allow_feedback_batches=True)
+        _, attempts = coder.generate_files(budget=budget, **options)
+        self.assertEqual((budget.used, coder.sanitizer.count), (2, 2))
+        for index, (attempt, call) in enumerate(zip(attempts, tx.calls, strict=True), start=1):
+            self.assertEqual(attempt["sanitization"], {"pass": index})
+            self.assertTrue(call["messages"][1]["content"].startswith(f"pass-{index} "))
+            body = _build_request_body(route, call["messages"])
+            self.assertEqual((attempt["request_sha256"], attempt["request_bytes"]), (sha(body), len(canonical(body))))
+        # A single fitting request is rendered and measured only once.
+        render.reset_mock()
+        coder = RehearsalCoder(route, ScriptedTransport([{"f": "done"}]))
+        coder.generate_files(budget=ProviderBudget(max_calls=1, max_request_bytes=4096), **options)
+        render.assert_called_once()
+
+    def test_programming_error_in_decoder_does_not_fund_another_send(self):
+        from manager_sensei.rehearsal_limits import ProviderBudget
+        from test_planner_orchestrator import ScriptedTransport
+
+        route = resolve_rehearsal_routes("stage2-coder", ROOT, env={"OLLAMA_API_KEY": "symbolic"}).coder
+        tx = ScriptedTransport([{"f": "source"}])
+        budget = ProviderBudget(max_calls=3)
+        with self.assertRaisesRegex(TypeError, "adapter error"):
+            RehearsalCoder(route, tx).generate_files(
+                label="story", feedback=[], budget=budget, default_retries=2,
+                render=lambda items, prior: ("Files", "Replace"), decode=Mock(side_effect=TypeError("adapter error")),
+            )
+        self.assertEqual((len(tx.calls), budget.used), (1, 1))
+
+    def test_coder_only_repairs_invalid_file_maps_within_existing_attempts(self):
+        from manager_sensei.rehearsal_limits import ProviderBudget
+        from test_planner_orchestrator import ScriptedTransport
+
+        route = resolve_rehearsal_routes("stage2-coder", ROOT, env={"OLLAMA_API_KEY": "symbolic"}).coder
+        for invalid in ([], {}, {"f": 2}):
+            with self.subTest(invalid=invalid):
+                tx = ScriptedTransport([invalid, {"f": "fixed"}])
+                verify = Mock(return_value=(True, ""))
+                files, attempts = RehearsalCoder(route, tx).generate_files(
+                    label="story", feedback=["whole comment"], budget=ProviderBudget(max_calls=2),
+                    default_retries=1, render=lambda items, prior: ("Files", " ".join(items)),
+                    decode=json.loads, verify=verify,
+                )
+                self.assertEqual(files, {"f": "fixed"})
+                verify.assert_called_once_with(files)
+                self.assertEqual([a["ok"] for a in attempts], [False, True])
+                self.assertEqual(attempts[0]["coverage"]["ids"], attempts[1]["coverage"]["ids"])
+                self.assertEqual(len(tx.calls), 2)
 
     def test_whole_finding_batches_bind_prior_files_ids_coverage_and_continuation(self):
         from manager_sensei.rehearsal_limits import ProviderBudget
