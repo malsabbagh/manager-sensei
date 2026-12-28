@@ -46,8 +46,12 @@ Undeclared upstream fields are omitted from the outbound envelope.
 
 - **Deterministic ordering:** `product` → `before:architect` → `architect` →
   `before:tech_lead` → `tech_lead`.
-- **Route precedence:** `planner.default` → `planner.stages.<stage>` →
-  `overlay` (`overrides.<stage>.route` or `add[].route`). No hidden fallback.
+- Within native JSON, the overlay (`overrides.<stage>.route` or
+  `add[].route`) overrides `planner.stages.<stage>`, which overrides
+  `planner.default`. [Shared routing](llm-routing.md) takes precedence over
+  all three. From highest to lowest, Manager uses explicit invocation
+  flags, the environment, repository `.sensei.yml`, then native settings.
+  A registered specialist uses the route ID `advice-<registered-id>`.
 - **File boundaries:** rejects symlinks (including intermediate directory
   components), `..` traversal, absolute prompt paths, non-regular files, and
   files over 64 KiB. Public receipts and explain output record only

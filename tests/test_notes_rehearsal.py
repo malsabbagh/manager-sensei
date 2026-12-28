@@ -127,7 +127,8 @@ def _run_oracle(
 def _run_stage_cli(stage: int, work_dir: Path) -> tuple[int, dict]:
     out_path = work_dir / f"stage{stage}-report.json"
     proc = subprocess.run(
-        [sys.executable, str(RUN_REHEARSAL), "--stage", str(stage), "--work-dir", str(work_dir), "--output", str(out_path)],
+        [sys.executable, str(RUN_REHEARSAL), "--stage", str(stage),
+         *(["--no-live-llm"] if stage == 2 else []), "--work-dir", str(work_dir), "--output", str(out_path)],
         cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=120,
     )
     if out_path.is_file():

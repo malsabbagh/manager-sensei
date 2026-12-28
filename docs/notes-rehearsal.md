@@ -24,8 +24,9 @@ checks. Different receipt IDs cannot prove that either generated tree produced
 the image. Keep these results separate from acceptance of the generated
 application. [Pilot #106](https://github.com/malsabbagh/manager-sensei/issues/106)
 requires independent builds and checks of the actual candidate and landing,
-a settled integrated review and a native Manager decision. A successful CI job
-can include a report with unresolved findings. Inspect the report itself.
+a settled integrated review and a native Manager decision. Manager CI runs
+Stage 2 with zero provider calls. A local live rehearsal can finish with
+unresolved findings. Inspect the report itself.
 
 ## Prerequisites
 
@@ -49,12 +50,19 @@ WORK=$(mktemp -d)
 python3 examples/notes-rehearsal/run_rehearsal.py --stage 1 --work-dir "$WORK" --output "$WORK/stage1.json"
 ```
 
-Run Stage 2 (dynamically probes all peer prerequisites; fails closed with exit `3` when any prerequisite is missing, otherwise runs `examples/notes-rehearsal/stage2_driver.py` with live Ollama Cloud when `OLLAMA_API_KEY` is configured, capped by `--max-provider-calls` defaulting to `64`):
+Run the same deterministic Stage 2 mode as CI. The runner checks peer
+prerequisites and exits with code `3` if any are missing.
 
 ```bash
-python3 examples/notes-rehearsal/run_rehearsal.py --stage 2 --work-dir "$WORK" --max-provider-calls 64 --output "$WORK/stage2.json"
-# Optional deterministic offline mode (no live LLM calls):
 python3 examples/notes-rehearsal/run_rehearsal.py --stage 2 --work-dir "$WORK" --no-live-llm --output "$WORK/stage2-offline.json"
+```
+
+For a separately authorized local live run, choose the routes in YAML or
+the environment and confirm available quota first. This mode can incur
+provider charges and never falls back to fixtures.
+
+```bash
+python3 examples/notes-rehearsal/run_rehearsal.py --stage 2 --live-llm --work-dir "$WORK" --max-provider-calls 64 --output "$WORK/stage2.json"
 ```
 
 Run the standalone QA oracle **without Manager installed**:

@@ -81,10 +81,57 @@ class ReviewPreflightTests(CLI):
             with self.subTest(changed=changed), self.assertRaisesRegex(Refusal, "inventory differs"):
                 review_adapter.validate_inventory(canonical(changed), diff)
 
+    def test_owned_cloud_does_not_use_pinned_child_default_when_route_absent(self):
+        root = self.root
+        (root / "config.yml").write_text("schema: 1\ninference: {backend: cloud-ollama}\n", encoding="utf-8")
+        patch_bytes = b"retained patch bytes"
+        (root / "input.diff").write_bytes(patch_bytes)
+        candidate = {"diff_sha256": review_adapter.digest(patch_bytes)}
+        with (patch.dict("os.environ", {"SENSEI_MANAGER_MODEL": "not-child-configuration"}, clear=True),
+              patch.object(review_adapter, "_verify_install"), patch.object(review_adapter, "isolated_call") as child,
+              self.assertRaises(Refusal) as caught):
+            review_adapter.qualify({}, root=root, provider=review_adapter.CLOUD_PROFILE, candidate=candidate)
+        self.assertEqual(caught.exception.code, "unavailable_route")
+        child.assert_not_called()
+
+    def test_owned_child_selects_explicit_qualified_route_and_refuses_incompatible_override(self):
+        cfg = self.root / "owned-config.yml"
+        eligible = review_adapter.qualified_cloud_model()
+        cfg.write_text("schema: 1\ninference: {backend: cloud-ollama, model: discarded}\n", encoding="utf-8")
+        yaml_routes = {"schema": 1, "llm": {"tools": {"review": {"default": {"model": eligible}}}}}
+        found, sources = review_adapter.select_owned_review_route(
+            review_adapter.CLOUD_PROFILE, cfg, env={"SENSEI_MANAGER_MODEL": "ignored-in-child"},
+            repository_config=yaml_routes,
+        )
+        self.assertEqual(found["model"], eligible)
+        self.assertEqual(sources["model"], ".sensei.yml:llm.tools.review.default")
+        self.assertEqual(review_adapter.provider_args(review_adapter.CLOUD_PROFILE, found["model"]), [
+            "--provider", "cloud-ollama", "--profile", review_adapter.CLOUD_PROFILE, "--model", eligible,
+        ])
+        for override, error in (
+            ({"SENSEI_REVIEW_MODEL": "different-model"}, "unavailable_route"),
+            ({"SENSEI_REVIEW_PROVIDER": "openai", "SENSEI_REVIEW_MODEL": "gpt-6.2-sol"}, "unavailable_route"),
+            ({"SENSEI_REVIEW_REASONING": "high"}, "unsupported_route_option"),
+        ):
+            with self.subTest(override=override), self.assertRaises(Refusal) as caught:
+                review_adapter.select_owned_review_route(
+                    review_adapter.CLOUD_PROFILE, cfg, env=override, repository_config=yaml_routes,
+                )
+            self.assertEqual(caught.exception.code, error)
+
+    def test_owned_local_uses_explicit_native_child_model(self):
+        cfg = self.root / "owned-config.yml"
+        cfg.write_text("schema: 1\ninference: {backend: local-ollama, model: local-review-fixture}\n",
+                       encoding="utf-8")
+        found, sources = review_adapter.select_owned_review_route("local-ollama", cfg, env={}, repository_config={})
+        self.assertEqual(sources["model"], "review-config:inference")
+        self.assertEqual(review_adapter.provider_args("local-ollama", found["model"]),
+                         ["--provider", "local-ollama", "--model", "local-review-fixture"])
+
     def test_policy_preflight_binds_route_model_scope_and_effects(self):
         c = {"base_commit": "a" * 40, "commit": "b" * 40}
         provider = {"provider": "ollama", "profile": review_adapter.CLOUD_PROFILE,
-                    "model": review_adapter.CLOUD_MODEL, "base_url": "https://ollama.com/api",
+                    "model": review_adapter.qualified_cloud_model(), "base_url": "https://ollama.com/api",
                     "qualification_status": "qualified", "execution_location": "local",
                     "inference_location": "remote", "decision": {"enabled": False}}
         plan = {"schema_version": "v1", "status": "ready",

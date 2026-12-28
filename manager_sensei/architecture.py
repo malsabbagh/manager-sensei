@@ -90,6 +90,45 @@ def literal(path):
           "A concrete repository-relative path is required.")
 
 
+def _validate_retry_policy(policy, repos):
+    check(isinstance(policy, dict), "Invalid retry_policy.")
+    required = ("id", "operation", "dependency", "max_total_attempts", "max_retry_layers",
+                "retry_owner", "require_backoff", "require_jitter", "path")
+    check(set(required) <= policy.keys() <= set(required) | {"unit"},
+          "Unexpected or missing field in retry_policy.")
+    identifier(policy["id"])
+    string(policy["operation"], "retry operation")
+    check(len(policy["operation"]) <= 256, "Retry operation too long.")
+    string(policy["dependency"], "retry dependency")
+    check(len(policy["dependency"]) <= 256, "Retry dependency too long.")
+    check(type(policy["max_total_attempts"]) is int and 1 <= policy["max_total_attempts"] <= 1_000_000,
+          "Invalid max_total_attempts.")
+    check(type(policy["max_retry_layers"]) is int and 0 <= policy["max_retry_layers"] <= 64,
+          "Invalid max_retry_layers.")
+    identifier(policy["retry_owner"])
+    check(type(policy["require_backoff"]) is bool, "require_backoff must be boolean.")
+    check(type(policy["require_jitter"]) is bool, "require_jitter must be boolean.")
+    if "unit" in policy:
+        check(policy["unit"] == "attempts_per_request", "Unsupported retry unit.")
+    path = policy["path"]
+    check(type(path) is list and 1 <= len(path) <= 64, "Expected non-empty retry path.")
+    step_req = ("layer", "repo_id", "module")
+    step_opt = ("entry", "default_unit")
+    for step in path:
+        check(isinstance(step, dict) and set(step_req) <= step.keys() <= set(step_req) | set(step_opt),
+              "Unexpected or missing field in retry path step.")
+        identifier(step["layer"])
+        check(step["repo_id"] in repos, "Unknown retry path repository.")
+        string(step["module"], "retry path module")
+        check(len(step["module"]) <= 4096, "Retry path module too long.")
+        path_scope(step["module"])
+        if "entry" in step:
+            string(step["entry"], "retry path entry")
+            check(len(step["entry"]) <= 256, "Retry path entry too long.")
+        if "default_unit" in step:
+            check(step["default_unit"] in ("attempts", "retries"), "Invalid default_unit.")
+
+
 def validate_policy(b):
     closed(b, ("schema", "project_id", "revision", "approved_by", "repositories", "modules",
                "rules", "exceptions"), "approved baseline")
@@ -112,13 +151,17 @@ def validate_policy(b):
         for path in item["paths"]:
             path_scope(path)
     rules = unique(b["rules"], "rule_id")
+    rule_base = ("rule_id", "repo_id", "kind", "scope", "target", "peer", "document", "expected")
     for rule in rules.values():
-        closed(rule, ("rule_id", "repo_id", "kind", "scope", "target", "peer", "document",
-                      "expected"), "architecture rule")
-        kind = rule["kind"]
+        check(isinstance(rule, dict), "Invalid architecture rule.")
+        kind = rule.get("kind")
+        if kind == "retry_amplification":
+            closed(rule, (*rule_base, "retry_policy"), "architecture rule")
+        else:
+            closed(rule, rule_base, "architecture rule")
         check(rule["repo_id"] in repos and rule["rule_id"] != "_inventory", "Invalid rule scope.")
-        check(kind in ("forbidden_import", "no_cycles", "forbidden_dependency", "contract", "semantic"),
-              "Unknown rule kind.")
+        check(kind in ("forbidden_import", "no_cycles", "forbidden_dependency", "contract", "semantic",
+                       "retry_amplification"), "Unknown rule kind.")
         strings(rule["scope"], "rule scope")
         for pattern in rule["scope"]:
             path_scope(pattern)
@@ -126,6 +169,11 @@ def validate_policy(b):
         if kind == "contract":
             check(rule["peer"] in repos and rule["peer"] != rule["repo_id"], "Unknown boundary peer.")
             literal(rule["target"])
+        elif kind == "retry_amplification":
+            check(rule["peer"] == "" or (rule["peer"] in repos and rule["peer"] != rule["repo_id"]),
+                  "Unknown boundary peer.")
+            string(rule["target"], "rule target")
+            _validate_retry_policy(rule["retry_policy"], repos)
         else:
             check(rule["peer"] == "", "Unexpected boundary.")
             if kind in ("no_cycles", "semantic"):

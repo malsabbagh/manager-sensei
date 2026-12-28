@@ -76,10 +76,14 @@ from .planner_stages import (
 )
 from .planner_transport import HttpStageTransport, StageTransport
 from .privacy_sanitizer import SanitizerSession
+from .workspace_planner_journal import PlannerAttemptJournal
 
 PLANNER_DRAFT_SCHEMA = "sensei.manager.planner-draft/1.0"
 
 _NON_REPAIRABLE_CODES = frozenset({
+    "planner_attempt_uncertain",
+    "planner_attempt_journal_invalid",
+    "planner_attempt_context_mismatch",
     "unavailable_route",
     "missing_credentials",
     "budget_exceeded",
@@ -104,6 +108,10 @@ _NON_REPAIRABLE_CODES = frozenset({
 })
 
 _OPTIONAL_ADVICE_NON_SKIPPABLE_CODES = frozenset({
+    "planner_stage_prerequisite",
+    "planner_attempt_uncertain",
+    "planner_attempt_journal_invalid",
+    "planner_attempt_context_mismatch",
     "authority_escalation",
     "invented_approval",
     "code_generation_refused",
@@ -948,6 +956,7 @@ def run_model_planner(
     trusted_profiles: dict[str, dict[str, Any]] | None = None,
     transport: StageTransport | None = None,
     env: dict[str, str] | None = None,
+    invocation_route: dict[str, Any] | None = None,
     persona_overlay: dict[str, Any] | Path | str | None = None,
     inline_prompts: dict[str, str] | None = None,
     method_pack: Path | str | None = None,
@@ -956,6 +965,8 @@ def run_model_planner(
     prior_draft: dict[str, Any] | None = None,
     pinned_evidence: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
     max_repairs_per_stage: int = 1,
+    resume_stage: str | None = None,
+    attempt_journal: PlannerAttemptJournal | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Run the validated persona planning workflow with repair, clarification holds, selective replan, and zero-call replay."""
     available_profiles = trusted_profiles if trusted_profiles is not None else KNOWN_INITIATIVE_PROFILES
@@ -967,10 +978,29 @@ def run_model_planner(
         persona_methods=persona_methods,
         env=env,
         require_credentials=(transport is None),
+        invocation_route=invocation_route,
+    )
+    require(
+        resume_stage is None or resume_stage == "compile" or resume_stage in workflow.stage_ids,
+        "stage_mismatch",
+        "The selected planner stage is not in the bound recipe.",
+        3,
     )
     routes = workflow.routes_map()
-    stage_map = workflow.stage_map()
     budget: PlannerBudget = build_planner_budget(planner_config)
+    if attempt_journal is not None:
+        require("compile" not in workflow.stage_ids, "invalid_persona_graph",
+                "The planner workspace reserves 'compile' for deterministic compilation.", 3)
+        attempt_journal.bind_workflow(sha({
+            "stages": [
+                [st.stage_id, st.profile_sha256, st.route.protocol, st.route.endpoint,
+                 st.route.timeout_seconds, st.route.api_key_env]
+                for st in workflow.stages
+            ],
+            "max_repairs_per_stage": max_repairs_per_stage,
+            "non_repairable_refusals": sorted(_NON_REPAIRABLE_CODES),
+            "non_skippable_advice_refusals": sorted(_OPTIONAL_ADVICE_NON_SKIPPABLE_CODES),
+        }), budget)
     norm = _normalize_request(request, mapped=True)
     # Normalize requirements to strings list if dict form was supplied.
     norm_reqs = list(norm["supplied_requirements"])
@@ -1025,14 +1055,27 @@ def run_model_planner(
         return out
 
     def _run_with_repair(stage: str, invoke_fn) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        require(
+            resume_stage is None or stage == resume_stage,
+            "planner_stage_prerequisite",
+            f"The selected stage requires an eligible saved result for {stage!r}; use unfiltered resume.",
+            3,
+        )
         diagnostics: list[dict[str, Any]] | None = None
         last_exc: Refusal | None = None
         for attempt in range(1, max_repairs_per_stage + 2):
             try:
-                return invoke_fn(attempt=attempt, repair_diagnostics=diagnostics)
+                if attempt_journal is None:
+                    return invoke_fn(attempt=attempt, repair_diagnostics=diagnostics)
+                return attempt_journal.invoke(
+                    stage, attempt, budget,
+                    lambda: invoke_fn(attempt=attempt, repair_diagnostics=diagnostics),
+                )
             except Refusal as exc:
                 last_exc = exc
                 if exc.code in _NON_REPAIRABLE_CODES or attempt > max_repairs_per_stage:
+                    if attempt_journal is not None:
+                        attempt_journal.assert_terminal_stage(stage)
                     raise
                 diagnostics = [{
                     "code": exc.code,
@@ -1041,6 +1084,18 @@ def run_model_planner(
                 }]
         assert last_exc is not None
         raise last_exc
+
+    def _executed_routes() -> dict[str, Any]:
+        # One selected route per actual stage; existing stage receipts retain
+        # normalized usage and requested/observed identity for every attempt.
+        return {
+            st.stage_id: {"stage": st.route.routing_stage or st.stage_id,
+                          **st.route.public_summary(), **st.route.options.public_summary(),
+                          "sources": dict(st.route.route_sources),
+                          **({"discarded_route_options": dict(st.route.discarded_route_options)}
+                             if st.route.discarded_route_options else {})}
+            for st in workflow.stages if st.stage_id in executed_stages
+        }
 
     def _hold_for_clarification(
         stage: str,
@@ -1074,8 +1129,16 @@ def run_model_planner(
             "calls_made": budget.calls_used,
             "budget": budget.snapshot(),
             "stage_receipts": stage_receipts,
+            "executed_routes": _executed_routes(),
             "delivery_authorized": False,
         }
+        if workflow.overlay_used:
+            draft["recipe_id"] = workflow.recipe_id
+            draft["overlay_sha256"] = workflow.overlay_sha256
+            draft["ordered_stages"] = list(workflow.stage_ids)
+            receipt["recipe_id"] = workflow.recipe_id
+            receipt["overlay_sha256"] = workflow.overlay_sha256
+            receipt["ordered_stages"] = list(workflow.stage_ids)
         return {
             "valid": False,
             "plan": None,
@@ -1134,7 +1197,15 @@ def run_model_planner(
     arch: dict[str, Any] | None = None
     delivery: dict[str, Any] | None = None
 
-    for st in workflow.stages:
+    selected_persona = resume_stage not in (None, "compile")
+    stages_to_visit = workflow.stages
+    if selected_persona:
+        needed = {resume_stage}
+        for st in reversed(workflow.stages):
+            if st.stage_id in needed:
+                needed.update(st.dependencies)
+        stages_to_visit = tuple(st for st in workflow.stages if st.stage_id in needed)
+    for st in stages_to_visit:
         sid = st.stage_id
         upstream_changed = any(dep in invalidated_stages for dep in st.dependencies)
         route_summary = st.route.public_summary()
@@ -1158,6 +1229,23 @@ def run_model_planner(
                 expected_method_shas=adv_method_shas,
                 expected_profile_sha=expected_prof_sha,
             )
+            prev_advice = ((prior_draft or {}).get("stages") or {}).get(sid)
+            if (
+                st.optional and not upstream_changed and isinstance(prev_advice, dict)
+                and prev_advice.get("status") == "optional_skipped"
+                and isinstance(prev_advice.get("input_digest"), str)
+                and prev_advice["input_digest"] == adv_env["request_digest"]
+                and prev_advice.get("route") == route_summary
+                and prev_advice.get("profile_sha256") == expected_prof_sha
+            ):
+                stage_records[sid] = copy.deepcopy(prev_advice)
+                stage_receipts.append({
+                    "stage": sid, "status": "optional_skipped", "reason": prev_advice["reason"],
+                    "profile_sha256": st.profile_sha256, "route": route_summary,
+                    "received_rejections": prev_advice.get("received_rejections", 0),
+                })
+                reused_stages.append(sid)
+                continue
             if adv_prior is not None:
                 adv_art = copy.deepcopy(adv_prior["artifact"])
                 validate_advice_output(adv_art, adv_env, stage_id=sid, expected_source_sha=src_sha)
@@ -1206,10 +1294,20 @@ def run_model_planner(
                         return _hold_for_clarification(sid, adv_art["questions"])
                 except Refusal as exc:
                     if st.optional and exc.code not in _OPTIONAL_ADVICE_NON_SKIPPABLE_CODES:
+                        rejected = attempt_journal.confirmed_rejections(sid) if attempt_journal else 0
+                        stage_records[sid] = {
+                            "status": "optional_skipped",
+                            "reason": exc.code,
+                            "received_rejections": rejected,
+                            "input_digest": adv_env["request_digest"],
+                            "route": route_summary,
+                            **_stage_record_extra(st),
+                        }
                         stage_receipts.append({
                             "stage": sid,
                             "status": "optional_skipped",
                             "reason": exc.code,
+                            "received_rejections": rejected,
                             "profile_sha256": st.profile_sha256,
                             "route": route_summary,
                         })
@@ -1440,13 +1538,80 @@ def run_model_planner(
             if delivery["integration_conflicts"]:
                 return _hold_for_clarification("tech_lead", delivery["integration_conflicts"])
 
+    if selected_persona:
+        # Keep other retained artifacts as candidates for later validation. The
+        # ordinary resume rechecks their exact input/route/profile before reuse.
+        retained = {}
+        prior_stages = (prior_draft or {}).get("stages") or {}
+        invalidated = set(invalidated_stages)
+        for st in workflow.stages:
+            if st.stage_id in stage_records:
+                continue
+            prior = prior_stages.get(st.stage_id)
+            if (
+                not isinstance(prior, dict)
+                or prior.get("route") != st.route.public_summary()
+                or prior.get("profile_sha256") != (st.profile_sha256 if workflow.overlay_used else None)
+                or any(dep in invalidated for dep in st.dependencies)
+            ):
+                invalidated.add(st.stage_id)
+                continue
+            retained[st.stage_id] = prior
+            if prior.get("status") == "optional_skipped":
+                stage_receipts.append({
+                    "stage": st.stage_id, "status": "optional_skipped", "reason": prior["reason"],
+                    "profile_sha256": st.profile_sha256, "route": st.route.public_summary(),
+                    "received_rejections": prior.get("received_rejections", 0),
+                    "carried_forward": True,
+                })
+        # Carried receipts describe durable past effects, not calls in this resume.
+        stage_receipts.sort(key=lambda row: workflow.stage_ids.index(row["stage"]))
+        draft = {
+            "schema": PLANNER_DRAFT_SCHEMA,
+            "source_requirement_sha256": src_sha,
+            "stages": {**retained, **stage_records},
+            "compiled_plan": None,
+            "effective_plan_digest": None,
+        }
+        status = "replayed"
+        if executed_stages:
+            status = "stage_completed"
+        elif resume_stage not in reused_stages:
+            status = "stage_skipped"
+        receipt = {
+            "schema": PLANNER_RUN_RECEIPT_SCHEMA,
+            "status": status,
+            "reused_stages": reused_stages,
+            "executed_stages": executed_stages,
+            "calls_made": budget.calls_used,
+            "budget": budget.snapshot(),
+            "stage_receipts": stage_receipts,
+            "executed_routes": _executed_routes(),
+            "delivery_authorized": False,
+        }
+        if workflow.overlay_used:
+            for doc in (draft, receipt):
+                doc.update(
+                    recipe_id=workflow.recipe_id,
+                    overlay_sha256=workflow.overlay_sha256,
+                    ordered_stages=list(workflow.stage_ids),
+                )
+        return {
+            "valid": False,
+            "plan": None,
+            "effective_plan_digest": None,
+            "revision_digest": None,
+            "draft": draft,
+            "receipt": receipt,
+            "diagnostics": [],
+        }, 0
+
     require(
         brief is not None and arch is not None and delivery is not None,
         "missing_required_stage",
         "Required planning stages (product, architect, tech_lead) did not all complete.",
         3,
     )
-    del stage_map
 
     # Zero-call frozen replay re-derives the deterministic compilation and checks
     # exact digest parity so a hand-edited compiled_plan can never pass as valid.
@@ -1504,6 +1669,7 @@ def run_model_planner(
         "calls_made": budget.calls_used,
         "budget": budget.snapshot(),
         "stage_receipts": stage_receipts,
+        "executed_routes": _executed_routes(),
         "effective_plan_digest": eff_digest if valid else None,
         "delivery_authorized": False,
     }

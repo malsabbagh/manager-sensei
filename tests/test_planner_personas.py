@@ -12,6 +12,8 @@ from dataclasses import asdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from native_planner_fixture import NativePlannerFixtureCase, source_cli_env
+
 from manager_sensei.core import Refusal, sha
 from manager_sensei.initiative_schema import KNOWN_INITIATIVE_PROFILES
 from manager_sensei.planner_contracts import ADVICE_INPUT_SCHEMA, ADVICE_OUTPUT_SCHEMA
@@ -105,7 +107,7 @@ def _wire_payload(call: dict) -> dict:
     raise AssertionError("No user message in transport call")
 
 
-class TestPlannerPersonas(unittest.TestCase):
+class TestPlannerPersonas(NativePlannerFixtureCase):
     def test_default_three_persona_parity_and_no_overlay_leak(self) -> None:
         req = _request()
         brief = _pm_brief(req)
@@ -366,8 +368,15 @@ class TestPlannerPersonas(unittest.TestCase):
                 created, rc = run_model_planner(req, planner_config=CFG, transport=tx, **args)
                 self.assertEqual(rc, 0)
                 receipt = copy.deepcopy(created["receipt"])
+                # Validate the route evidence added after the pinned v1 fixture
+                # separately, then compare every field of the original receipt.
+                routes = receipt.pop("executed_routes")
+                self.assertEqual(set(routes), set(receipt["executed_stages"]))
                 del receipt["budget"]["elapsed_seconds"]
                 for stage in receipt["stage_receipts"]:
+                    route = routes[stage["stage"]]
+                    self.assertEqual({k: route[k] for k in ("provider", "model")}, stage["requested_route"])
+                    self.assertEqual(set(route["sources"]), {"provider", "model"})
                     del stage["elapsed_seconds"]
                 self.assertEqual(sha(receipt), golden["receipt_without_elapsed_sha256"])
                 self.assertEqual(sha([c["messages"] for c in tx.calls]), golden["messages_sha256"])
@@ -502,6 +511,7 @@ class TestPlannerPersonas(unittest.TestCase):
                     "--persona-overlay", str(overlay_path),
                     "--json",
                 ],
+                cwd=root, env=source_cli_env(),
                 capture_output=True,
                 text=True,
                 check=False,

@@ -1,0 +1,9 @@
+{
+  "schema": "sensei.manager.legacy-review-capability/1",
+  "review_cli_version": "0.9.5",
+  "profile": "deep-verification",
+  "provider": "cloud-ollama",
+  "eligible_model": "deepseek-v4.1-flash:cloud",
+  "evidence": "https://github.com/malsabbagh/review-sensei/blob/v0.9.5/src/review_sensei/providers/profiles.py",
+  "selection": "Compatibility check only. Never selects a model without explicit child configuration."
+}

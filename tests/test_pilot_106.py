@@ -9,6 +9,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+from manager_sensei.hosted_rehearsal import ReviewInvocation
+from manager_sensei.planner_contracts import PlannerBudget, validate_effective_route
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PILOT_DIR = REPO_ROOT / "examples" / "pilot-106"
 
@@ -25,7 +28,223 @@ def _load_pilot_module():
         sys.path[:] = saved_path
 
 
+def _test_review_binding(model: str):
+    route = validate_effective_route(
+        "primary", {"provider": "cloud-ollama", "model": model}, {},
+        budget=PlannerBudget(max_total_seconds=300, stage_timeout_seconds=300), env={},
+        require_credentials=False,
+    )
+    return ReviewInvocation(route, "synthetic-review")
+
+
+def _write_service_fixture(mod, repo: Path, app: str) -> None:
+    for path, contents in {
+        "src/__init__.py": "",
+        "src/storage/__init__.py": "",
+        "src/storage/server.py": mod.BASELINE_SERVER_PY,
+        "src/storage/store.py": mod.TARGET_STORE_PY,
+        "src/browser/__init__.py": "",
+        "src/browser/ui.py": mod.TARGET_UI_PY,
+        "src/service/__init__.py": "",
+        "src/service/app.py": app,
+    }.items():
+        mod._write_repo_file(repo, path, contents)
+
+
+def _map_upstream_400_to_503(mod) -> str:
+    relay = 'return _http_json(f"{self.datastore_url}/notes/{quoted}", method="POST", payload=payload)'
+    mutant = ('status, body = _http_json(f"{self.datastore_url}/notes/{quoted}", method="POST", payload=payload)\n'
+              '            return (503 if status == 400 else status), body')
+    assert mod.TARGET_APP_PY.count(relay) == 1
+    return mod.TARGET_APP_PY.replace(relay, mutant)
+
+
 class TestPilot106(unittest.TestCase):
+    def test_s1_dev_check_rejects_ordinary_default_path_and_signature_drift(self) -> None:
+        mod = _load_pilot_module()
+        base = mod.TARGET_STORE_PY
+        path_before = "self.data_dir = Path(data_dir) if data_dir else None"
+        text_before = "def create_note(self, *, title: object = \"\", text: object, note_id: object = None)"
+        self.assertEqual(base.count(path_before), 1)
+        self.assertEqual(base.count(text_before), 1)
+        candidates = (
+            ("empty_path", base.replace(path_before, "self.data_dir = Path(data_dir) if data_dir is not None else None")),
+            ("required_text", base.replace(text_before, text_before.replace("text: object,", "text: object = None,"))),
+        )
+        with TemporaryDirectory() as td:
+            repo = Path(td)
+            mod._write_repo_file(repo, "src/storage/store.py", base)
+            correct, evidence = mod._run_dev_check_s1(repo)
+            self.assertTrue(correct, evidence)
+            for name, mutant in candidates:
+                with self.subTest(name=name):
+                    mod._write_repo_file(repo, "src/storage/store.py", mutant)
+                    passed, evidence = mod._run_dev_check_s1(repo)
+                    self.assertFalse(passed, evidence)
+                    self.assertIn("S1_STORAGE_COMPATIBILITY:" + name, evidence)
+
+    def test_s2_dev_check_rejects_masking_a_real_upstream_validation_status(self) -> None:
+        mod = _load_pilot_module()
+        with TemporaryDirectory() as td:
+            repo = Path(td)
+            _write_service_fixture(mod, repo, mod.TARGET_APP_PY)
+            correct, evidence = mod._run_dev_check_s2(repo)
+            self.assertTrue(correct, evidence)
+            mod._write_repo_file(repo, "src/service/app.py", _map_upstream_400_to_503(mod))
+            masked, evidence = mod._run_dev_check_s2(repo)
+            self.assertFalse(masked, evidence)
+            self.assertIn('upstream_400', evidence)
+
+    def test_loopback_relay_does_not_need_reverse_hostname_resolution(self) -> None:
+        mod = _load_pilot_module()
+        with TemporaryDirectory() as td:
+            repo = Path(td)
+            no_reverse_lookup = (
+                "\nimport socket\n"
+                "def no_reverse_lookup(*args):\n"
+                "    raise RuntimeError('test resolver unavailable')\n"
+                "socket.getfqdn = no_reverse_lookup\n"
+            )
+            _write_service_fixture(mod, repo, mod.TARGET_APP_PY + no_reverse_lookup)
+            observation = mod._run_s2_upstream_status_check(repo)
+            self.assertTrue(observation["passed"], observation)
+
+    def test_relay_rejects_replacing_the_datastore_body_without_changing_status(self) -> None:
+        mod = _load_pilot_module()
+        real = 'return _http_json(f"{self.datastore_url}/notes/{quoted}", method="POST", payload=payload)'
+        discard = ('status, _body = _http_json(f"{self.datastore_url}/notes/{quoted}", method="POST", payload=payload)\n'
+                   '            return status, {}')
+        self.assertEqual(mod.TARGET_APP_PY.count(real), 1)
+        with TemporaryDirectory() as td:
+            repo = Path(td)
+            _write_service_fixture(mod, repo, mod.TARGET_APP_PY.replace(real, discard))
+            observed = mod._run_s2_upstream_status_check(repo)
+            self.assertFalse(observed["passed"])
+            row = observed["cases"]["upstream_400"]
+            self.assertEqual(row["expected_http_status"], row["observed_http_status"])
+            self.assertTrue(row["one_expected_post"])
+            self.assertFalse(row["response_body_forwarded"])
+
+    def test_relay_driver_timeouts_and_bad_results_fail_closed_with_a_reason(self) -> None:
+        import subprocess
+        from types import SimpleNamespace
+        mod = _load_pilot_module()
+        with TemporaryDirectory() as td:
+            repo = Path(td)
+            with patch.object(mod, "_run_cmd", side_effect=subprocess.TimeoutExpired(["fixture"], 30)):
+                timeout = mod._run_s2_upstream_status_check(repo)
+            with patch.object(mod, "_run_cmd", return_value=SimpleNamespace(
+                returncode=1, stdout="", stderr="candidate-controlled diagnostic",
+            )):
+                failed = mod._run_s2_upstream_status_check(repo)
+            with patch.object(mod, "_run_cmd", return_value=SimpleNamespace(
+                returncode=0, stdout='{}', stderr="",
+            )):
+                malformed = mod._run_s2_upstream_status_check(repo)
+            for outcome, reason in ((timeout, "driver_timeout"), (failed, "driver_exit"), (malformed, "invalid_driver_output")):
+                self.assertFalse(outcome["passed"])
+                self.assertEqual(outcome["driver_error"], reason)
+                self.assertNotIn("candidate-controlled diagnostic", json.dumps(outcome))
+
+    def test_live_service_review_gets_exact_candidate_evidence_but_can_still_block(self) -> None:
+        from types import SimpleNamespace
+        mod = _load_pilot_module()
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            mod._git(repo, "init", "-b", "main")
+            mod._git(repo, "config", "user.email", "t@example.invalid")
+            mod._git(repo, "config", "user.name", "Test")
+            _write_service_fixture(mod, repo, mod.BASELINE_APP_PY)
+            mod._git(repo, "add", ".")
+            mod._git(repo, "commit", "-m", "base")
+            base = mod._git(repo, "rev-parse", "HEAD")
+            mod._write_repo_file(repo, "src/service/app.py", mod.TARGET_APP_PY)
+            mod._git(repo, "add", "src/service/app.py")
+            mod._git(repo, "commit", "-m", "correct candidate")
+            candidate = mod._git(repo, "rev-parse", "HEAD")
+            tree = mod._git(repo, "rev-parse", "HEAD^{tree}")
+            diff = mod._git(repo, "diff", "--no-ext-diff", "--no-textconv", "--binary", base, candidate, "--", binary=True)
+            digest = mod._sha256_bytes(diff)
+            # A working-tree mutant must never contribute to this receipt.
+            mod._write_repo_file(repo, "src/service/app.py", _map_upstream_400_to_503(mod))
+            live_commands = []
+            run_actual = mod._run_cmd
+
+            def fake_cli(cmd, **kwargs):
+                if cmd[0] != "review-sensei":
+                    return run_actual(cmd, **kwargs)
+                if "plan" in cmd:
+                    return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps({
+                        "inventory": {"diff_sha256": digest, "paths": ["src/service/app.py"],
+                                      "hunks": [{"path": "src/service/app.py", "index": 0}]},
+                    }))
+                if "envelope" not in cmd:
+                    live_commands.append(cmd)
+                    Path(cmd[cmd.index("--output") + 1]).write_text('{"summary":"Review still blocks"}')
+                    Path(cmd[cmd.index("--outcome") + 1]).write_text('{}')
+                return SimpleNamespace(returncode=0, stderr="", stdout="{}")
+
+            native_review = {
+                "verdict": "changes_requested",
+                "coverage_complete": True,
+                "covered_paths": ["src/service/app.py"],
+                "covered_hunks": 1,
+                "unresolved_blocking": 1,
+                "findings": [{"path": "src/service/app.py", "line": 111, "severity": "high",
+                              "blocking": True, "status": "open", "fingerprint": "f" * 64,
+                              "body": "Independent reviewer reports a blocker."}],
+            }
+            work = root / "reviews"
+            with patch.object(mod, "_run_cmd", side_effect=fake_cli), patch(
+                "manager_sensei.native_receipt_adapters.import_native_review_receipt",
+                return_value=native_review,
+            ):
+                result = mod._run_review(
+                    review_bin="review-sensei", repo=repo, base_sha=base, head_sha=candidate,
+                    diff_sha256=digest, policy_sha256="a" * 64, work_dir=work,
+                    review_id="R-test", live_llm=True, review=_test_review_binding("fixture"), budget=mod.ProviderBudget(),
+                )
+            evidence = json.loads((work / "R-test-s2-upstream-status.json").read_text())
+            request = json.loads((work / "R-test-request.json").read_text())
+            self.assertEqual((evidence["candidate_commit"], evidence["candidate_tree"]), (candidate, tree))
+            self.assertEqual(evidence["candidate_service_sha256"], mod._sha256_bytes(mod.TARGET_APP_PY.encode()))
+            self.assertTrue(evidence["passed"])
+            self.assertEqual(
+                {key: case["observed_http_status"] for key, case in evidence["cases"].items()},
+                {"upstream_200": 200, "upstream_400": 400, "upstream_404": 404},
+            )
+            self.assertEqual(request["task_context_sha256"], mod._canonical_sha256(evidence))
+            self.assertEqual(result["result_envelope"]["request_sha256"], mod._canonical_sha256(request))
+            cmd, = live_commands
+            self.assertIn(json.dumps(evidence, sort_keys=True), cmd[cmd.index("--instructions") + 1])
+            self.assertEqual(result["s2_upstream_status"], evidence)
+            self.assertEqual(result["verdict"], "changes_requested")
+            self.assertEqual(result["unresolved_blocking"], 1)
+
+            # After committing the same mutant, the independent exact gate
+            # must fail before any live review budget is consumed.
+            mod._git(repo, "add", "src/service/app.py")
+            mod._git(repo, "commit", "-m", "invalid candidate")
+            candidate = mod._git(repo, "rev-parse", "HEAD")
+            diff = mod._git(repo, "diff", "--no-ext-diff", "--no-textconv", "--binary", base, candidate, "--", binary=True)
+            digest = mod._sha256_bytes(diff)
+            budget = mod.ProviderBudget()
+            with patch.object(mod, "_run_cmd", side_effect=fake_cli):
+                with self.assertRaisesRegex(RuntimeError, "Candidate S2 datastore relay check failed"):
+                    mod._run_review(
+                        review_bin="review-sensei", repo=repo, base_sha=base, head_sha=candidate,
+                        diff_sha256=digest, policy_sha256="a" * 64, work_dir=work, review_id="R-red",
+                        live_llm=True, review=_test_review_binding("fixture"), budget=budget,
+                    )
+            rejected = json.loads((work / "R-red-s2-upstream-status.json").read_text())
+            self.assertEqual(rejected["candidate_commit"], candidate)
+            self.assertFalse(rejected["passed"])
+            self.assertEqual(rejected["cases"]["upstream_400"]["observed_http_status"], 503)
+            self.assertEqual(budget.used, 0)
+            self.assertEqual(len(live_commands), 1)
+
     def test_offline_dry_run_passes_full_journal_ledger_and_negative_controls(self) -> None:
         mod = _load_pilot_module()
         with TemporaryDirectory() as td:
@@ -65,13 +284,12 @@ class TestPilot106(unittest.TestCase):
 
     def test_live_mode_fails_closed_when_prerequisites_missing(self) -> None:
         mod = _load_pilot_module()
-        with patch.object(mod.shutil, "which", return_value=None), patch.dict("os.environ", {"OLLAMA_API_KEY": ""}, clear=False):
+        with patch.object(mod.shutil, "which", return_value=None):
             rep, rc = mod.run_pilot(live=True, work_dir=None, max_provider_calls=64)
         self.assertEqual(rc, 3)
         self.assertEqual(rep["pilot_status"], "held_missing_external_prerequisites")
         self.assertIs(rep["delivery_authorized"], False)
         self.assertEqual(rep["fabricated_passes"], 0)
-        self.assertIn("missing_env:OLLAMA_API_KEY", rep["missing_prerequisites"])
         self.assertIn("missing_cli:qa-sensei", rep["missing_prerequisites"])
 
     def test_fault_and_baseline_substitutions_differ_from_target(self) -> None:
@@ -133,7 +351,7 @@ class TestPilot106(unittest.TestCase):
                 review_bin=None, repo=repo, base_sha=base_sha, head_sha=head_sha,
                 diff_sha256=mod._sha256_bytes(diff_bytes), policy_sha256="a" * 64,
                 work_dir=root / "reviews", review_id="R-test", live_llm=False,
-                model="fixture-v1", budget=mod.ProviderBudget(),
+                review=None, budget=mod.ProviderBudget(),
             )
             env = rev["result_envelope"]
             self.assertEqual(env["request_sha256"], rev["request_sha256"])
@@ -177,7 +395,7 @@ class TestPilot106(unittest.TestCase):
                     review_bin="review-sensei", repo=repo, base_sha=base_sha, head_sha=head_sha,
                     diff_sha256=diff_sha, policy_sha256="a" * 64,
                     work_dir=root / "reviews", review_id="R-missing", live_llm=True,
-                    model="m", budget=mod.ProviderBudget(),
+                    review=_test_review_binding("m"), budget=mod.ProviderBudget(),
                 )
             self.assertEqual(rev["verdict"], "incomplete")
             self.assertFalse(rev["result_envelope"]["coverage_complete"])
@@ -250,7 +468,7 @@ class TestPilot106(unittest.TestCase):
                     review_bin="review-sensei", repo=repo, base_sha=base_sha, head_sha=head_sha,
                     diff_sha256=diff_sha, policy_sha256="a" * 64,
                     work_dir=root / "reviews", review_id="R-ctx", live_llm=True,
-                    model="m", budget=mod.ProviderBudget(),
+                    review=_test_review_binding("m"), budget=mod.ProviderBudget(),
                 )
             self.assertEqual(rev["verdict"], "approved")
             self.assertTrue(rev["result_envelope"]["coverage_complete"])
@@ -306,7 +524,7 @@ class TestPilot106(unittest.TestCase):
                     review_bin="review-sensei", repo=repo, base_sha=base_sha, head_sha=head_sha,
                     diff_sha256=diff_sha, policy_sha256="a" * 64,
                     work_dir=root / "reviews", review_id="R-nocov", live_llm=True,
-                    model="m", budget=mod.ProviderBudget(),
+                    review=_test_review_binding("m"), budget=mod.ProviderBudget(),
                 )
             self.assertEqual(rev["verdict"], "incomplete")
             self.assertFalse(rev["result_envelope"]["coverage_complete"])

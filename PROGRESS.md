@@ -2,6 +2,25 @@
 
 December 16, 2026. The native pilot and the original operator workflow are alpha source capabilities.
 
+## Explicit planning and rehearsal routes
+
+[Model routing](docs/llm-routing.md) now supports explicit provider, model
+and reasoning settings per tool and registered stage. Local checks cover
+the installed CLI, typed refusals and the two pinned Review children in
+zero-call mode. Push and PR controls run deterministic checks, including
+offline Stage 2 and the #106 dry run. Live LLM rehearsals are local only.
+ReviewSensei approval remains required. Prior
+#106 receipts apply only to their recorded candidates. The checked-in
+Manager route has no new live qualification.
+
+## Exact initiative recovery (#123 and #125)
+
+[Workspace recovery](docs/checkpoint-workspace-manager.md#select-an-initiative-handoff)
+keeps story and obligation stages distinct, binds handoffs to their
+original revision and accepts an explicit handoff ID. A failed sync
+after native recovery reports how many receipts the call promoted.
+Joint hosted recovery remains a separate qualification.
+
 ## Planner guidance (#139)
 
 The planning overlay and named requests now share one method selection
@@ -669,6 +688,17 @@ replay, and `#119` installed-wheel live qualification):
   `--task-revision`. See
   [docs/native-four-cli-acceptance.md](docs/native-four-cli-acceptance.md) for
   exact digests, wheel SHA-256s, and scope limits.
+
+## Bound planner selectors and attempt recovery (#125)
+
+Scoped planner resume now validates the bound revision, subject and recipe
+before dispatch. A single local Manager writer records the potential provider
+send and retains the validated stage decision before advancing. Unknown
+effects hold; committed results drive replay and projection repair without
+duplicating the original call. The baseline's wrong-selector and repeated-call
+controls are covered with a public CLI and an independent local counting
+transport. Cross-host joint #126 and the live Notes #106 acceptance are
+separate and are not established by these controls.
 
 ## Recording future progress
 

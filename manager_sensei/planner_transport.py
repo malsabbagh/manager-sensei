@@ -28,6 +28,7 @@ from typing import Any, Protocol
 
 from .core import Refusal, canonical, require, sha
 from .planner_contracts import (
+    OPENAI_FIRST_PARTY_ENDPOINT,
     STAGE_INPUT_SCHEMAS,
     STAGE_OUTPUT_SCHEMAS,
     STAGE_RECEIPT_SCHEMA,
@@ -76,12 +77,19 @@ def _build_request_body(route: ResolvedStageRoute, messages: list[dict[str, str]
             "format": "json",
             "options": {"temperature": 0},
         }
-    return {
+    body = {
         "model": route.model,
         "messages": messages,
-        "temperature": 0,
         "response_format": {"type": "json_object"},
     }
+    if route.provider != "openai-compatible" or route.endpoint != OPENAI_FIRST_PARTY_ENDPOINT:
+        body["temperature"] = 0
+    # First-party OpenAI shares one configured route with reasoning models
+    # that reject temperature overrides. This transport has a bounded
+    # response-byte policy. Explicit, qualified native fields are applied
+    # separately; the adapter never invents a completion-token default.
+    body.update(route.options.request_fields)
+    return body
 
 
 def _extract_int_or_none(value: Any) -> int | None:
@@ -370,8 +378,12 @@ def invoke_stage_call(
 
     # Step 4: budget check + record attempt before transmission.
     call_index = budget.record_attempt(request_bytes=request_bytes)
+    if budget.before_dispatch is not None:
+        budget.before_dispatch(call_index, request_bytes)
     started = time.monotonic()
     resp = transport.call(route, messages, max_response_bytes=budget.max_response_bytes)
+    if budget.response_returned is not None:
+        budget.response_returned()
     elapsed = max(0.0, time.monotonic() - started)
     budget.record_response(response_bytes=resp.response_bytes)
 
