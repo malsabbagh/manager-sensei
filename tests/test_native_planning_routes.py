@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import Counter
 from copy import deepcopy
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,7 @@ from manager_sensei.planner_cli_profile import native_input
 from manager_sensei.planner_contracts import OPENAI_FIRST_PARTY_ENDPOINT, PlannerBudget, resolve_stage_routes
 from manager_sensei.planner_transport import _build_request_body, invoke_stage_call
 from manager_sensei.planner_cli_transport import PlannerStageTransport, _clean_process, _native_result, _run
+from manager_sensei.planner_gemini_cli import prepare_gemini_home
 from manager_sensei.privacy_sanitizer import SanitizerSession
 from native_planner_fixture import source_cli_env
 from test_planner_orchestrator import _arch, _delivery, _pm_brief, _request
@@ -165,19 +167,39 @@ raise SystemExit(4 if state == 'nonzero' else 0)
         path.write_text(json.dumps(value), encoding="utf-8")
         return path
 
-    def cli(self, *args: str):
+    def cli(self, *args: str, gemini_fixture=False):
         installed = os.environ.get("MANAGER_SENSEI_CLI")
         cmd = [installed] if installed else [sys.executable, "-m", "manager_sensei"]
         env = source_cli_env(installed=bool(installed))
         env["OPENAI_API_KEY"] = "should-not-reach-cli"
+        env["GEMINI_API_KEY"] = "direct-api-should-not-reach-cli"
+        env["GEMINI_CLI_API_KEY"] = "native-cli-fixture"
+        if gemini_fixture:
+            python = str(Path(installed).with_name("python")) if installed else sys.executable
+            cmd = [python, "-c", f"""
+from pathlib import Path
+from unittest.mock import patch
+from manager_sensei import planner_cli_profile, planner_cli_transport
+from manager_sensei.cli import main
+original = planner_cli_transport._run
+allowed = {{Path(path).resolve() for path in ({str(self.executable)!r}, {str(self.root / 'gemini-fixture')!r})}}
+def synthetic_only(argv, **kwargs):
+    if Path(argv[0]).resolve() not in allowed:
+        raise AssertionError('offline fixture cannot launch a real executable')
+    return original(argv, **kwargs)
+with patch.object(planner_cli_profile, 'require_gemini_cli_admission'), \\
+     patch.object(planner_cli_transport, '_run', side_effect=synthetic_only):
+    raise SystemExit(main())
+"""]
         run = subprocess.run([*cmd, "initiative", *args, "--json"], cwd=self.root, env=env,
                              capture_output=True, text=True, timeout=25)
         return run, json.loads(run.stdout)
 
-    def plan(self, *extra):
+    def plan(self, *extra, gemini_fixture=False):
         return self.cli("plan", "--proposal-source", "model", "--input", str(self.input),
                         "--planner-config", str(self.config_path),
-                        "--trusted-profiles", str(ROOT / "examples/initiative/trusted-profiles.json"), *extra)
+                        "--trusted-profiles", str(ROOT / "examples/initiative/trusted-profiles.json"), *extra,
+                        gemini_fixture=gemini_fixture)
 
     def counting_log(self):
         return [json.loads(row) for row in self.calls.read_text().splitlines()] if self.calls.exists() else []
@@ -224,7 +246,8 @@ raise SystemExit(4 if state == 'nonzero' else 0)
         self.assertEqual(replay["data"]["receipt"]["calls_made"], 0)
         self.assertEqual(replay["data"]["effective_plan_digest"], data["effective_plan_digest"])
         self.assertEqual(self.counting_log(), calls)
-        self.assertEqual(self.preflight.read_text().splitlines(), ["--version", "login"])
+        self.assertEqual(self.preflight.read_text().splitlines(),
+                         ["--version", "login", "--version", "login"])
 
         self.config["stages"]["tech_lead"]["model"] = CODEX_FIXTURE_ALTERNATE
         self.write("config.json", self.config)
@@ -265,6 +288,8 @@ raise SystemExit(4 if state == 'nonzero' else 0)
                 self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
                 self.assertEqual(refused["error"]["code"], code)
         for override, code in (({"model": "use whitespace"}, "incompatible_model"),
+                               ({"model": "-leading-dash"}, "incompatible_model"),
+                               ({"model": "--output-format=text"}, "incompatible_model"),
                                ({"model": None}, "unavailable_route")):
             route = {**self.route, **override}
             if route["model"] is None:
@@ -293,6 +318,255 @@ raise SystemExit(4 if state == 'nonzero' else 0)
                 self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
                 self.assertEqual(result["error"]["code"], reason, r.stdout)
                 self.assertEqual(len(self.counting_log()), sent)
+
+    def configure_gemini_fixture(self, stage, model, version="0.74.1", version_line_ending="\n"):
+        gemini = self.root / "gemini-fixture"
+        gemini_calls = self.root / "gemini-calls"
+        gemini.write_text(f"#!{sys.executable}\n" + f"""
+import json, os, pathlib, sys
+args = sys.argv[1:]
+if args == ['--version']:
+    assert 'GEMINI_API_KEY' not in os.environ
+    print({version!r}, end={version_line_ending!r})
+    raise SystemExit()
+assert len(args) == 3 and args[0].startswith('--model=') and args[1:] == ['--output-format', 'json']
+model = args[0].split('=', 1)[1]
+assert 'GEMINI_API_KEY' not in os.environ
+assert os.environ['GEMINI_CLI_API_KEY'] == 'native-cli-fixture'
+assert os.environ['TERM'] == 'dumb'
+assert not any(k in os.environ for k in ('GOOGLE_GEMINI_BASE_URL', 'OPENAI_API_KEY'))
+settings_dir = pathlib.Path(os.environ['GEMINI_CLI_HOME']) / '.gemini'
+settings = json.loads((settings_dir / 'settings.json').read_text())
+assert settings['model']['maxSessionTurns'] == 1 and settings['tools']['core'] == []
+assert {{x['model'] for chain in settings['modelConfigs']['modelChains'].values() for x in chain}} == {{model}}
+assert all(len(chain) == 1 for chain in settings['modelConfigs']['modelChains'].values())
+assert json.loads((settings_dir / 'trustedFolders.json').read_text()) == {{os.getcwd(): 'TRUST_FOLDER'}}
+packet = json.loads(sys.stdin.read().split('without tools.\\n', 1)[1])
+stage = packet['envelope']['stage']
+assert stage == {stage!r}
+with open({str(gemini_calls)!r}, 'a') as log:
+    log.write(json.dumps({{'stage': stage, 'model': model}}) + '\\n')
+response = json.loads(pathlib.Path({str(self.root / 'responses.json')!r}).read_text())[stage]
+mode = pathlib.Path({str(self.driver_state)!r}).read_text()
+total = 2 if mode in ('multi-call', 'extra-model', 'matching-primary-with-retry') else 1
+value = {{'session_id': 'synthetic-session', 'response': json.dumps(response), 'stats': {{
+    'models': {{model: {{
+      'api': {{'totalRequests': total, 'totalErrors': 0}},
+      'tokens': {{'prompt': 11, 'candidates': 4, 'total': 18}},
+    }}}},
+    'tools': {{'totalCalls': 1 if mode == 'tool' else 0}},
+}}}}
+if mode == 'error':
+    value['error'] = {{'code': 429}}
+if mode == 'warning':
+    value['warnings'] = ['unverified execution']
+attributed = mode in ('matching-primary', 'matching-primary-with-retry', 'matching-primary-with-utility-retry', 'matching-primary-without-row')
+if mode == 'extra-model' or attributed:
+    value['stats']['models']['utility-model'] = {{
+        'api': {{'totalRequests': 2 if mode == 'matching-primary-with-utility-retry' else 1, 'totalErrors': 0}},
+        'tokens': {{'prompt': 2, 'candidates': 1, 'total': 3}},
+    }}
+if attributed:
+    value['fixture_primary_model'] = model
+if mode == 'matching-primary-without-row':
+    del value['stats']['models'][model]
+if mode == 'wrong-primary':
+    value['fixture_primary_model'] = 'unexpected-primary'
+print(json.dumps(value))
+""")
+        gemini.chmod(0o755)
+        self.config["stages"] = {stage: {
+            "provider": "gemini-cli", "model": model,
+            "provider_options": {"gemini-cli": {
+                "executable": str(gemini), "protocol": "gemini-headless-json/1", "version": version,
+            }},
+        }}
+        self.write("config.json", self.config)
+        return gemini_calls
+
+    def test_gemini_cli_primary_identity_and_aggregate_usage(self):
+        model = "fixture-gemini-alpha"
+        gemini_calls = self.configure_gemini_fixture("product", model)
+        run, explain = self.cli("plan-explain", "--planner-config", str(self.config_path))
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        profile = explain["data"]["native_cli_profiles"]["product"]
+        self.assertEqual(profile["adapter"], "gemini-headless-json/1")
+        self.assertEqual(profile["expected_version"], "0.74.1")
+        self.assertEqual(profile["live_admission"], "held")
+        self.assertTrue(profile["fixture_credential_binding_required"])
+        self.assertFalse(gemini_calls.exists())
+        run, held = self.cli("plan-explain", "--planner-config", str(self.config_path), "--check-credentials")
+        self.assertEqual(run.returncode, 3, run.stdout + run.stderr)
+        self.assertEqual(held["error"]["code"], "provider_route_qualification_required")
+        run, held = self.plan()
+        self.assertEqual(run.returncode, 3, run.stdout + run.stderr)
+        self.assertEqual(held["error"]["code"], "provider_route_qualification_required")
+        self.assertFalse(gemini_calls.exists())
+        self.assertFalse(self.calls.exists())
+        route = resolve_stage_routes(self.config, require_credentials=False, repository_config={},
+                                     env={"PATH": os.defpath})["product"]
+        with patch("manager_sensei.planner_cli_transport._run") as launch:
+            with self.assertRaises(Refusal) as error:
+                PlannerStageTransport(env={"GEMINI_CLI_API_KEY": "native-cli-fixture"}).preflight(
+                    route, deadline=time.monotonic() + 5,
+                )
+            self.assertEqual(error.exception.code, "provider_route_qualification_required")
+            launch.assert_not_called()
+
+        selected = {"provider": "gemini-cli", "model": model}
+        for mode, observed, tokens in (
+            ("complete", None, (11, 4, 18)),
+            ("extra-model", None, (13, 5, 21)),
+            ("matching-primary", selected, (13, 5, 21)),
+            ("matching-primary-with-utility-retry", selected, (13, 5, 21)),
+        ):
+            with self.subTest(mode=mode):
+                self.driver_state.write_text(mode)
+                gemini_calls.unlink(missing_ok=True)
+                run, result = self.plan(gemini_fixture=True)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertEqual(result["data"]["receipt"]["calls_made"], 3)
+                receipt = result["data"]["receipt"]["stage_receipts"][0]
+                self.assertEqual(receipt["requested_route"], selected)
+                self.assertEqual(receipt["observed_route"], observed)
+                prompt, completion, total = tokens
+                self.assertEqual(receipt["usage"], {"prompt_tokens": prompt, "completion_tokens": completion,
+                                                    "total_tokens": total, "cost_usd": None})
+                self.assertEqual([json.loads(row) for row in gemini_calls.read_text().splitlines()],
+                                 [{"stage": "product", "model": model}])
+        for mode, finish, total_tokens in (
+            ("wrong-primary", "model_identity_mismatch", 18),
+            ("matching-primary-with-retry", "invalid_cli_envelope", 21),
+            ("matching-primary-without-row", "invalid_cli_envelope", 3),
+            ("multi-call", "invalid_cli_envelope", None),
+            ("tool", "invalid_cli_envelope", None),
+            ("error", "invalid_cli_envelope", None),
+            ("warning", "invalid_cli_envelope", None),
+        ):
+            with self.subTest(mode=mode):
+                self.driver_state.write_text(mode)
+                gemini_calls.unlink()
+                self.calls.unlink(missing_ok=True)
+                receipt_path = self.root / f"{mode}.json"
+                run, result = self.plan("--plan-receipt-out", str(receipt_path), gemini_fixture=True)
+                self.assertEqual(run.returncode, 3, run.stdout + run.stderr)
+                self.assertEqual(result["error"]["code"], "incomplete_stage_output")
+                attempt = json.loads(receipt_path.read_text())["budget"]["attempts"][0]
+                self.assertEqual(attempt["finish_reason"], finish)
+                self.assertEqual(attempt["usage"]["total_tokens"], total_tokens)
+                self.assertEqual([json.loads(row) for row in gemini_calls.read_text().splitlines()],
+                                 [{"stage": "product", "model": model}])
+                self.assertFalse(self.calls.exists())
+
+    def test_gemini_cli_model_config_changes_only_selected_stage_on_replan(self):
+        model, replacement = "fixture-gemini-alpha", "fixture-gemini-beta"
+        gemini_calls = self.configure_gemini_fixture("tech_lead", model, version="1.2.3", version_line_ending="\r\n")
+        self.driver_state.write_text("matching-primary")
+        receipt_path = self.root / "initial-receipt.json"
+        run, initial = self.plan("--plan-receipt-out", str(receipt_path), gemini_fixture=True)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        data = initial["data"]
+        previous_receipt = receipt_path.read_bytes()
+        self.assertEqual(json.loads(previous_receipt), data["receipt"])
+        self.assertEqual(data["receipt"]["stage_receipts"][-1]["observed_route"]["model"], model)
+        plan_path = self.write("initial-plan.json", data["plan"])
+        run, validated = self.cli("validate", "--plan", str(plan_path), "--trusted-profiles",
+                                  str(ROOT / "examples/initiative/trusted-profiles.json"))
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual(validated["data"]["effective_plan_digest"], data["effective_plan_digest"])
+        prior = self.write("prior.json", data["draft"])
+        calls = self.counting_log()
+
+        self.config["stages"]["tech_lead"]["model"] = replacement
+        self.write("config.json", self.config)
+        run, held = self.plan("--prior-draft", str(prior), gemini_fixture=True)
+        self.assertEqual(run.returncode, 3, run.stdout + run.stderr)
+        self.assertEqual(held["error"]["code"], "planner_replay_context_changed")
+        run, replanned = self.plan("--prior-draft", str(prior), "--replan-changed-stages", gemini_fixture=True)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        current = replanned["data"]
+        self.assertEqual(current["receipt"]["calls_made"], 1)
+        self.assertFalse(current["receipt"]["delivery_authorized"])
+        self.assertEqual(current["receipt"]["stage_receipts"][-1]["observed_route"]["model"], replacement)
+        self.assertEqual(current["draft"]["source_requirement_sha256"], data["draft"]["source_requirement_sha256"])
+        for stage in ("product", "architect"):
+            self.assertEqual(current["draft"]["stages"][stage], data["draft"]["stages"][stage])
+        self.assertEqual(receipt_path.read_bytes(), previous_receipt)
+        self.assertEqual(self.counting_log(), calls)
+        self.assertEqual([json.loads(row) for row in gemini_calls.read_text().splitlines()], [
+            {"stage": "tech_lead", "model": model}, {"stage": "tech_lead", "model": replacement},
+        ])
+
+    def test_gemini_cli_refuses_missing_profile_and_incompatible_version_before_inference(self):
+        gemini_calls = self.configure_gemini_fixture("product", "fixture-gemini-alpha")
+        stage = self.config["stages"]["product"]
+        model = stage.pop("model")
+        self.write("config.json", self.config)
+        run, held = self.cli("plan-explain", "--planner-config", str(self.config_path))
+        self.assertEqual(run.returncode, 3, run.stdout + run.stderr)
+        self.assertEqual(held["error"]["code"], "unavailable_route")
+        stage["model"] = model
+        native = stage["provider_options"]["gemini-cli"]
+        for field, invalid in (("protocol", "other-dialect/1"), ("version", None)):
+            with self.subTest(field=field):
+                valid = native[field]
+                if invalid is None:
+                    del native[field]
+                else:
+                    native[field] = invalid
+                self.write("config.json", self.config)
+                run, held = self.cli("plan-explain", "--planner-config", str(self.config_path))
+                self.assertEqual(run.returncode, 3, run.stdout + run.stderr)
+                self.assertEqual(held["error"]["code"], "unavailable_route")
+                native[field] = valid
+        native["version"] = "0.90.5"
+        self.write("config.json", self.config)
+        run, explain = self.cli("plan-explain", "--planner-config", str(self.config_path))
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual(explain["data"]["native_cli_profiles"]["product"]["expected_version"], "0.90.5")
+        run, held = self.plan(gemini_fixture=True)
+        self.assertEqual(run.returncode, 3, run.stdout + run.stderr)
+        self.assertEqual(held["error"]["code"], "unavailable_route")
+        self.assertFalse(gemini_calls.exists())
+        self.assertFalse(self.calls.exists())
+
+    def test_gemini_cli_fixture_requires_binding_before_preflight_launch(self):
+        self.configure_gemini_fixture("product", "fixture-gemini-alpha")
+        env = {"PATH": os.defpath}
+        route = resolve_stage_routes(self.config, require_credentials=False, repository_config={}, env=env)["product"]
+        with patch("manager_sensei.planner_cli_profile.require_gemini_cli_admission") as admission, \
+             patch("manager_sensei.planner_cli_transport._run") as launch:
+            with self.assertRaises(Refusal) as error:
+                PlannerStageTransport(env=env).preflight(route, deadline=time.monotonic() + 5)
+            self.assertEqual(error.exception.code, "missing_credentials")
+            admission.assert_called_once_with()
+            launch.assert_not_called()
+
+    def test_unsupported_native_profile_refused_before_launch(self):
+        env = {"PATH": os.defpath}
+        route = resolve_stage_routes(self.config, repository_config={}, env=env)["product"]
+        profile = replace(route.cli_profile, provider="fixture-unsupported-cli")
+        route = replace(route, provider=profile.provider, cli_profile=profile)
+        transport = PlannerStageTransport(env=env)
+        with patch("manager_sensei.planner_cli_transport._run") as launch:
+            with self.assertRaises(Refusal) as preflight:
+                transport.preflight(route, deadline=time.monotonic() + 5)
+            with self.assertRaises(Refusal) as dispatch:
+                transport.call(route, [], max_response_bytes=8192)
+            launch.assert_not_called()
+        for refusal in (preflight.exception, dispatch.exception):
+            self.assertEqual(refusal.code, "unavailable_route")
+            self.assertEqual(refusal.message, "Unsupported native planner CLI provider.")
+
+    def test_gemini_fixture_workspace_conflict_is_typed_and_preserved(self):
+        existing = self.root / ".gemini"
+        existing.mkdir()
+        marker = existing / "settings.json"
+        marker.write_text("fixture marker")
+        with self.assertRaises(Refusal) as failed:
+            prepare_gemini_home(self.root, "gemini-3.8-flash")
+        self.assertEqual(failed.exception.code, "provider_transport_error")
+        self.assertEqual(marker.read_text(), "fixture marker")
 
     def test_failed_cli_preflight_spends_no_budget_and_writes_no_send_marker(self):
         route = resolve_stage_routes(self.config, repository_config={}, env={"PATH": os.defpath})["product"]

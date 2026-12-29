@@ -13,6 +13,8 @@ from typing import Any, Mapping
 from .core import Refusal, require, sha
 
 
+_GEMINI_PROTOCOL = "gemini-headless-json/1"
+GEMINI_CLI_CREDENTIAL = "GEMINI_CLI_API_KEY"
 _CODEX_PROTOCOL = "codex-exec-jsonl/1"
 _CODEX_CLI_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
 
@@ -57,13 +59,20 @@ class NativeCLIProfile:
     effort: str | None
     configured_account_home: Path | None = None
     account_home_identity: tuple[int, int] | None = None
+    provider: str = "codex"
+    live_admission: str = "admitted"
 
     def public_summary(self) -> dict[str, Any]:
         return {
-            "adapter": _CODEX_PROTOCOL,
+            "adapter": _CODEX_PROTOCOL if self.provider == "codex" else _GEMINI_PROTOCOL,
             "executable_sha256": self.executable_sha256,
             "expected_version": self.version,
-            "account_profile": "explicit_codex_home" if self.account_home else "not_configured",
+            "account_profile": (
+                GEMINI_CLI_CREDENTIAL if self.provider == "gemini-cli"
+                else "explicit_codex_home" if self.account_home else "not_configured"
+            ),
+            **({"live_admission": self.live_admission, "fixture_credential_binding_required": True}
+               if self.live_admission == "held" else {}),
             **({"reasoning_effort": self.effort} if self.effort else {}),
         }
 
@@ -114,6 +123,21 @@ class NativeCLIProfile:
         return resolved
 
 
+def _resolve_executable(command: str, program: Any, env: Mapping[str, str]) -> Path:
+    if program is not None:
+        require(isinstance(program, str) and Path(program).is_absolute(),
+                "invalid_route_option", "Select an absolute native planner executable path.", 3)
+    else:
+        program = shutil.which(command, path=env.get("PATH", os.defpath))
+    try:
+        executable = Path(program).resolve(strict=True) if program is not None else None
+        require(executable is not None and executable.is_file() and os.access(executable, os.X_OK),
+                "unavailable_route", "The configured native planner executable is not available.", 3)
+    except (OSError, ValueError) as exc:
+        raise Refusal("unavailable_route", "The configured native planner executable is not available.", 3) from exc
+    return executable
+
+
 def resolve_codex_profile(
     model: str, effective: dict[str, Any], env: Mapping[str, str], *, require_credentials: bool,
 ) -> NativeCLIProfile:
@@ -141,18 +165,7 @@ def resolve_codex_profile(
                 "The requested reasoning effort is outside the configured Codex model capabilities.", 3)
         require(native.get("reasoning_effort", effort) == effort, "conflicting_route_options",
                 "The Codex native effort conflicts with portable reasoning.", 3)
-    program = native.get("executable")
-    if program is not None:
-        require(isinstance(program, str) and Path(program).is_absolute(),
-                "invalid_route_option", "Select an absolute Codex executable path.", 3)
-    else:
-        program = shutil.which("codex", path=env.get("PATH", os.defpath))
-    try:
-        executable = Path(program).resolve(strict=True) if program is not None else None
-        require(executable is not None and executable.is_file() and os.access(executable, os.X_OK),
-                "unavailable_route", "The configured Codex executable is not available.", 3)
-    except (OSError, ValueError) as exc:
-        raise Refusal("unavailable_route", "The configured Codex executable is not available.", 3) from exc
+    executable = _resolve_executable("codex", native.get("executable"), env)
     account = native.get("account_home", env.get("CODEX_HOME"))
     require(account is None or isinstance(account, str) and Path(account).is_absolute(),
             "invalid_route_option", "Select an absolute dedicated Codex account home.", 3)
@@ -179,3 +192,40 @@ def resolve_codex_profile(
 def parse_codex_version(raw: bytes) -> str | None:
     match = re.fullmatch(rb"codex-cli ([0-9]+\.[0-9]+\.[0-9]+)\s*", raw)
     return match[1].decode("ascii") if match else None
+
+
+def gemini_cli_credential(env: Mapping[str, str]) -> str:
+    key = env.get(GEMINI_CLI_CREDENTIAL, "").strip()
+    require(bool(key) and not any(c in key for c in "\r\n\0"), "missing_credentials",
+            f"Native Gemini CLI needs its own {GEMINI_CLI_CREDENTIAL} environment binding.", 3)
+    return key
+
+
+def require_gemini_cli_admission() -> None:
+    raise Refusal("provider_route_qualification_required",
+                  "Native Gemini CLI is fixture-qualified only; no process was launched.", 3)
+
+
+def resolve_gemini_cli_profile(
+    model: str, effective: dict[str, Any], env: Mapping[str, str], *, require_credentials: bool,
+) -> NativeCLIProfile:
+    require(os.name == "posix", "unavailable_route", "The native planner CLI adapter requires POSIX process support.", 3)
+    require_native_model_id(model, "Gemini CLI")
+    require(not ({"endpoint", "api_key_env", "allow_custom_endpoint", "max_output_tokens", "reasoning"} & effective.keys()),
+            "unsupported_route_option", "Native Gemini CLI does not accept endpoint/key/effort/token overrides.", 3)
+    options = effective.get("provider_options", {"gemini-cli": {}})
+    require(isinstance(options, dict) and set(options) == {"gemini-cli"} and
+            isinstance(options["gemini-cli"], dict), "invalid_route_option",
+            "Native options for this stage must name only gemini-cli.", 3)
+    native = options["gemini-cli"]
+    require(set(native) <= {"executable", "protocol", "version"}, "unsupported_route_option",
+            "The Gemini CLI planning profile has an unsupported native option.", 3)
+    require(native.get("protocol") == _GEMINI_PROTOCOL, "unavailable_route",
+            f"Declare the {_GEMINI_PROTOCOL} planning protocol in the Gemini CLI profile.", 3)
+    version = configured_cli_version(native.get("version"), "Gemini")
+    executable = _resolve_executable("gemini", native.get("executable"), env)
+    if require_credentials:
+        require_gemini_cli_admission()
+        gemini_cli_credential(env)
+    return NativeCLIProfile(executable, executable_digest(executable), version,
+                            None, None, provider="gemini-cli", live_admission="held")
