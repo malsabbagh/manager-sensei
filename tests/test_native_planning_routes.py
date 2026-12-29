@@ -410,6 +410,17 @@ raise SystemExit(4 if state == 'nonzero' else 0)
             route2.cli_profile.require_account()
         self.assertEqual(replaced.exception.code, "unavailable_route")
 
+        # 3. Directory missing at resolution time cannot be silently created and accepted later
+        later_dir = self.root / "account-later"
+        cfg["default"]["provider_options"]["codex"]["account_home"] = str(later_dir)
+        cfg["stages"]["tech_lead"]["provider_options"]["codex"]["account_home"] = str(later_dir)
+        route3 = resolve_stage_routes(cfg, require_credentials=False, repository_config={}, env={})["product"]
+        assert route3.cli_profile is not None
+        later_dir.mkdir()
+        with self.assertRaises(Refusal) as later_created:
+            route3.cli_profile.require_account()
+        self.assertEqual(later_created.exception.code, "unavailable_route")
+
     def test_workspace_restart_does_not_repeat_confirmed_or_uncertain_codex_call(self):
         for mode, hold in (("after_durable_result", False), ("response_not_committed", True)):
             with self.subTest(mode=mode), TemporaryDirectory(dir=self.root) as temp:

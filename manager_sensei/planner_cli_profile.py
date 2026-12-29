@@ -96,6 +96,11 @@ class NativeCLIProfile:
         require(
             resolved == expected
             and not expected.is_symlink()
+            and (
+                self.account_home_identity is not None
+                if self.configured_account_home is not None
+                else True
+            )
             and (self.account_home_identity is None or (st.st_dev, st.st_ino) == self.account_home_identity),
             "unavailable_route",
             "The dedicated Codex account home changed after route resolution.",
