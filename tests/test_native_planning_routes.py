@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from collections import Counter
-import io
 import json
 import os
 from pathlib import Path
@@ -13,10 +12,10 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from manager_sensei.core import Refusal, canonical
+from manager_sensei.core import Refusal
 from manager_sensei.llm_routing import resolve_route_fields
 from manager_sensei.planner_contracts import OPENAI_FIRST_PARTY_ENDPOINT, PlannerBudget, resolve_stage_routes
-from manager_sensei.planner_transport import HttpStageTransport, _build_request_body, invoke_stage_call
+from manager_sensei.planner_transport import _build_request_body, invoke_stage_call
 from manager_sensei.planner_cli_transport import PlannerStageTransport, _clean_process, _native_result, _run
 from manager_sensei.privacy_sanitizer import SanitizerSession
 from native_planner_fixture import source_cli_env
@@ -60,52 +59,6 @@ class DirectPlanningRoutes(unittest.TestCase):
                     "provider": "openai", "model": "fixture",
                 })], repository_config={}, env={})
                 self.assertEqual(route["provider"], "openai-compatible")
-
-    def test_gemini_native_generate_content_envelope_and_usage(self):
-        model = "gemini-3.8-flash"
-        route = resolve_stage_routes({"default": {"provider": "gemini", "model": model}},
-                                     env={"GEMINI_API_KEY": "synthetic"}, repository_config={})["product"]
-        transport = HttpStageTransport(env={"GEMINI_API_KEY": "synthetic"})
-        messages = [{"role": "system", "content": "contract"}, {"role": "user", "content": "input"}]
-        result_doc = {"modelVersion": model, "candidates": [{"finishReason": "STOP", "content": {"parts": [
-            {"thought": True, "text": "not the result"}, {"text": '{"valid":true}'},
-        ]}}], "usageMetadata": {"promptTokenCount": 11, "candidatesTokenCount": 2, "totalTokenCount": 17}}
-        with patch("urllib.request.OpenerDirector.open", return_value=io.BytesIO(canonical(result_doc))) as send:
-            value = transport.call(route, messages, max_response_bytes=2048)
-            req = send.call_args.args[0]
-        self.assertEqual(req.full_url, f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent")
-        self.assertEqual(req.get_header("X-goog-api-key"), "synthetic")
-        self.assertIsNone(req.get_header("Authorization"))
-        self.assertEqual(json.loads(req.data), {
-            "systemInstruction": {"parts": [{"text": "contract"}]},
-            "contents": [{"role": "user", "parts": [{"text": "input"}]}],
-            "generationConfig": {"candidateCount": 1, "responseMimeType": "application/json", "temperature": 0},
-        })
-        self.assertEqual((value.text, value.observed_model, value.total_tokens, value.cost_usd),
-                         ('{"valid":true}', model, 17, None))
-        for finish in ("MAX_TOKENS", "SAFETY"):
-            with self.subTest(finish=finish):
-                result_doc["candidates"][0]["finishReason"] = finish
-                with patch("urllib.request.OpenerDirector.open", return_value=io.BytesIO(canonical(result_doc))):
-                    value = transport.call(route, messages, max_response_bytes=2048)
-                with self.assertRaises(Refusal):
-                    value.require_complete("product")
-        result_doc["candidates"][0]["finishReason"] = "STOP"
-        for parts in ([{"thought": True, "text": "only thoughts"}], [{"thoughtSignature": "opaque"}],
-                      [{"text": "[]"}], [{"text": '{"valid":true}{"extra":true}'}],
-                      [{"text": '{"duplicate":1,"duplicate":2}'}]):
-            with self.subTest(parts=parts):
-                result_doc["candidates"][0]["content"]["parts"] = parts
-                with patch("urllib.request.OpenerDirector.open", return_value=io.BytesIO(canonical(result_doc))):
-                    value = transport.call(route, messages, max_response_bytes=2048)
-                self.assertEqual(value.finish_reason, "invalid_envelope")
-                self.assertFalse(value.text)
-        for invalid in ("../requests", "gpt-6.2-sol"):
-            with self.subTest(model=invalid), self.assertRaises(Refusal) as error:
-                resolve_stage_routes({"default": {"provider": "gemini", "model": invalid}},
-                                     require_credentials=False, repository_config={}, env={})
-            self.assertEqual(error.exception.code, "incompatible_model")
-
 
 @unittest.skipUnless(os.name == "posix", "Native subprocess planner profile requires POSIX")
 class CodexPlanningRoutes(unittest.TestCase):

@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import math
 import os
-import re
 import sys
 import time
 from dataclasses import dataclass, field
@@ -88,7 +87,6 @@ _LIMIT_KEYS: frozenset[str] = frozenset({
 })
 
 OPENAI_FIRST_PARTY_ENDPOINT = "https://api.openai.com/v1/chat/completions"
-GEMINI_FIRST_PARTY_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -132,13 +130,6 @@ SUPPORTED_PROVIDERS: dict[str, dict[str, Any]] = {
         "protocol": "openai",
         "default_endpoint": OPENAI_FIRST_PARTY_ENDPOINT,
         "default_api_key_env": "OPENAI_API_KEY",
-        "requires_api_key": True,
-        "requires_explicit_endpoint": False,
-    },
-    "gemini": {
-        "protocol": "gemini",
-        "default_endpoint": GEMINI_FIRST_PARTY_BASE,
-        "default_api_key_env": "GEMINI_API_KEY",
         "requires_api_key": True,
         "requires_explicit_endpoint": False,
     },
@@ -657,7 +648,7 @@ def validate_effective_route(
         )
     allow_custom = bool(effective.get("allow_custom_endpoint", False))
     endpoint = effective.get("endpoint")
-    if provider in ("openai", "gemini"):
+    if provider == "openai":
         pinned_endpoint = spec["default_endpoint"]
         require(endpoint in (None, pinned_endpoint) and not allow_custom,
                 "unavailable_route",
@@ -665,10 +656,6 @@ def validate_effective_route(
         require(effective.get("api_key_env", spec["default_api_key_env"]) == spec["default_api_key_env"],
                 "unavailable_route",
                 f"First-party {provider!r} requires its declared credential at stage {stage!r}.", 3)
-        if provider == "gemini":
-            require(re.fullmatch(r"gemini-[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*", model) is not None,
-                    "incompatible_model", f"Select an explicit Gemini model ID at stage {stage!r}.", 3)
-            endpoint = f"{pinned_endpoint}/{model}:generateContent"
     if endpoint is None:
         # Explicit portable selection of this adapter uses its qualified
         # first-party capability. Keep the existing native custom route
@@ -687,8 +674,7 @@ def validate_effective_route(
             )
         else:
             endpoint = spec["default_endpoint"]
-    if provider != "gemini":
-        endpoint = _validate_endpoint(provider, str(endpoint), allow_custom_endpoint=allow_custom)
+    endpoint = _validate_endpoint(provider, str(endpoint), allow_custom_endpoint=allow_custom)
     require(endpoint != first_party_responses_endpoint(), "unavailable_route",
             f"Manager's planner transport uses Chat Completions, not Responses, at stage {stage!r}.", 3)
     for key in ("reasoning", "provider_options"):

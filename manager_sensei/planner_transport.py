@@ -30,7 +30,7 @@ from dataclasses import dataclass, replace
 from functools import partial
 from typing import Any, Protocol
 
-from .core import Refusal, canonical, parse, require, sha
+from .core import Refusal, canonical, require, sha
 from .planner_cli_profile import native_input
 from .planner_connection import connect_before_deadline
 from .planner_contracts import (
@@ -120,12 +120,6 @@ def _build_request_body(route: ResolvedStageRoute, messages: list[dict[str, str]
             "stream": False,
             "format": "json",
             "options": {"temperature": 0},
-        }
-    if route.protocol == "gemini":
-        return {
-            "systemInstruction": {"parts": [{"text": messages[0]["content"]}]},
-            "contents": [{"role": "user", "parts": [{"text": messages[1]["content"]}]}],
-            "generationConfig": {"candidateCount": 1, "responseMimeType": "application/json", "temperature": 0},
         }
     body = {
         "model": route.model,
@@ -250,10 +244,7 @@ class HttpStageTransport:
             source_env = os.environ if self._env is None else self._env
             api_key = (source_env.get(route.api_key_env) or "").strip()
             if api_key:
-                if route.protocol == "gemini":
-                    headers["x-goog-api-key"] = api_key
-                else:
-                    headers["Authorization"] = f"Bearer {api_key}"
+                headers["Authorization"] = f"Bearer {api_key}"
 
         req = urllib.request.Request(
             route.endpoint,
@@ -321,41 +312,6 @@ class HttpStageTransport:
             c_tok = _extract_int_or_none(parsed.get("eval_count"))
             tot_tok = (p_tok + c_tok) if (p_tok is not None and c_tok is not None) else None
             cost = _extract_cost_or_none(parsed.get("cost_usd"))
-        elif route.protocol == "gemini":
-            observed_model = parsed.get("modelVersion") if isinstance(parsed.get("modelVersion"), str) else None
-            candidates = parsed.get("candidates")
-            first = candidates[0] if isinstance(candidates, list) and len(candidates) == 1 else None
-            finish = "missing_choice"
-            content = None
-            if isinstance(first, dict):
-                finish = {
-                    "STOP": "stop", "MAX_TOKENS": "max_tokens", "SAFETY": "content_filter",
-                }.get(str(first.get("finishReason")), "incomplete")
-                if finish == "stop":
-                    candidate = first.get("content")
-                    parts = candidate.get("parts") if isinstance(candidate, dict) else None
-                    try:
-                        if not isinstance(parts, list) or not parts or not all(
-                            isinstance(part, dict) and set(part) <= {"text", "thought", "thoughtSignature"}
-                            and type(part.get("thought", False)) is bool
-                            and isinstance(part.get("text", ""), str)
-                            and isinstance(part.get("thoughtSignature", ""), str)
-                            for part in parts
-                        ):
-                            raise ValueError("non-text candidate")
-                        output = "".join(part.get("text", "") for part in parts if part.get("thought") is not True)
-                        if not output.strip() or not isinstance(parse(output.encode("utf-8")), dict):
-                            raise ValueError("candidate is not a JSON object")
-                        content = output
-                    except (Refusal, ValueError, RecursionError):
-                        finish = "invalid_envelope"
-            usage = parsed.get("usageMetadata")
-            usage = usage if isinstance(usage, dict) else {}
-            p_tok = _extract_int_or_none(usage.get("promptTokenCount"))
-            c_tok = _extract_int_or_none(usage.get("candidatesTokenCount"))
-            tot_tok = _extract_int_or_none(usage.get("totalTokenCount"))
-            # Gemini reports thinking separately. Don't infer total from partial fields.
-            cost = None
         else:
             choices = parsed.get("choices")
             first = choices[0] if isinstance(choices, list) and choices else None
