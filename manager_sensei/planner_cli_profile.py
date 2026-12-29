@@ -8,15 +8,17 @@ from pathlib import Path
 import re
 import shutil
 import stat
-from typing import Any, Mapping
+from typing import Any, Mapping, NoReturn
 
 from .core import Refusal, require, sha
 
 
+_MUSE_PROTOCOL = "muse.cli.staged-jsonl.v1"
 _GEMINI_PROTOCOL = "gemini-headless-json/1"
 GEMINI_CLI_CREDENTIAL = "GEMINI_CLI_API_KEY"
 _CODEX_PROTOCOL = "codex-exec-jsonl/1"
 _CODEX_CLI_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
+_ADAPTERS = {"codex": _CODEX_PROTOCOL, "gemini-cli": _GEMINI_PROTOCOL}
 
 
 def require_native_model_id(model: str, provider: str) -> None:
@@ -64,7 +66,7 @@ class NativeCLIProfile:
 
     def public_summary(self) -> dict[str, Any]:
         return {
-            "adapter": _CODEX_PROTOCOL if self.provider == "codex" else _GEMINI_PROTOCOL,
+            "adapter": _ADAPTERS[self.provider],
             "executable_sha256": self.executable_sha256,
             "expected_version": self.version,
             "account_profile": (
@@ -76,7 +78,8 @@ class NativeCLIProfile:
             **({"reasoning_effort": self.effort} if self.effort else {}),
         }
 
-    def execution_binding(self) -> dict[str, Any]:
+    def route_binding(self) -> dict[str, Any]:
+        """Return identity data used to fingerprint the configured route."""
         return {**self.public_summary(),
                 "local_profile_sha256": sha([str(self.executable), str(self.account_home or "")])}
 
@@ -121,6 +124,22 @@ class NativeCLIProfile:
                 "unavailable_route",
                 "The selected Codex account profile contains instructions/skills. Select a dedicated account home.", 3)
         return resolved
+
+
+@dataclass(frozen=True)
+class HeldMuseCLIProfile:
+    """A fixture contract, never an executable or account binding."""
+
+    version: str
+    effort: str
+
+    def public_summary(self) -> dict[str, Any]:
+        return {"adapter": _MUSE_PROTOCOL, "expected_version": self.version,
+                "reasoning_effort": self.effort, "live_admission": "held", "account_profile": "not_admitted"}
+
+    def route_binding(self) -> dict[str, Any]:
+        """Return the held fixture binding with an explicit null local fingerprint."""
+        return {**self.public_summary(), "local_profile_sha256": None}
 
 
 def _resolve_executable(command: str, program: Any, env: Mapping[str, str]) -> Path:
@@ -229,3 +248,34 @@ def resolve_gemini_cli_profile(
         gemini_cli_credential(env)
     return NativeCLIProfile(executable, executable_digest(executable), version,
                             None, None, provider="gemini-cli", live_admission="held")
+
+
+def require_muse_cli_admission() -> NoReturn:
+    raise Refusal("provider_context_exclusion_unsupported",
+                  "Native Muse staged planning is fixture-only; no process was launched.", 3)
+
+
+def resolve_muse_cli_profile(
+    model: str, effective: dict[str, Any], _env: Mapping[str, str], *, require_credentials: bool,
+) -> HeldMuseCLIProfile:
+    require(os.name == "posix", "unavailable_route", "The native planner CLI adapter requires POSIX process support.", 3)
+    require_native_model_id(model, "Muse")
+    require(not ({"endpoint", "api_key_env", "allow_custom_endpoint", "max_output_tokens"} & effective.keys()),
+            "unsupported_route_option", "The native Muse fixture does not accept endpoint/key/token overrides.", 3)
+    options = effective.get("provider_options", {"muse": {}})
+    require(isinstance(options, dict) and set(options) == {"muse"} and isinstance(options["muse"], dict),
+            "invalid_route_option", "Native options for this stage must name only muse.", 3)
+    native = options["muse"]
+    require(set(native) <= {"protocol", "version", "reasoning_effort"}, "unsupported_route_option",
+            "The Muse fixture profile has an unsupported native option.", 3)
+    require(native.get("protocol") == _MUSE_PROTOCOL, "unavailable_route",
+            "Select the Muse staged-JSONL fixture protocol explicitly.", 3)
+    require("reasoning" in effective or "reasoning_effort" in native, "unavailable_route",
+            "Declare the Muse fixture reasoning effort explicitly.", 3)
+    effort = effective.get("reasoning", native.get("reasoning_effort"))
+    require(effort == "high" and native.get("reasoning_effort", effort) == effort,
+            "unsupported_route_option", "The Muse staged-JSONL fixture protocol requires explicit high effort.", 3)
+    version = configured_cli_version(native.get("version"), "Muse")
+    if require_credentials:
+        require_muse_cli_admission()
+    return HeldMuseCLIProfile(version, effort)
