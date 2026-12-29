@@ -19,6 +19,13 @@ _CODEX_MODEL_EFFORTS = {
 }
 
 
+def native_input(messages: list[dict[str, str]]) -> bytes:
+    """The exact single prompt sent through stdin, not an HTTP or shell envelope."""
+    return (messages[0]["content"].encode("utf-8") + b"\n\n"
+            + b"Use only the following input. Return exactly one JSON object, without tools.\n"
+            + messages[1]["content"].encode("utf-8") + b"\n")
+
+
 def executable_digest(path: Path) -> str:
     try:
         with path.open("rb") as source:

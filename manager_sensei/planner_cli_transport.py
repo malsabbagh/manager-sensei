@@ -13,16 +13,9 @@ import time
 from typing import Mapping
 
 from .core import Refusal, parse, require
-from .planner_cli_profile import executable_digest, parse_codex_version
+from .planner_cli_profile import executable_digest, native_input, parse_codex_version
 from .planner_contracts import ResolvedStageRoute
 from .planner_transport import HttpStageTransport, TransportResponse
-
-
-def native_input(messages: list[dict[str, str]]) -> bytes:
-    """The exact single prompt sent through stdin, not an HTTP or shell envelope."""
-    return (messages[0]["content"].encode("utf-8") + b"\n\n"
-            + b"Use only the following input. Return exactly one JSON object, without tools.\n"
-            + messages[1]["content"].encode("utf-8") + b"\n")
 
 
 @dataclass(frozen=True)
@@ -49,13 +42,15 @@ def _clean_process(proc: subprocess.Popen) -> bool:
                 except OSError:
                     pass
     finally:
-        if proc.stdin is not None:
-            proc.stdin.close()
-        if proc.stdout is not None:
-            proc.stdout.close()
+        for stream in (proc.stdin, proc.stdout):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    group_stopped = False
         try:
             proc.wait(timeout=1)
-        except subprocess.TimeoutExpired:
+        except (OSError, subprocess.TimeoutExpired):
             group_stopped = False
     return group_stopped
 
@@ -131,6 +126,7 @@ def _run(
         )
     except OSError as exc:
         raise Refusal("provider_transport_error", "The admitted planning CLI could not start.", 3) from exc
+    cleanup_confirmed = False
     try:
         result = _read_process(proc, payload=payload, deadline=deadline, cap=cap)
     except OSError as exc:

@@ -292,6 +292,18 @@ raise SystemExit(4 if state == 'nonzero' else 0)
                 self.assertEqual(len(result.raw), cap + 1 if reason == "response_byte_limit" else len(b"prefix\n"))
                 self.assertFalse(_native_result(result).evidence()["process_cleanup_confirmed"])
 
+    def test_unexpected_read_interruption_preserves_exception_and_reaps_process(self):
+        for failure in (AssertionError("read failure"), KeyboardInterrupt()):
+            with self.subTest(failure=type(failure).__name__), patch(
+                "manager_sensei.planner_cli_transport._read_process", side_effect=failure,
+            ), patch("manager_sensei.planner_cli_transport._clean_process", wraps=_clean_process) as cleanup:
+                with self.assertRaises(type(failure)) as error:
+                    _run([sys.executable, "-c", "import time; time.sleep(30)"], cwd=self.root,
+                         env={"PATH": os.defpath}, payload=b"", deadline=time.monotonic() + 5, cap=64)
+                self.assertIs(error.exception, failure)
+                cleanup.assert_called_once()
+                self.assertIsNotNone(cleanup.call_args.args[0].returncode)
+
     def test_workspace_timeout_holds_uncertain_native_call_without_resume_dispatch(self):
         with TemporaryDirectory(dir=self.root) as temp:
             base = Path(temp)

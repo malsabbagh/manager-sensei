@@ -31,6 +31,7 @@ from functools import partial
 from typing import Any, Protocol
 
 from .core import Refusal, canonical, require, sha
+from .planner_cli_profile import native_input
 from .planner_connection import connect_before_deadline
 from .planner_contracts import (
     OPENAI_FIRST_PARTY_ENDPOINT,
@@ -543,7 +544,6 @@ def invoke_stage_call(
         {"role": "user", "content": user_text},
     ]
     if route.cli_profile is not None:
-        from .planner_cli_transport import native_input
         wire_bytes = native_input(messages)
     else:
         wire_bytes = canonical(_build_request_body(route, messages))
