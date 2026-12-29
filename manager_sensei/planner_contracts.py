@@ -597,7 +597,7 @@ def resolve_planner_routes(
 
         effective, provenance = resolve_route_fields(
             "manager", logical_stages[stage], native_layers=layers,
-            repository_config=shared, env=active_env, invocation=invocation_route,
+            repository_config=shared, env=active_env, invocation=invocation_route, first_party_openai=True,
         )
         resolved[stage] = validate_effective_route(
             stage, effective, provenance, budget=budget, env=active_env,
@@ -641,6 +641,7 @@ def validate_effective_route(
     model = model.strip()
 
     if provider == "codex":
+        # A native process has no endpoint or API credential alias.
         profile = resolve_codex_profile(model, effective, active_env, require_credentials=require_credentials)
         timeout = effective.get("timeout_seconds", budget.stage_timeout_seconds)
         require(type(timeout) in (int, float) and timeout > 0, "invalid_planner_config",

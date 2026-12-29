@@ -21,7 +21,7 @@ from .rehearsal_limits import ProviderBudget, feedback_coverage
 _REHEARSAL_STAGES = {"stage2-coder": "REVIEWSENSEI_CLOUD_MODEL", "pilot-106-coder": "PILOT_106_MODEL"}
 # The pinned Review children and direct rehearsal bridges support these two
 # transports. This is capability validation, not a route/model default.
-_REHEARSAL_PROVIDERS = frozenset({"cloud-ollama", "openai-compatible", "openai"})
+_REHEARSAL_PROVIDERS = frozenset({"cloud-ollama", "openai-compatible"})
 
 
 @dataclass(frozen=True)

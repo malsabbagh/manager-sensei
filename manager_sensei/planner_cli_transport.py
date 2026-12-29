@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from dataclasses import replace
 from hashlib import sha256
-import json
 import os
 from pathlib import Path
 import selectors
@@ -13,10 +12,10 @@ from tempfile import TemporaryDirectory
 import time
 from typing import Mapping
 
-from .core import Refusal, require
+from .core import Refusal, parse, require
 from .planner_cli_profile import executable_digest, parse_codex_version
 from .planner_contracts import ResolvedStageRoute
-from .planner_transport import HttpStageTransport, TransportResponse, _extract_int_or_none
+from .planner_transport import HttpStageTransport, TransportResponse
 
 
 def native_input(messages: list[dict[str, str]]) -> bytes:
@@ -57,6 +56,8 @@ def _run(
                 if remaining <= 0:
                     return bytes(read), -1, "interrupted_cli_output"
                 for key, event in selector.select(timeout=remaining):
+                    if time.monotonic() >= deadline:
+                        return bytes(read), -1, "interrupted_cli_output"
                     if event & selectors.EVENT_READ:
                         try:
                             part = os.read(key.fd, min(65536, cap + 1 - len(read)))
@@ -72,6 +73,7 @@ def _run(
                         try:
                             written = os.write(key.fd, pending[:65536])
                         except BlockingIOError:
+                            time.sleep(max(0, min(0.001, deadline - time.monotonic())))
                             continue
                         except BrokenPipeError:
                             written = 0
@@ -86,17 +88,30 @@ def _run(
                 return bytes(read), -1, "interrupted_cli_output"
             return bytes(read), status, "cli_input_not_delivered" if pending else None
     finally:
-        # This group is created by Popen above, never inherited from Manager.
+        # Signal only an unfinished group, while the direct child is not
+        # reaped. On a normal exit the owned pipes are already drained.
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+            if proc.returncode is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except PermissionError:
+                    proc.kill()
+                    raise Refusal("provider_transport_error", "The CLI process group could not be stopped.", 3) from None
         finally:
             if proc.stdin is not None:
                 proc.stdin.close()
             if proc.stdout is not None:
                 proc.stdout.close()
-            proc.wait()
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired as exc:
+                raise Refusal("provider_transport_error", "CLI process cleanup could not be confirmed.", 3) from exc
+
+
+def _count(value) -> int | None:
+    return value if type(value) is int and value >= 0 else None
 
 
 def _codex_reply(raw: bytes, response: TransportResponse) -> TransportResponse:
@@ -106,7 +121,7 @@ def _codex_reply(raw: bytes, response: TransportResponse) -> TransportResponse:
     p_tok = c_tok = None
     try:
         for line in raw.splitlines():
-            event = json.loads(line)
+            event = parse(line)
             if not isinstance(event, dict) or state == "complete":
                 raise ValueError("invalid event")
             kind = event.get("type")
@@ -126,11 +141,11 @@ def _codex_reply(raw: bytes, response: TransportResponse) -> TransportResponse:
                 state = "complete"
                 usage = event.get("usage")
                 if isinstance(usage, dict):
-                    p_tok = _extract_int_or_none(usage.get("input_tokens"))
-                    c_tok = _extract_int_or_none(usage.get("output_tokens"))
+                    p_tok = _count(usage.get("input_tokens"))
+                    c_tok = _count(usage.get("output_tokens"))
             else:
                 raise ValueError("invalid lifecycle")
-    except (ValueError, UnicodeError, RecursionError):
+    except (Refusal, ValueError, UnicodeError, RecursionError):
         return replace(response, finish_reason="invalid_cli_envelope")
     if not raw.endswith(b"\n") or state != "complete" or not answer:
         return replace(response, finish_reason="incomplete_cli_turn")
@@ -206,4 +221,6 @@ class PlannerStageTransport:
                                         payload=native_input(messages), deadline=deadline, cap=max_response_bytes)
         result = TransportResponse("", len(raw), response_sha256=sha256(raw).hexdigest(),
                                    finish_reason=failure or ("cli_nonzero" if status else "invalid_cli_envelope"))
+        # A terminal frame does not prove a successful process if the
+        # executable also exits nonzero. Preserve the digest, not the answer.
         return result if failure or status else _codex_reply(raw, result)

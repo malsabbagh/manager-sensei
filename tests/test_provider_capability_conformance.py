@@ -45,6 +45,9 @@ class ProviderCapabilityConformance(unittest.TestCase):
                 if not is_chat or "endpoint_origin" in row:
                     pair["endpoint"] = profile["endpoint"]
                 if "endpoint_origin" in row and is_chat:
+                    # A custom origin tests the compatible adapter, not the
+                    # newly explicit first-party selector, which refuses the URL.
+                    pair["provider"] = "openai-compatible"
                     pair["endpoint"] = row["endpoint_origin"] + "/v1/chat/completions"
                 if "reasoning" in row:
                     pair["reasoning"] = row["reasoning"]

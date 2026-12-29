@@ -13,8 +13,11 @@ import unittest
 from unittest.mock import patch
 
 from manager_sensei.core import Refusal, canonical
-from manager_sensei.planner_contracts import OPENAI_FIRST_PARTY_ENDPOINT, resolve_stage_routes
-from manager_sensei.planner_transport import HttpStageTransport, _build_request_body
+from manager_sensei.llm_routing import resolve_route_fields
+from manager_sensei.planner_contracts import OPENAI_FIRST_PARTY_ENDPOINT, PlannerBudget, resolve_stage_routes
+from manager_sensei.planner_transport import HttpStageTransport, _build_request_body, invoke_stage_call
+from manager_sensei.planner_cli_transport import PlannerStageTransport
+from manager_sensei.privacy_sanitizer import SanitizerSession
 from native_planner_fixture import source_cli_env
 from test_planner_orchestrator import _arch, _delivery, _pm_brief, _request
 from test_workspace_planner_attempts import _cli, _fixture
@@ -48,6 +51,14 @@ class DirectPlanningRoutes(unittest.TestCase):
                 resolve_stage_routes({"default": {"provider": "openai", "model": "gpt-6.2-sol", **override}},
                                      require_credentials=False, repository_config={}, env={})
             self.assertEqual(error.exception.code, "unavailable_route")
+
+    def test_unrelated_consumer_keeps_legacy_openai_normalization(self):
+        for tool in ("code", "qa", "review", "manager"):
+            with self.subTest(tool=tool):
+                route, _ = resolve_route_fields(tool, "external", native_layers=[("old", {
+                    "provider": "openai", "model": "fixture",
+                })], repository_config={}, env={})
+                self.assertEqual(route["provider"], "openai-compatible")
 
     def test_gemini_native_generate_content_envelope_and_usage(self):
         model = "gemini-3.8-flash"
@@ -236,6 +247,27 @@ raise SystemExit(4 if state == 'nonzero' else 0)
                 self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
                 self.assertEqual(result["error"]["code"], reason, r.stdout)
                 self.assertEqual(len(self.counting_log()), sent)
+
+    def test_failed_cli_preflight_spends_no_budget_and_writes_no_send_marker(self):
+        route = resolve_stage_routes(self.config, repository_config={}, env={"PATH": os.defpath})["product"]
+        expected = {"calls": 0, "bytes": 0, "attempts": []}
+
+        def unexpected_dispatch(*_):
+            self.fail("a preflight error reserved a model dispatch")
+
+        budget = PlannerBudget(before_dispatch=unexpected_dispatch)
+        self.driver_state.write_text("wrong-version")
+        with self.assertRaises(Refusal) as error:
+            invoke_stage_call(
+                stage="product", route=route, budget=budget, sanitizer=SanitizerSession(),
+                transport=PlannerStageTransport(env={"PATH": os.defpath}), system_prompt="Synthetic planner",
+                prompt_version="fixture", envelope={"payload": {}}, projected_fields=[],
+                projected_fields_digest="fixture", operation_id="fixture",
+            )
+        self.assertEqual(error.exception.code, "unavailable_route")
+        self.assertEqual({"calls": budget.calls_used, "bytes": budget.bytes_sent,
+                          "attempts": budget.attempts}, expected)
+        self.assertEqual(self.counting_log(), [])
 
     def test_workspace_restart_does_not_repeat_confirmed_or_uncertain_codex_call(self):
         for mode, hold in (("after_durable_result", False), ("response_not_committed", True)):
