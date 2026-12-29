@@ -236,6 +236,7 @@ def resolve_route_fields(
     env: Mapping[str, str] | None = None,
     legacy_stage_model: str | None = None,
     legacy_stage_provider: str | None = None,
+    first_party_openai: bool = False,
 ) -> tuple[dict[str, Any], dict[str, str]]:
     """Apply one precedence lattice, with provider changes invalidating inherited routes."""
     require(tool in _TOOLS, "invalid_route_stage", "Unknown routing tool.", 3)
@@ -263,7 +264,7 @@ def resolve_route_fields(
         for key in OPERATION_KEYS:
             if key in layer:
                 validate_operation(key, layer[key], label)
-        if layer.get("provider") == "openai":
+        if not first_party_openai and layer.get("provider") == "openai":
             layer = {**layer, "provider": "openai-compatible"}
         provider_changed = "provider" in layer and layer["provider"] != route.get("provider")
         endpoint_changed = "endpoint" in layer and layer["endpoint"] != route.get("endpoint")

@@ -345,3 +345,72 @@ workflow identity. Existing pinned Review rehearsal child versions fail closed
 if asked to forward these settings; prefer a Manager-scoped override instead
 of a global reasoning setting in those rehearsals. Direct Manager planner/coder
 transport is separate from those children.
+
+### First-party OpenAI and native Codex planner routes
+
+Select `openai` in planner JSON, an overlay, `.sensei.yml`, route environment
+variables, or `--llm-provider openai` when you mean the first-party OpenAI
+Chat Completions API. It stays `openai` in explain and requested route receipts,
+uses `OPENAI_API_KEY`, and is bound to
+`https://api.openai.com/v1/chat/completions`. It rejects an alternate credential,
+endpoint, or Responses protocol. Legacy `openai-compatible` portable
+configurations without a URL keep the existing first-party Chat default;
+native compatible configurations still require a URL. Existing legacy
+configurations do not silently change their provider identity.
+
+Use `codex` for the native account-backed planner CLI. This example uses
+synthetic model and version values. Configure the model that your account
+supports and the local executable version qualified for the adapter.
+
+```json
+{
+  "default": {
+    "provider": "codex",
+    "model": "fixture-codex-primary",
+    "reasoning": "high",
+    "provider_options": {
+      "codex": {
+        "executable": "/absolute/path/to/codex",
+        "protocol": "codex-exec-jsonl/1",
+        "version": "41.2.3",
+        "reasoning_efforts": ["medium", "high"],
+        "account_home": "/absolute/path/to/dedicated-existing-codex-home"
+      }
+    }
+  }
+}
+```
+
+The POSIX adapter requires an explicit `protocol` and compatible CLI `version`
+in the profile. Set `reasoning_efforts` to the supported levels for that model
+and executable when requesting `reasoning` or `reasoning_effort`. Each entry in
+`stages` or a persona overlay can select its own provider, model and profile.
+When a stage changes models, give that stage its provider options as well so
+it has its own compatibility declaration. Explain checks the declaration
+locally. It cannot establish account access to the model.
+
+The executable resolves on `PATH` if omitted. Set `account_home` or
+`CODEX_HOME` explicitly. The account home must already have a ChatGPT login and be dedicated
+to this work (no global planning instructions or operator-installed skills).
+`plan-explain --planner-config config.json --json` launches nothing and
+reports the exact selected adapter/binary digest and expected version.
+Native attempt receipts record the profile and selected reasoning effort.
+The [planner output schema](../schemas/planner-v1.schema.json) covers the
+workflow, run receipts, and individual stage receipts.
+`--check-credentials` also checks the local account-home prerequisites, not
+online entitlement. Actual planning verifies binary, version and login status
+before reserving the first inference dispatch. It uses a fresh working
+directory, ephemeral one-turn process, bounded stdin/JSONL capture and the
+same validated stage outputs, usage, restart and replay journal as HTTP.
+A missing native profile, unsupported version/model/effort, unexpected tool
+event, incomplete turn, or uncertain response holds; it cannot fall back to
+HTTP. The pinned event stream does not attest served model identity, so
+observed identity stays unknown when the protocol does not report it.
+
+To reproduce the native transport, API codec, zero-call replay and cold
+restart controls offline, run `python -m unittest discover -s tests -p
+test_native_planning_routes.py` from the source root. Set
+`MANAGER_SENSEI_CLI=/absolute/path/to/venv/bin/manager-sensei` to exercise the
+installed wheel. These tests never sign in or invoke real inference. Live
+qualification and account availability remain separate from this fixture evidence.
+The Gemini API, Gemini CLI, and native Muse are not part of this slice.

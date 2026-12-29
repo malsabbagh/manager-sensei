@@ -31,6 +31,7 @@ from functools import partial
 from typing import Any, Protocol
 
 from .core import Refusal, canonical, require, sha
+from .planner_cli_profile import native_input
 from .planner_connection import connect_before_deadline
 from .planner_contracts import (
     OPENAI_FIRST_PARTY_ENDPOINT,
@@ -60,6 +61,7 @@ class TransportResponse:
     cost_usd: float | None = None
     finish_reason: str = "not_reported"
     response_sha256: str | None = None
+    process_cleanup_confirmed: bool | None = None
 
     def completion(self) -> str:
         if self.finish_reason not in ("stop", "not_reported"):
@@ -78,8 +80,11 @@ class TransportResponse:
             "response_bytes": self.response_bytes,
             "response_sha256": self.response_sha256 or hashlib.sha256(self.text.encode("utf-8")).hexdigest(),
             "response_is_prefix": self.finish_reason in (
-                "response_byte_limit", "incomplete_http_body", "interrupted_http_body",
+                "response_byte_limit", "incomplete_http_body", "interrupted_http_body", "interrupted_cli_output",
+                "cli_input_not_delivered",
             ),
+            **({"process_cleanup_confirmed": self.process_cleanup_confirmed}
+               if self.process_cleanup_confirmed is not None else {}),
             "usage": {"prompt_tokens": self.prompt_tokens, "completion_tokens": self.completion_tokens,
                       "total_tokens": self.total_tokens, "cost_usd": self.cost_usd},
         }
@@ -122,7 +127,7 @@ def _build_request_body(route: ResolvedStageRoute, messages: list[dict[str, str]
         "messages": messages,
         "response_format": {"type": "json_object"},
     }
-    if route.provider != "openai-compatible" or route.endpoint != OPENAI_FIRST_PARTY_ENDPOINT:
+    if route.provider not in ("openai", "openai-compatible") or route.endpoint != OPENAI_FIRST_PARTY_ENDPOINT:
         body["temperature"] = 0
     # First-party OpenAI shares one configured route with reasoning models
     # that reject temperature overrides. This transport has a bounded
@@ -502,7 +507,10 @@ def invoke_stage_call(
         {"role": "system", "content": str(sanitized_packet["system_prompt"])},
         {"role": "user", "content": user_text},
     ]
-    wire_bytes = canonical(_build_request_body(route, messages))
+    if route.cli_profile is not None:
+        wire_bytes = native_input(messages)
+    else:
+        wire_bytes = canonical(_build_request_body(route, messages))
     request_bytes = len(wire_bytes)
 
     # Compute durable evidence before reserving the send. The HTTP adapter
@@ -516,6 +524,12 @@ def invoke_stage_call(
         "reserved_response_bytes": budget.max_response_bytes,
         "finish_reason": "unknown", "elapsed_seconds": 0.0,
     }
+    if route.cli_profile is not None:
+        evidence["native_cli_profile"] = route.cli_profile.public_summary()
+    preflight = getattr(transport, "preflight", None)
+    if route.cli_profile is not None and preflight is not None:
+        budget.check_before_call(request_bytes=request_bytes)
+        preflight(route, deadline=time.monotonic() + min(route.timeout_seconds, budget.remaining_seconds))
     window = budget.begin_dispatch(request_bytes=request_bytes, timeout_seconds=route.timeout_seconds)
     started = window.started
     timeout = window.deadline - started

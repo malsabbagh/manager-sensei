@@ -74,7 +74,8 @@ from .planner_stages import (
     validate_delivery_plan,
     validate_product_brief,
 )
-from .planner_transport import HttpStageTransport, StageTransport
+from .planner_cli_transport import PlannerStageTransport
+from .planner_transport import StageTransport
 from .privacy_sanitizer import SanitizerSession
 from .workspace_planner_journal import PlannerAttemptJournal
 
@@ -1068,7 +1069,7 @@ def run_model_planner(
         norm["oracle_sha256"] = sha({"oracle": norm.get("oracle_ref") or "initiative"})
 
     sanitizer = SanitizerSession()
-    active_transport: StageTransport = HttpStageTransport(env=env) if transport is None else transport
+    active_transport: StageTransport = PlannerStageTransport(env=env) if transport is None else transport
     advice_stage_ids = tuple(st.stage_id for st in workflow.stages if st.kind == ADVICE_KIND)
     stage_decisions, untargeted_clarifications, has_clarifications = _prepare_stage_clarifications(
         clarifications, prior_draft, extra_stages=advice_stage_ids

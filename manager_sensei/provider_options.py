@@ -71,7 +71,7 @@ def resolve_route_options(
     """Select options with a closed, known wire mapping; absence is not 'off'."""
     catalog, catalog_sha = _packaged_data("capabilities.json")
     profile = catalog["profiles"][_OPENAI_CHAT]
-    is_match = provider == "openai-compatible" and endpoint == profile["endpoint"]
+    is_match = provider in ("openai", "openai-compatible") and endpoint == profile["endpoint"]
     capability = next((row for row in catalog["models"]
                        if row["model"] == model and row["profile"] == _OPENAI_CHAT), None) if is_match else None
     if reasoning is None and provider_options is None and max_output_tokens is None:

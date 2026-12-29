@@ -830,6 +830,10 @@ def explain_planner_workflow(
         "dependency_edges": {s.stage_id: list(s.dependencies) for s in wf.stages},
         "routes": {s.stage_id: s.route.public_summary() for s in wf.stages},
         "route_sources": {s.stage_id: dict(s.route.route_sources) for s in wf.stages},
+        **({"native_cli_profiles": native} if (native := {
+            s.stage_id: s.route.cli_profile.public_summary()
+            for s in wf.stages if s.route.cli_profile is not None
+        }) else {}),
         "route_options": {s.stage_id: opts for s in wf.stages if (opts := s.route.options.public_summary())},
         "discarded_route_options": {s.stage_id: dict(s.route.discarded_route_options)
                                     for s in wf.stages if s.route.discarded_route_options},
