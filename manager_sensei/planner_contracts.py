@@ -20,7 +20,9 @@ from .llm_routing import (
     OPERATION_KEYS, load_repository_config, resolve_call_pool, resolve_route_fields,
     validate_registered_stage_overrides,
 )
-from .planner_cli_profile import NativeCLIProfile, resolve_codex_profile, resolve_gemini_cli_profile
+from .planner_cli_profile import (
+    HeldMuseCLIProfile, NativeCLIProfile, resolve_codex_profile, resolve_gemini_cli_profile, resolve_muse_cli_profile,
+)
 from .provider_options import RouteOptions, first_party_responses_endpoint, resolve_route_options
 
 PLANNER_CONFIG_SCHEMA = "sensei.manager.planner-config/1.0"
@@ -126,6 +128,15 @@ SUPPORTED_PROVIDERS: dict[str, dict[str, Any]] = {
         "requires_api_key": False,
         "requires_explicit_endpoint": False,
     },
+    # Recognized for held fixture configuration. The native resolver and
+    # transport enforce launch admission independently of this metadata.
+    "muse": {
+        "protocol": "muse-staged-jsonl",
+        "default_endpoint": None,
+        "default_api_key_env": None,
+        "requires_api_key": False,
+        "requires_explicit_endpoint": False,
+    },
     "codex": {
         "protocol": "codex-jsonl",
         "default_endpoint": None,
@@ -201,7 +212,7 @@ class ResolvedStageRoute:
     run_max_calls: int | None = None
     max_calls: int | None = None
     max_retries: int | None = None
-    cli_profile: NativeCLIProfile | None = field(default=None, repr=False)
+    cli_profile: NativeCLIProfile | HeldMuseCLIProfile | None = field(default=None, repr=False)
     # Per-attempt monotonic time. Excluded from durable configuration identity.
     dispatch_deadline: float | None = field(default=None, repr=False, compare=False)
 
@@ -238,7 +249,7 @@ class ResolvedStageRoute:
             "model": self.model, "protocol": self.protocol, "endpoint": self.endpoint,
             "options": self.options.public_summary(), "budget": budget.policy(),
             "operations": {k: v["effective"] for k, v in self.operations(budget).items()},
-            **({"native_cli": self.cli_profile.execution_binding()} if self.cli_profile else {}),
+            **({"native_cli": self.cli_profile.route_binding()} if self.cli_profile else {}),
         })
 
     def public_summary(self) -> dict[str, str]:
@@ -638,10 +649,11 @@ def validate_effective_route(
     )
     model = model.strip()
 
-    if provider in ("codex", "gemini-cli"):
+    native_profiles = {"codex": resolve_codex_profile, "gemini-cli": resolve_gemini_cli_profile,
+                       "muse": resolve_muse_cli_profile}
+    if provider in native_profiles:
         # A native process has no endpoint or API credential alias.
-        resolve_profile = resolve_codex_profile if provider == "codex" else resolve_gemini_cli_profile
-        profile = resolve_profile(model, effective, active_env, require_credentials=require_credentials)
+        profile = native_profiles[provider](model, effective, active_env, require_credentials=require_credentials)
         timeout = effective.get("timeout_seconds", budget.stage_timeout_seconds)
         require(type(timeout) in (int, float) and timeout > 0, "invalid_planner_config",
                 f"Invalid timeout_seconds for stage {stage!r}.", 2)

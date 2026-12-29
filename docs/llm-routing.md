@@ -456,3 +456,22 @@ one request in the identified primary row. An identity mismatch, a missing
 primary row or a primary retry holds the stage and retains aggregate usage.
 Live admission needs an independently qualified source for the served model.
 [Gemini headless output](https://geminicli.com/docs/cli/headless/), [Gemini model routing](https://geminicli.com/docs/cli/model-routing/)
+
+### Held native Muse profile
+
+For a `muse` stage, specify its model ID, `reasoning: high`, and
+`provider_options.muse.protocol: muse.cli.staged-jsonl.v1`. Declare the
+expected CLI release in `provider_options.muse.version` using
+`major.minor.patch`. The model and release are configuration values. Copy
+the capability options into a stage override when selecting a different
+model for that stage. `plan-explain` reports the selected model, declared
+version, fixture dialect and `live_admission: held` without finding,
+reading or running a CLI. This profile accepts no executable or account
+binding.
+The production entry point and credential check stop before any process launch
+with `provider_context_exclusion_unsupported`. No account or provider fallback
+is attempted. The test-only codec requires a session/run link at sequence 1
+and one matching terminal JSON result at sequence 2. A counted synthetic
+process exercises four typed planning roles, zero-call replay and a model
+change that dispatches only the affected stage. Serving identity, token use
+and cost stay unknown because the fixture cannot attest them.

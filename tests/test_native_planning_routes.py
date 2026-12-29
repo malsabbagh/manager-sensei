@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 from collections import Counter
+from contextlib import redirect_stdout
 from copy import deepcopy
 from dataclasses import replace
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -14,13 +16,16 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from manager_sensei.cli import main
 from manager_sensei.core import Refusal
 from manager_sensei.llm_routing import resolve_route_fields
-from manager_sensei.planner_cli_profile import native_input
+from manager_sensei.planner_cli_profile import native_input, resolve_muse_cli_profile
 from manager_sensei.planner_contracts import OPENAI_FIRST_PARTY_ENDPOINT, PlannerBudget, resolve_stage_routes
 from manager_sensei.planner_transport import _build_request_body, invoke_stage_call
 from manager_sensei.planner_cli_transport import PlannerStageTransport, _clean_process, _native_result, _run
 from manager_sensei.planner_gemini_cli import prepare_gemini_home
+from manager_sensei.planner_muse_cli import decode_muse_fixture
+from manager_sensei.planner_orchestrator import run_model_planner
 from manager_sensei.privacy_sanitizer import SanitizerSession
 from native_planner_fixture import source_cli_env
 from test_planner_orchestrator import _arch, _delivery, _pm_brief, _request
@@ -31,6 +36,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CODEX_FIXTURE_VERSION = "41.2.3"
 CODEX_FIXTURE_MODEL = "fixture-codex-primary"
 CODEX_FIXTURE_ALTERNATE = "fixture-codex-alternate"
+MUSE_FIXTURE_PROFILE = {"protocol": "muse.cli.staged-jsonl.v1", "version": "1.4.10"}
 
 
 class DirectPlanningRoutes(unittest.TestCase):
@@ -588,6 +594,197 @@ print(json.dumps(value))
         self.assertEqual({"calls": budget.calls_used, "bytes": budget.bytes_sent,
                           "attempts": budget.attempts}, expected)
         self.assertEqual(self.counting_log(), [])
+
+    def test_muse_profile_requires_fixture_options_without_executable_or_account(self):
+        model = "muse-fixture-alpha"
+        options = {"reasoning": "high", "provider_options": {"muse": MUSE_FIXTURE_PROFILE}}
+        alternate = {"provider_options": {"muse": {**MUSE_FIXTURE_PROFILE, "version": "2.7.3"}}}
+        config = {"provider": "muse", "model": model, **options}
+        routes = [resolve_stage_routes({"default": {**config, **overrides}},
+                                       env={}, repository_config={}, require_credentials=False)["product"]
+                  for overrides in ({}, {"model": "muse-fixture-beta"}, alternate)]
+        self.assertEqual(routes[0].cli_profile.route_binding(), {
+            "adapter": "muse.cli.staged-jsonl.v1", "expected_version": "1.4.10", "reasoning_effort": "high",
+            "live_admission": "held", "account_profile": "not_admitted", "local_profile_sha256": None,
+        })
+        self.assertEqual(routes[2].cli_profile.public_summary()["expected_version"], "2.7.3")
+        self.assertEqual(len({route.execution_sha256(PlannerBudget()) for route in routes}), 3)
+
+        for settings, code in (
+            ({"reasoning": "high"}, "unavailable_route"),
+            ({"provider_options": {"muse": MUSE_FIXTURE_PROFILE}}, "unavailable_route"),
+            ({**options, "provider_options": {"codex": {}}}, "invalid_route_option"),
+            ({**options, "provider_options": []}, "invalid_route_option"),
+            ({**options, "provider_options": {"muse": {"protocol": MUSE_FIXTURE_PROFILE["protocol"]}}},
+             "unavailable_route"),
+            ({**options, "endpoint": "https://example.com/"}, "unsupported_route_option"),
+            ({**options, "reasoning": "max"}, "unsupported_route_option"),
+        ):
+            with self.subTest(settings=settings), self.assertRaises(Refusal) as refused:
+                resolve_muse_cli_profile(model, settings, {}, require_credentials=False)
+            self.assertEqual(refused.exception.code, code)
+        for setting, value, code in (
+            ("executable", "/fixture/muse", "unsupported_route_option"),
+            ("reasoning_effort", "low", "unsupported_route_option"),
+            ("version", "unknown", "unavailable_route"),
+            ("protocol", "different-dialect", "unavailable_route"),
+        ):
+            with self.subTest(setting=setting), self.assertRaises(Refusal) as refused:
+                resolve_muse_cli_profile(model, {**options, "provider_options": {
+                    "muse": {**MUSE_FIXTURE_PROFILE, setting: value},
+                }}, {}, require_credentials=False)
+            self.assertEqual(refused.exception.code, code)
+        self.write("config.json", {"default": {"provider": "muse", **options}})
+        run, missing_model = self.cli("plan-explain", "--planner-config", str(self.config_path))
+        self.assertEqual(run.returncode, 3, run.stdout + run.stderr)
+        self.assertEqual(missing_model["error"]["code"], "unavailable_route")
+
+    def test_muse_held_entrypoint_and_four_role_fixture_replay(self):
+        model = "muse-fixture-alpha"
+        replacement = "muse-fixture-beta"
+        muse = self.root / "muse-fixture"
+        calls_file = self.root / "muse-calls"
+        muse.write_text(f"#!{sys.executable}\n" + f"""
+import json, pathlib, sys
+session_id, model, effort = sys.argv[1:]
+assert effort == 'high'
+packet = json.loads(sys.stdin.read().split('without tools.\\n', 1)[1])
+stage = packet['envelope']['stage']
+with open({str(calls_file)!r}, 'a') as log:
+    log.write(stage + ' ' + model + '\\n')
+response = json.loads(pathlib.Path({str(self.root / 'responses.json')!r}).read_text())[stage]
+mode = pathlib.Path({str(self.driver_state)!r}).read_text()
+stream = {{'kind': 'session', 'id': session_id}}
+run = {{'kind': 'run', 'id': 'fixture-run'}}
+terminal = {{'kind': 'run_terminal', 'terminal': 'completed',
+             'run_stream': run if mode != 'other-run' else {{'kind': 'run', 'id': 'other'}},
+             'text': json.dumps(response) if mode != 'invalid-body' else '{{"a":1,"a":2}}'}}
+if mode == 'other-model':
+    terminal['model'] = 'unselected-model'
+if mode == 'matching-model':
+    terminal['model'] = model
+linked = (1, 'session.run.linked', {{'run_stream': run}})
+completed = (3 if mode == 'wrong-sequence' else 2, 'run.terminal.completed', terminal)
+frames = [(1, completed[1], terminal), (2, linked[1], linked[2])] if mode == 'terminal-first' else [linked, completed]
+for seq, kind, payload in frames:
+    if seq == 2 and mode == 'incomplete':
+        break
+    print(json.dumps({{'schema_version': 1, 'stream': stream, 'sequence': seq,
+                       'payload_type': kind, 'payload': payload}}))
+if mode == 'extra-frame':
+    print(json.dumps({{'schema_version': 1, 'stream': stream, 'sequence': 3,
+                       'payload_type': 'run.output.delta', 'payload': {{'run_stream': run}}}}))
+""")
+        muse.chmod(0o755)
+        route = {"provider": "muse", "model": model, "reasoning": "high",
+                 "provider_options": {"muse": MUSE_FIXTURE_PROFILE}}
+        config = {"default": route, "stages": {"tech_lead": route.copy()}}
+        overlay = _specialist_overlay(route=route)
+        self.write("config.json", config)
+        overlay_path = self.write("muse-overlay.json", overlay)
+        run, explain = self.cli("plan-explain", "--planner-config", str(self.config_path),
+                                "--persona-overlay", str(overlay_path))
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        profiles = explain["data"]["native_cli_profiles"]
+        self.assertEqual(set(profiles), {"product", "architect", "integration_specialist", "tech_lead"})
+        for profile in profiles.values():
+            self.assertEqual(profile["adapter"], "muse.cli.staged-jsonl.v1")
+            self.assertEqual(profile["live_admission"], "held")
+            self.assertEqual(profile["expected_version"], MUSE_FIXTURE_PROFILE["version"])
+            self.assertNotIn("executable_sha256", profile)
+        run, held = self.cli("plan-explain", "--planner-config", str(self.config_path),
+                             "--persona-overlay", str(overlay_path), "--check-credentials")
+        self.assertEqual(run.returncode, 3, run.stdout + run.stderr)
+        self.assertEqual(held["error"]["code"], "provider_context_exclusion_unsupported")
+        run, held = self.plan("--persona-overlay", str(overlay_path))
+        self.assertEqual(run.returncode, 3, run.stdout + run.stderr)
+        self.assertEqual(held["error"]["code"], "provider_context_exclusion_unsupported")
+        self.assertFalse(calls_file.exists())
+
+        env = {"PATH": os.defpath, "HOME": str(self.root)}
+        endings = []
+
+        class CountedFixtureTransport:
+            def call(_, route, messages, *, max_response_bytes):
+                # This test seam has exactly one synthetic executable, no
+                # API transport and no access to native account credentials.
+                self.assertEqual(route.provider, "muse")
+                capture = _run([str(muse), "fixture-session", route.model, route.cli_profile.effort],
+                               cwd=self.root, env=env, payload=native_input(messages),
+                               deadline=route.dispatch_deadline, cap=max_response_bytes)
+                result = _native_result(capture)
+                decoded = result if capture.failure or capture.status else decode_muse_fixture(
+                    capture.raw, session_id="fixture-session", expected_model=route.model, result=result,
+                )
+                endings.append(decoded.finish_reason)
+                return decoded
+
+        def model_plan(request, **kwargs):
+            return run_model_planner(request, **kwargs, env=env, transport=CountedFixtureTransport())
+
+        def fixture_plan(*options):
+            with redirect_stdout(StringIO()) as stdout, patch(
+                "manager_sensei.planner_orchestrator.run_model_planner", side_effect=model_plan,
+            ):
+                rc = main(["initiative", "plan", "--proposal-source", "model", "--json",
+                           "--input", str(self.input), "--planner-config", str(self.config_path),
+                           "--persona-overlay", str(overlay_path), "--trusted-profiles",
+                           str(ROOT / "examples/initiative/trusted-profiles.json"), *options])
+            return rc, json.loads(stdout.getvalue())
+
+        self.enterContext(patch("manager_sensei.planner_contracts.load_repository_config", return_value={}))
+        receipt_path = self.root / "muse-receipt.json"
+        rc, result = fixture_plan("--plan-receipt-out", str(receipt_path))
+        self.assertEqual(rc, 0, result)
+        planned = result["data"]
+        self.assertEqual(json.loads(receipt_path.read_text()), planned["receipt"])
+        self.assertEqual(planned["receipt"]["calls_made"], 4)
+        calls = [f"{stage} {model}" for stage in ("product", "architect", "integration_specialist", "tech_lead")]
+        self.assertEqual(calls_file.read_text().splitlines(), calls)
+        for receipt in planned["receipt"]["stage_receipts"]:
+            self.assertEqual(receipt["requested_route"], {"provider": "muse", "model": model})
+            self.assertIsNone(receipt["observed_route"])
+            self.assertTrue(all(value is None for value in receipt["usage"].values()))
+        prior_path = self.write("muse-prior.json", planned["draft"])
+        rc, result = fixture_plan("--prior-draft", str(prior_path))
+        self.assertEqual(rc, 0, result)
+        replay = result["data"]
+        self.assertEqual(replay["receipt"]["calls_made"], 0)
+        self.assertEqual(replay["effective_plan_digest"], planned["effective_plan_digest"])
+        self.assertEqual(calls_file.read_text().splitlines(), calls)
+
+        config["stages"]["tech_lead"]["model"] = replacement
+        self.write("config.json", config)
+        rc, result = fixture_plan("--prior-draft", str(prior_path))
+        self.assertEqual(rc, 3, result)
+        self.assertEqual(result["error"]["code"], "planner_replay_context_changed")
+        self.assertEqual(calls_file.read_text().splitlines(), calls)
+        self.driver_state.write_text("matching-model")
+        rc, result = fixture_plan("--prior-draft", str(prior_path), "--replan-changed-stages")
+        self.assertEqual(rc, 0, result)
+        changed = result["data"]
+        self.assertEqual(changed["receipt"]["calls_made"], 1)
+        self.assertEqual(calls_file.read_text().splitlines(), [*calls, f"tech_lead {replacement}"])
+        self.assertEqual(changed["receipt"]["stage_receipts"][0]["requested_route"],
+                         {"provider": "muse", "model": replacement})
+        self.assertIsNone(changed["receipt"]["stage_receipts"][0]["observed_route"])
+        for stage in ("product", "architect", "integration_specialist"):
+            self.assertEqual(changed["draft"]["stages"][stage], planned["draft"]["stages"][stage])
+        self.assertEqual(json.loads(receipt_path.read_text()), planned["receipt"])
+
+        expected_failures = {"incomplete": "incomplete_cli_turn", "wrong-sequence": "invalid_cli_sequence",
+                             "other-run": "invalid_cli_envelope", "other-model": "invalid_cli_envelope",
+                             "extra-frame": "invalid_cli_envelope", "invalid-body": "invalid_cli_envelope",
+                             "terminal-first": "invalid_cli_envelope"}
+        for mode, reason in expected_failures.items():
+            with self.subTest(mode=mode):
+                self.driver_state.write_text(mode)
+                calls_file.unlink()
+                rc, result = fixture_plan()
+                self.assertEqual(rc, 3, result)
+                self.assertEqual(result["error"]["code"], "incomplete_stage_output")
+                self.assertEqual(calls_file.read_text().splitlines(), [f"product {model}"])
+                self.assertEqual(endings[-1], reason)
 
     def test_size_and_deadline_evidence_survive_unconfirmed_cleanup(self):
         # Reap the real fixture to avoid a process leak, then simulate the

@@ -23,7 +23,10 @@ existing HTTP routes and approval contracts are unchanged. No live
 provider or release qualification follows from these fixtures. The native
 Gemini CLI 0.74.1 profile has offline headless proof (selected model, one
 request, zero tools) and independent quota failure controls, but is held
-before production launch. Direct Gemini API and native Muse are separate #164 work.
+before production launch. The held Muse staged-JSONL fixture checks all four
+planning roles, incomplete and mismatched output, zero-call replay and a
+single configured stage model change.
+Actual Muse launch and the direct Gemini API remain held under #164.
 
 ## Exact initiative recovery (#123 and #125)
 

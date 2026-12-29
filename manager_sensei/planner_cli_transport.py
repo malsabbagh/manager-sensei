@@ -15,8 +15,8 @@ from typing import Mapping
 from . import planner_cli_profile
 from .core import Refusal, parse, require
 from .planner_cli_profile import (
-    executable_digest, gemini_cli_credential, native_input,
-    parse_codex_version, require_native_model_id,
+    HeldMuseCLIProfile, NativeCLIProfile, executable_digest, gemini_cli_credential,
+    native_input, parse_codex_version, require_native_model_id,
 )
 from .planner_contracts import ResolvedStageRoute
 from .planner_gemini_cli import gemini_reply, prepare_gemini_home
@@ -227,6 +227,8 @@ class PlannerStageTransport:
         profile = route.cli_profile
         if profile is None:
             return
+        if isinstance(profile, HeldMuseCLIProfile):
+            planner_cli_profile.require_muse_cli_admission()
         require(profile.provider in ("codex", "gemini-cli"), "unavailable_route",
                 "Unsupported native planner CLI provider.", 3)
         require_native_model_id(route.model, profile.provider)
@@ -270,6 +272,8 @@ class PlannerStageTransport:
         profile = route.cli_profile
         if profile is None:
             return self._http.call(route, messages, max_response_bytes=max_response_bytes)
+        if isinstance(profile, HeldMuseCLIProfile):
+            planner_cli_profile.require_muse_cli_admission()
         require(profile.provider in ("codex", "gemini-cli"), "unavailable_route",
                 "Unsupported native planner CLI provider.", 3)
         require_native_model_id(route.model, profile.provider)
@@ -310,7 +314,8 @@ class PlannerStageTransport:
         self, route: ResolvedStageRoute, messages: list[dict[str, str]], *, deadline: float, cap: int,
     ) -> TransportResponse:
         profile = route.cli_profile
-        assert profile is not None and profile.provider == "gemini-cli"
+        require(isinstance(profile, NativeCLIProfile) and profile.provider == "gemini-cli",
+                "unavailable_route", "Unsupported native planner CLI provider.", 3)
         if profile.live_admission == "held":
             planner_cli_profile.require_gemini_cli_admission()
         require_native_model_id(route.model, profile.provider)
