@@ -346,7 +346,7 @@ if asked to forward these settings; prefer a Manager-scoped override instead
 of a global reasoning setting in those rehearsals. Direct Manager planner/coder
 transport is separate from those children.
 
-### First-party OpenAI and native Codex planner routes
+### First-party OpenAI, Gemini and native Codex planner routes
 
 Select `openai` in planner JSON, an overlay, `.sensei.yml`, route environment
 variables, or `--llm-provider openai` when you mean the first-party OpenAI
@@ -357,6 +357,15 @@ endpoint, or Responses protocol. Legacy `openai-compatible` portable
 configurations without a URL keep the existing first-party Chat default;
 native compatible configurations still require a URL. Existing legacy
 configurations do not silently change their provider identity.
+
+Use `gemini` with a concrete Gemini model ID such as `gemini-3.8-flash` for the
+first-party Gemini GenerateContent API. Manager sends the projected request as
+single-turn JSON, using the provider's fixed HTTPS endpoint and
+`GEMINI_API_KEY` as `x-goog-api-key`. It accepts one complete structured-text
+candidate and retains the provider-reported `modelVersion` and token usage
+when present; cost stays unknown. Unless a dedicated option mapping is
+qualified, explicit reasoning and output-limit overrides fail before send.
+A Gemini selector is not the Gemini CLI or a Vertex route.
 
 Use `codex` for the native account-backed planner CLI, not the OpenAI API.
 The following JSON is a minimal planner configuration (paths are examples
@@ -400,5 +409,5 @@ restart controls offline, run `python -m unittest discover -s tests -p
 test_native_planning_routes.py` from the source root. Set
 `MANAGER_SENSEI_CLI=/absolute/path/to/venv/bin/manager-sensei` to exercise the
 installed wheel. These tests never sign in or invoke real inference. Live
-qualification and account availability remain separate from this fixture evidence.
-The Gemini API, Gemini CLI, and native Muse are not part of this slice.
+qualification, account availability, Gemini CLI, and Muse native planning
+are separate from the fixture evidence in this slice.

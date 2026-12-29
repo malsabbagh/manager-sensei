@@ -15,13 +15,14 @@ Manager route has no new live qualification.
 
 ## Additional planner transports (#164)
 
-The Manager planner admits a native Codex JSONL profile and first-party
-OpenAI Chat as `openai`. The installed synthetic controls exercise all three planning
+The Manager planner admits a native Codex JSONL profile, first-party
+OpenAI Chat as `openai`, and first-party Gemini GenerateContent as
+`gemini`. The installed synthetic controls exercise all three planning
 roles, an advice role, bounded native output, refusal before inference,
 and zero-call replay after a completed or ambiguous Codex attempt. The
 existing HTTP routes and approval contracts are unchanged. No live
-provider or release qualification follows from these fixtures. Gemini API,
-Gemini CLI, and native Muse remain follow-up routes under #164.
+provider or release qualification follows from these fixtures; Gemini
+CLI and native Muse remain follow-up routes under #164.
 
 ## Exact initiative recovery (#123 and #125)
 
