@@ -30,7 +30,7 @@ from dataclasses import dataclass, replace
 from functools import partial
 from typing import Any, Protocol
 
-from .core import Refusal, canonical, require, sha
+from .core import Refusal, canonical, parse, require, sha
 from .planner_cli_profile import native_input
 from .planner_connection import connect_before_deadline
 from .planner_contracts import (
@@ -331,16 +331,23 @@ class HttpStageTransport:
                 finish = {
                     "STOP": "stop", "MAX_TOKENS": "max_tokens", "SAFETY": "content_filter",
                 }.get(str(first.get("finishReason")), "incomplete")
-                candidate = first.get("content")
-                parts = candidate.get("parts") if isinstance(candidate, dict) else None
-                if isinstance(parts, list) and parts:
-                    output = [part for part in parts if isinstance(part, dict) and part.get("thought") is not True]
-                    if output and all(
-                        isinstance(part.get("text"), str) and set(part) <= {"text", "thought", "thoughtSignature"}
-                        for part in output
-                    ) and all(isinstance(part, dict) for part in parts):
-                        content = "".join(part["text"] for part in output)
-                    else:
+                if finish == "stop":
+                    candidate = first.get("content")
+                    parts = candidate.get("parts") if isinstance(candidate, dict) else None
+                    try:
+                        if not isinstance(parts, list) or not parts or not all(
+                            isinstance(part, dict) and set(part) <= {"text", "thought", "thoughtSignature"}
+                            and type(part.get("thought", False)) is bool
+                            and isinstance(part.get("text", ""), str)
+                            and isinstance(part.get("thoughtSignature", ""), str)
+                            for part in parts
+                        ):
+                            raise ValueError("non-text candidate")
+                        output = "".join(part.get("text", "") for part in parts if part.get("thought") is not True)
+                        if not output.strip() or not isinstance(parse(output.encode("utf-8")), dict):
+                            raise ValueError("candidate is not a JSON object")
+                        content = output
+                    except (Refusal, ValueError, RecursionError):
                         finish = "invalid_envelope"
             usage = parsed.get("usageMetadata")
             usage = usage if isinstance(usage, dict) else {}

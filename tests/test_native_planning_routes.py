@@ -90,6 +90,16 @@ class DirectPlanningRoutes(unittest.TestCase):
                     value = transport.call(route, messages, max_response_bytes=2048)
                 with self.assertRaises(Refusal):
                     value.require_complete("product")
+        result_doc["candidates"][0]["finishReason"] = "STOP"
+        for parts in ([{"thought": True, "text": "only thoughts"}], [{"thoughtSignature": "opaque"}],
+                      [{"text": "[]"}], [{"text": '{"valid":true}{"extra":true}'}],
+                      [{"text": '{"duplicate":1,"duplicate":2}'}]):
+            with self.subTest(parts=parts):
+                result_doc["candidates"][0]["content"]["parts"] = parts
+                with patch("urllib.request.OpenerDirector.open", return_value=io.BytesIO(canonical(result_doc))):
+                    value = transport.call(route, messages, max_response_bytes=2048)
+                self.assertEqual(value.finish_reason, "invalid_envelope")
+                self.assertFalse(value.text)
         for invalid in ("../requests", "gpt-6.2-sol"):
             with self.subTest(model=invalid), self.assertRaises(Refusal) as error:
                 resolve_stage_routes({"default": {"provider": "gemini", "model": invalid}},
