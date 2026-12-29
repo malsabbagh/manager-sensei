@@ -216,7 +216,9 @@ class PlannerAttemptJournal:
             nonlocal response_seen
             entries[key]["wire"] = evidence
             response_seen = (
-                evidence["finish_reason"] not in ("interrupted_http_body", "interrupted_cli_output")
+                evidence["finish_reason"] not in (
+                    "interrupted_http_body", "interrupted_cli_output", "cli_input_not_delivered",
+                )
                 and evidence.get("process_cleanup_confirmed") is not False
             )
             # Preserve the observed wire identity before classification. A

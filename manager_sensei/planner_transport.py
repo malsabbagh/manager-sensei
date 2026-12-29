@@ -81,6 +81,7 @@ class TransportResponse:
             "response_sha256": self.response_sha256 or hashlib.sha256(self.text.encode("utf-8")).hexdigest(),
             "response_is_prefix": self.finish_reason in (
                 "response_byte_limit", "incomplete_http_body", "interrupted_http_body", "interrupted_cli_output",
+                "cli_input_not_delivered",
             ),
             **({"process_cleanup_confirmed": self.process_cleanup_confirmed}
                if self.process_cleanup_confirmed is not None else {}),

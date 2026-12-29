@@ -98,9 +98,11 @@ def _read_process(
                         time.sleep(max(0, min(0.001, deadline - time.monotonic())))
                         continue
                     except BrokenPipeError:
-                        written = 0
+                        return _Capture(bytes(read), -1, "cli_input_not_delivered")
+                    if not written:
+                        return _Capture(bytes(read), -1, "cli_input_not_delivered")
                     pending = pending[written:]
-                    if not pending or not written:
+                    if not pending:
                         selector.unregister(key.fd)
                         if proc.stdin is not None:
                             proc.stdin.close()

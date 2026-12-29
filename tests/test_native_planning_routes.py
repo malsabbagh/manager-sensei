@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 from manager_sensei.core import Refusal
 from manager_sensei.llm_routing import resolve_route_fields
+from manager_sensei.planner_cli_profile import native_input
 from manager_sensei.planner_contracts import OPENAI_FIRST_PARTY_ENDPOINT, PlannerBudget, resolve_stage_routes
 from manager_sensei.planner_transport import _build_request_body, invoke_stage_call
 from manager_sensei.planner_cli_transport import PlannerStageTransport, _clean_process, _native_result, _run
@@ -27,6 +28,14 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class DirectPlanningRoutes(unittest.TestCase):
+    def test_native_input_requires_one_system_and_one_user_message(self):
+        for case in ([], [{"role": "user", "content": "only user"}],
+                     [{"role": "system", "content": "system"}, {"role": "assistant", "content": "wrong"}],
+                     [{"role": "system", "content": []}, {"role": "user", "content": "user"}]):
+            with self.subTest(case=case), self.assertRaises(Refusal) as failed:
+                native_input(case)
+            self.assertEqual(failed.exception.code, "invalid_contract")
+
     def test_unadmitted_gemini_api_cannot_fall_back(self):
         with self.assertRaises(Refusal) as exc:
             resolve_stage_routes({"default": {"provider": "gemini", "model": "gemini-3.8-flash"}},
@@ -272,6 +281,19 @@ raise SystemExit(4 if state == 'nonzero' else 0)
                 self.assertIs(error.exception, failure)
                 cleanup.assert_called_once()
                 self.assertIsNotNone(cleanup.call_args.args[0].returncode)
+
+    def test_incomplete_stdin_remains_uncertain_even_with_native_stdout(self):
+        script = "import os; os.close(0); print('{\"type\":\"turn.completed\"}', flush=True)"
+        capture = _run([sys.executable, "-c", script], cwd=self.root, env={"PATH": os.defpath},
+                       payload=b"x" * 262144, deadline=time.monotonic() + 5, cap=1024)
+        result = _native_result(capture)
+        self.assertEqual(result.finish_reason, "cli_input_not_delivered")
+        self.assertTrue(result.evidence()["response_is_prefix"])
+        self.assertTrue(result.process_cleanup_confirmed)
+        self.assertFalse(result.text)
+        with self.assertRaises(Refusal) as refused:
+            result.require_complete("product")
+        self.assertEqual(refused.exception.code, "incomplete_stage_output")
 
     def test_workspace_timeout_holds_uncertain_native_call_without_resume_dispatch(self):
         with TemporaryDirectory(dir=self.root) as temp:
