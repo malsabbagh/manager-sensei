@@ -60,6 +60,7 @@ class TransportResponse:
     cost_usd: float | None = None
     finish_reason: str = "not_reported"
     response_sha256: str | None = None
+    process_cleanup_confirmed: bool | None = None
 
     def completion(self) -> str:
         if self.finish_reason not in ("stop", "not_reported"):
@@ -80,6 +81,8 @@ class TransportResponse:
             "response_is_prefix": self.finish_reason in (
                 "response_byte_limit", "incomplete_http_body", "interrupted_http_body", "interrupted_cli_output",
             ),
+            **({"process_cleanup_confirmed": self.process_cleanup_confirmed}
+               if self.process_cleanup_confirmed is not None else {}),
             "usage": {"prompt_tokens": self.prompt_tokens, "completion_tokens": self.completion_tokens,
                       "total_tokens": self.total_tokens, "cost_usd": self.cost_usd},
         }

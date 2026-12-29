@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -16,7 +17,7 @@ from manager_sensei.core import Refusal, canonical
 from manager_sensei.llm_routing import resolve_route_fields
 from manager_sensei.planner_contracts import OPENAI_FIRST_PARTY_ENDPOINT, PlannerBudget, resolve_stage_routes
 from manager_sensei.planner_transport import HttpStageTransport, _build_request_body, invoke_stage_call
-from manager_sensei.planner_cli_transport import PlannerStageTransport
+from manager_sensei.planner_cli_transport import PlannerStageTransport, _clean_process, _native_result, _run
 from manager_sensei.privacy_sanitizer import SanitizerSession
 from native_planner_fixture import source_cli_env
 from test_planner_orchestrator import _arch, _delivery, _pm_brief, _request
@@ -268,6 +269,41 @@ raise SystemExit(4 if state == 'nonzero' else 0)
         self.assertEqual({"calls": budget.calls_used, "bytes": budget.bytes_sent,
                           "attempts": budget.attempts}, expected)
         self.assertEqual(self.counting_log(), [])
+
+    def test_size_and_deadline_evidence_survive_unconfirmed_cleanup(self):
+        # Reap the real fixture to avoid a process leak, then simulate the
+        # absence of cleanup proof independently of the observed wire result.
+        def cleanup_without_receipt(process):
+            self.assertTrue(_clean_process(process))
+            return False
+
+        for script, cap, seconds, reason in (
+            ("print('x' * 8192)", 20, 5, "response_byte_limit"),
+            ("import time; print('prefix', flush=True); time.sleep(30)", 500, 0.5, "interrupted_cli_output"),
+        ):
+            with self.subTest(reason=reason), patch(
+                "manager_sensei.planner_cli_transport._clean_process", side_effect=cleanup_without_receipt,
+            ):
+                result = _run([sys.executable, "-c", script], cwd=self.root,
+                              env={"PATH": os.defpath, "HOME": str(self.root)}, payload=b"",
+                              deadline=time.monotonic() + seconds, cap=cap)
+                self.assertEqual(result.failure, reason)
+                self.assertFalse(result.cleanup_confirmed)
+                self.assertEqual(len(result.raw), cap + 1 if reason == "response_byte_limit" else len(b"prefix\n"))
+                self.assertFalse(_native_result(result).evidence()["process_cleanup_confirmed"])
+
+    def test_workspace_timeout_holds_uncertain_native_call_without_resume_dispatch(self):
+        with TemporaryDirectory(dir=self.root) as temp:
+            base = Path(temp)
+            _, _, args = _fixture(base, "http://127.0.0.1:1/api/chat")
+            self.config["default"]["timeout_seconds"] = 1
+            (base / "planner.json").write_text(json.dumps(self.config))
+            self.driver_state.write_text("timeout")
+            for _ in range(2):
+                run = _cli(*args, base=base)
+                self.assertEqual(run.returncode, 3, run.stdout + run.stderr)
+                self.assertEqual(json.loads(run.stdout)["error"]["code"], "planner_attempt_uncertain")
+                self.assertEqual([row["stage"] for row in self.counting_log()], ["product"])
 
     def test_workspace_restart_does_not_repeat_confirmed_or_uncertain_codex_call(self):
         for mode, hold in (("after_durable_result", False), ("response_not_committed", True)):

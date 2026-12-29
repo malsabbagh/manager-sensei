@@ -215,7 +215,10 @@ class PlannerAttemptJournal:
         def response_returned(evidence: dict) -> None:
             nonlocal response_seen
             entries[key]["wire"] = evidence
-            response_seen = evidence["finish_reason"] != "interrupted_http_body"
+            response_seen = (
+                evidence["finish_reason"] not in ("interrupted_http_body", "interrupted_cli_output")
+                and evidence.get("process_cleanup_confirmed") is not False
+            )
             # Preserve the observed wire identity before classification. A
             # durable outcome is still required to settle this possibly_sent call.
             entries[key]["response_bytes"] = evidence["response_bytes"]

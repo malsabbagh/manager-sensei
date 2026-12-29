@@ -1,7 +1,7 @@
 """Single-turn native Codex stage I/O, with no provider fallback."""
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -25,13 +25,104 @@ def native_input(messages: list[dict[str, str]]) -> bytes:
             + messages[1]["content"].encode("utf-8") + b"\n")
 
 
+@dataclass(frozen=True)
+class _Capture:
+    raw: bytes
+    status: int
+    failure: str | None = None
+    cleanup_confirmed: bool = True
+
+
+def _clean_process(proc: subprocess.Popen) -> bool:
+    """Stop an unfinished owned group, then reap with a bounded wait."""
+    group_stopped = True
+    try:
+        if proc.returncode is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                group_stopped = False
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+    finally:
+        if proc.stdin is not None:
+            proc.stdin.close()
+        if proc.stdout is not None:
+            proc.stdout.close()
+        try:
+            proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            group_stopped = False
+    return group_stopped
+
+
+def _read_process(
+    proc: subprocess.Popen, *, payload: bytes, deadline: float, cap: int,
+) -> _Capture:
+    read = bytearray()
+    pending = memoryview(payload)
+    with selectors.DefaultSelector() as selector:
+        if proc.stdout is None:
+            raise AssertionError("stdout pipe not created")
+        os.set_blocking(proc.stdout.fileno(), False)
+        selector.register(proc.stdout, selectors.EVENT_READ)
+        if proc.stdin is not None:
+            os.set_blocking(proc.stdin.fileno(), False)
+            selector.register(proc.stdin, selectors.EVENT_WRITE)
+        while selector.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return _Capture(bytes(read), -1, "interrupted_cli_output")
+            for key, event in selector.select(timeout=remaining):
+                if time.monotonic() >= deadline:
+                    return _Capture(bytes(read), -1, "interrupted_cli_output")
+                if event & selectors.EVENT_READ:
+                    # Exactly one lookahead byte detects overflow, without
+                    # ever making a zero-length read or draining excess output.
+                    read_allowance = cap + 1 - len(read)
+                    if read_allowance <= 0:
+                        return _Capture(bytes(read), -1, "response_byte_limit")
+                    try:
+                        part = os.read(key.fd, min(65536, read_allowance))
+                    except BlockingIOError:
+                        continue
+                    if not part:
+                        selector.unregister(key.fileobj)
+                        continue
+                    read.extend(part)
+                    if len(read) > cap:
+                        return _Capture(bytes(read), -1, "response_byte_limit")
+                elif event & selectors.EVENT_WRITE:
+                    try:
+                        written = os.write(key.fd, pending[:65536])
+                    except BlockingIOError:
+                        time.sleep(max(0, min(0.001, deadline - time.monotonic())))
+                        continue
+                    except BrokenPipeError:
+                        written = 0
+                    pending = pending[written:]
+                    if not pending or not written:
+                        selector.unregister(key.fd)
+                        if proc.stdin is not None:
+                            proc.stdin.close()
+        try:
+            status = proc.wait(timeout=max(0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            return _Capture(bytes(read), -1, "interrupted_cli_output")
+        return _Capture(bytes(read), status, "cli_input_not_delivered" if pending else None)
+
+
 def _run(
     argv: list[str], *, cwd: Path, env: Mapping[str, str], payload: bytes,
     deadline: float, cap: int, include_stderr: bool = False,
-) -> tuple[bytes, int, str | None]:
-    """Read at most cap+1 bytes; own the child group, pipes and wall clock."""
+) -> _Capture:
+    """Preserve the primary bounded result, including on uncertain cleanup."""
     if deadline <= time.monotonic():
-        return b"", -1, "interrupted_cli_output"
+        return _Capture(b"", -1, "interrupted_cli_output")
     try:
         proc = subprocess.Popen(
             argv, cwd=cwd, env=env, stdin=subprocess.PIPE if payload else subprocess.DEVNULL,
@@ -40,74 +131,25 @@ def _run(
         )
     except OSError as exc:
         raise Refusal("provider_transport_error", "The admitted planning CLI could not start.", 3) from exc
-    read = bytearray()
-    pending = memoryview(payload)
     try:
-        with selectors.DefaultSelector() as selector:
-            if proc.stdout is None:
-                raise AssertionError("stdout pipe not created")
-            os.set_blocking(proc.stdout.fileno(), False)
-            selector.register(proc.stdout, selectors.EVENT_READ)
-            if proc.stdin is not None:
-                os.set_blocking(proc.stdin.fileno(), False)
-                selector.register(proc.stdin, selectors.EVENT_WRITE)
-            while selector.get_map():
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return bytes(read), -1, "interrupted_cli_output"
-                for key, event in selector.select(timeout=remaining):
-                    if time.monotonic() >= deadline:
-                        return bytes(read), -1, "interrupted_cli_output"
-                    if event & selectors.EVENT_READ:
-                        try:
-                            part = os.read(key.fd, min(65536, cap + 1 - len(read)))
-                        except BlockingIOError:
-                            continue
-                        if not part:
-                            selector.unregister(key.fileobj)
-                            continue
-                        read.extend(part)
-                        if len(read) > cap:
-                            return bytes(read), -1, "response_byte_limit"
-                    elif event & selectors.EVENT_WRITE:
-                        try:
-                            written = os.write(key.fd, pending[:65536])
-                        except BlockingIOError:
-                            time.sleep(max(0, min(0.001, deadline - time.monotonic())))
-                            continue
-                        except BrokenPipeError:
-                            written = 0
-                        pending = pending[written:]
-                        if not pending or not written:
-                            selector.unregister(key.fd)
-                            if proc.stdin is not None:
-                                proc.stdin.close()
-            try:
-                status = proc.wait(timeout=max(0, deadline - time.monotonic()))
-            except subprocess.TimeoutExpired:
-                return bytes(read), -1, "interrupted_cli_output"
-            return bytes(read), status, "cli_input_not_delivered" if pending else None
+        result = _read_process(proc, payload=payload, deadline=deadline, cap=cap)
+    except OSError as exc:
+        raise Refusal("provider_transport_error", "A native CLI pipe could not be read.", 3) from exc
     finally:
-        # Signal only an unfinished group, while the direct child is not
-        # reaped. On a normal exit the owned pipes are already drained.
-        try:
-            if proc.returncode is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                except PermissionError:
-                    proc.kill()
-                    raise Refusal("provider_transport_error", "The CLI process group could not be stopped.", 3) from None
-        finally:
-            if proc.stdin is not None:
-                proc.stdin.close()
-            if proc.stdout is not None:
-                proc.stdout.close()
-            try:
-                proc.wait(timeout=1)
-            except subprocess.TimeoutExpired as exc:
-                raise Refusal("provider_transport_error", "CLI process cleanup could not be confirmed.", 3) from exc
+        cleanup_confirmed = _clean_process(proc)
+    # A primary limit or interruption is stable even if reaping timed out.
+    # A nominal result with unconfirmed cleanup cannot advance the planner.
+    if not cleanup_confirmed:
+        return replace(result, failure=result.failure or "cli_cleanup_unconfirmed", cleanup_confirmed=False)
+    return result
+
+
+def _native_result(capture: _Capture) -> TransportResponse:
+    return TransportResponse(
+        "", len(capture.raw), response_sha256=sha256(capture.raw).hexdigest(),
+        finish_reason=capture.failure or ("cli_nonzero" if capture.status else "invalid_cli_envelope"),
+        process_cleanup_confirmed=capture.cleanup_confirmed,
+    )
 
 
 def _count(value) -> int | None:
@@ -182,13 +224,15 @@ class PlannerStageTransport:
         with TemporaryDirectory(prefix="sensei-planner-cli-check-") as tmp:
             cwd = Path(tmp).resolve()
             env = self._cli_env(cwd, home)
-            raw, code, failure = _run([str(profile.executable), "--version"], cwd=cwd, env=env,
-                                      payload=b"", deadline=deadline, cap=8192)
-            require(code == 0 and failure is None and parse_codex_version(raw) == profile.version,
+            version = _run([str(profile.executable), "--version"], cwd=cwd, env=env,
+                           payload=b"", deadline=deadline, cap=8192)
+            require(version.status == 0 and version.failure is None and
+                    parse_codex_version(version.raw) == profile.version,
                     "unavailable_route", "The installed Codex executable does not match the admitted version.", 3)
-            raw, code, failure = _run([str(profile.executable), "login", "status"], cwd=cwd, env=env,
-                                      payload=b"", deadline=deadline, cap=8192, include_stderr=True)
-            require(code == 0 and failure is None and b"Logged in using ChatGPT" in raw.splitlines(),
+            login = _run([str(profile.executable), "login", "status"], cwd=cwd, env=env,
+                         payload=b"", deadline=deadline, cap=8192, include_stderr=True)
+            require(login.status == 0 and login.failure is None and
+                    b"Logged in using ChatGPT" in login.raw.splitlines(),
                     "missing_credentials", "The dedicated Codex profile has no verified ChatGPT login.", 3)
         self._checked_profiles.add(key)
 
@@ -217,10 +261,9 @@ class PlannerStageTransport:
                     "--disable", "memories", "--disable", "multi_agent", "--disable", "shell_tool"]
             if profile.effort is not None:
                 argv += ["-c", f'model_reasoning_effort="{profile.effort}"']
-            raw, status, failure = _run([*argv, "-"], cwd=cwd, env=self._cli_env(cwd, home),
-                                        payload=native_input(messages), deadline=deadline, cap=max_response_bytes)
-        result = TransportResponse("", len(raw), response_sha256=sha256(raw).hexdigest(),
-                                   finish_reason=failure or ("cli_nonzero" if status else "invalid_cli_envelope"))
+            capture = _run([*argv, "-"], cwd=cwd, env=self._cli_env(cwd, home),
+                           payload=native_input(messages), deadline=deadline, cap=max_response_bytes)
+        result = _native_result(capture)
         # A terminal frame does not prove a successful process if the
         # executable also exits nonzero. Preserve the digest, not the answer.
-        return result if failure or status else _codex_reply(raw, result)
+        return result if capture.failure or capture.status else _codex_reply(capture.raw, result)
