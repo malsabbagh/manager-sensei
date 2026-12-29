@@ -1,0 +1,209 @@
+"""Single-turn native Codex stage I/O, with no provider fallback."""
+from __future__ import annotations
+
+from dataclasses import replace
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import selectors
+import signal
+import subprocess
+from tempfile import TemporaryDirectory
+import time
+from typing import Mapping
+
+from .core import Refusal, require
+from .planner_cli_profile import executable_digest, parse_codex_version
+from .planner_contracts import ResolvedStageRoute
+from .planner_transport import HttpStageTransport, TransportResponse, _extract_int_or_none
+
+
+def native_input(messages: list[dict[str, str]]) -> bytes:
+    """The exact single prompt sent through stdin, not an HTTP or shell envelope."""
+    return (messages[0]["content"].encode("utf-8") + b"\n\n"
+            + b"Use only the following input. Return exactly one JSON object, without tools.\n"
+            + messages[1]["content"].encode("utf-8") + b"\n")
+
+
+def _run(
+    argv: list[str], *, cwd: Path, env: Mapping[str, str], payload: bytes,
+    deadline: float, cap: int, include_stderr: bool = False,
+) -> tuple[bytes, int, str | None]:
+    """Read at most cap+1 bytes; own the child group, pipes and wall clock."""
+    if deadline <= time.monotonic():
+        return b"", -1, "interrupted_cli_output"
+    try:
+        proc = subprocess.Popen(
+            argv, cwd=cwd, env=env, stdin=subprocess.PIPE if payload else subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT if include_stderr else subprocess.DEVNULL,
+            start_new_session=True, bufsize=0,
+        )
+    except OSError as exc:
+        raise Refusal("provider_transport_error", "The admitted planning CLI could not start.", 3) from exc
+    read = bytearray()
+    pending = memoryview(payload)
+    try:
+        with selectors.DefaultSelector() as selector:
+            if proc.stdout is None:
+                raise AssertionError("stdout pipe not created")
+            os.set_blocking(proc.stdout.fileno(), False)
+            selector.register(proc.stdout, selectors.EVENT_READ)
+            if proc.stdin is not None:
+                os.set_blocking(proc.stdin.fileno(), False)
+                selector.register(proc.stdin, selectors.EVENT_WRITE)
+            while selector.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return bytes(read), -1, "interrupted_cli_output"
+                for key, event in selector.select(timeout=remaining):
+                    if event & selectors.EVENT_READ:
+                        try:
+                            part = os.read(key.fd, min(65536, cap + 1 - len(read)))
+                        except BlockingIOError:
+                            continue
+                        if not part:
+                            selector.unregister(key.fileobj)
+                            continue
+                        read.extend(part)
+                        if len(read) > cap:
+                            return bytes(read), -1, "response_byte_limit"
+                    elif event & selectors.EVENT_WRITE:
+                        try:
+                            written = os.write(key.fd, pending[:65536])
+                        except BlockingIOError:
+                            continue
+                        except BrokenPipeError:
+                            written = 0
+                        pending = pending[written:]
+                        if not pending or not written:
+                            selector.unregister(key.fd)
+                            if proc.stdin is not None:
+                                proc.stdin.close()
+            try:
+                status = proc.wait(timeout=max(0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                return bytes(read), -1, "interrupted_cli_output"
+            return bytes(read), status, "cli_input_not_delivered" if pending else None
+    finally:
+        # This group is created by Popen above, never inherited from Manager.
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        finally:
+            if proc.stdin is not None:
+                proc.stdin.close()
+            if proc.stdout is not None:
+                proc.stdout.close()
+            proc.wait()
+
+
+def _codex_reply(raw: bytes, response: TransportResponse) -> TransportResponse:
+    """Accept one completed turn with one final assistant text and no tools."""
+    state = "new"
+    answer = None
+    p_tok = c_tok = None
+    try:
+        for line in raw.splitlines():
+            event = json.loads(line)
+            if not isinstance(event, dict) or state == "complete":
+                raise ValueError("invalid event")
+            kind = event.get("type")
+            if kind == "thread.started" and state == "new" and isinstance(event.get("thread_id"), str):
+                state = "thread"
+            elif kind == "turn.started" and state == "thread":
+                state = "turn"
+            elif kind in ("item.started", "item.updated", "item.completed") and state == "turn":
+                item = event.get("item")
+                if not isinstance(item, dict) or item.get("type") not in ("reasoning", "agent_message"):
+                    raise ValueError("non-planning event")
+                if kind == "item.completed" and item["type"] == "agent_message":
+                    if answer is not None or not isinstance(item.get("text"), str):
+                        raise ValueError("ambiguous output")
+                    answer = item["text"]
+            elif kind == "turn.completed" and state == "turn":
+                state = "complete"
+                usage = event.get("usage")
+                if isinstance(usage, dict):
+                    p_tok = _extract_int_or_none(usage.get("input_tokens"))
+                    c_tok = _extract_int_or_none(usage.get("output_tokens"))
+            else:
+                raise ValueError("invalid lifecycle")
+    except (ValueError, UnicodeError, RecursionError):
+        return replace(response, finish_reason="invalid_cli_envelope")
+    if not raw.endswith(b"\n") or state != "complete" or not answer:
+        return replace(response, finish_reason="incomplete_cli_turn")
+    # Current Codex JSONL identifies the turn, not its actual serving model.
+    return replace(response, text=answer, finish_reason="stop", prompt_tokens=p_tok,
+                   completion_tokens=c_tok,
+                   total_tokens=p_tok + c_tok if p_tok is not None and c_tok is not None else None)
+
+
+class PlannerStageTransport:
+    """Dispatch per resolved stage; preserve the existing HTTP adapter."""
+
+    def __init__(self, *, env: dict[str, str] | None = None) -> None:
+        self._env = os.environ if env is None else env
+        self._http = HttpStageTransport(env=env)
+        self._checked_profiles: set[tuple[Path, str, str, Path]] = set()
+
+    def _cli_env(self, cwd: Path, account_home: Path) -> dict[str, str]:
+        # Do not pass API credentials, backend overrides or caller context.
+        return {"PATH": self._env.get("PATH", os.defpath), "HOME": str(cwd),
+                "CODEX_HOME": str(account_home), "TMPDIR": str(cwd), "TERM": "dumb",
+                "CI": "1", "NO_COLOR": "1"}
+
+    def preflight(self, route: ResolvedStageRoute, *, deadline: float) -> None:
+        profile = route.cli_profile
+        if profile is None:
+            return
+        home = profile.require_account()
+        require(executable_digest(profile.executable) == profile.executable_sha256,
+                "unavailable_route", "The admitted Codex executable has changed.", 3)
+        key = (profile.executable, profile.executable_sha256, profile.version, home)
+        if key in self._checked_profiles:
+            return
+        with TemporaryDirectory(prefix="sensei-planner-cli-check-") as tmp:
+            cwd = Path(tmp).resolve()
+            env = self._cli_env(cwd, home)
+            raw, code, failure = _run([str(profile.executable), "--version"], cwd=cwd, env=env,
+                                      payload=b"", deadline=deadline, cap=8192)
+            require(code == 0 and failure is None and parse_codex_version(raw) == profile.version,
+                    "unavailable_route", "The installed Codex executable does not match the admitted version.", 3)
+            raw, code, failure = _run([str(profile.executable), "login", "status"], cwd=cwd, env=env,
+                                      payload=b"", deadline=deadline, cap=8192, include_stderr=True)
+            require(code == 0 and failure is None and b"Logged in using ChatGPT" in raw.splitlines(),
+                    "missing_credentials", "The dedicated Codex profile has no verified ChatGPT login.", 3)
+        self._checked_profiles.add(key)
+
+    def call(
+        self, route: ResolvedStageRoute, messages: list[dict[str, str]], *, max_response_bytes: int,
+    ) -> TransportResponse:
+        profile = route.cli_profile
+        if profile is None:
+            return self._http.call(route, messages, max_response_bytes=max_response_bytes)
+        home = profile.require_account()
+        require((profile.executable, profile.executable_sha256, profile.version, home) in self._checked_profiles,
+                "unavailable_route", "The Codex account profile was not admitted before dispatch.", 3)
+        deadline = route.dispatch_deadline
+        if deadline is None:
+            raise AssertionError("native CLI dispatch needs its reserved deadline")
+        with TemporaryDirectory(prefix="sensei-planner-cli-turn-") as tmp:
+            cwd = Path(tmp).resolve()
+            argv = [str(profile.executable), "exec", "--json", "--ephemeral", "--ignore-user-config",
+                    "--ignore-rules", "--skip-git-repo-check", "--sandbox", "read-only",
+                    "--color", "never", "-C", str(cwd), "--model", route.model,
+                    "-c", 'model_provider="openai"', "-c", 'forced_login_method="chatgpt"',
+                    "-c", 'approval_policy="never"', "-c", 'web_search="disabled"',
+                    "-c", "project_doc_max_bytes=0", "-c", "mcp_servers={}",
+                    "--enable", "skip_host_skill_discovery",
+                    "--disable", "apps", "--disable", "plugins", "--disable", "hooks",
+                    "--disable", "memories", "--disable", "multi_agent", "--disable", "shell_tool"]
+            if profile.effort is not None:
+                argv += ["-c", f'model_reasoning_effort="{profile.effort}"']
+            raw, status, failure = _run([*argv, "-"], cwd=cwd, env=self._cli_env(cwd, home),
+                                        payload=native_input(messages), deadline=deadline, cap=max_response_bytes)
+        result = TransportResponse("", len(raw), response_sha256=sha256(raw).hexdigest(),
+                                   finish_reason=failure or ("cli_nonzero" if status else "invalid_cli_envelope"))
+        return result if failure or status else _codex_reply(raw, result)

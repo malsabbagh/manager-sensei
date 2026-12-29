@@ -78,7 +78,7 @@ class TransportResponse:
             "response_bytes": self.response_bytes,
             "response_sha256": self.response_sha256 or hashlib.sha256(self.text.encode("utf-8")).hexdigest(),
             "response_is_prefix": self.finish_reason in (
-                "response_byte_limit", "incomplete_http_body", "interrupted_http_body",
+                "response_byte_limit", "incomplete_http_body", "interrupted_http_body", "interrupted_cli_output",
             ),
             "usage": {"prompt_tokens": self.prompt_tokens, "completion_tokens": self.completion_tokens,
                       "total_tokens": self.total_tokens, "cost_usd": self.cost_usd},
@@ -117,12 +117,18 @@ def _build_request_body(route: ResolvedStageRoute, messages: list[dict[str, str]
             "format": "json",
             "options": {"temperature": 0},
         }
+    if route.protocol == "gemini":
+        return {
+            "systemInstruction": {"parts": [{"text": messages[0]["content"]}]},
+            "contents": [{"role": "user", "parts": [{"text": messages[1]["content"]}]}],
+            "generationConfig": {"candidateCount": 1, "responseMimeType": "application/json", "temperature": 0},
+        }
     body = {
         "model": route.model,
         "messages": messages,
         "response_format": {"type": "json_object"},
     }
-    if route.provider != "openai-compatible" or route.endpoint != OPENAI_FIRST_PARTY_ENDPOINT:
+    if route.provider not in ("openai", "openai-compatible") or route.endpoint != OPENAI_FIRST_PARTY_ENDPOINT:
         body["temperature"] = 0
     # First-party OpenAI shares one configured route with reasoning models
     # that reject temperature overrides. This transport has a bounded
@@ -240,7 +246,10 @@ class HttpStageTransport:
             source_env = os.environ if self._env is None else self._env
             api_key = (source_env.get(route.api_key_env) or "").strip()
             if api_key:
-                headers["Authorization"] = f"Bearer {api_key}"
+                if route.protocol == "gemini":
+                    headers["x-goog-api-key"] = api_key
+                else:
+                    headers["Authorization"] = f"Bearer {api_key}"
 
         req = urllib.request.Request(
             route.endpoint,
@@ -308,6 +317,34 @@ class HttpStageTransport:
             c_tok = _extract_int_or_none(parsed.get("eval_count"))
             tot_tok = (p_tok + c_tok) if (p_tok is not None and c_tok is not None) else None
             cost = _extract_cost_or_none(parsed.get("cost_usd"))
+        elif route.protocol == "gemini":
+            observed_model = parsed.get("modelVersion") if isinstance(parsed.get("modelVersion"), str) else None
+            candidates = parsed.get("candidates")
+            first = candidates[0] if isinstance(candidates, list) and len(candidates) == 1 else None
+            finish = "missing_choice"
+            content = None
+            if isinstance(first, dict):
+                finish = {
+                    "STOP": "stop", "MAX_TOKENS": "max_tokens", "SAFETY": "content_filter",
+                }.get(str(first.get("finishReason")), "incomplete")
+                candidate = first.get("content")
+                parts = candidate.get("parts") if isinstance(candidate, dict) else None
+                if isinstance(parts, list) and parts:
+                    output = [part for part in parts if isinstance(part, dict) and part.get("thought") is not True]
+                    if output and all(
+                        isinstance(part.get("text"), str) and set(part) <= {"text", "thought", "thoughtSignature"}
+                        for part in output
+                    ) and all(isinstance(part, dict) for part in parts):
+                        content = "".join(part["text"] for part in output)
+                    else:
+                        finish = "invalid_envelope"
+            usage = parsed.get("usageMetadata")
+            usage = usage if isinstance(usage, dict) else {}
+            p_tok = _extract_int_or_none(usage.get("promptTokenCount"))
+            c_tok = _extract_int_or_none(usage.get("candidatesTokenCount"))
+            tot_tok = _extract_int_or_none(usage.get("totalTokenCount"))
+            # Gemini reports thinking separately. Don't infer total from partial fields.
+            cost = None
         else:
             choices = parsed.get("choices")
             first = choices[0] if isinstance(choices, list) and choices else None
@@ -502,7 +539,11 @@ def invoke_stage_call(
         {"role": "system", "content": str(sanitized_packet["system_prompt"])},
         {"role": "user", "content": user_text},
     ]
-    wire_bytes = canonical(_build_request_body(route, messages))
+    if route.cli_profile is not None:
+        from .planner_cli_transport import native_input
+        wire_bytes = native_input(messages)
+    else:
+        wire_bytes = canonical(_build_request_body(route, messages))
     request_bytes = len(wire_bytes)
 
     # Compute durable evidence before reserving the send. The HTTP adapter
@@ -516,6 +557,10 @@ def invoke_stage_call(
         "reserved_response_bytes": budget.max_response_bytes,
         "finish_reason": "unknown", "elapsed_seconds": 0.0,
     }
+    preflight = getattr(transport, "preflight", None)
+    if route.cli_profile is not None and preflight is not None:
+        budget.check_before_call(request_bytes=request_bytes)
+        preflight(route, deadline=time.monotonic() + min(route.timeout_seconds, budget.remaining_seconds))
     window = budget.begin_dispatch(request_bytes=request_bytes, timeout_seconds=route.timeout_seconds)
     started = window.started
     timeout = window.deadline - started

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import sys
 import time
 from dataclasses import dataclass, field
@@ -20,6 +21,7 @@ from .llm_routing import (
     OPERATION_KEYS, load_repository_config, resolve_call_pool, resolve_route_fields,
     validate_registered_stage_overrides,
 )
+from .planner_cli_profile import NativeCLIProfile, resolve_codex_profile
 from .provider_options import RouteOptions, first_party_responses_endpoint, resolve_route_options
 
 PLANNER_CONFIG_SCHEMA = "sensei.manager.planner-config/1.0"
@@ -86,6 +88,7 @@ _LIMIT_KEYS: frozenset[str] = frozenset({
 })
 
 OPENAI_FIRST_PARTY_ENDPOINT = "https://api.openai.com/v1/chat/completions"
+GEMINI_FIRST_PARTY_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -115,6 +118,27 @@ SUPPORTED_PROVIDERS: dict[str, dict[str, Any]] = {
         "protocol": "openai",
         "default_endpoint": "https://openrouter.ai/api/v1/chat/completions",
         "default_api_key_env": "OPENROUTER_API_KEY",
+        "requires_api_key": True,
+        "requires_explicit_endpoint": False,
+    },
+    "codex": {
+        "protocol": "codex-jsonl",
+        "default_endpoint": None,
+        "default_api_key_env": None,
+        "requires_api_key": False,
+        "requires_explicit_endpoint": False,
+    },
+    "openai": {
+        "protocol": "openai",
+        "default_endpoint": OPENAI_FIRST_PARTY_ENDPOINT,
+        "default_api_key_env": "OPENAI_API_KEY",
+        "requires_api_key": True,
+        "requires_explicit_endpoint": False,
+    },
+    "gemini": {
+        "protocol": "gemini",
+        "default_endpoint": GEMINI_FIRST_PARTY_BASE,
+        "default_api_key_env": "GEMINI_API_KEY",
         "requires_api_key": True,
         "requires_explicit_endpoint": False,
     },
@@ -179,6 +203,7 @@ class ResolvedStageRoute:
     run_max_calls: int | None = None
     max_calls: int | None = None
     max_retries: int | None = None
+    cli_profile: NativeCLIProfile | None = field(default=None, repr=False)
     # Per-attempt monotonic time. Excluded from durable configuration identity.
     dispatch_deadline: float | None = field(default=None, repr=False, compare=False)
 
@@ -215,6 +240,7 @@ class ResolvedStageRoute:
             "model": self.model, "protocol": self.protocol, "endpoint": self.endpoint,
             "options": self.options.public_summary(), "budget": budget.policy(),
             "operations": {k: v["effective"] for k, v in self.operations(budget).items()},
+            **({"native_cli": self.cli_profile.execution_binding()} if self.cli_profile else {}),
         })
 
     def public_summary(self) -> dict[str, str]:
@@ -614,8 +640,34 @@ def validate_effective_route(
     )
     model = model.strip()
 
+    if provider == "codex":
+        profile = resolve_codex_profile(model, effective, active_env, require_credentials=require_credentials)
+        timeout = effective.get("timeout_seconds", budget.stage_timeout_seconds)
+        require(type(timeout) in (int, float) and timeout > 0, "invalid_planner_config",
+                f"Invalid timeout_seconds for stage {stage!r}.", 2)
+        return ResolvedStageRoute(
+            stage=stage, provider=provider, protocol="codex-jsonl", model=model, endpoint="",
+            api_key_env=None, timeout_seconds=min(float(timeout), budget.max_total_seconds),
+            overridden=overridden, route_sources=tuple(sorted(provenance.items())), routing_stage=routing_stage,
+            requested_timeout_seconds=effective.get("timeout_seconds"), run_max_calls=budget.requested_max_calls,
+            max_calls=effective.get("max_calls"), max_retries=effective.get("max_retries"),
+            discarded_route_options=tuple(sorted(effective.get("discarded_route_options", {}).items())),
+            cli_profile=profile,
+        )
     allow_custom = bool(effective.get("allow_custom_endpoint", False))
     endpoint = effective.get("endpoint")
+    if provider in ("openai", "gemini"):
+        pinned_endpoint = spec["default_endpoint"]
+        require(endpoint in (None, pinned_endpoint) and not allow_custom,
+                "unavailable_route",
+                f"First-party {provider!r} cannot use a custom endpoint at stage {stage!r}.", 3)
+        require(effective.get("api_key_env", spec["default_api_key_env"]) == spec["default_api_key_env"],
+                "unavailable_route",
+                f"First-party {provider!r} requires its declared credential at stage {stage!r}.", 3)
+        if provider == "gemini":
+            require(re.fullmatch(r"gemini-[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*", model) is not None,
+                    "incompatible_model", f"Select an explicit Gemini model ID at stage {stage!r}.", 3)
+            endpoint = f"{pinned_endpoint}/{model}:generateContent"
     if endpoint is None:
         # Explicit portable selection of this adapter uses its qualified
         # first-party capability. Keep the existing native custom route
@@ -634,7 +686,8 @@ def validate_effective_route(
             )
         else:
             endpoint = spec["default_endpoint"]
-    endpoint = _validate_endpoint(provider, str(endpoint), allow_custom_endpoint=allow_custom)
+    if provider != "gemini":
+        endpoint = _validate_endpoint(provider, str(endpoint), allow_custom_endpoint=allow_custom)
     require(endpoint != first_party_responses_endpoint(), "unavailable_route",
             f"Manager's planner transport uses Chat Completions, not Responses, at stage {stage!r}.", 3)
     for key in ("reasoning", "provider_options"):

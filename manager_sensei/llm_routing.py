@@ -263,7 +263,7 @@ def resolve_route_fields(
         for key in OPERATION_KEYS:
             if key in layer:
                 validate_operation(key, layer[key], label)
-        if layer.get("provider") == "openai":
+        if tool == "review" and layer.get("provider") == "openai":
             layer = {**layer, "provider": "openai-compatible"}
         provider_changed = "provider" in layer and layer["provider"] != route.get("provider")
         endpoint_changed = "endpoint" in layer and layer["endpoint"] != route.get("endpoint")

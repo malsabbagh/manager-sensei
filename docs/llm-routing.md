@@ -345,3 +345,69 @@ workflow identity. Existing pinned Review rehearsal child versions fail closed
 if asked to forward these settings; prefer a Manager-scoped override instead
 of a global reasoning setting in those rehearsals. Direct Manager planner/coder
 transport is separate from those children.
+
+### First-party OpenAI, Gemini and native Codex planner routes
+
+Select `openai` in planner JSON, an overlay, `.sensei.yml`, route environment
+variables, or `--llm-provider openai` when you mean the first-party OpenAI
+Chat Completions API. It stays `openai` in explain and requested route receipts,
+uses `OPENAI_API_KEY`, and is bound to
+`https://api.openai.com/v1/chat/completions`. It rejects an alternate credential,
+endpoint, or Responses protocol. Legacy `openai-compatible` portable
+configurations without a URL keep the existing first-party Chat default;
+native compatible configurations still require a URL. Existing legacy
+configurations do not silently change their provider identity.
+
+Use `gemini` with a concrete Gemini model ID such as `gemini-3.8-flash` for the
+first-party Gemini GenerateContent API. Manager sends the projected request as
+single-turn JSON, using the provider's fixed HTTPS endpoint and
+`GEMINI_API_KEY` as `x-goog-api-key`. It accepts one complete structured-text
+candidate and retains the provider-reported `modelVersion` and token usage
+when present; cost stays unknown. Unless a dedicated option mapping is
+qualified, explicit reasoning and output-limit overrides fail before send.
+A Gemini selector is not the Gemini CLI or a Vertex route.
+
+Use `codex` for the native account-backed planner CLI, not the OpenAI API.
+The following JSON is a minimal planner configuration (paths are examples
+and must name already available operator-managed resources):
+
+```json
+{
+  "default": {
+    "provider": "codex",
+    "model": "gpt-6.2-sol",
+    "provider_options": {
+      "codex": {
+        "executable": "/absolute/path/to/codex",
+        "version": "0.163.0",
+        "account_home": "/absolute/path/to/dedicated-existing-codex-home"
+      }
+    }
+  }
+}
+```
+
+The fixture-qualified v1 adapter is POSIX and pins Codex CLI 0.163.0. If
+omitted, the executable resolves on PATH and the account home must be set
+explicitly in `CODEX_HOME`; Manager never copies credentials or substitutes an
+API key. The account home must already have a ChatGPT login and be dedicated
+to this work (no global planning instructions or operator-installed skills).
+`plan-explain --planner-config config.json --json` launches nothing and
+reports the exact selected adapter/binary digest and expected version.
+`--check-credentials` also checks the local account-home prerequisites, not
+online entitlement. Actual planning verifies binary, version and login status
+before reserving the first inference dispatch. It uses a fresh working
+directory, ephemeral one-turn process, bounded stdin/JSONL capture and the
+same validated stage outputs, usage, restart and replay journal as HTTP.
+A missing native profile, unsupported version/model/effort, unexpected tool
+event, incomplete turn, or uncertain response holds; it cannot fall back to
+HTTP. The pinned event stream does not attest served model identity, so
+observed identity stays unknown when the protocol does not report it.
+
+To reproduce the native transport, API codec, zero-call replay and cold
+restart controls offline, run `python -m unittest discover -s tests -p
+test_native_planning_routes.py` from the source root. Set
+`MANAGER_SENSEI_CLI=/absolute/path/to/venv/bin/manager-sensei` to exercise the
+installed wheel. These tests never sign in or invoke real inference. Live
+qualification, account availability, Gemini CLI, and Muse native planning
+are separate from the fixture evidence in this slice.
