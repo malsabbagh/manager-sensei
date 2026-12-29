@@ -27,6 +27,12 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class DirectPlanningRoutes(unittest.TestCase):
+    def test_unadmitted_gemini_api_cannot_fall_back(self):
+        with self.assertRaises(Refusal) as exc:
+            resolve_stage_routes({"default": {"provider": "gemini", "model": "gemini-3.8-flash"}},
+                                 require_credentials=False, repository_config={}, env={})
+        self.assertEqual(exc.exception.code, "unavailable_route")
+
     def test_first_party_selector_and_legacy_compatible_remain_distinct(self):
         legacy = {"default": {"provider": "openai-compatible", "model": "legacy",
                               "endpoint": "https://example.com/v1/chat/completions", "api_key_env": "CUSTOM_KEY"}}
