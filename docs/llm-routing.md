@@ -412,5 +412,47 @@ restart controls offline, run `python -m unittest discover -s tests -p
 test_native_planning_routes.py` from the source root. Set
 `MANAGER_SENSEI_CLI=/absolute/path/to/venv/bin/manager-sensei` to exercise the
 installed wheel. These tests never sign in or invoke real inference. Live
-qualification and account availability remain separate from this fixture evidence.
-The Gemini API, Gemini CLI, and native Muse are not part of this slice.
+qualification, account availability, and Muse native planning remain separate
+from the fixture evidence in this slice.
+
+
+### Native Gemini CLI planner profile (offline candidate)
+
+Set `provider` to `gemini-cli` and `model` to the explicit model ID on the
+stage that needs Gemini CLI. This headless adapter runs on POSIX. The profile
+is fixture-only. Production execution and
+`plan-explain --check-credentials` refuse with
+`provider_route_qualification_required` before any process launch, even if
+`GEMINI_CLI_API_KEY` is set. An API key alone cannot qualify the native route.
+Declare `provider_options.gemini-cli.protocol` as `gemini-headless-json/1` and
+set `provider_options.gemini-cli.version` to the expected compatible CLI
+version. Set `provider_options.gemini-cli.executable` to the absolute executable
+or leave it unset to locate Gemini on PATH. After fixture admission, Manager
+checks for the configured fixture binding, then runs `--version` without
+credentials and compares its plain version output with the declared version.
+In fixture transport,
+the synthetic `GEMINI_CLI_API_KEY` is independent of the native HTTP
+`GEMINI_API_KEY`. Explain is zero-call and does not assert model access.
+The adapter supports Gemini's own reasoning and output-token defaults.
+
+The adapter opens a fresh Gemini home for each written stage input, uses
+a single-model availability chain with one attempt and no tool use, and
+requires one clean headless JSON result with zero tools. Any warning in the
+response envelope holds the stage with `invalid_cli_envelope`. Manager also
+holds the stage when single-model statistics report multiple requests,
+including retries, and records the spent dispatch in the attempt receipt.
+The offline evidence includes Gemini CLI 0.74.1 with a synthetic localhost
+provider for successful output and quota failure. Counted fixtures vary the configured model
+ID for a selected stage. Changing only Tech Lead's model preserves the
+upstream stage records and requires explicit selective replanning.
+
+Gemini's headless statistics report aggregate usage, and utility calls can
+use additional models. Manager sums the reported token fields across model
+rows. The receipt records `gemini-cli` in `requested_route` and leaves
+`observed_route` unknown when the response has aggregate statistics alone.
+The synthetic CLI fixture can report the producing model using
+`fixture_primary_model`. In multi-model statistics, Manager requires exactly
+one request in the identified primary row. An identity mismatch, a missing
+primary row or a primary retry holds the stage and retains aggregate usage.
+Live admission needs an independently qualified source for the served model.
+[Gemini headless output](https://geminicli.com/docs/cli/headless/), [Gemini model routing](https://geminicli.com/docs/cli/model-routing/)

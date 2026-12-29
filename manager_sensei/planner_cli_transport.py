@@ -12,9 +12,14 @@ from tempfile import TemporaryDirectory
 import time
 from typing import Mapping
 
+from . import planner_cli_profile
 from .core import Refusal, parse, require
-from .planner_cli_profile import executable_digest, native_input, parse_codex_version
+from .planner_cli_profile import (
+    executable_digest, gemini_cli_credential, native_input,
+    parse_codex_version, require_native_model_id,
+)
 from .planner_contracts import ResolvedStageRoute
+from .planner_gemini_cli import gemini_reply, prepare_gemini_home
 from .planner_transport import HttpStageTransport, TransportResponse
 
 
@@ -201,7 +206,7 @@ class PlannerStageTransport:
     def __init__(self, *, env: dict[str, str] | None = None) -> None:
         self._env = os.environ if env is None else env
         self._http = HttpStageTransport(env=env)
-        self._checked_profiles: set[tuple[Path, str, str, Path]] = set()
+        self._checked_profiles: set[tuple[str, Path, str, str, Path | None, str]] = set()
 
     def _cli_env(self, cwd: Path, account_home: Path) -> dict[str, str]:
         # Closed-set environment: do not pass API credentials, backend overrides, or caller context.
@@ -213,29 +218,50 @@ class PlannerStageTransport:
         ), "native CLI environment must not forward credential variables"
         return env
 
+    def _gemini_env(self, cwd: Path) -> dict[str, str]:
+        return {"PATH": self._env.get("PATH", os.defpath), "HOME": str(cwd),
+                "GEMINI_CLI_HOME": str(cwd), "GEMINI_CLI_API_KEY": gemini_cli_credential(self._env),
+                "TMPDIR": str(cwd), "TERM": "dumb", "CI": "1", "NO_COLOR": "1"}
+
     def preflight(self, route: ResolvedStageRoute, *, deadline: float) -> None:
         profile = route.cli_profile
         if profile is None:
             return
-        home = profile.require_account()
+        require(profile.provider in ("codex", "gemini-cli"), "unavailable_route",
+                "Unsupported native planner CLI provider.", 3)
+        require_native_model_id(route.model, profile.provider)
+        require(not route.model.startswith("-"), "incompatible_model",
+                f"{profile.provider} requires a valid native model ID.", 3)
+        is_codex = profile.provider == "codex"
+        home = profile.require_account() if is_codex else None
+        if profile.live_admission == "held":
+            planner_cli_profile.require_gemini_cli_admission()
+        if profile.provider == "gemini-cli":
+            gemini_cli_credential(self._env)
         require(executable_digest(profile.executable) == profile.executable_sha256,
-                "unavailable_route", "The admitted Codex executable has changed.", 3)
-        key = (profile.executable, profile.executable_sha256, profile.version, home)
+                "unavailable_route", "The admitted native planner executable has changed.", 3)
+        key = (profile.provider, profile.executable, profile.executable_sha256,
+               profile.version, home, route.model)
         if key in self._checked_profiles:
             return
         with TemporaryDirectory(prefix="sensei-planner-cli-check-") as tmp:
             cwd = Path(tmp).resolve()
-            env = self._cli_env(cwd, home)
+            env = self._cli_env(cwd, home) if home is not None else {
+                "PATH": self._env.get("PATH", os.defpath), "HOME": str(cwd),
+                "GEMINI_CLI_HOME": str(cwd), "TMPDIR": str(cwd), "CI": "1",
+            }
             version = _run([str(profile.executable), "--version"], cwd=cwd, env=env,
                            payload=b"", deadline=deadline, cap=8192)
-            require(version.status == 0 and version.failure is None and
-                    parse_codex_version(version.raw) == profile.version,
-                    "unavailable_route", "The installed Codex executable does not match the admitted version.", 3)
-            login = _run([str(profile.executable), "login", "status"], cwd=cwd, env=env,
-                         payload=b"", deadline=deadline, cap=8192, include_stderr=True)
-            require(login.status == 0 and login.failure is None and
-                    b"Logged in using ChatGPT" in login.raw.splitlines(),
-                    "missing_credentials", "The dedicated Codex profile has no verified ChatGPT login.", 3)
+            version_matches = (parse_codex_version(version.raw) == profile.version if is_codex
+                               else version.raw.strip() == profile.version.encode("ascii"))
+            require(version.status == 0 and version.failure is None and version_matches,
+                    "unavailable_route", "The installed planner CLI does not match the admitted version.", 3)
+            if is_codex:
+                login = _run([str(profile.executable), "login", "status"], cwd=cwd, env=env,
+                             payload=b"", deadline=deadline, cap=8192, include_stderr=True)
+                require(login.status == 0 and login.failure is None and
+                        b"Logged in using ChatGPT" in login.raw.splitlines(),
+                        "missing_credentials", "The dedicated Codex profile has no verified ChatGPT login.", 3)
         self._checked_profiles.add(key)
 
     def call(
@@ -244,12 +270,22 @@ class PlannerStageTransport:
         profile = route.cli_profile
         if profile is None:
             return self._http.call(route, messages, max_response_bytes=max_response_bytes)
-        home = profile.require_account()
-        require((profile.executable, profile.executable_sha256, profile.version, home) in self._checked_profiles,
-                "unavailable_route", "The Codex account profile was not admitted before dispatch.", 3)
+        require(profile.provider in ("codex", "gemini-cli"), "unavailable_route",
+                "Unsupported native planner CLI provider.", 3)
+        require_native_model_id(route.model, profile.provider)
+        require(not route.model.startswith("-"), "incompatible_model",
+                f"{profile.provider} requires a valid native model ID.", 3)
+        home = profile.require_account() if profile.provider == "codex" else None
+        require((profile.provider, profile.executable, profile.executable_sha256,
+                 profile.version, home, route.model)
+                in self._checked_profiles, "unavailable_route",
+                "The native planner profile was not admitted before dispatch.", 3)
         deadline = route.dispatch_deadline
         if deadline is None:
             raise AssertionError("native CLI dispatch needs its reserved deadline")
+        if profile.provider == "gemini-cli":
+            return self._call_gemini(route, messages, deadline=deadline, cap=max_response_bytes)
+        assert home is not None
         with TemporaryDirectory(prefix="sensei-planner-cli-turn-") as tmp:
             cwd = Path(tmp).resolve()
             argv = [str(profile.executable), "exec", "--json", "--ephemeral", "--ignore-user-config",
@@ -269,3 +305,23 @@ class PlannerStageTransport:
         # A terminal frame does not prove a successful process if the
         # executable also exits nonzero. Preserve the digest, not the answer.
         return result if capture.failure or capture.status else _codex_reply(capture.raw, result)
+
+    def _call_gemini(
+        self, route: ResolvedStageRoute, messages: list[dict[str, str]], *, deadline: float, cap: int,
+    ) -> TransportResponse:
+        profile = route.cli_profile
+        assert profile is not None and profile.provider == "gemini-cli"
+        if profile.live_admission == "held":
+            planner_cli_profile.require_gemini_cli_admission()
+        require_native_model_id(route.model, profile.provider)
+        require(not route.model.startswith("-"), "incompatible_model",
+                f"{profile.provider} requires a valid native model ID.", 3)
+        with TemporaryDirectory(prefix="sensei-planner-cli-turn-") as tmp:
+            cwd = Path(tmp).resolve()
+            prepare_gemini_home(cwd, route.model)
+            capture = _run(
+                [str(profile.executable), f"--model={route.model}", "--output-format", "json"],
+                cwd=cwd, env=self._gemini_env(cwd), payload=native_input(messages), deadline=deadline, cap=cap,
+            )
+        result = _native_result(capture)
+        return result if capture.failure or capture.status else gemini_reply(capture.raw, route.model, result)

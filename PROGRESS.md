@@ -20,8 +20,10 @@ OpenAI Chat as `openai`. The installed synthetic controls exercise all three pla
 roles, an advice role, bounded native output, refusal before inference,
 and zero-call replay after a completed or ambiguous Codex attempt. The
 existing HTTP routes and approval contracts are unchanged. No live
-provider or release qualification follows from these fixtures. Gemini API,
-Gemini CLI, and native Muse remain follow-up routes under #164.
+provider or release qualification follows from these fixtures. The native
+Gemini CLI 0.74.1 profile has offline headless proof (selected model, one
+request, zero tools) and independent quota failure controls, but is held
+before production launch. Direct Gemini API and native Muse are separate #164 work.
 
 ## Exact initiative recovery (#123 and #125)
 

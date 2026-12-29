@@ -20,7 +20,7 @@ from .llm_routing import (
     OPERATION_KEYS, load_repository_config, resolve_call_pool, resolve_route_fields,
     validate_registered_stage_overrides,
 )
-from .planner_cli_profile import NativeCLIProfile, resolve_codex_profile
+from .planner_cli_profile import NativeCLIProfile, resolve_codex_profile, resolve_gemini_cli_profile
 from .provider_options import RouteOptions, first_party_responses_endpoint, resolve_route_options
 
 PLANNER_CONFIG_SCHEMA = "sensei.manager.planner-config/1.0"
@@ -117,6 +117,13 @@ SUPPORTED_PROVIDERS: dict[str, dict[str, Any]] = {
         "default_endpoint": "https://openrouter.ai/api/v1/chat/completions",
         "default_api_key_env": "OPENROUTER_API_KEY",
         "requires_api_key": True,
+        "requires_explicit_endpoint": False,
+    },
+    "gemini-cli": {
+        "protocol": "gemini-headless-json",
+        "default_endpoint": None,
+        "default_api_key_env": None,
+        "requires_api_key": False,
         "requires_explicit_endpoint": False,
     },
     "codex": {
@@ -631,14 +638,15 @@ def validate_effective_route(
     )
     model = model.strip()
 
-    if provider == "codex":
+    if provider in ("codex", "gemini-cli"):
         # A native process has no endpoint or API credential alias.
-        profile = resolve_codex_profile(model, effective, active_env, require_credentials=require_credentials)
+        resolve_profile = resolve_codex_profile if provider == "codex" else resolve_gemini_cli_profile
+        profile = resolve_profile(model, effective, active_env, require_credentials=require_credentials)
         timeout = effective.get("timeout_seconds", budget.stage_timeout_seconds)
         require(type(timeout) in (int, float) and timeout > 0, "invalid_planner_config",
                 f"Invalid timeout_seconds for stage {stage!r}.", 2)
         return ResolvedStageRoute(
-            stage=stage, provider=provider, protocol="codex-jsonl", model=model, endpoint="",
+            stage=stage, provider=provider, protocol=spec["protocol"], model=model, endpoint="",
             api_key_env=None, timeout_seconds=min(float(timeout), budget.max_total_seconds),
             overridden=overridden, route_sources=tuple(sorted(provenance.items())), routing_stage=routing_stage,
             requested_timeout_seconds=effective.get("timeout_seconds"), run_max_calls=budget.requested_max_calls,
