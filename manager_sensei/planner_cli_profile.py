@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 from typing import Any, Mapping
 
 from .core import Refusal, require, sha
@@ -54,6 +55,8 @@ class NativeCLIProfile:
     version: str
     account_home: Path | None
     effort: str | None
+    configured_account_home: Path | None = None
+    account_home_identity: tuple[int, int] | None = None
 
     def public_summary(self) -> dict[str, Any]:
         return {
@@ -69,15 +72,41 @@ class NativeCLIProfile:
                 "local_profile_sha256": sha([str(self.executable), str(self.account_home or "")])}
 
     def require_account(self) -> Path:
-        path = self.account_home
-        require(path is not None and path.is_dir(), "missing_credentials",
+        configured = self.configured_account_home or self.account_home
+        expected = self.account_home
+        require(configured is not None and expected is not None, "missing_credentials",
                 "The Codex route requires an existing dedicated ChatGPT login via CODEX_HOME or account_home.", 3)
+        try:
+            resolved = configured.resolve(strict=True)
+            st = os.stat(resolved, follow_symlinks=False)
+        except FileNotFoundError as exc:
+            raise Refusal(
+                "missing_credentials",
+                "The Codex route requires an existing dedicated ChatGPT login via CODEX_HOME or account_home.",
+                3,
+            ) from exc
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise Refusal(
+                "unavailable_route",
+                "The selected Codex account home could not be verified.",
+                3,
+            ) from exc
+        require(stat.S_ISDIR(st.st_mode), "missing_credentials",
+                "The Codex route requires an existing dedicated ChatGPT login via CODEX_HOME or account_home.", 3)
+        require(
+            resolved == expected
+            and not expected.is_symlink()
+            and (self.account_home_identity is None or (st.st_dev, st.st_ino) == self.account_home_identity),
+            "unavailable_route",
+            "The dedicated Codex account home changed after route resolution.",
+            3,
+        )
         # Codex reads these even when --ignore-user-config is used. Do not
         # import global user/project instructions into a Manager-owned prompt.
-        require(not any(os.path.lexists(path / name) for name in ("AGENTS.md", "AGENTS.override.md", "skills")),
+        require(not any(os.path.lexists(resolved / name) for name in ("AGENTS.md", "AGENTS.override.md", "skills")),
                 "unavailable_route",
                 "The selected Codex account profile contains instructions/skills. Select a dedicated account home.", 3)
-        return path
+        return resolved
 
 
 def resolve_codex_profile(
@@ -122,8 +151,21 @@ def resolve_codex_profile(
     account = native.get("account_home", env.get("CODEX_HOME"))
     require(account is None or isinstance(account, str) and Path(account).is_absolute(),
             "invalid_route_option", "Select an absolute dedicated Codex account home.", 3)
-    profile = NativeCLIProfile(executable, executable_digest(executable), version,
-                               Path(account).resolve() if account is not None else None, effort)
+    configured_home = Path(account) if account is not None else None
+    resolved_home: Path | None = None
+    home_identity: tuple[int, int] | None = None
+    if configured_home is not None:
+        resolved_home = configured_home.resolve()
+        try:
+            st = os.stat(resolved_home, follow_symlinks=False)
+            if stat.S_ISDIR(st.st_mode):
+                home_identity = (st.st_dev, st.st_ino)
+        except OSError:
+            home_identity = None
+    profile = NativeCLIProfile(
+        executable, executable_digest(executable), version, resolved_home, effort,
+        configured_account_home=configured_home, account_home_identity=home_identity,
+    )
     if require_credentials:
         profile.require_account()
     return profile

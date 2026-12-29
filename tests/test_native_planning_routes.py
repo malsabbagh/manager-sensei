@@ -375,6 +375,41 @@ raise SystemExit(4 if state == 'nonzero' else 0)
                 self.assertEqual(json.loads(run.stdout)["error"]["code"], "planner_attempt_uncertain")
                 self.assertEqual([row["stage"] for row in self.counting_log()], ["product"])
 
+    def test_codex_account_home_replacement_or_symlink_retarget_is_refused(self):
+        # 1. Symlink retargeted after route resolution
+        target_a = self.root / "account-a"
+        target_b = self.root / "account-b"
+        target_a.mkdir()
+        target_b.mkdir()
+        link = self.root / "account-link"
+        link.symlink_to(target_a)
+        cfg = deepcopy(self.config)
+        cfg["default"]["provider_options"]["codex"]["account_home"] = str(link)
+        cfg["stages"]["tech_lead"]["provider_options"]["codex"]["account_home"] = str(link)
+        route = resolve_stage_routes(cfg, require_credentials=False, repository_config={}, env={})["product"]
+        assert route.cli_profile is not None
+        self.assertEqual(route.cli_profile.require_account(), target_a.resolve())
+        link.unlink()
+        link.symlink_to(target_b)
+        with self.assertRaises(Refusal) as retargeted:
+            route.cli_profile.require_account()
+        self.assertEqual(retargeted.exception.code, "unavailable_route")
+
+        # 2. Directory replaced with a different inode at the same pathname
+        real_dir = self.root / "account-real"
+        real_dir.mkdir()
+        cfg["default"]["provider_options"]["codex"]["account_home"] = str(real_dir)
+        cfg["stages"]["tech_lead"]["provider_options"]["codex"]["account_home"] = str(real_dir)
+        route2 = resolve_stage_routes(cfg, require_credentials=False, repository_config={}, env={})["product"]
+        assert route2.cli_profile is not None
+        self.assertEqual(route2.cli_profile.require_account(), real_dir.resolve())
+        old_dir = self.root / "account-old"
+        real_dir.rename(old_dir)
+        real_dir.mkdir()
+        with self.assertRaises(Refusal) as replaced:
+            route2.cli_profile.require_account()
+        self.assertEqual(replaced.exception.code, "unavailable_route")
+
     def test_workspace_restart_does_not_repeat_confirmed_or_uncertain_codex_call(self):
         for mode, hold in (("after_durable_result", False), ("response_not_committed", True)):
             with self.subTest(mode=mode), TemporaryDirectory(dir=self.root) as temp:
@@ -382,9 +417,12 @@ raise SystemExit(4 if state == 'nonzero' else 0)
                 _, _, args = _fixture(base, "http://127.0.0.1:1/api/chat")
                 (base / "planner.json").write_text(json.dumps(self.config))
                 self.calls.unlink(missing_ok=True)
+                self.preflight.unlink(missing_ok=True)
                 first = _cli(*args, base=base, mode=mode)
                 self.assertEqual(first.returncode, 73, first.stdout + first.stderr)
                 self.assertEqual([row["stage"] for row in self.counting_log()], ["product"])
+                initial_preflight = self.preflight.read_text().splitlines()
+                self.assertEqual(initial_preflight, ["--version", "login"])
                 for replay in (False, True):
                     run = _cli(*args, base=base)
                     self.assertEqual(run.returncode, 3 if hold else 0, run.stdout + run.stderr)
@@ -398,3 +436,7 @@ raise SystemExit(4 if state == 'nonzero' else 0)
                             self.assertEqual(result["data"]["total_attempt_calls"], 3)
                 self.assertEqual(Counter(row["stage"] for row in self.counting_log()),
                                  Counter({"product": 1} if hold else {"product": 1, "architect": 1, "tech_lead": 1}))
+                expected_preflight = (
+                    ["--version", "login"] if hold else ["--version", "login", "--version", "login"]
+                )
+                self.assertEqual(self.preflight.read_text().splitlines(), expected_preflight)

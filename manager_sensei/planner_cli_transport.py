@@ -204,10 +204,14 @@ class PlannerStageTransport:
         self._checked_profiles: set[tuple[Path, str, str, Path]] = set()
 
     def _cli_env(self, cwd: Path, account_home: Path) -> dict[str, str]:
-        # Do not pass API credentials, backend overrides or caller context.
-        return {"PATH": self._env.get("PATH", os.defpath), "HOME": str(cwd),
-                "CODEX_HOME": str(account_home), "TMPDIR": str(cwd), "TERM": "dumb",
-                "CI": "1", "NO_COLOR": "1"}
+        # Closed-set environment: do not pass API credentials, backend overrides, or caller context.
+        env = {"PATH": self._env.get("PATH", os.defpath), "HOME": str(cwd),
+               "CODEX_HOME": str(account_home), "TMPDIR": str(cwd), "TERM": "dumb",
+               "CI": "1", "NO_COLOR": "1"}
+        assert not any(
+            key.upper().endswith(("_API_KEY", "_TOKEN", "_SECRET")) for key in env
+        ), "native CLI environment must not forward credential variables"
+        return env
 
     def preflight(self, route: ResolvedStageRoute, *, deadline: float) -> None:
         profile = route.cli_profile
