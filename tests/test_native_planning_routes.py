@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from copy import deepcopy
 import json
 import os
 from pathlib import Path
@@ -25,6 +26,9 @@ from test_workspace_planner_attempts import _cli, _fixture
 from test_workspace_planner_resume import _advice_artifact, _specialist_overlay
 
 ROOT = Path(__file__).resolve().parents[1]
+CODEX_FIXTURE_VERSION = "41.2.3"
+CODEX_FIXTURE_MODEL = "fixture-codex-primary"
+CODEX_FIXTURE_ALTERNATE = "fixture-codex-alternate"
 
 
 class DirectPlanningRoutes(unittest.TestCase):
@@ -110,7 +114,7 @@ if args in [['--version'], ['login', 'status']]:
     with open({str(self.preflight)!r}, 'a') as log:
         log.write(args[0] + '\\n')
     if args == ['--version']:
-        print('codex-cli 0.163.0' if state != 'wrong-version' else 'codex-cli 0.1.0')
+        print('codex-cli {CODEX_FIXTURE_VERSION}' if state != 'wrong-version' else 'codex-cli 0.1.0')
     else:
         print('Logged in using ChatGPT' if state != 'api-account' else 'Logged in using an API key', file=sys.stderr)
     raise SystemExit()
@@ -144,12 +148,16 @@ for row in events:
 raise SystemExit(4 if state == 'nonzero' else 0)
 """)
         self.executable.chmod(0o755)
-        self.config = {"default": {"provider": "codex", "model": "gpt-6.2-sol",
-                                    "provider_options": {"codex": {"executable": str(self.executable),
-                                                                   "account_home": str(self.account)}}}}
+        self.route = {
+            "provider": "codex", "model": CODEX_FIXTURE_MODEL, "reasoning": "high",
+            "provider_options": {"codex": {"executable": str(self.executable), "account_home": str(self.account),
+                                           "protocol": "codex-exec-jsonl/1", "version": CODEX_FIXTURE_VERSION,
+                                           "reasoning_efforts": ["medium", "high"]}},
+        }
+        self.config = {"default": self.route, "stages": {"tech_lead": dict(self.route)}}
         self.config_path = self.write("config.json", self.config)
         self.overlay = self.write("overlay.json", _specialist_overlay(route={
-            **self.config["default"], "model": "gpt-6.3-astra",
+            **self.route, "model": CODEX_FIXTURE_ALTERNATE,
         }))
 
     def write(self, name, value):
@@ -179,18 +187,23 @@ raise SystemExit(4 if state == 'nonzero' else 0)
                             "--persona-overlay", str(self.overlay), "--check-credentials")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(value["data"]["calls_made"], 0)
-        self.assertEqual(value["data"]["native_cli_profiles"]["product"]["expected_version"], "0.163.0")
+        workflow = value["data"]
+        self.assertEqual(workflow["schema"], "sensei.manager.effective-planning-workflow/1.0")
+        profile = workflow["native_cli_profiles"]["product"]
+        self.assertEqual(profile["expected_version"], CODEX_FIXTURE_VERSION)
+        self.assertEqual(profile["reasoning_effort"], "high")
         self.assertEqual(self.counting_log(), [])
         self.assertFalse(self.preflight.exists())
         r, value = self.plan("--persona-overlay", str(self.overlay))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         data = value["data"]
+        self.assertEqual(data["receipt"]["schema"], "sensei.manager.planner-run-receipt/1.0")
         self.assertEqual(data["receipt"]["calls_made"], 4)
         self.assertFalse(data["receipt"]["delivery_authorized"])
         calls = self.counting_log()
         self.assertEqual([(row["stage"], row["model"]) for row in calls], [
-            ("product", "gpt-6.2-sol"), ("architect", "gpt-6.2-sol"),
-            ("integration_specialist", "gpt-6.3-astra"), ("tech_lead", "gpt-6.2-sol"),
+            ("product", CODEX_FIXTURE_MODEL), ("architect", CODEX_FIXTURE_MODEL),
+            ("integration_specialist", CODEX_FIXTURE_ALTERNATE), ("tech_lead", CODEX_FIXTURE_MODEL),
         ])
         self.assertNotIn("upstream_advice", calls[1]["packet"]["envelope"]["payload"])
         self.assertIn("upstream_advice", calls[-1]["packet"]["envelope"]["payload"])
@@ -201,6 +214,10 @@ raise SystemExit(4 if state == 'nonzero' else 0)
             self.assertEqual(observation["request_sha256"], hashlib.sha256(wire).hexdigest())
             self.assertEqual(observation["usage"], {"prompt_tokens": 11, "completion_tokens": 7,
                                                      "total_tokens": 18, "cost_usd": None})
+            self.assertEqual(observation["native_cli_profile"], profile)
+        for receipt in data["receipt"]["stage_receipts"]:
+            self.assertEqual(receipt["requested_route"], workflow["routes"][receipt["stage"]])
+            self.assertIsNone(receipt["observed_route"])
         prior = self.write("prior.json", data["draft"])
         r, replay = self.plan("--persona-overlay", str(self.overlay), "--prior-draft", str(prior))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -208,6 +225,56 @@ raise SystemExit(4 if state == 'nonzero' else 0)
         self.assertEqual(replay["data"]["effective_plan_digest"], data["effective_plan_digest"])
         self.assertEqual(self.counting_log(), calls)
         self.assertEqual(self.preflight.read_text().splitlines(), ["--version", "login"])
+
+        self.config["stages"]["tech_lead"]["model"] = CODEX_FIXTURE_ALTERNATE
+        self.write("config.json", self.config)
+        args = ("--persona-overlay", str(self.overlay), "--prior-draft", str(prior))
+        r, held = self.plan(*args)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertEqual(held["error"]["code"], "planner_replay_context_changed")
+        self.assertEqual(self.counting_log(), calls)
+        r, changed = self.plan(*args, "--replan-changed-stages")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        updated = changed["data"]
+        self.assertEqual(updated["receipt"]["calls_made"], 1)
+        self.assertEqual(updated["receipt"]["reused_stages"], ["product", "architect", "integration_specialist"])
+        self.assertEqual(updated["draft"]["source_requirement_sha256"], data["draft"]["source_requirement_sha256"])
+        for stage in updated["receipt"]["reused_stages"]:
+            self.assertEqual(updated["draft"]["stages"][stage], data["draft"]["stages"][stage])
+        self.assertEqual([(row["stage"], row["model"]) for row in self.counting_log()[len(calls):]],
+                         [("tech_lead", CODEX_FIXTURE_ALTERNATE)])
+
+    def test_explain_refuses_missing_or_incompatible_profile_without_launch(self):
+        for field, value, code in (
+            ("protocol", None, "unavailable_route"),
+            ("protocol", "other/1", "unavailable_route"),
+            ("version", None, "unavailable_route"),
+            ("version", "latest", "unavailable_route"),
+            ("reasoning_efforts", ["medium"], "unsupported_route_option"),
+            ("reasoning_efforts", ["arbitrary"], "unsupported_route_option"),
+        ):
+            with self.subTest(field=field, value=value):
+                route = deepcopy(self.route)
+                options = route["provider_options"]["codex"]
+                if value is None:
+                    options.pop(field)
+                else:
+                    options[field] = value
+                path = self.write("invalid.json", {"default": route})
+                r, refused = self.cli("plan-explain", "--planner-config", str(path))
+                self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+                self.assertEqual(refused["error"]["code"], code)
+        for override, code in (({"model": "use whitespace"}, "incompatible_model"),
+                               ({"model": None}, "unavailable_route")):
+            route = {**self.route, **override}
+            if route["model"] is None:
+                del route["model"]
+            path = self.write("invalid.json", {"default": route})
+            r, refused = self.cli("plan-explain", "--planner-config", str(path))
+            self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+            self.assertEqual(refused["error"]["code"], code)
+        self.assertFalse(self.preflight.exists())
+        self.assertEqual(self.counting_log(), [])
 
     def test_native_holds_for_wrong_version_login_and_non_planning_events(self):
         for mode, reason, sent in (

@@ -358,19 +358,22 @@ configurations without a URL keep the existing first-party Chat default;
 native compatible configurations still require a URL. Existing legacy
 configurations do not silently change their provider identity.
 
-Use `codex` for the native account-backed planner CLI, not the OpenAI API.
-The following JSON is a minimal planner configuration (paths are examples
-and must name already available operator-managed resources):
+Use `codex` for the native account-backed planner CLI. This example uses
+synthetic model and version values. Configure the model that your account
+supports and the local executable version qualified for the adapter.
 
 ```json
 {
   "default": {
     "provider": "codex",
-    "model": "gpt-6.2-sol",
+    "model": "fixture-codex-primary",
+    "reasoning": "high",
     "provider_options": {
       "codex": {
         "executable": "/absolute/path/to/codex",
-        "version": "0.163.0",
+        "protocol": "codex-exec-jsonl/1",
+        "version": "41.2.3",
+        "reasoning_efforts": ["medium", "high"],
         "account_home": "/absolute/path/to/dedicated-existing-codex-home"
       }
     }
@@ -378,13 +381,22 @@ and must name already available operator-managed resources):
 }
 ```
 
-The fixture-qualified v1 adapter is POSIX and pins Codex CLI 0.163.0. If
-omitted, the executable resolves on PATH and the account home must be set
-explicitly in `CODEX_HOME`; Manager never copies credentials or substitutes an
-API key. The account home must already have a ChatGPT login and be dedicated
+The POSIX adapter requires an explicit `protocol` and compatible CLI `version`
+in the profile. Set `reasoning_efforts` to the supported levels for that model
+and executable when requesting `reasoning` or `reasoning_effort`. Each entry in
+`stages` or a persona overlay can select its own provider, model and profile.
+When a stage changes models, give that stage its provider options as well so
+it has its own compatibility declaration. Explain checks the declaration
+locally. It cannot establish account access to the model.
+
+The executable resolves on `PATH` if omitted. Set `account_home` or
+`CODEX_HOME` explicitly. The account home must already have a ChatGPT login and be dedicated
 to this work (no global planning instructions or operator-installed skills).
 `plan-explain --planner-config config.json --json` launches nothing and
 reports the exact selected adapter/binary digest and expected version.
+Native attempt receipts record the profile and selected reasoning effort.
+The [planner output schema](../schemas/planner-v1.schema.json) covers the
+workflow, run receipts, and individual stage receipts.
 `--check-credentials` also checks the local account-home prerequisites, not
 online entitlement. Actual planning verifies binary, version and login status
 before reserving the first inference dispatch. It uses a fresh working

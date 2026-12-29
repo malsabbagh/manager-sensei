@@ -1,4 +1,4 @@
-"""The pinned Manager-owned native planning CLI profile (no process launches)."""
+"""Resolve Manager-owned native planning CLI profiles without launching them."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -12,11 +12,19 @@ from typing import Any, Mapping
 from .core import Refusal, require, sha
 
 
-_CODEX_VERSION = "0.163.0"
-_CODEX_MODEL_EFFORTS = {
-    "gpt-6.2-sol": frozenset({"low", "medium", "high", "xhigh", "max"}),
-    "gpt-6.3-astra": frozenset({"low", "medium", "high", "xhigh", "max"}),
-}
+_CODEX_PROTOCOL = "codex-exec-jsonl/1"
+_CODEX_CLI_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
+
+
+def require_native_model_id(model: str, provider: str) -> None:
+    require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]*", model) is not None,
+            "incompatible_model", f"{provider} requires a valid native model ID.", 3)
+
+
+def configured_cli_version(value: Any, provider: str) -> str:
+    require(isinstance(value, str) and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", value) is not None,
+            "unavailable_route", f"Declare a compatible {provider} CLI version in the route profile.", 3)
+    return value
 
 
 def native_input(messages: list[dict[str, str]]) -> bytes:
@@ -49,7 +57,7 @@ class NativeCLIProfile:
 
     def public_summary(self) -> dict[str, Any]:
         return {
-            "adapter": "codex-exec-jsonl/1",
+            "adapter": _CODEX_PROTOCOL,
             "executable_sha256": self.executable_sha256,
             "expected_version": self.version,
             "account_profile": "explicit_codex_home" if self.account_home else "not_configured",
@@ -76,27 +84,29 @@ def resolve_codex_profile(
     model: str, effective: dict[str, Any], env: Mapping[str, str], *, require_credentials: bool,
 ) -> NativeCLIProfile:
     require(os.name == "posix", "unavailable_route", "The native planner CLI adapter requires POSIX process support.", 3)
-    require(model in _CODEX_MODEL_EFFORTS, "incompatible_model",
-            "Select an explicitly admitted Codex planning model.", 3)
+    require_native_model_id(model, "Codex")
     require(not ({"endpoint", "api_key_env", "allow_custom_endpoint", "max_output_tokens"} & effective.keys()),
             "unsupported_route_option", "Native Codex does not accept API endpoint, key or output-token overrides.", 3)
     options = effective.get("provider_options", {"codex": {}})
     require(isinstance(options, dict) and set(options) == {"codex"} and isinstance(options["codex"], dict),
             "invalid_route_option", "Native options for the Codex stage must name only codex.", 3)
     native = options["codex"]
-    require(set(native) <= {"executable", "version", "account_home", "reasoning_effort"},
+    require(set(native) <= {"executable", "version", "account_home", "protocol", "reasoning_effort",
+                           "reasoning_efforts"},
             "unsupported_route_option", "The Codex planning profile has an unsupported native option.", 3)
+    require(native.get("protocol") == _CODEX_PROTOCOL, "unavailable_route",
+            f"Declare compatibility with the {_CODEX_PROTOCOL} adapter in the Codex route profile.", 3)
+    version = configured_cli_version(native.get("version"), "Codex")
+    supported = native.get("reasoning_efforts", [])
+    require(isinstance(supported, list) and all(
+        isinstance(value, str) and value in _CODEX_CLI_EFFORTS for value in supported
+    ), "unsupported_route_option", "Declare Codex reasoning efforts supported by this model and CLI.", 3)
     effort = effective.get("reasoning", native.get("reasoning_effort"))
     if "reasoning" in effective or "reasoning_effort" in native:
-        require(isinstance(effort, str) and effort in _CODEX_MODEL_EFFORTS[model],
-                "unsupported_route_option", "The Codex model does not support the requested reasoning effort.", 3)
+        require(isinstance(effort, str) and effort in supported, "unsupported_route_option",
+                "The requested reasoning effort is outside the configured Codex model capabilities.", 3)
         require(native.get("reasoning_effort", effort) == effort, "conflicting_route_options",
                 "The Codex native effort conflicts with portable reasoning.", 3)
-    version = native.get("version", _CODEX_VERSION)
-    # Upgrade the profile and fixtures together; a caller cannot assert that
-    # a different version implements the same send and response contract.
-    require(version == _CODEX_VERSION, "unavailable_route",
-            "The requested Codex CLI version is not admitted by the planning adapter.", 3)
     program = native.get("executable")
     if program is not None:
         require(isinstance(program, str) and Path(program).is_absolute(),

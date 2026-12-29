@@ -524,6 +524,8 @@ def invoke_stage_call(
         "reserved_response_bytes": budget.max_response_bytes,
         "finish_reason": "unknown", "elapsed_seconds": 0.0,
     }
+    if route.cli_profile is not None:
+        evidence["native_cli_profile"] = route.cli_profile.public_summary()
     preflight = getattr(transport, "preflight", None)
     if route.cli_profile is not None and preflight is not None:
         budget.check_before_call(request_bytes=request_bytes)

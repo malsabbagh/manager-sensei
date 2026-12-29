@@ -1,0 +1,89 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:sensei:manager:planner:1.0",
+  "$comment": "Structural schema for public workflow and receipt output. Manager validates capabilities, route binding, and replay at runtime.",
+  "oneOf": [
+    {"$ref": "#/$defs/workflow"},
+    {"$ref": "#/$defs/run_receipt"},
+    {"$ref": "#/$defs/stage_receipt"}
+  ],
+  "$defs": {
+    "identifier": {"type": "string", "minLength": 1},
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "stage_ids": {"type": "array", "items": {"$ref": "#/$defs/identifier"}, "uniqueItems": true},
+    "route": {
+      "type": "object",
+      "required": ["provider", "model"],
+      "properties": {
+        "provider": {"$ref": "#/$defs/identifier"},
+        "model": {"$ref": "#/$defs/identifier"}
+      }
+    },
+    "native_cli_profile": {
+      "type": "object",
+      "required": ["adapter", "expected_version", "account_profile"],
+      "properties": {
+        "adapter": {"$ref": "#/$defs/identifier"},
+        "expected_version": {"$ref": "#/$defs/identifier"},
+        "account_profile": {"$ref": "#/$defs/identifier"},
+        "executable_sha256": {"$ref": "#/$defs/sha256"},
+        "reasoning_effort": {"$ref": "#/$defs/identifier"},
+        "live_admission": {"$ref": "#/$defs/identifier"},
+        "fixture_credential_binding_required": {"type": "boolean"}
+      }
+    },
+    "workflow": {
+      "type": "object",
+      "required": ["schema", "calls_made", "delivery_authorized", "ordered_stages", "stages", "dependency_edges", "routes"],
+      "properties": {
+        "schema": {"const": "sensei.manager.effective-planning-workflow/1.0"},
+        "calls_made": {"const": 0},
+        "delivery_authorized": {"const": false},
+        "ordered_stages": {"$ref": "#/$defs/stage_ids"},
+        "stages": {"type": "array", "items": {"type": "object"}},
+        "dependency_edges": {"type": "object", "additionalProperties": {"$ref": "#/$defs/stage_ids"}},
+        "routes": {"type": "object", "additionalProperties": {"$ref": "#/$defs/route"}},
+        "native_cli_profiles": {"type": "object", "additionalProperties": {"$ref": "#/$defs/native_cli_profile"}}
+      }
+    },
+    "run_receipt": {
+      "type": "object",
+      "required": ["schema", "status", "calls_made", "delivery_authorized"],
+      "if": {"properties": {"status": {"const": "held"}}},
+      "then": {"required": ["held_at_stage", "reason"]},
+      "else": {"required": ["reused_stages", "executed_stages", "stage_receipts"]},
+      "properties": {
+        "schema": {"const": "sensei.manager.planner-run-receipt/1.0"},
+        "status": {"$ref": "#/$defs/identifier"},
+        "calls_made": {"type": "integer", "minimum": 0},
+        "delivery_authorized": {"const": false},
+        "held_at_stage": {"$ref": "#/$defs/identifier"},
+        "reason": {"$ref": "#/$defs/identifier"},
+        "reused_stages": {"$ref": "#/$defs/stage_ids"},
+        "executed_stages": {"$ref": "#/$defs/stage_ids"},
+        "stage_receipts": {
+          "type": "array",
+          "items": {
+            "if": {"required": ["schema"]},
+            "then": {"$ref": "#/$defs/stage_receipt"},
+            "else": {"type": "object", "required": ["stage", "status"]}
+          }
+        }
+      }
+    },
+    "stage_receipt": {
+      "type": "object",
+      "required": ["schema", "stage", "status", "requested_route", "observed_route", "execution_sha256", "request_sha256"],
+      "properties": {
+        "schema": {"const": "sensei.manager.stage-receipt/1.0"},
+        "stage": {"$ref": "#/$defs/identifier"},
+        "status": {"$ref": "#/$defs/identifier"},
+        "requested_route": {"$ref": "#/$defs/route"},
+        "observed_route": {"anyOf": [{"$ref": "#/$defs/route"}, {"type": "null"}]},
+        "execution_sha256": {"$ref": "#/$defs/sha256"},
+        "request_sha256": {"$ref": "#/$defs/sha256"},
+        "native_cli_profile": {"$ref": "#/$defs/native_cli_profile"}
+      }
+    }
+  }
+}
