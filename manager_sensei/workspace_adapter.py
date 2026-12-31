@@ -1348,19 +1348,20 @@ def _recover_planner_projection(
     root: Path, rdir: Path, manifest: dict, publication: dict, *,
     planner_request: dict, clarifications: dict | None,
     configured_stages: list[dict] | None, inline_prompts_sha256: str | None,
+    journal_evidence: dict | None = None,
 ) -> dict:
     """Rebuild a sealed projection only while the original planner writer holds the fence."""
     require_saved_privacy(publication["draft"])
     require_saved_provider(publication["draft"])
-    restore_evidence(publication["draft"])
-    require_export_clean(publication["draft"], destination="manager:workspace-planner")
-    require_export_clean(publication["receipt"], destination="manager:workspace-planner")
     require(
         publication["kind"] == _planner_projection_kind(
             publication["result"], publication["draft"], publication["receipt"], publication["exit_code"],
         ),
         "planner_revision_unsettled", "Sealed planner result and checkpoint kind disagree.", 3,
     )
+    restore_evidence(publication["draft"], journal_evidence, sealed=True)
+    require_export_clean(publication["draft"], destination="manager:workspace-planner")
+    require_export_clean(publication["receipt"], destination="manager:workspace-planner")
     before_rev = publication["previous_revision"]
     next_rev = publication["revision"]
     current = manifest["admitted_revision"]
@@ -2398,8 +2399,6 @@ def resume_manager_run(
         attempt_path = ckpt_dir / PLANNER_JOURNAL
         existing_attempts = load_attempts(attempt_path)
         publication = (existing_attempts or {}).get("publication")
-        if publication is not None:
-            restore_evidence(publication["draft"], existing_attempts.get("checkpoint_evidence"))
         require(
             manifest["workspace_id"] == ws_id and manifest["storage_backend"] == ws_manifest["storage_backend"]
             and manifest["storage_backend"].get("single_writer_fenced", False),
@@ -2564,6 +2563,7 @@ def resume_manager_run(
             synced = _recover_planner_projection(
                 root, rdir, manifest, publication, planner_request=planner_request, clarifications=clarifications,
                 configured_stages=configured_stages, inline_prompts_sha256=incoming_inline_sha,
+                journal_evidence=journal.doc.get("checkpoint_evidence"),
             )
             journal.recovered = [
                 {"stage": saved["receipt"]["stage"], "attempt": saved["receipt"]["attempt"], "state": "completed"}
@@ -2636,6 +2636,7 @@ def resume_manager_run(
                 synced = _recover_planner_projection(
                     root, rdir, manifest, publication, planner_request=planner_request, clarifications=clarifications,
                     configured_stages=configured_stages, inline_prompts_sha256=incoming_inline_sha,
+                    journal_evidence=journal.doc.get("checkpoint_evidence"),
                 )
         executed_stages = list(rcpt.get("executed_stages") or ())
         reused_stages = list(rcpt.get("reused_stages") or ())

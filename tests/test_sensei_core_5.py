@@ -1,5 +1,5 @@
 """Native workspace and independent installed-probe fixtures for scoped evidence."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from hashlib import sha256
 from io import BytesIO
@@ -15,16 +15,16 @@ from native_planner_fixture import NativePlannerFixtureCase
 from manager_sensei import planner_transport
 from manager_sensei.core import Refusal, canonical, sha
 from manager_sensei.planner_contracts import PlannerDispatchHold
-from manager_sensei.planner_evidence import EvidenceRefusal, planner_evidence
+from manager_sensei.planner_evidence import EvidenceRefusal, current_evidence, planner_evidence
 from manager_sensei.planner_orchestrator import PLANNER_DRAFT_SCHEMA, run_model_planner
 from manager_sensei.planner_stages import source_requirement_digest
 from manager_sensei.workspace_adapter import bind_manager_run, resume_manager_run
 from manager_sensei.workspace_contract import RUN_MANIFEST_FILENAME
-from manager_sensei.workspace_planner_journal import JOURNAL
+from manager_sensei.workspace_planner_journal import JOURNAL, _write, load_attempts
 from test_planner_orchestrator import CFG, _arch, _delivery, _pm_brief, _request
 import test_sensei_core_2 as impact_fixtures
 from test_sensei_core_2 import evidence, story
-from test_sensei_core_3 import _HTTPDouble
+from test_sensei_core_3 import PRIVATE_ID, OfflinePrivacy, _HTTPDouble
 from test_sensei_core_4 import HTTP, adapters
 
 
@@ -142,6 +142,105 @@ def run_workspace(root, inputs, request, *, integrations=adapters, resume=resume
 
 
 class WorkspaceEvidenceTests(NativePlannerFixtureCase):
+    def seal_before_export(self, workspace, request, scope):
+        bound = bind_manager_run(workspace, repository_id=request["repository"], native_run_id="sealed-replay",
+                                 planner_draft=initial_draft(request), planner_source_request=request)
+        brief = _pm_brief(request)
+        arch = _arch(request, brief)
+        server = _HTTPDouble(brief, arch, _delivery(request, arch))
+        with (
+            scope,
+            patch.object(planner_transport.urllib.request, "build_opener", return_value=server),
+            patch("manager_sensei.workspace_adapter._persist_planner_resume",
+                  side_effect=RuntimeError("fixture interruption")),
+            self.assertRaisesRegex(RuntimeError, "^fixture interruption$"),
+        ):
+            resume_manager_run(workspace, bound["run_namespace"], planner_config=CFG, replan_changed_stages=True)
+        self.assertEqual(len(server.requests), 3)
+        path = Path(bound["run_dir"]) / "checkpoints" / JOURNAL
+        self.assertEqual(load_attempts(path)["publication"]["kind"], "compiled_plan")
+        return bound["run_namespace"], path
+
+    def test_sealed_standalone_resume_never_selects_fresh_evidence(self):
+        with TemporaryDirectory() as directory:
+            workspace = Path(directory) / "ws"
+            inputs, request = planning_fixture(directory)
+            namespace, path = self.seal_before_export(workspace, request, nullcontext())
+            saved = load_attempts(path)
+            draft = saved["publication"]["draft"]
+            self.assertNotIn("checkpoint_evidence", saved)
+            self.assertNotIn("checkpoint_evidence", draft)
+            self.assertTrue(all(
+                not {"checkpoint_evidence_sha256", "outbound_privacy_sha256", "provider_binding_sha256"} & row.keys()
+                for row in draft["stages"].values()
+            ))
+            transport = Mock(spec=planner_transport.HttpStageTransport)
+            snapshot = Mock(return_value=inputs["raw"])
+            before = file_state(workspace)
+            with scoped(inputs, snapshot):
+                with self.assertRaises(EvidenceRefusal):
+                    resume_manager_run(workspace, namespace, planner_config=CFG, replan_changed_stages=True,
+                                       transport=transport)
+                self.assertIsNone(current_evidence().record)
+            snapshot.assert_not_called()
+            transport.call.assert_not_called()
+            self.assertEqual(file_state(workspace), before)
+
+            result = resume_manager_run(workspace, namespace, planner_config=CFG, replan_changed_stages=True,
+                                        transport=transport)
+            self.assertEqual((result["revision"], result["calls_made"]), (2, 0))
+            transport.call.assert_not_called()
+            self.assertFalse(path.exists())
+
+    def test_sealed_kind_is_checked_before_export_verification(self):
+        with TemporaryDirectory() as directory:
+            workspace = Path(directory) / "ws"
+            _, request = planning_fixture(directory)
+            namespace, path = self.seal_before_export(workspace, request, nullcontext())
+            saved = load_attempts(path)
+            saved["publication"]["kind"] = "held_draft"
+            saved["publication"]["draft"]["fixture_diagnostic"] = PRIVATE_ID
+            _write(path, saved)
+            before = file_state(workspace)
+            transport = Mock(spec=planner_transport.HttpStageTransport)
+            with OfflinePrivacy().scope(), self.assertRaises(Refusal) as caught:
+                resume_manager_run(workspace, namespace, planner_config=CFG, replan_changed_stages=True,
+                                   transport=transport)
+            self.assertEqual(caught.exception.code, "planner_revision_unsettled")
+            transport.call.assert_not_called()
+            self.assertEqual(file_state(workspace), before)
+
+    def test_sealed_scoped_resume_uses_retained_draft_or_journal_evidence(self):
+        for journal_only in (False, True):
+            with self.subTest(journal_only=journal_only), TemporaryDirectory() as directory:
+                workspace = Path(directory) / "ws"
+                inputs, request = planning_fixture(directory)
+                snapshot = Mock(return_value=inputs["raw"])
+                namespace, path = self.seal_before_export(workspace, request, scoped(inputs, snapshot))
+                saved = load_attempts(path)
+                retained = saved["checkpoint_evidence"]
+                self.assertEqual(saved["publication"]["draft"]["checkpoint_evidence"], retained)
+                if journal_only:
+                    draft = saved["publication"]["draft"]
+                    del draft["checkpoint_evidence"]
+                    for row in draft["stages"].values():
+                        del row["checkpoint_evidence_sha256"]
+                    _write(path, saved)
+
+                snapshot.reset_mock()
+                transport = Mock(spec=planner_transport.HttpStageTransport)
+                with (
+                    scoped(inputs, snapshot),
+                    patch("manager_sensei.planner_impact.plan_impact", side_effect=AssertionError("sealed replay reselected")),
+                ):
+                    result = resume_manager_run(workspace, namespace, planner_config=CFG, replan_changed_stages=True,
+                                                transport=transport)
+                    self.assertEqual(current_evidence().record, retained)
+                snapshot.assert_called_once()
+                self.assertEqual((result["revision"], result["calls_made"]), (2, 0))
+                transport.call.assert_not_called()
+                self.assertFalse(path.exists())
+
     def test_completed_workspace_replays_read_only_across_eviction_and_scope_change(self):
         with TemporaryDirectory() as directory:
             inputs, request = planning_fixture(directory)

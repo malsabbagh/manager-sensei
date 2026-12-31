@@ -95,7 +95,8 @@ def current_evidence():
     return _active.get()
 
 
-def restore_evidence(draft, journal_record=None):
+def restore_evidence(draft, journal_record=None, *, sealed=False):
+    """Recheck retained evidence. Only planning may select fresh evidence."""
     record = draft.get("checkpoint_evidence") if isinstance(draft, dict) else None
     stages = draft.get("stages") if isinstance(draft, dict) else None
     markers = [value["checkpoint_evidence_sha256"] for value in stages.values()
@@ -104,9 +105,12 @@ def restore_evidence(draft, journal_record=None):
         raise EvidenceRefusal()
     if journal_record is not None and record is not None and journal_record != record:
         raise EvidenceRefusal()
+    retained = journal_record if journal_record is not None else record
     active = current_evidence()
     if active is None:
-        if record is not None or journal_record is not None:
+        if retained is not None:
             raise EvidenceRefusal()
         return None
-    return active.select(journal_record if journal_record is not None else record)
+    if sealed and retained is None:
+        raise EvidenceRefusal()
+    return active.select(retained)
