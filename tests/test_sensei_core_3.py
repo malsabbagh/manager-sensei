@@ -386,6 +386,8 @@ class OutboundPrivacyTest(NativePlannerFixtureCase):
                 _invoke(_route(), transport, {}, budget=budget)
             self.assertNotIn(credential, str(reflected.exception))
             self.assertEqual((len(server.requests), budget.calls_used), (1, 1))
+            self.assertNotIn(credential.encode(), server.requests[0][1])
+            self.assertEqual([row["finish_reason"] for row in budget.attempts], ["privacy_blocked_response"])
 
     def test_rehearsal_coder_and_opaque_peer(self):
         spec = SUPPORTED_PROVIDERS["openai-compatible"]
