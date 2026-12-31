@@ -367,11 +367,22 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _check_http_credential_wire(api_key: str, endpoint: str, payload: bytes) -> None:
+    if api_key and (api_key in endpoint or api_key in payload.decode("utf-8")):
+        raise UnsentPrivacyRefusal()
+
+
 class HttpStageTransport:
     """Pure-stdlib HTTP JSON transport supporting Ollama and OpenAI-compatible APIs."""
 
     def __init__(self, *, env: dict[str, str] | None = None) -> None:
         self._env = env
+
+    def _api_key(self, route: ResolvedStageRoute) -> str:
+        if not route.api_key_env:
+            return ""
+        source_env = os.environ if self._env is None else self._env
+        return (source_env.get(route.api_key_env) or "").strip()
 
     def call(
         self,
@@ -392,14 +403,11 @@ class HttpStageTransport:
             raise UnsentProviderRefusal()
         route_sha256 = wire_route_digest(route)
         ensure_intent(route_sha256, body_bytes, max_response_bytes)
-        api_key = ""
-        if route.api_key_env:
-            source_env = os.environ if self._env is None else self._env
-            api_key = (source_env.get(route.api_key_env) or "").strip()
-            if api_key:
-                if privacy is not None and re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", api_key) is None:
-                    raise UnsentPrivacyRefusal()
-                headers["Authorization"] = f"Bearer {api_key}"
+        api_key = self._api_key(route)
+        if api_key:
+            if privacy is not None and re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", api_key) is None:
+                raise UnsentPrivacyRefusal()
+            headers["Authorization"] = f"Bearer {api_key}"
         if provider is not None and (route.provider not in SUPPORTED_PROVIDERS
                                      or SUPPORTED_PROVIDERS[route.provider]["requires_api_key"] and not api_key):
             raise UnsentProviderRefusal()
@@ -429,8 +437,7 @@ class HttpStageTransport:
                     raise UnsentPrivacyRefusal()
 
             check_request_identity()
-            if api_key and (api_key in req.full_url or api_key in body_bytes.decode("utf-8")):
-                raise UnsentPrivacyRefusal()
+            _check_http_credential_wire(api_key, req.full_url, body_bytes)
             headers_to_screen = {key: val for key, val in req.header_items() if key != "Authorization"}
             check_wire(wire_destination(route), route_sha256, req.data,
                        describe=lambda: {**_wire_channels(route, req.data), "headers": headers_to_screen})
@@ -801,6 +808,16 @@ def invoke_stage_call(
             "stage": stage, "attempt": attempt, "request_sha256": evidence["request_sha256"],
             "route_sha256": wire_route_digest(route),
         }
+    if task is not None and route.cli_profile is None:
+        from .planner_cli_transport import PlannerStageTransport
+
+        require_active_privacy(task)
+        http = transport._http if type(transport) is PlannerStageTransport else transport
+        if type(http) is HttpStageTransport:
+            # Check only the projected bytes after route admission. The sink
+            # reads the credential again and checks the actual request.
+            _check_http_credential_wire(http._api_key(route), route.endpoint, wire_bytes)
+
     intent = None
     if provider is not None:
         route_digest = wire_route_digest(route)

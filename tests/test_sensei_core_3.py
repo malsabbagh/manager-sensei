@@ -380,10 +380,51 @@ class OutboundPrivacyTest(NativePlannerFixtureCase):
         self.assertNotIn(PRIVATE_ID, canonical(failure.exception.receipt).decode())
         self.assertEqual(len(server.requests), 1)
 
-    def test_http_transport_refuses_a_prompt_with_the_configured_credential(self):
+    def test_http_credential_in_projected_body_or_url_refuses_before_reservation(self):
+        from manager_sensei.planner_provider import current_provider, provider_integration
+        from test_sensei_core_4 import LocalCapabilities
+
+        credential = "opaque-fixture-authorization"
+        env = {"FIXTURE_MODEL_KEY": credential}
+        root = Path(self.enterContext(TemporaryDirectory()))
+        for transport in (planner_transport.HttpStageTransport(env=env),
+                          planner_cli_transport.PlannerStageTransport(env=env)):
+            for location in ("body", "url"):
+                with self.subTest(transport=type(transport).__name__, location=location):
+                    route = _route(endpoint=f"{DESTINATION}/{credential}") if location == "url" else _route()
+                    payload = {"imported_task": credential} if location == "body" else {}
+                    budget = PlannerBudget()
+                    path = root / f"{type(transport).__name__}-{location}.json"
+                    journal = PlannerAttemptJournal(path, binding={}, context_sha="a" * 64)
+                    journal.bind_workflow("b" * 64, budget)
+                    server = _HTTPDouble()
+                    with (
+                        OfflinePrivacy().scope(),
+                        provider_integration(LocalCapabilities(), policy_sha256="b" * 64,
+                                             task_sha256="a" * 64, authorize=lambda _: True),
+                        patch.object(current_provider(), "reserve", wraps=current_provider().reserve) as reserve,
+                        patch.object(budget, "begin_dispatch", wraps=budget.begin_dispatch) as begin,
+                        patch.object(planner_transport.urllib.request, "build_opener", return_value=server) as opener,
+                        self.assertRaises(UnsentPrivacyRefusal) as refused,
+                    ):
+                        journal.invoke("product", 1, budget, lambda: (*_invoke(
+                            route, transport, payload, budget=budget,
+                        ), {}))
+                    reserve.assert_not_called()
+                    begin.assert_not_called()
+                    opener.assert_not_called()
+                    self.assertEqual(server.requests, [])
+                    self.assertNotIn(credential, str(refused.exception))
+                    self.assertEqual((budget.calls_used, budget.bytes_sent, budget.bytes_received), (0, 0, 0))
+                    self.assertEqual((budget.attempts, journal.new_sends, journal.receipts()), ([], 0, []))
+                    self.assertFalse(path.exists())
+
+    def test_http_transport_rolls_back_when_credential_changes_after_admission(self):
         credential = "opaque-fixture-authorization"
         benign = "Review the public fixture."
-        transport = planner_transport.HttpStageTransport(env={"FIXTURE_MODEL_KEY": credential})
+        env = {"FIXTURE_MODEL_KEY": credential}
+        transport = planner_transport.HttpStageTransport(env=env)
+        native_call = transport.call
         route = _route()
         root = Path(self.enterContext(TemporaryDirectory()))
 
@@ -435,8 +476,14 @@ class OutboundPrivacyTest(NativePlannerFixtureCase):
                     self.assertEqual((journal.new_sends, entry["state"]), (1, "possibly_sent"))
                     return server
 
+                env["FIXTURE_MODEL_KEY"] = "initial-fixture-authorization"
+
+                def rotate_credential_and_call(*args, **kwargs):
+                    env["FIXTURE_MODEL_KEY"] = credential
+                    return native_call(*args, **kwargs)
+
                 with (patch.object(planner_transport.urllib.request, "build_opener", side_effect=build_recording_opener) as opener,
-                      patch.object(transport, "call", wraps=transport.call) as call,
+                      patch.object(transport, "call", side_effect=rotate_credential_and_call) as call,
                       self.assertRaises(UnsentPrivacyRefusal) as refused):
                     invoke(journal, budget, attempt, credential)
 
