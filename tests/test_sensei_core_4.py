@@ -341,6 +341,62 @@ class ProviderIntegrationTests(TestCase):
         opener.assert_called_once()
         self.assertEqual((budget.calls_used, budget.attempts, server.sent), (0, [], []))
 
+    def test_http_scope_closure_refunds_bound_intent_without_a_send(self):
+        def exercise(boundary):
+            server = HTTP()
+            budget = PlannerBudget()
+            transport = planner_transport.HttpStageTransport(env={"FIXTURE_MODEL_KEY": "fixture-auth"})
+            call = transport.call
+            closed = []
+
+            def close_provider():
+                saved = json.loads(path.read_bytes())["attempts"]["product:1"]
+                self.assertEqual(saved["state"], "possibly_sent")
+                self.assertIn("provider_intent", saved)
+                provider_scope.close()
+                closed.append(boundary)
+
+            class ClosingPrivacy(OfflinePrivacy):
+                def require_clean(self, packet, **kwargs):
+                    super().require_clean(packet, **kwargs)
+                    if boundary == "final_verification" and isinstance(packet, dict) and "headers" in packet:
+                        close_provider()
+
+            def call_after_close(*args, **kwargs):
+                close_provider()
+                return call(*args, **kwargs)
+
+            with (
+                TemporaryDirectory() as directory,
+                ExitStack() as provider_scope,
+                ClosingPrivacy().scope(),
+                ExitStack() as stack,
+            ):
+                provider_scope.enter_context(provider_integration(
+                    LocalCapabilities(), policy_sha256="b" * 64, task_sha256="a" * 64, authorize=lambda _: True,
+                ))
+                opener = stack.enter_context(patch.object(
+                    planner_transport.urllib.request, "build_opener", return_value=server,
+                ))
+                if boundary == "entry":
+                    stack.enter_context(patch.object(transport, "call", side_effect=call_after_close))
+                path = Path(directory) / "planner-attempts.json"
+                journal = PlannerAttemptJournal(path, binding={}, context_sha="a" * 64)
+                journal.bind_workflow("b" * 64, budget)
+                with self.assertRaises(UnsentProviderRefusal):
+                    journal.invoke("product", 1, budget, lambda: _invoke(_route(), transport, {}, budget=budget))
+                self.assertIsNone(current_provider())
+                self.assertFalse(path.exists())
+            self.assertEqual(closed, [boundary])
+            self.assertEqual(opener.call_count, int(boundary == "final_verification"))
+            self.assertEqual(server.sent, [])
+            self.assertEqual((budget.calls_used, budget.bytes_sent, budget.bytes_received, journal.new_sends), (0, 0, 0, 0))
+            self.assertEqual(budget.attempts, [])
+
+        for boundary in ("entry", "final_verification"):
+            with self.subTest(boundary=boundary):
+                exercise(boundary)
+
     def test_duplicate_intent_and_usage_replay_and_inclusive_details(self):
         usage = {"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70,
                  "prompt_tokens_details": {"cached_tokens": 15},

@@ -385,10 +385,10 @@ class HttpStageTransport:
             "Accept": "application/json",
         }
         provider = current_provider()
-        if provider is not None:
-            if current_privacy() is None:
-                raise UnsentProviderRefusal()
-            ensure_intent(wire_route_digest(route), body_bytes, max_response_bytes)
+        if provider is not None and current_privacy() is None:
+            raise UnsentProviderRefusal()
+        route_sha256 = wire_route_digest(route)
+        ensure_intent(route_sha256, body_bytes, max_response_bytes)
         api_key = ""
         if route.api_key_env:
             source_env = os.environ if self._env is None else self._env
@@ -428,14 +428,14 @@ class HttpStageTransport:
             if api_key and (api_key in req.full_url or api_key in body_bytes.decode("utf-8")):
                 raise UnsentPrivacyRefusal()
             headers_to_screen = {key: val for key, val in req.header_items() if key != "Authorization"}
-            check_wire(wire_destination(route), wire_route_digest(route), req.data,
+            check_wire(wire_destination(route), route_sha256, req.data,
                        describe=lambda: {**_wire_channels(route, req.data), "headers": headers_to_screen})
             check_request_identity()
             wait = min(route.timeout_seconds, deadline - time.monotonic())
             if wait <= 0:
                 raise _DeadlineBeforeSend()
+        ensure_intent(route_sha256, req.data, max_response_bytes, consume=True)
         if provider is not None:
-            ensure_intent(wire_route_digest(route), req.data, max_response_bytes, consume=True)
             check_request_identity()
             wait = min(route.timeout_seconds, deadline - time.monotonic())
             if wait <= 0:

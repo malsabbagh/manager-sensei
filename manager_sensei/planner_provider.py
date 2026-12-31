@@ -203,9 +203,12 @@ def bind_intent(intent: _Intent | None):
 
 def ensure_intent(route_sha256: str, payload: bytes, response_cap: int, *, consume: bool = False) -> None:
     scope = current_provider()
-    if scope is None:
-        return
     intent = _intent.get()
+    if scope is None:
+        # A bound attempt must not become a standalone send when its scope closes.
+        if intent is not None:
+            raise UnsentProviderRefusal()
+        return
     if (intent is None or intent.scope is not scope or intent.route_sha256 != route_sha256
             or intent.payload_sha256 != sha256(payload).hexdigest() or intent.request.response_bytes != response_cap):
         raise UnsentProviderRefusal()
