@@ -59,9 +59,13 @@ def parse_document(raw: bytes):
 def read_document(path: str) -> bytes:
     """Read a regular local input with a hard upper bound; never wait on a FIFO."""
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
-    with os.fdopen(os.open(path, flags), "rb") as stream:
-        _require(stat.S_ISREG(os.fstat(stream.fileno()).st_mode), "input_not_regular")
-        return stream.read(MAX_BYTES + 1)
+    fd = os.open(path, flags)
+    try:
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            _require(stat.S_ISREG(os.fstat(fd).st_mode), "input_not_regular")
+            return stream.read(MAX_BYTES + 1)
+    finally:
+        os.close(fd)
 
 
 def _match(pattern, value):

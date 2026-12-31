@@ -4,8 +4,10 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 import contextlib
+import errno
 import io
 import json
+import os
 
 from core_snapshot_fixtures import commit, documents, encode, fact, git, local_repo, repin
 from manager_sensei.cli import main
@@ -149,6 +151,30 @@ class CoreSnapshotTests(TestCase):
         repin(snapshot)
         self.assertEqual(self.verify(snapshot, self.grant | {"snapshot_digest": snapshot["digest"]}),
                          {"status": "incompatible", "reason": "unsupported_fact_kind"})
+
+    def test_snapshot_preview_closes_descriptor_when_fdopen_fails(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "input.json"
+            path.write_bytes(b"{}")
+            argv = ["snapshot-preview", "--snapshot", str(path), "--grant", str(path), "--roots", str(path)]
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output), patch(
+                "manager_sensei.core_snapshot.os.fdopen", side_effect=IsADirectoryError(errno.EISDIR, "fixture"),
+            ) as fdopen:
+                exit_code = main(argv)
+            fdopen.assert_called_once()
+            fd = fdopen.call_args.args[0]
+            try:
+                os.fstat(fd)
+            except OSError as exc:
+                self.assertEqual(exc.errno, errno.EBADF)
+            else:
+                os.close(fd)
+                self.fail("The snapshot reader left the descriptor open after fdopen failed.")
+            self.assertEqual(exit_code, 3)
+            self.assertEqual(json.loads(output.getvalue())["data"],
+                             {"status": "incomplete", "reason": "local_input_unavailable"})
+            self.assertNotIn(temp, output.getvalue())
 
     def test_cli_is_explicit_read_only_and_redacted(self):
         with TemporaryDirectory() as temp:
