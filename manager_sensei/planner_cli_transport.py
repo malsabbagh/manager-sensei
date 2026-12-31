@@ -22,7 +22,7 @@ from .planner_cli_profile import (
 from .planner_contracts import ResolvedStageRoute
 from .planner_provider import UnsentProviderRefusal, current_provider, ensure_intent
 from .planner_gemini_cli import gemini_home_files, gemini_reply, prepare_gemini_home
-from .planner_transport import HttpStageTransport, TransportResponse, wire_destination, wire_route_digest
+from .planner_transport import HttpStageTransport, TransportResponse, _DeadlineBeforeSend, wire_destination, wire_route_digest
 
 
 @dataclass(frozen=True)
@@ -129,6 +129,8 @@ def _run(
     if deadline <= time.monotonic():
         if payload and current_provider() is not None:
             raise UnsentProviderRefusal()
+        if payload and verify is not None:
+            raise _DeadlineBeforeSend()
         return _Capture(b"", -1, "interrupted_cli_output")
     if verify is not None:
         verify(argv, cwd, env, payload)

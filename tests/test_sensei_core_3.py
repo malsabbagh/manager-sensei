@@ -28,7 +28,7 @@ from manager_sensei.rehearsal_limits import ProviderBudget
 from manager_sensei.rehearsal_routing import RehearsalCoder, review_cli_route_args
 from manager_sensei.workspace_adapter import _recover_planner_projection, bind_manager_run, resume_manager_run
 from manager_sensei.workspace_contract import validate_checkpoint, validate_event
-from manager_sensei.workspace_planner_journal import JOURNAL
+from manager_sensei.workspace_planner_journal import JOURNAL, PlannerAttemptJournal
 from native_planner_fixture import NativePlannerFixtureCase
 from test_planner_orchestrator import CFG, _arch, _delivery, _pm_brief, _request
 
@@ -576,6 +576,49 @@ else:
                     spawn.assert_not_called()
                 self.assertEqual(budget.calls_used, 0)
                 self.assertFalse(observed.exists())
+
+    def test_privacy_only_gemini_deadline_before_spawn_releases_attempt(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        program = root / "planner-fixture"
+        program.write_text("#!/bin/sh\nprintf '1.2.3\\n'\n")
+        program.chmod(0o700)
+        profile = NativeCLIProfile(program, executable_digest(program), "1.2.3", None, None, provider="gemini-cli")
+        route = _route(provider="gemini-cli", protocol="gemini-headless-json/1", endpoint="", cli_profile=profile)
+        transport = planner_cli_transport.PlannerStageTransport(env={"GEMINI_CLI_API_KEY": "fixture-auth"})
+        admitted = {(profile.provider, profile.executable, profile.executable_sha256, profile.version, None, route.model)}
+        now = 100.0
+        original_prepare = planner_cli_transport.prepare_gemini_home
+
+        def expire_after_preparing_home(cwd, model):
+            nonlocal now
+            original_prepare(cwd, model)
+            now += route.timeout_seconds + 1
+
+        with (
+            OfflinePrivacy().scope(),
+            patch.object(planner_cli_transport.time, "monotonic", side_effect=lambda: now),
+            patch.object(transport, "_checked_profiles", admitted),
+            patch.object(planner_cli_transport, "prepare_gemini_home", side_effect=expire_after_preparing_home),
+            patch.object(planner_cli_transport.subprocess, "Popen") as spawn,
+            patch.object(planner_cli_transport, "check_wire") as verify,
+        ):
+            budget = PlannerBudget()
+            path = root / "planner-attempts.json"
+            journal = PlannerAttemptJournal(path, binding={}, context_sha="a" * 64)
+            journal.bind_workflow("b" * 64, budget)
+            with self.assertRaises(Refusal) as refused:
+                journal.invoke("product", 1, budget, lambda: _invoke(route, transport, {}, budget=budget))
+            self.assertEqual(refused.exception.code, "budget_exceeded")
+            self.assertIn("No request sent.", str(refused.exception))
+            self.assertEqual((budget.calls_used, budget.bytes_sent, budget.bytes_received, budget.attempts), (0, 0, 0, []))
+            self.assertEqual(journal.new_sends, 0)
+            self.assertFalse(path.exists())
+
+            probe = planner_cli_transport._run([str(program), "--version"], cwd=root, env={}, payload=b"",
+                                               deadline=now, cap=8192)
+            self.assertEqual((probe.raw, probe.status, probe.failure), (b"", -1, "interrupted_cli_output"))
+            spawn.assert_not_called()
+            verify.assert_not_called()
 
 
 if __name__ == "__main__":
