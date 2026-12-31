@@ -7,6 +7,7 @@ import os
 import re
 import stat
 from pathlib import Path
+from time import monotonic
 
 from .architecture import git
 from .core import Refusal
@@ -15,6 +16,7 @@ SCHEMA = "sensei.knowledge/1"
 MAX_BYTES = 1_048_576
 MAX_BLOB_BYTES = 4 * MAX_BYTES
 MAX_SOURCE_BYTES = 32 * MAX_BYTES
+SOURCE_READ_BUDGET_SECONDS = 30
 _ID = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 _OID = re.compile(r"(?:[a-f0-9]{40}|[a-f0-9]{64})")
 _DIGEST = re.compile(r"[a-f0-9]{64}")
@@ -160,13 +162,22 @@ def _validate_coverage(snapshot, pins, paths):
 
 
 def _verify_sources(pins, facts, roots):
+    deadline = monotonic() + SOURCE_READ_BUDGET_SECONDS
+
+    def read_git(root, *args):
+        # The last eligible invocation remains subject to git's own timeout.
+        _require(monotonic() < deadline, "source_time_budget", "incomplete")
+        result = git(root, *args)
+        _require(monotonic() < deadline, "source_time_budget", "incomplete")
+        return result
+
     resolved = {}
     for repo, pin in pins.items():
         root = str(Path(roots[repo]).resolve(strict=True))
-        _require(git(root, "rev-parse", "--show-toplevel") == os.fsencode(root) + b"\n",
+        _require(read_git(root, "rev-parse", "--show-toplevel") == os.fsencode(root) + b"\n",
                  "repository_root_mismatch", "stale")
-        commit = git(root, "rev-parse", "--verify", pin["commit"] + "^{commit}").strip()
-        tree = git(root, "rev-parse", "--verify", pin["commit"] + "^{tree}").strip()
+        commit = read_git(root, "rev-parse", "--verify", pin["commit"] + "^{commit}").strip()
+        tree = read_git(root, "rev-parse", "--verify", pin["commit"] + "^{tree}").strip()
         _require(commit == pin["commit"].encode() and tree == pin["tree"].encode(),
                  "repository_tree_mismatch", "stale")
         resolved[repo] = root
@@ -175,8 +186,8 @@ def _verify_sources(pins, facts, roots):
         repo, path, blob = fact["repo"], fact["path"], fact["blob"]
         root = resolved[repo]
         if (repo, path) not in locations:
-            row = git(root, "--literal-pathspecs", "ls-tree", "-z", "--full-tree",
-                      pins[repo]["tree"], "--", path)
+            row = read_git(root, "--literal-pathspecs", "ls-tree", "-z", "--full-tree",
+                           pins[repo]["tree"], "--", path)
             name = path.encode() + b"\0"
             suffix = b" blob " + blob.encode() + b"\t" + name
             _require(row in (b"100644" + suffix, b"100755" + suffix),
@@ -185,11 +196,11 @@ def _verify_sources(pins, facts, roots):
         _require(locations[repo, path] == blob, "source_entry_mismatch", "stale")
         key = repo, blob
         if key not in blobs:
-            size = int(git(root, "cat-file", "-s", blob))
+            size = int(read_git(root, "cat-file", "-s", blob))
             total_bytes += size
             _require(size <= MAX_BLOB_BYTES and total_bytes <= MAX_SOURCE_BYTES,
                      "source_budget", "incomplete")
-            content = git(root, "cat-file", "blob", blob)
+            content = read_git(root, "cat-file", "blob", blob)
             _require(len(content) == size, "source_size_mismatch", "stale")
             blobs[key] = hashlib.sha256(content).hexdigest(), len(content.splitlines())
         digest, lines = blobs[key]

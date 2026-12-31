@@ -9,7 +9,7 @@ import json
 
 from core_snapshot_fixtures import commit, documents, encode, fact, git, local_repo, repin
 from manager_sensei.cli import main
-from manager_sensei.core_snapshot import verify_snapshot
+from manager_sensei.core_snapshot import SOURCE_READ_BUDGET_SECONDS, verify_snapshot
 
 
 class CoreSnapshotTests(TestCase):
@@ -89,6 +89,15 @@ class CoreSnapshotTests(TestCase):
                         self.assertEqual(self.verify(snapshot, grant),
                                          {"status": "invalid", "reason": "unordered_repository_vector"})
                         git_read.assert_not_called()
+
+    def test_source_time_budget_holds_without_starting_more_git_commands(self):
+        expired = SOURCE_READ_BUDGET_SECONDS
+        for ticks, calls in (((0, expired), 0), ((0, 0, expired), 1)):
+            with self.subTest(expiry_after_start=bool(calls)), patch(
+                "manager_sensei.core_snapshot.monotonic", side_effect=ticks,
+            ), patch("manager_sensei.core_snapshot.git") as git_read:
+                self.assertEqual(self.verify(), {"status": "incomplete", "reason": "source_time_budget"})
+                self.assertEqual(git_read.call_count, calls)
 
     def test_independent_source_proof_catches_resealed_false_claims(self):
         for field, value, reason in [
