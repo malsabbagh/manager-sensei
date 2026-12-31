@@ -136,6 +136,14 @@ class ProviderBudget:
             raise ValueError("Unknown rehearsal role")
         self.by_role[role] = self.by_role.get(role, 0) + 1
 
+    def cancel_unsent_coder(self) -> None:
+        """Release the current coder charge after a proven pre-dispatch refusal."""
+        used = self.by_role["code"] - 1
+        if used:
+            self.by_role["code"] = used
+        else:
+            del self.by_role["code"]
+
     def review_budget(self, route: ResolvedStageRoute | None) -> dict[str, int]:
         self.check_settled_usage()
         # The pinned CLI validates this envelope independently. Its live argv

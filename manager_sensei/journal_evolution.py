@@ -23,6 +23,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
 
 from .core import HEX, ID, Refusal, canonical, closed, parse, require, sha, string
+from .outbound_privacy import PrivacyRefusal, current_privacy
 from .portable_v2 import DELIVERY_AUTHORIZED, FABRICATED_PASSES, PUBLICATION
 
 JOURNAL_ARCHIVE_SCHEMA = "sensei.manager.journal-archive/2.0"
@@ -363,6 +364,8 @@ def export_journal_archive(
     fault_hook: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Export a byte-identical recoverable archive of a SQLite journal without mutating it."""
+    if current_privacy() is not None:
+        raise PrivacyRefusal()
     _require_ident(archive_id, "archive_id")
     policy = default_retention_policy() if retention_policy is None else validate_retention_policy(retention_policy)
     src = Path(journal_path)

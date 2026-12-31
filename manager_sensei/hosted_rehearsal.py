@@ -12,6 +12,7 @@ from typing import Any, Mapping
 
 from .core import Refusal, parse, require, sha
 from .llm_routing import stage_suffix, validate_registered_stage_overrides
+from .outbound_privacy import PrivacyRefusal, current_privacy, require_export_clean
 from .planner_contracts import ResolvedStageRoute
 from .planner_transport import HttpStageTransport
 from .rehearsal_routing import (
@@ -142,6 +143,8 @@ class ReviewInvocation:
         _check(bool(self._value.strip()))
 
     def environment(self) -> dict[str, str]:
+        if current_privacy() is not None:
+            raise PrivacyRefusal()
         return {**child_environment(), credential_name(self.route, review=True): self._value}
 
     def redact(self, value: Any) -> Any:
@@ -169,7 +172,9 @@ class LiveRehearsal:
         self._values = tuple(sorted(set(keys.values()), key=len, reverse=True))
 
     def redact(self, value: Any) -> Any:
-        return redact_report(value, self._values)
+        report = redact_report(value, self._values)
+        require_export_clean(report, destination="manager:rehearsal-report")
+        return report
 
     def receipt(self) -> dict[str, str]:
         return {"route_sha256": self.plan.digest, "route_context_sha256": self.plan.context_sha256}
