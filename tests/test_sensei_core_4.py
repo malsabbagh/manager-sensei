@@ -1,10 +1,13 @@
 """Exercise the real Manager call boundaries with synthetic API and native results."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, chdir, contextmanager
+from contextvars import copy_context
 from dataclasses import replace
 from decimal import Decimal
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Barrier, BrokenBarrierError
 from unittest import TestCase
 from unittest.mock import patch
 import json
@@ -13,7 +16,7 @@ import urllib.error
 
 from manager_sensei.core import Refusal, canonical
 from manager_sensei import planner_cli_transport, planner_transport
-from manager_sensei.outbound_privacy import UnsentPrivacyRefusal
+from manager_sensei.outbound_privacy import PrivacyRefusal, UnsentPrivacyRefusal, current_privacy
 from manager_sensei.planner_cli_profile import NativeCLIProfile, executable_digest
 from manager_sensei.planner_contracts import OPENAI_FIRST_PARTY_ENDPOINT, PlannerBudget, SUPPORTED_PROVIDERS
 from manager_sensei.planner_orchestrator import run_model_planner
@@ -152,6 +155,55 @@ class RehearsalBoundaryTests(TestCase):
 
 
 class ProviderIntegrationTests(TestCase):
+    def test_shared_privacy_task_keeps_wire_aliases_distinct(self):
+        counter_reads = Barrier(2, timeout=1)
+
+        class InterleavedCounters(dict):
+            def get(self, key, default=None):
+                count = super().get(key, default)
+                if key == "sensitive_field":
+                    # Without an allocation lock both calls read the same counter.
+                    try:
+                        counter_reads.wait()
+                    except BrokenBarrierError:
+                        pass
+                return count
+
+        aliases = ("<REDACTED_EMAIL_9001>", "<REDACTED_PHONE_9002>")
+        server = HTTP()
+        transport = planner_transport.HttpStageTransport(env={})
+        start = Barrier(2, timeout=5)
+        budgets = [PlannerBudget(), PlannerBudget()]
+
+        def send(index):
+            start.wait()
+            return _invoke(_route(), transport, {"index": index, "marker": aliases[index]}, budget=budgets[index])
+
+        def projected_markers():
+            return [
+                json.loads(json.loads(wire)["messages"][-1]["content"])["envelope"]["payload"]
+                for wire in server.sent
+            ]
+
+        with OfflinePrivacy().scope(), patch.object(
+            planner_transport.urllib.request, "build_opener", return_value=server,
+        ):
+            task = current_privacy()
+            with patch.object(task.native, "_counters", InterleavedCounters()), ThreadPoolExecutor(2) as pool:
+                calls = [pool.submit(copy_context().run, send, index) for index in range(2)]
+                for call, budget in zip(calls, budgets, strict=True):
+                    output, receipt = call.result(timeout=10)
+                    self.assertEqual((output, budget.calls_used, receipt["calls"]), ({"result": "ok"}, 1, 1))
+
+                projected = {row["index"]: row["marker"] for row in projected_markers()}
+                self.assertEqual(len(set(projected.values())), 2)
+                self.assertTrue(set(projected.values()).isdisjoint(aliases))
+                _invoke(_route(), transport, {"index": 0, "marker": aliases[0]})
+                self.assertEqual(projected_markers()[-1]["marker"], projected[0])
+
+        with self.assertRaises(PrivacyRefusal):
+            task.native.placeholder_for("sensitive_field", aliases[0])
+
     def test_api_and_native_match_their_standalone_controls(self):
         with TemporaryDirectory() as directory:
             cli_route = native_route(Path(directory))
@@ -302,7 +354,6 @@ class ProviderIntegrationTests(TestCase):
             _, first = _invoke(_route(), transport, {}, budget=budget)
             with self.assertRaises(ProviderRefusal):
                 _invoke(_route(), transport, {"changed": True}, budget=budget)
-            from manager_sensei.outbound_privacy import current_privacy
             from test_sensei_core_3 import _envelope
             _, second = planner_transport.invoke_stage_call(
                 stage="product", route=_route(), transport=transport, budget=budget,
