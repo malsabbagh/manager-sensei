@@ -6,6 +6,7 @@ from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from decimal import Decimal, InvalidOperation, localcontext
 from hashlib import sha256
+from sys import int_info
 from threading import Lock
 from typing import Callable, Protocol
 from urllib.parse import urlsplit
@@ -14,6 +15,13 @@ from .core import HEX, Refusal, canonical, sha
 from .outbound_privacy import current_privacy
 
 PROVIDER_REFUSAL = "planner_provider_refused"
+
+_REPORTED_COST_MAX = 1_000_000
+_REPORTED_COST_SCALE = 18
+# Per-million prices can add six places. At the maximum price, an estimate
+# is bounded by the sum of two JSON token counts.
+_ESTIMATED_COST_SCALE = _REPORTED_COST_SCALE + 6
+_ESTIMATED_COST_INTEGER_DIGITS = int_info.default_max_str_digits + 1
 
 
 class ProviderRefusal(Refusal):
@@ -247,7 +255,8 @@ def decimal_cost(value) -> str | None:
         amount = Decimal(str(value))
     except InvalidOperation:
         return None
-    if not amount.is_finite() or amount < 0 or amount > 1_000_000 or amount.as_tuple().exponent < -18:
+    if (not amount.is_finite() or amount < 0 or amount > _REPORTED_COST_MAX
+            or amount.as_tuple().exponent < -_REPORTED_COST_SCALE):
         return None
     return format(amount, "f")
 
@@ -288,17 +297,21 @@ def _usage_conflict() -> Refusal:
     return Refusal("planner_usage_conflict", "Provider usage replay does not match the retained occurrence.", 3)
 
 
-def _retained_cost(value: str | None) -> Decimal | None:
+def _retained_cost(value: str | None, *, estimate: bool = False) -> Decimal | None:
     if value is None:
         return None
-    if not isinstance(value, str):
+    integer_digits = _ESTIMATED_COST_INTEGER_DIGITS if estimate else len(str(_REPORTED_COST_MAX))
+    scale = _ESTIMATED_COST_SCALE if estimate else _REPORTED_COST_SCALE
+    if type(value) is not str or len(value) > integer_digits + scale + 2:
         raise _usage_conflict()
-    # Native receipts store USD amounts in fixed-point form.
-    digits = value.removeprefix("-").replace(".", "", 1)
-    if not digits.isascii() or not digits.isdecimal():
+    # Native receipts store fixed-point strings, including signed zero.
+    whole, _, fraction = value.removeprefix("-").partition(".")
+    digits = whole + fraction
+    if (len(whole) > integer_digits or len(fraction) > scale
+            or not digits.isascii() or not digits.isdecimal()):
         raise _usage_conflict()
     amount = Decimal(value)
-    if amount < 0:
+    if amount < 0 or (not estimate and amount > _REPORTED_COST_MAX):
         raise _usage_conflict()
     return amount
 
@@ -319,8 +332,15 @@ def usage_totals(receipts: list[dict]) -> dict:
                 or (basis != "unknown" and (type(total) is not int or total < 0))):
             raise _usage_conflict()
         key = usage.get("request_id")
-        if not _pin(key) or (key in unique and canonical(unique[key]) != canonical(usage)):
+        if not _pin(key):
             raise _usage_conflict()
+        if key in unique:
+            try:
+                matches = canonical(unique[key]) == canonical(usage)
+            except (TypeError, ValueError, RecursionError):
+                raise _usage_conflict() from None
+            if not matches:
+                raise _usage_conflict()
         unique[key] = usage
     rows = list(unique.values())
     measured = sum(row["total_tokens"] for row in rows if row["total_basis"] == "measured")
@@ -330,7 +350,8 @@ def usage_totals(receipts: list[dict]) -> dict:
     with localcontext() as ctx:
         ctx.prec = 40
         reported = sum((cost for cost in costs if cost is not None), Decimal(0))
-        estimates = [_retained_cost(row["estimated_cost_usd"]) for row in rows if row["estimated_cost_usd"] is not None]
+        estimates = [_retained_cost(row["estimated_cost_usd"], estimate=True)
+                     for row in rows if row["estimated_cost_usd"] is not None]
         estimated_cost = format(sum(estimates, Decimal(0)), "f") if estimates else None
     return {"receipts": len(rows), "measured_tokens": measured, "estimated_tokens": estimated,
             "unknown_token_receipts": sum(row["total_basis"] == "unknown" for row in rows),
