@@ -618,13 +618,16 @@ class NativeImpactTests(TestCase):
 
 
 class LivePrivacyScopeTests(TestCase):
+    def test_original_scope_can_send_a_prepared_stage(self):
+        self._assert_dispatch_with_scope(native=False, boundary="reservation", replace_scope=False)
+
     def test_replaced_scope_cannot_send_a_prepared_stage(self):
         for native in (False, True):
             for boundary in ("confirmation", "reservation", "final_confirmation"):
                 with self.subTest(native=native, boundary=boundary):
-                    self._assert_scope_replacement_refused(native=native, boundary=boundary)
+                    self._assert_dispatch_with_scope(native=native, boundary=boundary)
 
-    def _assert_scope_replacement_refused(self, *, native, boundary):
+    def _assert_dispatch_with_scope(self, *, native, boundary, replace_scope=True):
         from test_sensei_core_3 import OfflinePrivacy, _invoke, _route
         from test_sensei_core_4 import HTTP, LocalCapabilities, native_route
 
@@ -690,18 +693,38 @@ class LivePrivacyScopeTests(TestCase):
             journal.bind_workflow("f" * 64, budget)
             begin_dispatch = budget.begin_dispatch
 
-            def begin_then_switch(**kwargs):
+            def observe_reservation(**kwargs):
                 window = begin_dispatch(**kwargs)
                 self.assertEqual(json.loads(path.read_bytes())["attempts"]["product:1"]["state"],
                                  "possibly_sent")
-                switch_scope()
+                self.assertIs(current_privacy(), original)
+                self.assertFalse(original.closed)
+                if replace_scope:
+                    switch_scope()
                 return window
 
+            reservation = None
             if boundary == "reservation":
-                mocks.enter_context(patch.object(budget, "begin_dispatch", side_effect=begin_then_switch))
+                reservation = mocks.enter_context(patch.object(
+                    budget, "begin_dispatch", side_effect=observe_reservation,
+                ))
+
             def invoke():
                 artifact, receipt = _invoke(route, transport, {}, budget=budget)
                 return artifact, receipt, {}
+
+            if not replace_scope:
+                artifact, _, _ = journal.invoke("product", 1, budget, invoke)
+                reservation.assert_called_once()
+                self.assertIs(current_privacy(), original)
+                self.assertFalse(original.closed)
+                self.assertEqual(artifact, {"result": "ok"})
+                self.assertEqual((len(server.sent), budget.calls_used, journal.new_sends), (1, 1, 1))
+                self.assertEqual(budget.bytes_sent, len(server.sent[0]))
+                self.assertGreater(budget.bytes_received, 0)
+                attempts = json.loads(path.read_bytes())["attempts"]
+                self.assertEqual({key: row["state"] for key, row in attempts.items()}, {"product:1": "completed"})
+                return
 
             with self.assertRaises(Refusal) as refusal:
                 journal.invoke("product", 1, budget, invoke)
