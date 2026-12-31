@@ -8,8 +8,9 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
-from core_snapshot_fixtures import documents, encode, fact, local_repo
+from core_snapshot_fixtures import documents, encode, fact, local_repo, repin
 from test_planner_orchestrator import CFG, ScriptedTransport, _arch, _delivery, _pm_brief, _request
+from manager_sensei.architecture import project_retry_scope
 from manager_sensei.cli import main
 from manager_sensei.core import Refusal, sha
 from manager_sensei.planner_impact import REQUEST_SCHEMA, plan_impact
@@ -79,6 +80,25 @@ class ImpactTests(TestCase):
         self.assertFalse(result["delivery_authorized"])
         self.assertEqual(result, plan_impact(**evidence(self.roots, list(reversed(self.facts)), [b, a],
                                                         policies=policies)))
+
+    def test_reverse_callers_handled_once_for_self_and_mutual_cycles(self):
+        with TemporaryDirectory() as temp:
+            root = local_repo(temp, "orchard", {
+                "pick.py": b"def pick():\n    pick()\n    sort()\n",
+                "sort.py": b"def sort():\n    pick()\n",
+            })
+            definitions = [fact(root, "orchard", f"{name}.py", name) for name in ("pick", "sort")]
+            calls = [
+                fact(root, "orchard", f"{caller}.py", caller, kind="call", target=callee, start=line, end=line)
+                for caller, callee, line in (("pick", "pick", 2), ("pick", "sort", 3), ("sort", "pick", 2))
+            ]
+            requested = [story("pick", "orchard", "pick.py", interfaces=["pick"])]
+            roots = {"orchard": root}
+            report = plan_impact(**evidence(roots, definitions + calls, requested))
+            projected = report["stories"]["pick"]["reverse_callers"]
+            self.assertEqual(report["status"], "ready")
+            self.assertCountEqual([row["id"] for row in projected], [row["id"] for row in calls])
+            self.assertEqual(report, plan_impact(**evidence(roots, calls[::-1] + definitions[::-1], requested)))
 
     def test_overlapping_edits_and_migration_get_stable_ordering(self):
         a = story("pick", "orchard", "pick.py", interfaces=["orchard.pick"])
@@ -206,6 +226,56 @@ class RetryImpactTests(TestCase):
                         result, code = run_model_planner({}, planner_config={}, impact_input=args)
                         self.assertEqual((code, result["receipt"]["calls_made"]), (3, 0))
                         route.assert_not_called()
+
+    def test_retry_delay_obligations_require_evidence_for_surviving_layers(self):
+        with TemporaryDirectory() as temp:
+            fixture = self._setup(temp, 1, 3)
+        policy = fixture["request"]["policies"]["retry-policy"]["retry"]
+        policy.update(require_backoff=True, require_jitter=True)
+        observations = {
+            "gateway": {"attempts": 1, "backoff": None, "jitter": None},
+            "service": {"attempts": 3, "backoff": False, "jitter": False},
+            "client": {"attempts": 3, "backoff": True, "jitter": True},
+            "unrelated": {"attempts": 99, "backoff": False, "jitter": False},
+        }
+        edits = {("worker", "worker.py")}
+        result = project_retry_scope(policy, observations, edits, repair=True)
+        self.assertEqual((result["status"], result["projected"], result["violations"]), ("feasible", 3, []))
+        self.assertEqual([row["layer"] for row in result["factors"]], ["gateway", "service", "client"])
+
+        observations["client"]["jitter"] = None
+        result = project_retry_scope(policy, observations, edits, repair=True)
+        self.assertEqual((result["status"], result["unknown_obligations"]), ("unknown", ["jitter"]))
+        observations.pop("client")
+        result = project_retry_scope(policy, observations, edits, repair=True)
+        self.assertEqual((result["status"], result["reason"], result["projected"]),
+                         ("unknown", "missing_retry_evidence", None))
+
+    def test_unresolved_retry_entry_stays_unknown_and_an_unknown_unit_refuses(self):
+        with TemporaryDirectory() as temp:
+            args = self._setup(temp, 1, 3)
+            policies = args["request"]["policies"]
+            worker = policies["retry-policy"]["retry"]["path"][1]
+            snapshot = json.loads(args["raw"])
+
+            def pin_policy():
+                snapshot["policy_digest"] = sha(policies)
+                repin(snapshot)
+                args["raw"] = encode(snapshot)
+                args["grant"].update(policy_digest=snapshot["policy_digest"], snapshot_digest=snapshot["digest"])
+
+            worker["entry"] = "another_worker"
+            pin_policy()
+            report = plan_impact(**args)
+            retry = report["stories"]["repair"]["retry"]["retry-policy"]
+            self.assertEqual((report["status"], retry["status"], retry["reason"]),
+                             ("hold", "unknown", "missing_retry_evidence"))
+
+            worker["default_unit"] = "tokens"
+            pin_policy()
+            with self.assertRaises(Refusal) as refused:
+                plan_impact(**args)
+            self.assertEqual(refused.exception.code, "invalid_architecture")
 
     def test_missing_peer_stays_unknown_without_disclosing_name(self):
         with TemporaryDirectory() as temp:

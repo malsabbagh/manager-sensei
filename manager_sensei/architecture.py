@@ -272,7 +272,7 @@ def project_retry_scope(policy, observations, edit_paths, *, repair):
         return {"status": "unknown", "before": None, "projected": None,
                 "limit": ceiling, "reason": "missing_retry_evidence", "followups": []}
     owner = policy["retry_owner"]
-    before = {layer: obs["attempts"] for layer, obs in observations.items()}
+    before = {step["layer"]: observations[step["layer"]]["attempts"] for step in policy["path"]}
     after = before.copy()
     for step in policy["path"]:
         if repair and step["layer"] != owner and (step["repo_id"], step["module"]) in edit_paths:

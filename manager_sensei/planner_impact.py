@@ -139,12 +139,9 @@ class _FactIndex:
                 seeds.add(fact["subject"])
 
         pending = sorted(seeds)
-        visited = set()
+        enqueued = seeds
         while pending:
             symbol = pending.pop()
-            if symbol in visited:
-                continue
-            visited.add(symbol)
             definitions = self.symbols[symbol]
             if len(definitions) > 1 or (symbol in interfaces and not definitions):
                 reasons.add("unresolved_interface")
@@ -152,7 +149,10 @@ class _FactIndex:
                 evidence[fact["id"]] = fact
             for fact in self.incoming[symbol]:
                 evidence[fact["id"]] = fact
-                pending.append(fact["subject"])
+                caller = fact["subject"]
+                if caller not in enqueued:
+                    enqueued.add(caller)
+                    pending.append(caller)
             for fact in self.outgoing[symbol]:
                 evidence[fact["id"]] = fact
                 if fact["kind"] == "test":

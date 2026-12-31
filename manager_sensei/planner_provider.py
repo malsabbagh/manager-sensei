@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from decimal import Decimal, InvalidOperation, localcontext
 from hashlib import sha256
 from threading import Lock
@@ -41,7 +41,7 @@ class RouteRequest:
 
     @property
     def digest(self) -> str:
-        return sha(vars(self))
+        return sha(asdict(self))
 
 
 class ProviderCapabilities(Protocol):

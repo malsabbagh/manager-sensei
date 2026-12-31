@@ -4,12 +4,12 @@ from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest import TestCase
 from unittest.mock import patch
 import json
 import urllib.error
 
 from core_snapshot_fixtures import fact, local_repo
+from native_planner_fixture import NativePlannerFixtureCase
 from manager_sensei import planner_transport
 from manager_sensei.core import Refusal
 from manager_sensei.planner_evidence import EvidenceRefusal, planner_evidence
@@ -63,7 +63,8 @@ class JournalHTTP(_HTTPDouble):
         state = json.loads(self.path.read_bytes())
         current, = (row for row in state["attempts"].values() if row["state"] == "possibly_sent")
         self.bindings.append(current["checkpoint_intent"])
-        assert current["checkpoint_intent"]["request_sha256"] == sha256(request.data).hexdigest()
+        if current["checkpoint_intent"]["request_sha256"] != sha256(request.data).hexdigest():
+            raise AssertionError("Checkpoint intent must match the outbound request bytes.")
         return super().open(request, timeout=timeout)
 
 
@@ -88,15 +89,20 @@ def run_workspace(root, inputs, request, *, integrations=adapters, resume=resume
     with patch.object(planner_transport.urllib.request, "build_opener", return_value=server):
         with scoped(inputs, artifact.read_bytes, integrations=integrations):
             initial = resume(workspace, bound["run_namespace"], **kwargs)
-        assert initial["status"] == "ok" and initial["calls_made"] == len(server.requests) == 3
+        if initial["status"] != "ok" or initial["calls_made"] != 3 or len(server.requests) != 3:
+            raise AssertionError("Initial fixture planning must complete with three HTTP calls.")
+        if {url for url, _, _ in server.requests} != {"http://127.0.0.1:11434/api/chat"}:
+            raise AssertionError("Workspace qualification must exercise only the selected offline HTTP route.")
         retained = file_state(workspace)
         evict()
         with scoped(inputs, artifact.read_bytes, integrations=integrations), patch(
             "manager_sensei.planner_impact.plan_impact", side_effect=AssertionError("terminal replay reselected")
         ):
             replay = resume(workspace, bound["run_namespace"], **kwargs)
-        assert replay["calls_made"] == 0 and len(server.requests) == 3 and file_state(workspace) == retained
-        assert replay["approvals_granted"] == 0 and replay["delivery_authorized"] is False
+        if replay["calls_made"] != 0 or len(server.requests) != 3 or file_state(workspace) != retained:
+            raise AssertionError("Terminal replay after eviction must preserve the original dispatches and files.")
+        if replay["approvals_granted"] != 0 or replay["delivery_authorized"] is not False:
+            raise AssertionError("Terminal replay must retain the original authority.")
         without = deepcopy(inputs)
         without["grant"]["paths"]["orchard"].pop()
         drifted = deepcopy(inputs)
@@ -116,17 +122,20 @@ def run_workspace(root, inputs, request, *, integrations=adapters, resume=resume
             pass
         else:
             raise AssertionError("required extension was silently disabled")
-        assert file_state(workspace) == retained
+        if file_state(workspace) != retained:
+            raise AssertionError("Refused replays must preserve the workspace files.")
     expected_pin = inputs["grant"]["snapshot_digest"]
-    assert {row["stage"] for row in server.bindings} == {"product", "architect", "tech_lead"}
-    assert all(row["snapshot_digest"] == expected_pin for row in server.bindings)
+    if {row["stage"] for row in server.bindings} != {"product", "architect", "tech_lead"}:
+        raise AssertionError("Every required persona must have a checkpoint intent.")
+    if any(row["snapshot_digest"] != expected_pin for row in server.bindings):
+        raise AssertionError("All checkpoint intents must retain the original snapshot digest.")
     return {"dispatches": len(server.requests), "replay_dispatches": replay["calls_made"],
             "replay_writes": 0, "approvals": replay["approvals_granted"], "snapshot": expected_pin,
             "intent_digests": [sha256(json.dumps(doc, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
                                for doc in server.bindings]}
 
 
-class WorkspaceEvidenceTests(TestCase):
+class WorkspaceEvidenceTests(NativePlannerFixtureCase):
     def test_completed_workspace_replays_read_only_across_eviction_and_scope_change(self):
         with TemporaryDirectory() as directory:
             inputs, request = planning_fixture(directory)

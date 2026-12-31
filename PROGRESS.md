@@ -2,21 +2,42 @@
 
 December 16, 2026. The native pilot and the original operator workflow are alpha source capabilities.
 
-## Offline knowledge snapshot admission (#170)
+## Optional Core integration (#170–174)
 
-The standalone [snapshot preview](docs/knowledge-snapshots.md) checks the
-operator's separate grant and verifies committed evidence across local
-repositories. Local synthetic controls cover complete, incomplete, denied,
-stale and incompatible inputs. Installed cross-product qualification is open.
+The Manager wheel built from
+`10fd19a9dffb1c62188aa51a188c6686f7bf8995` passed the local macOS
+Python 3.14.6 probe in standalone, fixture and integrated modes. This
+evidence describes offline installed behavior for that source pin.
 
-## Verified impact and selective replanning (#171)
+- **#170** The [snapshot reader](docs/knowledge-snapshots.md) verifies the
+  operator's separate grant and pinned Git evidence. In the installed
+  cross-product exercise, four independent readers verified the same
+  projection after cache deletion. Manager also held stale, revoked,
+  incomplete and tampered inputs.
+- **#171** The installed impact preview grouped disjoint edits, held
+  unordered overlaps and separated explicitly ordered work. The
+  client-owned retry controls reported a 27 → 9 residual violation,
+  a feasible 9 → 3 change and a 3 → 3 no-change case. Gateway follow-up
+  remained advisory. Source controls cover selective pending replanning.
+- **#172** The installed integrated probe used a task-bound [outbound
+  privacy verifier](docs/privacy-sanitization.md). Source controls exercise
+  Manager's HTTP, child-process and export boundaries with synthetic
+  data, including revoked access and mismatched alias scope.
+- **#173** [Provider admission](docs/llm-routing.md) checked an installed
+  local registry through a fixture HTTP opener. An installed route
+  control held a changed destination with zero external effects.
+  Native and Core usage accounting agreed on synthetic units and a
+  versioned price estimate. Actual provider charges are unknown.
+- **#174** The installed [workspace probe](docs/checkpoint-workspace-manager.md#offline-wheel-qualification)
+  observed a warm index hit with zero syntax misses. Terminal replay
+  after cache eviction added zero dispatches, writes or approvals.
+  Source controls preserve uncertain attempts and hold changed grants,
+  stale pins and missing required evidence.
 
-The [initiative impact preview](docs/knowledge-snapshots.md) projects affected
-callers, tests, ADR references, edit sets and acceptance obligations. It
-reports story conflicts, preserves admitted proposal bindings and selects
-pending proposals for replanning. Retry controls model a client-owned
-ceiling and identify residual gateway work before the optional model planner
-resolves routes.
+Hosted qualification, same-candidate end-to-end evidence across products,
+live provider and native tool containment, and release qualification
+remain open. New runs can use the standalone path. Admitted runs retain
+their original evidence and unresolved intents.
 
 ## Explicit planning and rehearsal routes
 

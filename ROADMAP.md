@@ -13,6 +13,18 @@ Unstarted work is not a completion claim or an execution authorization.
 
 - [x] [#141](https://github.com/malsabbagh/manager-sensei/issues/141) local advisory project audit and installed two-repository controls. Hosted cadence and automatic remediation remain outside scope.
 
+## Optional Core integration (#169)
+
+- [x] Source support for pinned snapshot admission, impact proposals,
+  outbound privacy, provider usage and checkpoint replay (#170–174).
+- [x] Local installed macOS offline controls for the Manager baseline,
+  isolated fixtures and explicit Core integration. See [Progress](PROGRESS.md#optional-core-integration-170174).
+- [ ] Verify the same pinned source, candidate, policy and installed
+  build receipts end to end across Manager, Code, Review and QA.
+- [ ] Complete hosted platform qualification and independently qualify
+  real provider routes, native tool containment and usage settlement.
+  Keep rollout opt-in pending these gates.
+
 Each milestone needs a linked issue with concrete success/failure fixtures before
 implementation. Budgets, authority, releases and unresolved provider operations
 remain separate and must not be inferred from a checked box.

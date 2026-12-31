@@ -150,6 +150,8 @@ class ProviderIntegrationTests(TestCase):
             totals = usage_totals([first, first, second])
             self.assertEqual((totals["receipts"], totals["measured_tokens"]), (2, 140))
             self.assertIsNone(totals["reported_cost_usd"])
+            # Two unique receipts. Per receipt, (35 uncached × 2 + 15 cached × 1
+            # + 20 completion × 4) per million. The 7 reasoning tokens are already in completion.
             self.assertEqual(Decimal(totals["estimated_cost_usd"]), Decimal("0.000330"))
             row = first["provider_usage"]
             self.assertEqual((row["cached_input_tokens"], row["reasoning_tokens"], row["price_sha256"]),
