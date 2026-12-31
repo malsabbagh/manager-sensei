@@ -193,8 +193,8 @@ draft reuses the frozen projection after checking the original evidence.
 The workspace v1 contracts retain their existing closed schemas. Source text,
 privacy mappings and checkout locators are outside the exported binding.
 
-Cache eviction leaves immutable snapshots and Manager's native records
-available. Preserve those records and use the original grants on recovery.
+Evict derived indexes separately from immutable snapshots and Manager's native
+records. Preserve those records and use the original grants on recovery.
 A changed grant, a damaged snapshot or an unsettled attempt holds. Terminal
 replay of the scoped workspace is read-only. To roll back, start new jobs
 outside the scope and keep the compatible reader for existing jobs. Purge
@@ -210,6 +210,10 @@ local wheels. The integrated probe uses the installed task-bound privacy
 verifier, provider registry and cold/warm index. It calls Manager's installed
 CLI for the impact and workspace cases using a synthetic API opener. All
 socket operations are refused.
+
+In integrated mode the host evicts the Core index once between completing the
+workspace and replaying it. The fixture mode checks read-only terminal replay
+with no eviction. Both modes retain the snapshot and native workspace files.
 
 The probe emits revision-independent observations to stdout. Pin the
 executed Manager and optional Core source revisions and the exact installed
