@@ -110,6 +110,15 @@ class ImpactTests(TestCase):
             self.assertCountEqual([row["id"] for row in projected], [row["id"] for row in calls])
             self.assertEqual(report, plan_impact(**evidence(roots, calls[::-1] + definitions[::-1], requested)))
 
+    def test_interface_without_definition_keeps_advisory_but_holds(self):
+        requested = story("pick", "orchard", "pick.py", interfaces=["unresolved.api"])
+        hint = fact(self.press, "press", "test_press.py", "advisory.api", target="unresolved.api", kind="hint")
+        report = plan_impact(**evidence(self.roots, self.facts + [hint], [requested]))
+        pick = report["stories"]["pick"]
+        self.assertEqual(pick["status"], "hold")
+        self.assertIn("unresolved_interface", pick["reasons"])
+        self.assertEqual([row["id"] for row in pick["advisories"]].count(hint["id"]), 1)
+
     def test_overlapping_edits_and_migration_get_stable_ordering(self):
         a = story("pick", "orchard", "pick.py", interfaces=["orchard.pick"])
         b = story("rename", "orchard", "pick.py")
@@ -190,8 +199,12 @@ class ImpactTests(TestCase):
         for facts in (observed, observed + [hint]):
             with self.subTest(hint_only=hint in facts):
                 inputs = evidence(self.roots, facts, requested)
-                if "label.py" not in inputs["grant"]["paths"]["orchard"]:
-                    inputs["grant"]["paths"]["orchard"].append("label.py")
+                # Grant paths may include an edit absent from the signed facts.
+                grant = inputs["grant"]
+                paths = grant["paths"]
+                inputs["grant"] = grant | {"paths": paths | {"orchard": sorted(set(paths["orchard"]) | {"label.py"})}}
+                self.assertEqual(inputs["grant"]["snapshot_digest"], json.loads(inputs["raw"])["digest"])
+                self.assertIn("label.py", inputs["grant"]["paths"]["orchard"])
                 result = plan_impact(**inputs)
                 self.assertEqual(result["stories"]["label"]["status"], "hold")
                 self.assertEqual(result["stories"]["label"]["reasons"], ["unobserved_edit"])
@@ -389,16 +402,18 @@ class RetryImpactTests(TestCase):
                 result = project_retry_scope(retry, factors, set(), repair=False)
                 self.assertEqual(result["projected"], limit)
 
-    def test_retry_path_rejects_duplicate_layers_and_an_unlisted_owner(self):
+    def test_retry_path_rejects_missing_or_duplicate_layers_and_an_unlisted_owner(self):
         with TemporaryDirectory() as temp:
             original = self._setup(temp, 1, 3)
             facts = json.loads(original["raw"])["facts"]
             request = original["request"]
-            for invalid in ("duplicate_layer", "unlisted_owner"):
+            for invalid in ("missing_layer", "duplicate_layer", "unlisted_owner"):
                 with self.subTest(invalid=invalid):
                     policies = deepcopy(request["policies"])
                     retry = policies["retry-policy"]["retry"]
-                    if invalid == "duplicate_layer":
+                    if invalid == "missing_layer":
+                        del retry["path"][1]["layer"]
+                    elif invalid == "duplicate_layer":
                         retry["path"][1]["layer"] = retry["path"][0]["layer"]
                     else:
                         retry["retry_owner"] = "unlisted"
@@ -411,7 +426,8 @@ class RetryImpactTests(TestCase):
                                       observations=request["observations"], subject=request["subject"]["repo_id"])
                     with self.assertRaises(Refusal) as refused:
                         plan_impact(**inputs)
-                    self.assertEqual(refused.exception.code, "invalid_impact_input")
+                    expected = "invalid_architecture" if invalid == "missing_layer" else "invalid_impact_input"
+                    self.assertEqual(refused.exception.code, expected)
 
     def test_missing_peer_stays_unknown_without_disclosing_name(self):
         with TemporaryDirectory() as temp:

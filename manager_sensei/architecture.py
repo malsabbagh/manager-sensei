@@ -278,6 +278,12 @@ def project_retry_scope(policy, observations, edit_paths, *, repair):
     """
     from math import prod
 
+    # Direct callers do not pass through the planner's policy admission.
+    check(type(policy) is dict and type(policy.get("path")) is list
+          and 1 <= len(policy["path"]) <= 64
+          and all(type(step) is dict and type(step.get("repo_id")) is str for step in policy["path"]),
+          "Invalid retry path.")
+    _validate_retry_policy(policy, {step["repo_id"] for step in policy["path"]})
     ceiling = policy["max_total_attempts"]
     layers = [step["layer"] for step in policy["path"]]
     owner = policy["retry_owner"]
