@@ -15,11 +15,13 @@ from manager_sensei.core import Refusal, canonical
 from manager_sensei import planner_cli_transport, planner_transport
 from manager_sensei.outbound_privacy import UnsentPrivacyRefusal
 from manager_sensei.planner_cli_profile import NativeCLIProfile, executable_digest
-from manager_sensei.planner_contracts import PlannerBudget
+from manager_sensei.planner_contracts import OPENAI_FIRST_PARTY_ENDPOINT, PlannerBudget, SUPPORTED_PROVIDERS
 from manager_sensei.planner_orchestrator import run_model_planner
 from manager_sensei.planner_provider import (
     Price, ProviderRefusal, UnsentProviderRefusal, current_provider, provider_integration, usage_totals,
 )
+from manager_sensei.rehearsal_limits import ProviderBudget
+from manager_sensei.rehearsal_routing import RehearsalCoder
 from manager_sensei.workspace_planner_journal import PlannerAttemptJournal
 from test_planner_orchestrator import CFG, _arch, _delivery, _pm_brief, _request
 from test_planner_personas import _specialist_overlay
@@ -79,6 +81,74 @@ else:
     program.chmod(0o700)
     profile = NativeCLIProfile(program, executable_digest(program), "1.2.3", None, None, provider="gemini-cli")
     return _route(provider="gemini-cli", protocol="gemini-headless-json/1", endpoint="", cli_profile=profile)
+
+
+class RehearsalBoundaryTests(TestCase):
+    route = _route(stage="stage2-coder", endpoint=OPENAI_FIRST_PARTY_ENDPOINT,
+                   api_key_env=SUPPORTED_PROVIDERS["openai-compatible"]["default_api_key_env"])
+
+    def test_coder_rolls_back_provider_refusal_before_http(self):
+        budget = ProviderBudget()
+        server = HTTP()
+        with adapters(), patch.object(
+            planner_transport.urllib.request, "build_opener", return_value=server,
+        ) as opener:
+            coder = RehearsalCoder(self.route, planner_transport.HttpStageTransport(env={}))
+            original_sanitizer = coder.sanitizer
+            # Rehearsal has no bound planner intent in this provider scope.
+            with self.assertRaises(UnsentProviderRefusal):
+                coder.generate_files(label="fixture", feedback=["Synthetic finding"], budget=budget, default_retries=1,
+                                     render=lambda feedback, previous: ("Plan a patch", "Synthetic input"),
+                                     decode=json.loads)
+        opener.assert_not_called()
+        self.assertEqual(server.sent, [])
+        self.assertEqual((budget.used, budget.hold["dispatches"], coder.attempts), (0, 0, []))
+        self.assertIs(coder.sanitizer, original_sanitizer)
+
+    def test_coder_rechecks_privacy_after_before_send(self):
+        for change in ("close_scope", "revoke_destination"):
+            with self.subTest(change=change), ExitStack() as privacy_scope:
+                server = HTTP()
+                budget = ProviderBudget()
+                revoked = False
+                privacy_scope.enter_context(OfflinePrivacy().scope(
+                    lambda destination, paths: not (revoked and destination == self.route.endpoint)
+                ))
+                coder = RehearsalCoder(self.route, planner_transport.HttpStageTransport(env={}))
+                original_sanitizer = coder.sanitizer
+
+                def before_send():
+                    nonlocal revoked
+                    budget.consume("code", "fixture")
+                    if change == "close_scope":
+                        privacy_scope.close()
+                    else:
+                        revoked = True
+                    return budget.cancel_unsent_coder
+
+                with patch.object(planner_transport.urllib.request, "build_opener", return_value=server):
+                    with self.assertRaises(UnsentPrivacyRefusal):
+                        coder.call(system_prompt="Plan a patch", user_prompt="Synthetic input",
+                                   before_send=before_send, label="fixture")
+                self.assertEqual(server.sent, [])
+                self.assertEqual((budget.used, coder.attempts), (0, []))
+                self.assertIs(coder.sanitizer, original_sanitizer)
+
+    def test_coder_keeps_charge_on_ambiguous_http_failure(self):
+        budget = ProviderBudget()
+        server = HTTP(error=TimeoutError())
+        with OfflinePrivacy().scope(), patch.object(
+            planner_transport.urllib.request, "build_opener", return_value=server,
+        ):
+            coder = RehearsalCoder(self.route, planner_transport.HttpStageTransport(env={}))
+            with self.assertRaises(Refusal) as failure:
+                coder.generate_files(label="fixture", feedback=["Synthetic finding"], budget=budget, default_retries=1,
+                                     render=lambda feedback, previous: ("Plan a patch", "Synthetic input"),
+                                     decode=json.loads)
+        self.assertEqual(failure.exception.code, "provider_transport_error")
+        self.assertEqual((len(server.sent), budget.used, budget.hold["dispatches"]), (1, 1, 1))
+        self.assertEqual([(row["status"], row["error_code"]) for row in coder.attempts],
+                         [("failed", "provider_transport_error")])
 
 
 class ProviderIntegrationTests(TestCase):
