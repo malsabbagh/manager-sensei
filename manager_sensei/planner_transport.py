@@ -756,6 +756,15 @@ def invoke_stage_call(
         budget.check_before_call(request_bytes=request_bytes)
     projection = prepare_wire(route, transport, wire_bytes, paths=paths)
 
+    method_receipt = _extract_method_receipt(
+        method_guidance if task is not None else sanitized_packet.get("method_guidance"),
+        omitted_methods,
+        user_text,
+    )
+    if task is not None and (method_receipt["selected"] or method_receipt["omitted"]):
+        # The receipt retains stable selection references even when the wire text is projected.
+        require_export_clean({"method_guidance": method_receipt}, destination="manager:planner-receipt")
+
     # Compute durable evidence before reserving the send. The HTTP adapter
     # receives the absolute deadline so preparation cannot renew its timeout.
     evidence = {
@@ -867,11 +876,7 @@ def invoke_stage_call(
         "requested_route": route.public_summary(),
         "observed_route": observed_route,
         "prompt_version": prompt_version,
-        "method_guidance": _extract_method_receipt(
-            method_guidance if task is not None else sanitized_packet.get("method_guidance"),
-            omitted_methods,
-            user_text,
-        ),
+        "method_guidance": method_receipt,
         "input_digest": envelope["request_digest"],
         "output_digest": sha(parsed_output),
         "projected_fields": list(projected_fields),
