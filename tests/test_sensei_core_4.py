@@ -1,5 +1,5 @@
 """Exercise the real Manager call boundaries with synthetic API and native results."""
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, chdir, contextmanager
 from dataclasses import replace
 from decimal import Decimal
 from io import BytesIO
@@ -13,11 +13,17 @@ import urllib.error
 
 from manager_sensei.core import Refusal, canonical
 from manager_sensei import planner_cli_transport, planner_transport
+from manager_sensei.outbound_privacy import UnsentPrivacyRefusal
 from manager_sensei.planner_cli_profile import NativeCLIProfile, executable_digest
 from manager_sensei.planner_contracts import PlannerBudget
-from manager_sensei.planner_provider import Price, ProviderRefusal, provider_integration, usage_totals
+from manager_sensei.planner_orchestrator import run_model_planner
+from manager_sensei.planner_provider import (
+    Price, ProviderRefusal, UnsentProviderRefusal, current_provider, provider_integration, usage_totals,
+)
 from manager_sensei.workspace_planner_journal import PlannerAttemptJournal
-from test_sensei_core_3 import OfflinePrivacy, _invoke, _route
+from test_planner_orchestrator import CFG, _arch, _delivery, _pm_brief, _request
+from test_planner_personas import _specialist_overlay
+from test_sensei_core_3 import OfflinePrivacy, _HTTPDouble, _invoke, _route
 
 
 class LocalCapabilities:
@@ -86,15 +92,30 @@ class ProviderIntegrationTests(TestCase):
                 ):
                     with self.subTest(enabled=enabled, provider=route.provider), ExitStack() as stack:
                         server = HTTP()
-                        stack.enter_context(patch.object(planner_transport.urllib.request, "build_opener",
-                                                         return_value=server))
+                        opener = stack.enter_context(patch.object(
+                            planner_transport.urllib.request, "build_opener", return_value=server,
+                        ))
+                        launch = stack.enter_context(patch.object(
+                            planner_cli_transport.subprocess, "Popen", wraps=planner_cli_transport.subprocess.Popen,
+                        ))
                         capability = LocalCapabilities()
                         if enabled:
                             stack.enter_context(adapters(capabilities=capability))
                         result, receipt = _invoke(route, transport, {})
                         self.assertEqual(result, {"result": "ok"})
                         self.assertEqual(receipt["usage"]["total_tokens"], 70)
-                        self.assertEqual(len(server.sent), 1 if route.cli_profile is None else 0)
+                        if route.cli_profile is None:
+                            opener.assert_called_once()
+                            launch.assert_not_called()
+                            self.assertEqual(len(server.sent), 1)
+                        else:
+                            opener.assert_not_called()
+                            self.assertEqual(server.sent, [])
+                            executable = str(route.cli_profile.executable)
+                            self.assertEqual([call.args[0] for call in launch.call_args_list], [
+                                [executable, "--version"],
+                                [executable, f"--model={route.model}", "--output-format", "json"],
+                            ])
                         if enabled:
                             self.assertEqual(receipt["provider_usage"]["total_basis"], "measured")
                             self.assertEqual(receipt["provider_usage"]["total_tokens"], 70)
@@ -124,6 +145,79 @@ class ProviderIntegrationTests(TestCase):
                 self.assertEqual(failure.exception.code, expected)
                 open.assert_not_called()
                 self.assertEqual(budget.calls_used, 0)
+
+    def test_wire_decoder_failure_is_unsent(self):
+        server = HTTP()
+        budget = PlannerBudget()
+        native_channels = planner_transport._wire_channels
+        observed = []
+
+        def describe(route, payload):
+            observed.append(payload)
+            if len(observed) == 2:
+                b"\xff".decode("utf-8")
+            return native_channels(route, payload)
+
+        with adapters(), patch.object(planner_transport, "_wire_channels", side_effect=describe), \
+                patch.object(planner_transport.urllib.request, "build_opener", return_value=server):
+            with self.assertRaises(UnsentPrivacyRefusal):
+                _invoke(_route(), planner_transport.HttpStageTransport(env={"FIXTURE_MODEL_KEY": "fixture-auth"}),
+                        {}, budget=budget)
+            self.assertEqual(current_provider().used, set())
+        self.assertEqual(len(observed), 2)
+        self.assertEqual(observed[0], observed[1])
+        self.assertEqual((budget.calls_used, budget.attempts, server.sent), (0, [], []))
+
+    def test_overlay_replan_checks_new_route_before_credential_lookup_or_dispatch(self):
+        directory = self.enterContext(TemporaryDirectory())
+        self.enterContext(chdir(directory))
+        request = _request()
+        brief = _pm_brief(request)
+        architecture = _arch(request, brief)
+        delivery = _delivery(request, architecture)
+        initial = _HTTPDouble(brief, architecture, delivery)
+        with adapters(), patch.object(planner_transport.urllib.request, "build_opener", return_value=initial):
+            result, code = run_model_planner(request, planner_config=CFG, env={})
+        self.assertEqual(code, 0)
+        self.assertEqual(len(initial.requests), 3)
+
+        class NoCredentialLookup(dict):
+            def get(self, key, default=None):
+                if key == "OPENAI_API_KEY":
+                    raise AssertionError("provider credential was read before authorization")
+                return super().get(key, default)
+
+        capability = LocalCapabilities()
+        origin = "https://unapproved.example.invalid"
+        overlay = _specialist_overlay(route={
+            "provider": "openai-compatible", "model": "overlay-specialist", "endpoint": origin + "/chat/completions",
+        })
+        with adapters(capabilities=capability, authorize=lambda req: req.origin != origin), \
+                patch.object(planner_transport.urllib.request, "build_opener") as opener:
+            with self.assertRaises(ProviderRefusal):
+                run_model_planner(request, planner_config=CFG, env=NoCredentialLookup(),
+                                  prior_draft=result["draft"], persona_overlay=overlay, replan_changed_stages=True)
+        self.assertIn(("overlay-specialist", origin), [(req.model, req.origin) for req in capability.requests])
+        opener.assert_not_called()
+
+    def test_route_grant_is_reconfirmed_at_the_http_sink(self):
+        server = HTTP()
+        budget = PlannerBudget()
+        allowed = True
+
+        def build_opener(*handlers):
+            nonlocal allowed
+            allowed = False
+            return server
+
+        with adapters(authorize=lambda req: allowed), \
+                patch.object(planner_transport.urllib.request, "build_opener", side_effect=build_opener) as opener:
+            with self.assertRaises(UnsentProviderRefusal):
+                _invoke(_route(), planner_transport.HttpStageTransport(env={"FIXTURE_MODEL_KEY": "fixture-auth"}),
+                        {}, budget=budget)
+            self.assertEqual(current_provider().used, set())
+        opener.assert_called_once()
+        self.assertEqual((budget.calls_used, budget.attempts, server.sent), (0, [], []))
 
     def test_duplicate_intent_and_usage_replay_and_inclusive_details(self):
         usage = {"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70,
@@ -165,11 +259,22 @@ class ProviderIntegrationTests(TestCase):
             route = native_route(root)
             transport = planner_cli_transport.PlannerStageTransport(env={"GEMINI_CLI_API_KEY": "fixture-auth"})
             budget = PlannerBudget()
-            with adapters():
-                transport.preflight(route, deadline=planner_cli_transport.time.monotonic() + 5)
-                with patch.object(planner_cli_transport.subprocess, "Popen", side_effect=OSError("fixture")):
-                    with self.assertRaises(ProviderRefusal):
-                        _invoke(route, transport, {}, budget=budget)
+            profile = route.cli_profile
+            checked = {(profile.provider, profile.executable, profile.executable_sha256,
+                        profile.version, None, route.model)}
+            # This case starts with an admitted profile. The parity test
+            # separately proves the version probe and normal turn launch.
+            with adapters(), patch.object(transport, "_checked_profiles", checked), \
+                    patch.object(transport, "preflight"), patch.object(
+                        planner_cli_transport.subprocess, "Popen", side_effect=OSError("fixture")
+                    ) as launch:
+                with self.assertRaises(UnsentProviderRefusal):
+                    _invoke(route, transport, {}, budget=budget)
+                launch.assert_called_once()
+                self.assertEqual(launch.call_args.args[0], [
+                    str(profile.executable), f"--model={route.model}", "--output-format", "json",
+                ])
+                self.assertEqual(current_provider().used, set())
                 self.assertEqual((budget.calls_used, budget.attempts), (0, []))
 
             server = HTTP(error=urllib.error.URLError("fixture lost acknowledgement"))
