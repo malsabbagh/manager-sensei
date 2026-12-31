@@ -410,6 +410,8 @@ class PlannerBudget:
             return round(value, 4) if math.isfinite(value) else None
 
         elapsed = self.elapsed_seconds
+        require(all(isinstance(row, dict) for row in self.attempts),
+                "planner_attempt_journal_invalid", "Retained planner accounting is invalid.", 3)
         active = sum(row["elapsed_seconds"] for row in self.attempts)
         attempts = [dict(row) for row in self.attempts]
         for row in attempts:
@@ -417,7 +419,7 @@ class PlannerBudget:
                 row["elapsed_seconds"] = None
         usage = {}
         provider_attempts = [row for row in attempts if "provider_intent" in row]
-        if provider_attempts or self.restored_unsettled_provider_attempts:
+        if provider_attempts or self.restored_unsettled_provider_attempts or any("provider_usage" in row for row in attempts):
             from .planner_provider import usage_totals
 
             unsettled = self.restored_unsettled_provider_attempts + sum(
