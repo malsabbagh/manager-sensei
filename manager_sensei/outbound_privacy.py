@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from threading import Lock
 from typing import Any, Callable, Iterator, Protocol
 
 from .core import HEX, MAX_BYTES, Refusal, canonical, parse
@@ -57,16 +58,38 @@ class _TaskNativeSanitizer(SanitizerSession):
 
     def __init__(self) -> None:
         super().__init__()
-        self.issued: set[str] = set()
+        self._alias_lock = Lock()
+        self._issued: set[str] = set()
+        self._retired = False
 
     def placeholder_for(self, category: str, raw_value: str) -> str:
+        with self._alias_lock:
+            return self._issue(category, raw_value)
+
+    def _issue(self, category: str, raw_value: str) -> str:
+        # Allocation updates the base mapping and counter under the same lock as issuance.
+        if self._retired:
+            raise PrivacyRefusal()
         alias = super().placeholder_for(category, raw_value)
-        self.issued.add(alias)
+        self._issued.add(alias)
         return alias
 
+    def reissue(self, alias: str) -> str:
+        with self._alias_lock:
+            if alias in self._issued:
+                return alias
+            # Treat a placeholder from another task as opaque source text.
+            return self._issue("sensitive_field", alias)
+
+    def owns_aliases(self, aliases: set[str]) -> bool:
+        with self._alias_lock:
+            return not self._retired and aliases <= self._issued
+
     def clear(self) -> None:
-        super().clear()
-        self.issued.clear()
+        with self._alias_lock:
+            self._retired = True
+            super().clear()
+            self._issued.clear()
 
 
 class _Task:
@@ -95,15 +118,9 @@ class _Task:
         try:
             original = _json_bytes(packet)
 
-            def local_alias(match) -> str:
-                alias = match.group()
-                if alias in self.native.issued:
-                    return alias
-                # An independently sanitized input can carry a native token
-                # without an issuance record here. Treat it as opaque text.
-                return self.native.placeholder_for("sensitive_field", alias)
-
-            local = _PLACEHOLDER_PREFIX_RE.sub(local_alias, original.decode("utf-8"))
+            local = _PLACEHOLDER_PREFIX_RE.sub(
+                lambda match: self.native.reissue(match.group()), original.decode("utf-8"),
+            )
             projected = self._session.sanitize(parse(local.encode("utf-8")), native_action="continue")
             encoded = _json_bytes(projected)
         except Exception:
@@ -117,7 +134,8 @@ class _Task:
             if self.closed:
                 raise PrivacyRefusal()
             before = _json_bytes(packet)
-            if not set(_PLACEHOLDER_PREFIX_RE.findall(before.decode("utf-8"))) <= self.native.issued:
+            aliases = set(_PLACEHOLDER_PREFIX_RE.findall(before.decode("utf-8")))
+            if not self.native.owns_aliases(aliases):
                 raise PrivacyRefusal()
             candidate = parse(before)
             if self._verify(candidate, policy=self._policy, native_action="continue") is None:
