@@ -69,7 +69,34 @@ def impact_probe(root, *, run):
     return results
 
 
+def conflict_probe(root):
+    inputs, _ = planning_fixture(root)
+    (root / "snapshot.json").write_bytes(inputs["raw"])
+    for key in ("grant", "roots"):
+        (root / f"{key}.json").write_bytes(canonical(inputs[key]))
+    bundle = root / "input.json"
+    request = inputs["request"]
+    request["stories"][1]["predecessors"] = []
+    observations = {}
+    for name in ("disjoint", "overlap", "ordered"):
+        if name == "overlap":
+            request["stories"][1]["edits"] = request["stories"][0]["edits"]
+        elif name == "ordered":
+            request["stories"][1]["predecessors"] = ["S1"]
+        bundle.write_bytes(canonical({"snapshot": "snapshot.json", "grant": "grant.json", "roots": "roots.json",
+                                      "request": request}))
+        code, output = installed_command("initiative", "impact", "--input", bundle)
+        result = output["data"]
+        expected = {"disjoint": [["S1", "S2"]], "overlap": [], "ordered": [["S1"], ["S2"]]}[name]
+        assert result["parallel_batches"] == expected and code == (3 if name == "overlap" else 0)
+        assert result["delivery_authorized"] is False
+        observations[name] = {"batches": [len(group) for group in expected], "status": result["status"]}
+    return observations
+
+
 def workspace_cli(config):
+    from manager_sensei.planner_evidence import EvidenceRefusal
+
     def call(workspace, namespace, **options):
         command = ["workspace", "resume", "--sensei-dir", str(workspace), "--run-namespace", namespace,
                    "--planner-config", str(config), "--replan-changed-stages"]
@@ -79,13 +106,11 @@ def workspace_cli(config):
         obj = json.loads(output.getvalue())
         if not obj["ok"]:
             error = obj["error"]
-            exception = EvidenceError if error["code"] == "planner_evidence_refused" else Refusal
-            if exception is EvidenceError:
-                raise EvidenceError()
+            if error["code"] == "planner_evidence_refused":
+                raise EvidenceRefusal()
             raise Refusal(error["code"], error["message"], code)
         return obj["data"]
 
-    from manager_sensei.planner_evidence import EvidenceRefusal as EvidenceError
     return call
 
 
@@ -109,7 +134,9 @@ def core_snapshot(root, inputs):
         cold = index(inputs["roots"][repo], **options)
         warm = index(inputs["roots"][repo], **options)
         assert cold.graph.identity == warm.graph.identity
-        assert cold.report["status"] == "stored" and warm.report["status"] == "hit"
+        assert cold.report["status"] == "stored" and warm.report["status"] == "hit", (
+            cold.report["reason"], warm.report["reason"],
+        )
         assert warm.report["syntax_misses"] == 0 and warm.report["gaps"] == 0
         observations.append({"cold": cold.report["status"], "warm": warm.report["status"],
                              "warm_syntax_misses": warm.report["syntax_misses"]})
@@ -194,10 +221,13 @@ def main():
               "unsupported_routes": ["live_api", "live_native_cli"],
               "core": metadata.version("sensei-core") if core else None}
     with TemporaryDirectory(prefix="manager-174-proof-") as directory:
-        root = Path(directory)
+        root = Path(directory).resolve()
         impacts = root / "impacts"
         impacts.mkdir()
         report["impact"] = impact_probe(impacts, run=installed_command)
+        conflicts = root / "conflicts"
+        conflicts.mkdir()
+        report["conflicts"] = conflict_probe(conflicts)
         if args.mode != "standalone":
             case = root / "workspace-probe"
             case.mkdir()

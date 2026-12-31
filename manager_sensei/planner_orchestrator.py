@@ -1010,6 +1010,10 @@ def run_model_planner(
     if scoped is not None and (impact_input is not None or current_privacy() is None):
         raise EvidenceRefusal()
     saved_evidence = attempt_journal.doc.get("checkpoint_evidence") if attempt_journal is not None else None
+    if attempt_journal is not None and any(
+        "checkpoint_intent" in row for row in attempt_journal.doc["attempts"].values()
+    ) and saved_evidence is None:
+        raise EvidenceRefusal()
     impact = restore_evidence(prior_draft, saved_evidence)
     prior_stages_input = (prior_draft or {}).get("stages") if isinstance(prior_draft, dict) else None
     prior_impact = isinstance(prior_draft, dict) and (

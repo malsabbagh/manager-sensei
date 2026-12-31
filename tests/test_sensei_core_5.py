@@ -1,5 +1,5 @@
 """Native workspace and independent installed-probe fixtures for scoped evidence."""
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
