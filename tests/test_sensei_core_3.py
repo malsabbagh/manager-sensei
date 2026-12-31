@@ -127,14 +127,14 @@ def _envelope(payload):
             "upstream": [], "stage": "product", "request_digest": sha(payload), "payload": payload}
 
 
-def _invoke(route, transport, payload, *, budget=None, method_guidance=None):
+def _invoke(route, transport, payload, *, budget=None, method_guidance=None, attempt=1):
     task = current_privacy()
     return planner_transport.invoke_stage_call(
         stage=route.stage, route=route, transport=transport, budget=budget or PlannerBudget(),
         sanitizer=task.native if task is not None else SanitizerSession(), system_prompt=f"Plan carefully. {PRIVATE_ID}",
         prompt_version="fixture-1", envelope=_envelope(payload), projected_fields=list(payload),
         projected_fields_digest=sha(payload), operation_id="synthetic-operation", input_schema="input",
-        output_schema="output", method_guidance=method_guidance,
+        output_schema="output", method_guidance=method_guidance, attempt=attempt,
     )
 
 
@@ -382,21 +382,74 @@ class OutboundPrivacyTest(NativePlannerFixtureCase):
 
     def test_http_transport_refuses_a_prompt_with_the_configured_credential(self):
         credential = "opaque-fixture-authorization"
+        benign = "Review the public fixture."
         transport = planner_transport.HttpStageTransport(env={"FIXTURE_MODEL_KEY": credential})
-        server = _HTTPDouble()
-        budget = PlannerBudget()
-        with (patch.object(planner_transport.urllib.request, "build_opener", return_value=server),
-              patch.object(transport, "call", wraps=transport.call) as call,
-              OfflinePrivacy().scope(), self.assertRaises(UnsentPrivacyRefusal) as refused):
-            _invoke(_route(), transport, {"imported_task": credential}, budget=budget)
+        route = _route()
+        root = Path(self.enterContext(TemporaryDirectory()))
 
-        call.assert_called_once()
-        messages = call.call_args.args[1]
-        payload = json.loads(messages[1]["content"])["envelope"]["payload"]
-        self.assertEqual(payload["imported_task"], credential)
-        self.assertNotIn(credential, str(refused.exception))
-        self.assertEqual(server.requests, [])
-        self.assertEqual((budget.calls_used, budget.bytes_sent, budget.attempts), (0, 0, []))
+        def open_journal(path):
+            journal = PlannerAttemptJournal(path, binding={}, context_sha="a" * 64)
+            budget = PlannerBudget()
+            journal.bind_workflow("b" * 64, budget)
+            return journal, budget
+
+        def invoke(journal, budget, attempt, text):
+            return journal.invoke("product", attempt, budget, lambda: (*_invoke(
+                route, transport, {"imported_task": text}, budget=budget, attempt=attempt,
+            ), {}))
+
+        for reopen in (False, True):
+            with self.subTest(reopen=reopen), OfflinePrivacy().scope():
+                path = root / ("reopened.json" if reopen else "fresh.json")
+                journal, budget = open_journal(path)
+                previous_bytes = None
+                previous_receipts = []
+                attempt = 1
+                if reopen:
+                    allowed = _HTTPDouble({"accepted": True})
+                    with patch.object(planner_transport.urllib.request, "build_opener", return_value=allowed):
+                        self.assertEqual(invoke(journal, budget, 1, benign)[0], {"accepted": True})
+                    (_, wire, headers), = allowed.requests
+                    self.assertIn(benign.encode(), wire)
+                    self.assertNotIn(credential.encode(), wire)
+                    self.assertEqual(dict(headers)["Authorization"], f"Bearer {credential}")
+                    previous_bytes, previous_receipts = path.read_bytes(), journal.receipts()
+                    retained, = previous_receipts
+                    self.assertEqual(retained["state"], "completed")
+
+                    attempt = 2
+                    interrupted = Mock(side_effect=RuntimeError("fixture interruption before send"))
+                    with self.assertRaisesRegex(RuntimeError, "fixture interruption before send"):
+                        journal.invoke("product", attempt, budget, interrupted)
+                    self.assertEqual(json.loads(path.read_bytes())["attempts"]["product:2"], {"state": "prepared"})
+                    journal, budget = open_journal(path)
+                    self.assertEqual(journal.invoke("product", 1, budget, self.fail)[0], {"accepted": True})
+
+                charged = (budget.calls_used, budget.bytes_sent, budget.bytes_received, budget.attempts.copy())
+                self.assertEqual(budget.calls_used, len(previous_receipts))
+                self.assertEqual(journal.new_sends, 0)
+                server = _HTTPDouble()
+
+                def build_recording_opener(*args):
+                    entry = json.loads(path.read_bytes())["attempts"][f"product:{attempt}"]
+                    self.assertEqual((journal.new_sends, entry["state"]), (1, "possibly_sent"))
+                    return server
+
+                with (patch.object(planner_transport.urllib.request, "build_opener", side_effect=build_recording_opener) as opener,
+                      patch.object(transport, "call", wraps=transport.call) as call,
+                      self.assertRaises(UnsentPrivacyRefusal) as refused):
+                    invoke(journal, budget, attempt, credential)
+
+                call.assert_called_once()
+                opener.assert_called_once()
+                self.assertNotIn(credential, str(refused.exception))
+                self.assertEqual(server.requests, [])
+                self.assertEqual((budget.calls_used, budget.bytes_sent, budget.bytes_received, budget.attempts), charged)
+                self.assertEqual((journal.new_sends, journal.receipts()), (0, previous_receipts))
+                if reopen:
+                    self.assertEqual(path.read_bytes(), previous_bytes)
+                else:
+                    self.assertFalse(path.exists())
 
     def test_private_method_receipt_reference_refuses_before_dispatch(self):
         text = "Check the proposed plan against the requirements."
