@@ -749,6 +749,53 @@ class RehearsalRoutingTests(unittest.TestCase):
         self.assertEqual(a["candidate_sha256"], b["previous_candidate_sha256"])
         self.assertTrue(all(r["request_bytes"] <= 1500 and r["attempt_sha256"] for r in attempts))
 
+    def test_unsent_refusals_refund_only_the_pending_feedback_batch(self):
+        from manager_sensei.outbound_privacy import UnsentPrivacyRefusal
+        from manager_sensei.planner_provider import UnsentProviderRefusal
+        from manager_sensei.rehearsal_limits import ProviderBudget, feedback_coverage
+        from test_planner_orchestrator import ScriptedTransport
+
+        route = resolve_rehearsal_routes("stage2-coder", ROOT, env={"OLLAMA_API_KEY": "symbolic"}).coder
+        feedback = ["α" * 500 + " FIRST_END", "β" * 500 + " SECOND_END"]
+        coverage = feedback_coverage(feedback)
+        accepted_id, pending_id = coverage["ids"]
+
+        def render(items, previous):
+            return "Return complete files", "Replace " + json.dumps(previous) + "\n" + "\n".join(items)
+
+        for refusal in (UnsentPrivacyRefusal, UnsentProviderRefusal):
+            with self.subTest(refusal=refusal.__name__):
+                budget = ProviderBudget(max_calls=4, max_request_bytes=1500, allow_feedback_batches=True)
+                budget.consume("code", "earlier round")
+                transport = ScriptedTransport([{"f": "first-file"}])
+                coder = RehearsalCoder(route, transport)
+                send = transport.call
+
+                def refuse_second_batch(*args, **kwargs):
+                    if transport.calls:
+                        self.assertEqual(budget.by_role, {"code": 3})
+                        self.assertEqual(budget.hold["dispatches"], 2)
+                        raise refusal()
+                    return send(*args, **kwargs)
+
+                with (
+                    patch.object(transport, "call", side_effect=refuse_second_batch) as attempt_send,
+                    patch.object(budget, "cancel_unsent_coder", wraps=budget.cancel_unsent_coder) as cancel,
+                    self.assertRaises(refusal),
+                ):
+                    coder.generate_files(label="story", feedback=feedback, budget=budget,
+                                         default_retries=2, render=render, decode=json.loads)
+
+                self.assertEqual(attempt_send.call_count, 2)
+                cancel.assert_called_once_with()
+                self.assertEqual((budget.by_role, budget.used, budget.remaining), ({"code": 2}, 2, 2))
+                self.assertEqual(budget.hold, coverage | {
+                    "ids": [accepted_id], "end": 1, "continuation": 1, "pending_ids": [pending_id], "dispatches": 1,
+                })
+                self.assertEqual(len(transport.calls), 1)
+                retained, = coder.attempts
+                self.assertEqual(retained["coverage"]["ids"], [accepted_id])
+
     def test_example_import_does_not_expose_checkout_to_installed_tests(self):
         isolated = [p for p in sys.path if p != str(ROOT)]
         with patch.object(sys, "path", isolated.copy()):
