@@ -456,6 +456,53 @@ class ProviderIntegrationTests(TestCase):
             with self.assertRaises(Refusal):
                 usage_totals([first, {"provider_usage": row | {"total_tokens": 5}}])
 
+    def test_retained_usage_costs_enforce_reported_and_estimate_bounds(self):
+        valid = {"request_id": "a" * 64, "total_basis": "measured", "total_tokens": 70,
+                 "cost_usd": "1000000.000000000000000000", "estimated_cost_usd": None}
+        report = usage_totals([{"provider_usage": valid}])
+        self.assertEqual(report["reported_cost_usd"], valid["cost_usd"])
+        for field, value in (
+            ("cost_usd", "1000001"),
+            ("cost_usd", "1000000.000000000000000001"),
+            ("cost_usd", "0.0000000000000000001"),
+            ("cost_usd", "1e1000000"),
+            ("cost_usd", 1),
+            ("estimated_cost_usd", "0." + "0" * 24 + "1"),
+            ("estimated_cost_usd", "9" * (sys.int_info.default_max_str_digits + 2)),
+            ("estimated_cost_usd", "1E+3"),
+        ):
+            with self.subTest(field=field, sample=str(value)[:28]):
+                bad = {"provider_usage": valid | {field: value}}
+                with self.assertRaises(Refusal) as caught:
+                    usage_totals([bad])
+                self.assertEqual(caught.exception.code, "planner_usage_conflict")
+
+        with self.assertRaises(Refusal) as caught:
+            usage_totals([{"provider_usage": valid}, {"provider_usage": valid | {"cost_usd": float("nan")}}])
+        self.assertEqual(caught.exception.code, "planner_usage_conflict")
+
+    def test_replayed_estimates_preserve_native_precision_and_range(self):
+        for tokens, dollars, expected in (
+            (1, "0.000000000000000001", "0.000000000000000000000001"),
+            (1_000_001, "1000000", "1000001"),
+        ):
+            with self.subTest(expected=expected):
+                rate = Decimal(dollars)
+                price = Price("openai-compatible", "synthetic-model", "c" * 64, rate, rate, rate)
+                server = HTTP(usage={"prompt_tokens": tokens, "completion_tokens": 0})
+                with adapters(prices=(price,)), patch.object(
+                    planner_transport.urllib.request, "build_opener", return_value=server,
+                ):
+                    _, receipt = _invoke(
+                        _route(), planner_transport.HttpStageTransport(env={"FIXTURE_MODEL_KEY": "fixture-auth"}),
+                        {}, budget=PlannerBudget(),
+                    )
+                self.assertEqual(receipt["provider_usage"]["estimated_cost_usd"], expected)
+                replay = json.loads(canonical(receipt))
+                total = usage_totals([receipt, replay])
+                self.assertEqual((total["receipts"], total["estimated_cost_usd"]), (1, expected))
+                self.assertIsNone(total["reported_cost_usd"])
+
     def test_spawn_refusal_releases_and_uncertain_api_retains_native_attempt(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
