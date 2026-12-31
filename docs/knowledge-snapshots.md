@@ -37,3 +37,108 @@ The preview checks the identity and provenance class of declarations and
 generated suggestions. Approvals remain the responsibility of the native
 Manager contracts. To disable the preview for new work, omit the explicit
 command. Admitted workflows retain their original evidence and authority.
+
+## Impact and selective replanning
+
+Generate an offline Manager proposal from a verified snapshot and a trusted
+story scope.
+
+```sh
+manager-sensei initiative impact --input impact.json
+```
+
+The bundle has four fields. The paths are relative to the bundle directory
+or absolute. The inline request uses `sensei.manager.impact-request/1.0`.
+
+```json
+{
+  "snapshot": "snapshot.json",
+  "grant": "grant.json",
+  "roots": "roots.json",
+  "request": {
+    "schema": "sensei.manager.impact-request/1.0",
+    "subject": {"repo_id": "example", "repository": "operator/example"},
+    "stories": [{
+      "story_id": "S1",
+      "edits": [{"repo": "example", "path": "orchard.py"}],
+      "interfaces": ["orchard.pick"],
+      "obligations": ["C-R1"],
+      "policies": [],
+      "assumptions": {},
+      "predecessors": [],
+      "retry_repair": false
+    }],
+    "policies": {},
+    "observations": {},
+    "prior": {},
+    "admitted": []
+  }
+}
+```
+
+Each story has 1–64 concrete edits to paths with verified scoped evidence.
+`interfaces` identifies changed symbolic interfaces and `obligations`
+identifies acceptance criteria. The preview follows reverse callers,
+imports and test links, flags unresolved targets without naming them, and
+shows relevant approved ADR references. The `advisories` list contains
+generated hints. They do not satisfy evidence coverage.
+
+The preview flags competing writes, shared interface migrations and
+incompatible assumptions. Explicit predecessor relationships can supply
+ordering for overlapping scopes. `parallel_batches` shows compatible
+pending proposals and creates no schedule. A report can show independent
+ready work alongside a hold.
+
+For reassessment, copy the trusted previous `binding.stories` map into
+`prior`, and list story IDs already admitted by the native owner in
+`admitted`. Retained entries bind both the original proposal and snapshot
+digests. Affected pending proposals receive new identities, including
+dependents of changed predecessor proposals. Unaffected or admitted
+bindings carry forward. Removed pending proposals are marked for retirement.
+The preview cannot modify a journal or supersede an admitted operation.
+
+### Independent policies and retry evidence
+
+The operator supplies `policies` as a map from policy ID to a closed object
+with `revision` (a lowercase SHA-256 digest), `adr_fact` (an independently
+approved rule fact ID or null) and `retry` (a native architecture retry
+policy object or null). The snapshot's policy digest must equal the SHA-256
+of that policy map serialized with sorted keys, compact separators and
+UTF-8 JSON. A snapshot rule becomes an ADR reference only when the trusted
+policy binds its exact fact ID and the rule's subject matches the policy ID.
+
+For retry policies, each native path step specifies an `entry` that names
+the exact observed fact symbol for the step. Provide independently observed
+attempt counts in `observations`, keyed by verified symbol fact ID. Each
+observation has `attempts` (including the initial attempt), `backoff` and
+`jitter` (booleans or null for unknown). Snapshot facts anchor these
+observations to committed evidence. The preview does not measure runtime
+attempts.
+
+When a story explicitly selects `retry_repair`, Manager projects a reduction
+to one attempt for non-owners whose exact path appears in its edit set. It
+checks the residual multiplicative bound, owner and other retry obligations
+against the approved native policy. Missing peer observations yield an
+unknown result. A remaining out-of-scope non-owner can appear as a
+separate proposal with no scheduling or authorization. A compliant retry
+control reports `no_change`.
+
+### Model planner preflight
+
+```sh
+manager-sensei initiative plan --input initiative.json --proposal-source model --impact-input impact.json
+```
+
+The standalone model planner checks the bundle and native source and scope
+before route resolution. The current planner can generate only single-repository
+drafts. The offline impact preview can compare multiple repositories.
+The model route receives selected operator-supplied criterion IDs, story
+structure and concrete edit paths through the normal sanitizer. Snapshot
+facts, observations and hints stay local. Manager checks the resulting
+delivery against the selected stories, criteria, edit sets and ordering.
+A failed or no-change impact preflight makes zero planner calls.
+
+The planner keeps the impact binding in the draft and rechecks it on replay.
+Changed persona projections require the existing explicit replan switch
+before fresh calls. Omit `--impact-input` for a new standalone draft that
+does not use impact evidence. Native approval and admission still apply.

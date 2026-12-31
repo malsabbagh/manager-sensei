@@ -1000,8 +1000,37 @@ def run_model_planner(
     replan_changed_stages: bool = False,
     resume_stage: str | None = None,
     attempt_journal: PlannerAttemptJournal | None = None,
+    impact_input: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Run the validated persona planning workflow with repair, clarification holds, selective replan, and zero-call replay."""
+    impact = None
+    prior_stages_input = (prior_draft or {}).get("stages") if isinstance(prior_draft, dict) else None
+    prior_impact = isinstance(prior_draft, dict) and (
+        "impact_binding" in prior_draft or (isinstance(prior_stages_input, dict) and any(
+            isinstance(row, dict) and "impact_sha256" in row for row in prior_stages_input.values()))
+    )
+    require(not prior_impact or impact_input is not None, "impact_input_required",
+            "Recheck the required impact inputs before replaying this draft.", 3)
+    if impact_input is not None:
+        from .planner_impact import plan_impact, validate_native_delivery, validate_native_scope
+
+        require(attempt_journal is None and resume_stage is None, "impact_entrypoint_unsupported",
+                "Use the standalone initiative planner for this impact proposal.", 3)
+        impact = plan_impact(**impact_input)
+        if impact["status"] != "ready":
+            return {
+                "valid": False, "plan": None, "impact": impact,
+                "receipt": {"schema": PLANNER_RUN_RECEIPT_SCHEMA, "status": "impact_hold",
+                            "calls_made": 0, "delivery_authorized": False},
+                "diagnostics": [],
+            }, 3
+        norm_with_impact = _normalize_request(request, model_plan=True)
+        validate_native_scope(impact, norm_with_impact)
+        norm_with_impact["selected_story_scopes"] = [
+            {"story_id": sid, "write_paths": [edit["path"] for edit in story["edits"]],
+             "criterion_ids": story["obligations"], "predecessor_story_ids": story["predecessors"]}
+            for sid, story in impact["stories"].items() if story["status"] == "ready"
+        ]
     available_profiles = trusted_profiles if trusted_profiles is not None else KNOWN_INITIATIVE_PROFILES
     if max_repairs_per_stage is not None:
         invocation_route = {**(invocation_route or {}), "max_retries": max_repairs_per_stage}
@@ -1042,7 +1071,7 @@ def run_model_planner(
             "non_repairable_refusals": sorted(_NON_REPAIRABLE_CODES),
             "non_skippable_advice_refusals": sorted(_OPTIONAL_ADVICE_NON_SKIPPABLE_CODES),
         }), budget)
-    norm = _normalize_request(request, model_plan=True)
+    norm = norm_with_impact if impact_input is not None else _normalize_request(request, model_plan=True)
 
     def check_capacity(bounds: dict[str, Any], *, after_product: bool = False) -> None:
         if not bounds["insufficient"]:
@@ -1093,12 +1122,19 @@ def run_model_planner(
         }
 
     def _stage_bindings(st: ResolvedPersonaStage) -> dict[str, Any]:
-        return {
+        record = {
             "stage": st.stage_id, "profile_sha256": st.profile_sha256,
             "route": st.route.public_summary(), "execution_sha256": st.route.execution_sha256(budget),
             "intake_limits_sha256": intake_limits_sha, "prompt_source": st.prompt_source,
             "prompt_version": st.prompt_version, "prompt_sha256": st.prompt_sha256,
         }
+
+        if impact is not None and st.stage_id in PLANNER_STAGES:
+            record["impact_sha256"] = sha({
+                sid: story["persona_digests"][st.stage_id]
+                for sid, story in impact["stories"].items() if story["status"] == "ready"
+            })
+        return record
 
     def _matches_stage(st: ResolvedPersonaStage, prior: Any) -> bool:
         if not isinstance(prior, dict) or not _has_replay_evidence(prior, optional=st.optional):
@@ -1215,6 +1251,8 @@ def run_model_planner(
             "compiled_plan": None,
             "effective_plan_digest": None,
         }
+        if impact is not None:
+            draft["impact_binding"] = impact["binding"]
         receipt = {
             "schema": PLANNER_RUN_RECEIPT_SCHEMA,
             "status": "needs_owner_clarification",
@@ -1741,6 +1779,16 @@ def run_model_planner(
 
     # Zero-call frozen replay re-derives the deterministic compilation and checks
     # exact digest parity so a hand-edited compiled_plan can never pass as valid.
+    if impact is not None:
+        retained_delivery = prior_stages_input.get("tech_lead") if isinstance(prior_stages_input, dict) else None
+        retained = (retained_delivery["artifact"] if isinstance(retained_delivery, dict)
+                    and _has_replay_evidence(retained_delivery, optional=False) else None)
+        try:
+            validate_native_delivery(impact, delivery, retained)
+        except Refusal as exc:
+            if budget.calls_used:
+                raise PlannerDispatchHold(exc, stage="tech_lead", budget=budget) from exc
+            raise
     compiled_plan = _compile_initiative_plan(
         norm,
         brief,
@@ -1787,6 +1835,8 @@ def run_model_planner(
         "compiled_plan": plan if valid else None,
         "effective_plan_digest": eff_digest if valid else None,
     }
+    if impact is not None:
+        draft["impact_binding"] = impact["binding"]
     receipt = {
         "schema": PLANNER_RUN_RECEIPT_SCHEMA,
         "status": ("replayed" if all_reused else "ok") if valid else "invalid",
@@ -1815,6 +1865,7 @@ def run_model_planner(
         "draft": draft,
         "receipt": receipt,
         "diagnostics": diag.get("diagnostics", []),
+        **({"impact": impact} if impact is not None else {}),
     }, 0 if valid else 3
 
 

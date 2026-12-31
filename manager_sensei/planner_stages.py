@@ -798,6 +798,8 @@ def run_product_stage(
     src_sha = source_requirement_digest(norm_request)
     base_prompt = system_prompt_override or PRODUCT_SYSTEM_PROMPT
     prompt = f"{base_prompt}\nEcho source_requirement_sha256 verbatim: {src_sha}"
+    if "selected_criterion_ids" in env["payload"]:
+        prompt += "\nUse precisely payload.selected_criterion_ids for the supplied acceptance criteria."
     pver = prompt_version_override or PRODUCT_PROMPT_VERSION
     raw_out, receipt = invoke_stage_call(
         stage="product",
@@ -866,6 +868,8 @@ def run_architect_stage(
         f"Echo source_requirement_sha256 verbatim: {src_sha}\n"
         f"Echo product_brief_digest verbatim: {pm_digest}"
     )
+    if "selected_write_paths" in env["payload"]:
+        prompt += "\nUse payload.selected_write_paths as the concrete source edit boundaries."
     pver = prompt_version_override or ARCHITECT_PROMPT_VERSION
     raw_out, receipt = invoke_stage_call(
         stage="architect",
@@ -948,6 +952,9 @@ def run_tech_lead_stage(
         f"Echo architecture_proposal_digest verbatim: {arch_digest}"
         f"{budget_note}"
     )
+    if "selected_story_scopes" in env["payload"]:
+        prompt += ("\nUse exactly the story IDs, write paths, criteria and predecessors in "
+                   "payload.selected_story_scopes. Flag any incompatibility for owner clarification.")
     pver = prompt_version_override or TECH_LEAD_PROMPT_VERSION
     raw_out, receipt = invoke_stage_call(
         stage="tech_lead",

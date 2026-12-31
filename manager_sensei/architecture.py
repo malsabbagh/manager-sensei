@@ -261,3 +261,55 @@ def request(run, rid):
     return dict(schema="architecture-request/v1", project_id=b["project_id"], repo_id=rid,
                 snapshot=run["snapshot"], baseline=b, baseline_digest=digest(b),
                 evaluated_at=run["evaluated_at"], mode=run["mode"], profile=m["profile"])
+
+
+def project_retry_scope(policy, observations, edit_paths, *, repair):
+    """Evaluate one native retry policy from independently bound attempt observations."""
+    from math import prod
+
+    ceiling = policy["max_total_attempts"]
+    if any(step["layer"] not in observations for step in policy["path"]):
+        return {"status": "unknown", "before": None, "projected": None,
+                "limit": ceiling, "reason": "missing_retry_evidence", "followups": []}
+    owner = policy["retry_owner"]
+    before = {layer: obs["attempts"] for layer, obs in observations.items()}
+    after = before.copy()
+    for step in policy["path"]:
+        if repair and step["layer"] != owner and (step["repo_id"], step["module"]) in edit_paths:
+            after[step["layer"]] = 1
+    bound = prod(after.values())
+    non_owner = {layer for layer, count in after.items() if count > 1 and layer != owner}
+    violations = []
+    if bound > ceiling:
+        violations.append("budget")
+    if sum(count > 1 for count in after.values()) > policy["max_retry_layers"]:
+        violations.append("retry_layers")
+    if non_owner:
+        violations.append("owner")
+    unknown = []
+    for obligation in ("backoff", "jitter"):
+        if policy["require_" + obligation]:
+            values = [observations[layer][obligation] for layer, count in after.items() if count > 1]
+            if False in values:
+                violations.append(obligation)
+            elif None in values:
+                unknown.append(obligation)
+    if violations:
+        status = "residual_violation"
+    elif unknown:
+        status = "unknown"
+    elif before == after:
+        status = "no_change"
+    else:
+        status = "feasible"
+    followups = [
+        {"layer": step["layer"], "repo": step["repo_id"], "path": step["module"],
+         "proposed_attempts": 1, "authorized": False, "scheduled": False}
+        for step in policy["path"]
+        if step["layer"] in non_owner and (step["repo_id"], step["module"]) not in edit_paths
+    ]
+    return {"status": status, "before": prod(before.values()), "projected": bound,
+            "limit": ceiling, "retry_owner": owner, "violations": violations,
+            "factors": [{"layer": layer, "before": count, "projected": after[layer]}
+                        for layer, count in before.items()],
+            "unknown_obligations": unknown, "followups": followups}

@@ -9,6 +9,15 @@ operator's separate grant and verifies committed evidence across local
 repositories. Local synthetic controls cover complete, incomplete, denied,
 stale and incompatible inputs. Installed cross-product qualification is open.
 
+## Verified impact and selective replanning (#171)
+
+The [initiative impact preview](docs/knowledge-snapshots.md) projects affected
+callers, tests, ADR references, edit sets and acceptance obligations. It
+reports story conflicts, preserves admitted proposal bindings and selects
+pending proposals for replanning. Retry controls model a client-owned
+ceiling and identify residual gateway work before the optional model planner
+resolves routes.
+
 ## Explicit planning and rehearsal routes
 
 [Model routing](docs/llm-routing.md) now supports explicit provider, model
