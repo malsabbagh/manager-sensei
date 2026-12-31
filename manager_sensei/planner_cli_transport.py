@@ -14,7 +14,9 @@ from typing import Callable, Mapping
 
 from . import planner_cli_profile
 from .core import Refusal, parse, require
-from .outbound_privacy import PrivacyRefusal, UnsentPrivacyRefusal, check_wire, current_privacy
+from .outbound_privacy import (
+    PrivacyRefusal, UnsentPrivacyRefusal, check_wire, current_privacy, require_active_privacy,
+)
 from .planner_cli_profile import (
     HeldMuseCLIProfile, NativeCLIProfile, executable_digest, gemini_cli_credential,
     native_input, parse_codex_version, require_native_model_id,
@@ -347,6 +349,7 @@ class PlannerStageTransport:
         require(not route.model.startswith("-"), "incompatible_model",
                 f"{profile.provider} requires a valid native model ID.", 3)
         payload = native_input(messages)
+        privacy = current_privacy()
         ensure_intent(wire_route_digest(route), payload, cap)
         with TemporaryDirectory(prefix="sensei-planner-cli-turn-") as tmp:
             cwd = Path(tmp).resolve()
@@ -354,13 +357,15 @@ class PlannerStageTransport:
             argv = [str(profile.executable), f"--model={route.model}", "--output-format", "json"]
             env = self._gemini_env(cwd)
             verify = {}
-            if current_privacy() is not None:
+            require_active_privacy(privacy)
+            if privacy is not None:
                 expected_argv, expected_env = tuple(argv), dict(env)
 
                 def before_spawn(args: list[str], workdir: Path, child_env: Mapping[str, str], payload: bytes) -> None:
                     try:
                         settings = workdir / ".gemini"
                         expected = gemini_home_files(cwd, route.model)
+                        require_active_privacy(privacy)
                         if expected_env["GEMINI_CLI_API_KEY"] in payload.decode("utf-8"):
                             raise PrivacyRefusal()
                         check_wire(wire_destination(route), wire_route_digest(route), payload, describe=lambda: {
@@ -381,6 +386,7 @@ class PlannerStageTransport:
                                 raise PrivacyRefusal()
                             if path.read_bytes() != data:
                                 raise PrivacyRefusal()
+                        require_active_privacy(privacy)
                     except UnsentProviderRefusal:
                         raise
                     except (OSError, RuntimeError, ValueError, Refusal):

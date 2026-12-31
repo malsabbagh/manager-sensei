@@ -12,7 +12,7 @@ from typing import Callable, Protocol
 from urllib.parse import urlsplit
 
 from .core import HEX, Refusal, canonical, sha
-from .outbound_privacy import current_privacy
+from .outbound_privacy import _Task, current_privacy
 
 PROVIDER_REFUSAL = "planner_provider_refused"
 
@@ -88,16 +88,25 @@ class _Integration:
 
     def confirm(self, request: RouteRequest) -> None:
         digest = request.digest
+        privacy = current_privacy()
+
+        def active() -> bool:
+            return (not self.closed and current_provider() is self
+                    and privacy is not None and current_privacy() is privacy and not privacy.closed)
+
         try:
-            if (not self.closed and self.capabilities.confirm(request) == digest
-                    and request.digest == digest and self.authorize(request) is True and request.digest == digest):
+            if (active() and self.capabilities.confirm(request) == digest
+                    and request.digest == digest and active()
+                    and self.authorize(request) is True and request.digest == digest and active()):
                 return
         except Exception:
             pass
         raise ProviderRefusal()
 
     def reserve(self, request: RouteRequest, operation: str, stage: str, attempt: int,
-                wire: bytes, route_sha256: str) -> _Intent:
+                wire: bytes, route_sha256: str, *, privacy: _Task | None) -> _Intent:
+        if privacy is None or privacy.closed or current_privacy() is not privacy:
+            raise UnsentProviderRefusal()
         self.confirm(request)
         operation_digest = sha(operation)
         key = sha([self.task, stage, operation_digest, attempt])
@@ -105,7 +114,7 @@ class _Integration:
             if self.closed or key in self.used:
                 raise ProviderRefusal()
             self.used.add(key)
-        return _Intent(self, request, operation_digest, stage, attempt, route_sha256,
+        return _Intent(self, privacy, request, operation_digest, stage, attempt, route_sha256,
                        sha256(wire).hexdigest(), key)
 
 
@@ -177,6 +186,7 @@ def route_request(route, budget, extras: tuple[str, ...]) -> RouteRequest:
 @dataclass(repr=False)
 class _Intent:
     scope: _Integration
+    privacy: _Task
     request: RouteRequest
     operation: str
     stage: str
@@ -221,8 +231,8 @@ def ensure_intent(route_sha256: str, payload: bytes, response_cap: int, *, consu
     if (intent is None or intent.scope is not scope or intent.route_sha256 != route_sha256
             or intent.payload_sha256 != sha256(payload).hexdigest() or intent.request.response_bytes != response_cap):
         raise UnsentProviderRefusal()
-    privacy = current_privacy()
-    if privacy is None or privacy.closed:
+    privacy = intent.privacy
+    if current_privacy() is not privacy or privacy.closed:
         raise UnsentProviderRefusal()
     try:
         scope.confirm(intent.request)

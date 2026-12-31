@@ -189,6 +189,12 @@ def current_privacy() -> _Task | None:
     return _active.get()
 
 
+def require_active_privacy(task: _Task | None) -> None:
+    """A prepared dispatch must stay in its original live privacy scope."""
+    if current_privacy() is not task or (task is not None and task.closed):
+        raise UnsentPrivacyRefusal()
+
+
 def require_saved_privacy(draft: Any) -> None:
     """A saved draft or sealed publication can only continue under its recorded policy."""
     records = draft.get("stages") if isinstance(draft, dict) else None
@@ -262,11 +268,13 @@ def check_wire(
         verify_native(channels)
         task.verify(channels)
         task.access(destination, projection.paths)
+        require_active_privacy(task)
         from .planner_evidence import current_evidence
 
         checkpoint = current_evidence()
         if checkpoint is not None:
             checkpoint.check()
+        require_active_privacy(task)
         _wire.set(None)
     except (Refusal, TypeError, ValueError, RecursionError):
         raise UnsentPrivacyRefusal() from None
