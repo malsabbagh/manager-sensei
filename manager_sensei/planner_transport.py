@@ -27,6 +27,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, replace
+from decimal import Decimal
 from functools import partial
 from typing import Any, Protocol
 from urllib.parse import urlsplit
@@ -43,10 +44,15 @@ from .planner_contracts import (
     STAGE_INPUT_SCHEMAS,
     STAGE_OUTPUT_SCHEMAS,
     STAGE_RECEIPT_SCHEMA,
+    SUPPORTED_PROVIDERS,
     PlannerBudget,
     ResolvedStageRoute,
 )
 from .planner_methods import method_omission_references
+from .planner_provider import (
+    ProviderRefusal, UnsentProviderRefusal, bind_intent, current_provider, decimal_cost, ensure_intent,
+    route_request, usage_record,
+)
 from .privacy_sanitizer import SanitizerSession
 
 _JSON_FENCE_RE = re.compile(r"^```(?:json)?\s*\n([\s\S]*?)\n```\s*$", re.IGNORECASE)
@@ -67,6 +73,10 @@ class TransportResponse:
     finish_reason: str = "not_reported"
     response_sha256: str | None = None
     process_cleanup_confirmed: bool | None = None
+    cached_input_tokens: int | None = None
+    reasoning_tokens: int | None = None
+    reported_cost_decimal: str | None = None
+    total_is_inferred: bool = False
 
     def completion(self) -> str:
         if self.finish_reason not in ("stop", "not_reported"):
@@ -373,6 +383,11 @@ class HttpStageTransport:
             "Content-Type": "application/json",
             "Accept": "application/json",
         }
+        provider = current_provider()
+        if provider is not None:
+            if current_privacy() is None:
+                raise UnsentProviderRefusal()
+            ensure_intent(wire_route_digest(route), body_bytes, max_response_bytes)
         api_key = ""
         if route.api_key_env:
             source_env = os.environ if self._env is None else self._env
@@ -381,6 +396,9 @@ class HttpStageTransport:
                 if current_privacy() is not None and re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", api_key) is None:
                     raise UnsentPrivacyRefusal()
                 headers["Authorization"] = f"Bearer {api_key}"
+        if provider is not None and (route.provider not in SUPPORTED_PROVIDERS
+                                     or SUPPORTED_PROVIDERS[route.provider]["requires_api_key"] and not api_key):
+            raise UnsentProviderRefusal()
 
         req = urllib.request.Request(
             route.endpoint,
@@ -411,6 +429,12 @@ class HttpStageTransport:
             headers_to_screen = {key: val for key, val in req.header_items() if key != "Authorization"}
             check_wire(wire_destination(route), wire_route_digest(route), req.data,
                        describe=lambda: {**_wire_channels(route, req.data), "headers": headers_to_screen})
+            check_request_identity()
+            wait = min(route.timeout_seconds, deadline - time.monotonic())
+            if wait <= 0:
+                raise _DeadlineBeforeSend()
+        if provider is not None:
+            ensure_intent(wire_route_digest(route), req.data, max_response_bytes, consume=True)
             check_request_identity()
             wait = min(route.timeout_seconds, deadline - time.monotonic())
             if wait <= 0:
@@ -451,12 +475,14 @@ class HttpStageTransport:
         if isinstance(remaining_body, int) and remaining_body > 0:
             return TransportResponse("", len(raw), finish_reason="incomplete_http_body", response_sha256=digest)
         try:
-            parsed = json.loads(raw.decode("utf-8"))
+            parsed = json.loads(raw.decode("utf-8"), parse_float=Decimal if provider is not None else float)
         except (ValueError, UnicodeError, RecursionError):
             parsed = None
         if not isinstance(parsed, dict):
             return TransportResponse("", len(raw), finish_reason="invalid_envelope", response_sha256=digest)
         observed_model = parsed.get("model") if isinstance(parsed.get("model"), str) else None
+        cached = reasoning = amount = None
+        inferred_total = False
         if route.protocol == "ollama":
             finish = _finish_reason(parsed, "done_reason")
             if "done" in parsed and parsed["done"] is not True:
@@ -467,6 +493,9 @@ class HttpStageTransport:
             c_tok = _extract_int_or_none(parsed.get("eval_count"))
             tot_tok = (p_tok + c_tok) if (p_tok is not None and c_tok is not None) else None
             cost = _extract_cost_or_none(parsed.get("cost_usd"))
+            if provider is not None:
+                amount = decimal_cost(parsed.get("cost_usd"))
+                inferred_total = tot_tok is not None
         else:
             choices = parsed.get("choices")
             first = choices[0] if isinstance(choices, list) and choices else None
@@ -479,11 +508,23 @@ class HttpStageTransport:
             tot_tok = _extract_int_or_none(usage.get("total_tokens"))
             if tot_tok is None and p_tok is not None and c_tok is not None:
                 tot_tok = p_tok + c_tok
+                inferred_total = True
             cost = _extract_cost_or_none(usage.get("cost")) or _extract_cost_or_none(usage.get("cost_usd"))
+            if provider is not None:
+                amount = decimal_cost(usage.get("cost")) or decimal_cost(usage.get("cost_usd"))
+                prompt_details = usage.get("prompt_tokens_details")
+                completion_details = usage.get("completion_tokens_details")
+                cached = _extract_int_or_none(prompt_details.get("cached_tokens")) if isinstance(prompt_details, dict) else None
+                reasoning = (_extract_int_or_none(completion_details.get("reasoning_tokens"))
+                             if isinstance(completion_details, dict) else None)
+        if amount is not None:
+            cost = float(amount)
 
         if privacy is not None and api_key and (api_key in (observed_model or "")
                                                 or isinstance(content, str) and api_key in content):
-            return TransportResponse("", len(raw), finish_reason="privacy_blocked_response", response_sha256=digest)
+            content = None
+            observed_model = None
+            finish = "privacy_blocked_response"
         return TransportResponse(
             text=content if isinstance(content, str) else "",
             finish_reason=finish,
@@ -494,7 +535,8 @@ class HttpStageTransport:
             prompt_tokens=p_tok,
             completion_tokens=c_tok,
             total_tokens=tot_tok,
-            cost_usd=cost,
+            cost_usd=cost, cached_input_tokens=cached, reasoning_tokens=reasoning,
+            reported_cost_decimal=amount, total_is_inferred=inferred_total,
         )
 
 
@@ -652,6 +694,9 @@ def invoke_stage_call(
     """Sanitize, budget-fence, invoke one single-turn stage call, and emit its receipt."""
     paths = evidence_paths(envelope)
     task = current_privacy()
+    provider = current_provider()
+    if provider is not None and task is None:
+        raise ProviderRefusal()
     if task is not None:
         task.access(wire_destination(route), paths)
     # Step 1: sanitize ALL outbound components together in one task-scoped session.
@@ -699,11 +744,27 @@ def invoke_stage_call(
     }
     if route.cli_profile is not None:
         evidence["native_cli_profile"] = route.cli_profile.public_summary()
+    route_selection = None
+    if provider is not None:
+        route_selection = route_request(route, budget, provider.extras)
+        provider.confirm(route_selection)
     preflight = getattr(transport, "preflight", None)
     if route.cli_profile is not None and preflight is not None:
         budget.check_before_call(request_bytes=request_bytes)
         preflight(route, deadline=time.monotonic() + min(route.timeout_seconds, budget.remaining_seconds))
-    window = budget.begin_dispatch(request_bytes=request_bytes, timeout_seconds=route.timeout_seconds)
+    intent = (provider.reserve(route_selection, operation_id, stage, attempt, wire_bytes, wire_route_digest(route))
+              if provider is not None else None)
+    if intent is not None:
+        evidence["provider_intent"] = intent.binding()
+        budget.dispatch_binding = evidence["provider_intent"]
+    try:
+        window = budget.begin_dispatch(request_bytes=request_bytes, timeout_seconds=route.timeout_seconds)
+    except Refusal:
+        if intent is not None:
+            intent.cancel_unsent()
+        raise
+    finally:
+        budget.dispatch_binding = None
     started = window.started
     timeout = window.deadline - started
     evidence.update(call_index=window.index, dispatch_timeout_seconds=timeout)
@@ -713,11 +774,15 @@ def invoke_stage_call(
         if remaining <= 0:
             raise _DeadlineBeforeSend()
         dispatch_route = replace(route, timeout_seconds=remaining, dispatch_deadline=window.deadline)
-        with bind_wire(projection):
+        with bind_wire(projection), bind_intent(intent):
             resp = transport.call(dispatch_route, messages, max_response_bytes=budget.max_response_bytes)
-    except (_DeadlineBeforeSend, UnsentPrivacyRefusal):
+        if intent is not None and not intent.consumed:
+            raise ProviderRefusal()
+    except (_DeadlineBeforeSend, UnsentPrivacyRefusal, UnsentProviderRefusal):
         budget.attempts.pop()
         window.cancel_unsent()
+        if intent is not None:
+            intent.cancel_unsent()
         raise
     except Refusal as exc:
         evidence.update(error_code=exc.code, elapsed_seconds=round(time.monotonic() - started, 4))
@@ -726,6 +791,8 @@ def invoke_stage_call(
         raise
     elapsed = max(0.0, time.monotonic() - started)
     evidence.update(elapsed_seconds=round(elapsed, 4), **resp.evidence())
+    if intent is not None and not evidence["response_is_prefix"] and resp.process_cleanup_confirmed is not False:
+        evidence["provider_usage"] = usage_record(intent, resp)
     if budget.response_returned is not None:
         budget.response_returned(evidence)
     budget.record_response(response_bytes=resp.response_bytes)

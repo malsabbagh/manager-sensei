@@ -31,6 +31,7 @@ from .journal_evolution import (
 )
 from .outbound_privacy import PrivacyRefusal, current_privacy, require_export_clean, require_saved_privacy
 from .planner_orchestrator import PLANNER_DRAFT_SCHEMA, run_model_planner
+from .planner_provider import require_saved_provider
 from .planner_personas import load_persona_overlay, resolve_effective_planning_workflow
 from .review_exchange import journal_identity
 from .workspace_planner_journal import (
@@ -1348,6 +1349,7 @@ def _recover_planner_projection(
 ) -> dict:
     """Rebuild a sealed projection only while the original planner writer holds the fence."""
     require_saved_privacy(publication["draft"])
+    require_saved_provider(publication["draft"])
     require_export_clean(publication["draft"], destination="manager:workspace-planner")
     require_export_clean(publication["receipt"], destination="manager:workspace-planner")
     require(

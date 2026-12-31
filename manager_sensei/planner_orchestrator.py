@@ -77,6 +77,7 @@ from .planner_stages import (
 from .planner_cli_transport import PlannerStageTransport
 from .planner_transport import StageTransport
 from .outbound_privacy import PRIVACY_REFUSAL, current_privacy, require_export_clean, require_saved_privacy
+from .planner_provider import PROVIDER_REFUSAL, ProviderRefusal, current_provider, require_saved_provider, route_request
 from .privacy_sanitizer import SanitizerSession
 from .workspace_planner_journal import PlannerAttemptJournal
 
@@ -1035,6 +1036,9 @@ def run_model_planner(
     available_profiles = trusted_profiles if trusted_profiles is not None else KNOWN_INITIATIVE_PROFILES
     if max_repairs_per_stage is not None:
         invocation_route = {**(invocation_route or {}), "max_retries": max_repairs_per_stage}
+    provider = current_provider()
+    if provider is not None and current_privacy() is None:
+        raise ProviderRefusal()
     workflow, guidance_by_stage = resolve_planning_workflow_for_transport(
         planner_config,
         persona_overlay=persona_overlay,
@@ -1042,7 +1046,7 @@ def run_model_planner(
         method_pack=method_pack,
         persona_methods=persona_methods,
         env=env,
-        require_credentials=(transport is None),
+        require_credentials=(transport is None and provider is None),
         invocation_route=invocation_route,
     )
     require(
@@ -1055,10 +1059,17 @@ def run_model_planner(
     routes = workflow.routes_map()
     budget = workflow.budget
     privacy = current_privacy()
+    if provider is not None:
+        for route in routes.values():
+            if route.cli_profile is not None and (route.provider != "gemini-cli"
+                                                   or route.cli_profile.live_admission != "admitted"):
+                raise ProviderRefusal()
+            provider.confirm(route_request(route, budget, provider.extras))
     if privacy is not None and pinned_evidence:
         privacy.access("manager:pinned-evidence", tuple(item["path"] for item in pinned_evidence))
     if prior_draft is not None:
         require_saved_privacy(prior_draft)
+        require_saved_provider(prior_draft)
         require_export_clean(prior_draft, destination="manager:planner-cache")
     if attempt_journal is not None:
         require("compile" not in workflow.stage_ids, "invalid_persona_graph",
@@ -1075,6 +1086,7 @@ def run_model_planner(
                 for st in workflow.stages if (selection := st.method_selection) is not None
             },
             "pinned_evidence_sha256": sha(pinned_evidence),
+            **({"provider_binding_sha256": provider.binding} if provider is not None else {}),
             "non_repairable_refusals": sorted(_NON_REPAIRABLE_CODES),
             "non_skippable_advice_refusals": sorted(_OPTIONAL_ADVICE_NON_SKIPPABLE_CODES),
             **({"outbound_privacy_sha256": privacy.binding} if privacy is not None else {}),
@@ -1136,6 +1148,7 @@ def run_model_planner(
             "intake_limits_sha256": intake_limits_sha, "prompt_source": st.prompt_source,
             "prompt_version": st.prompt_version, "prompt_sha256": st.prompt_sha256,
             **({"outbound_privacy_sha256": privacy.binding} if privacy is not None else {}),
+            **({"provider_binding_sha256": provider.binding} if provider is not None else {}),
         }
 
         if impact is not None and st.stage_id in PLANNER_STAGES:
@@ -1208,7 +1221,7 @@ def run_model_planner(
                 )
             except Refusal as exc:
                 last_exc = exc
-                if exc.code == PRIVACY_REFUSAL or exc.code in _NON_REPAIRABLE_CODES or attempt > retries:
+                if exc.code in (PRIVACY_REFUSAL, PROVIDER_REFUSAL) or exc.code in _NON_REPAIRABLE_CODES or attempt > retries:
                     if attempt_journal is not None:
                         attempt_journal.assert_terminal_stage(stage)
                     if budget.calls_used:
@@ -1481,7 +1494,8 @@ def run_model_planner(
                     if adv_art["questions"]:
                         return _hold_for_clarification(sid, adv_art["questions"])
                 except Refusal as exc:
-                    if st.optional and exc.code != PRIVACY_REFUSAL and exc.code not in _OPTIONAL_ADVICE_NON_SKIPPABLE_CODES:
+                    if (st.optional and exc.code not in (PRIVACY_REFUSAL, PROVIDER_REFUSAL)
+                            and exc.code not in _OPTIONAL_ADVICE_NON_SKIPPABLE_CODES):
                         rejected = attempt_journal.confirmed_rejections(sid) if attempt_journal else 0
                         stage_records[sid] = _stage_record(st, {
                             "status": "optional_skipped",

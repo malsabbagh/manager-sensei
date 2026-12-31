@@ -20,6 +20,7 @@ from .planner_cli_profile import (
     native_input, parse_codex_version, require_native_model_id,
 )
 from .planner_contracts import ResolvedStageRoute
+from .planner_provider import UnsentProviderRefusal, current_provider, ensure_intent
 from .planner_gemini_cli import gemini_home_files, gemini_reply, prepare_gemini_home
 from .planner_transport import HttpStageTransport, TransportResponse, wire_destination, wire_route_digest
 
@@ -126,6 +127,8 @@ def _run(
 ) -> _Capture:
     """Preserve the primary bounded result, including on uncertain cleanup."""
     if deadline <= time.monotonic():
+        if payload and current_provider() is not None:
+            raise UnsentProviderRefusal()
         return _Capture(b"", -1, "interrupted_cli_output")
     if verify is not None:
         verify(argv, cwd, env, payload)
@@ -138,6 +141,8 @@ def _run(
             start_new_session=True, bufsize=0,
         )
     except OSError as exc:
+        if payload and current_provider() is not None:
+            raise UnsentProviderRefusal() from None
         raise Refusal("provider_transport_error", "The admitted planning CLI could not start.", 3) from exc
     cleanup_confirmed = False
     try:
@@ -306,6 +311,8 @@ class PlannerStageTransport:
         if profile.provider == "gemini-cli":
             return self._call_gemini(route, messages, deadline=deadline, cap=max_response_bytes)
         assert home is not None
+        if current_provider() is not None:
+            raise UnsentProviderRefusal()
         with TemporaryDirectory(prefix="sensei-planner-cli-turn-") as tmp:
             cwd = Path(tmp).resolve()
             argv = [str(profile.executable), "exec", "--json", "--ephemeral", "--ignore-user-config",
@@ -337,6 +344,8 @@ class PlannerStageTransport:
         require_native_model_id(route.model, profile.provider)
         require(not route.model.startswith("-"), "incompatible_model",
                 f"{profile.provider} requires a valid native model ID.", 3)
+        payload = native_input(messages)
+        ensure_intent(wire_route_digest(route), payload, cap)
         with TemporaryDirectory(prefix="sensei-planner-cli-turn-") as tmp:
             cwd = Path(tmp).resolve()
             prepare_gemini_home(cwd, route.model)
@@ -357,6 +366,7 @@ class PlannerStageTransport:
                             "environment": {k: v for k, v in expected_env.items() if k != "GEMINI_CLI_API_KEY"},
                             "workspace": {name: parse(data) for name, data in expected.items()},
                         })
+                        ensure_intent(wire_route_digest(route), payload, cap, consume=True)
                         if (tuple(args) != expected_argv or child_env != expected_env
                                 or workdir != cwd or workdir.resolve(strict=True) != cwd
                                 or set(workdir.iterdir()) != {settings} or settings.is_symlink()
@@ -369,11 +379,13 @@ class PlannerStageTransport:
                                 raise PrivacyRefusal()
                             if path.read_bytes() != data:
                                 raise PrivacyRefusal()
+                    except UnsentProviderRefusal:
+                        raise
                     except (OSError, RuntimeError, ValueError, Refusal):
                         raise UnsentPrivacyRefusal() from None
 
                 verify["verify"] = before_spawn
-            capture = _run(argv, cwd=cwd, env=env, payload=native_input(messages), deadline=deadline, cap=cap, **verify)
+            capture = _run(argv, cwd=cwd, env=env, payload=payload, deadline=deadline, cap=cap, **verify)
         result = _native_result(capture)
         if capture.failure or capture.status:
             return result
