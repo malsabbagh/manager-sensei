@@ -76,7 +76,7 @@ from .planner_stages import (
 )
 from .planner_cli_transport import PlannerStageTransport
 from .planner_transport import StageTransport
-from .outbound_privacy import PRIVACY_REFUSAL, current_privacy, require_export_clean
+from .outbound_privacy import PRIVACY_REFUSAL, current_privacy, require_export_clean, require_saved_privacy
 from .privacy_sanitizer import SanitizerSession
 from .workspace_planner_journal import PlannerAttemptJournal
 
@@ -1058,13 +1058,7 @@ def run_model_planner(
     if privacy is not None and pinned_evidence:
         privacy.access("manager:pinned-evidence", tuple(item["path"] for item in pinned_evidence))
     if prior_draft is not None:
-        records = prior_draft.get("stages") if isinstance(prior_draft, dict) else None
-        saved_policies = {
-            record["outbound_privacy_sha256"] for record in (records or {}).values()
-            if isinstance(record, dict) and isinstance(record.get("outbound_privacy_sha256"), str)
-        } if isinstance(records, dict) else set()
-        if saved_policies and (privacy is None or saved_policies != {privacy.binding}):
-            raise Refusal(PRIVACY_REFUSAL, "The saved planner stages require their original privacy policy.", 3)
+        require_saved_privacy(prior_draft)
         require_export_clean(prior_draft, destination="manager:planner-cache")
     if attempt_journal is not None:
         require("compile" not in workflow.stage_ids, "invalid_persona_graph",

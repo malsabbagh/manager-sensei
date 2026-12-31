@@ -147,6 +147,18 @@ def current_privacy() -> _Task | None:
     return _active.get()
 
 
+def require_saved_privacy(draft: Any) -> None:
+    """A saved draft or sealed publication can only continue under its recorded policy."""
+    records = draft.get("stages") if isinstance(draft, dict) else None
+    if not isinstance(records, dict):
+        return
+    task = current_privacy()
+    for record in records.values():
+        if isinstance(record, dict) and "outbound_privacy_sha256" in record:
+            if task is None or record["outbound_privacy_sha256"] != task.binding:
+                raise PrivacyRefusal()
+
+
 def require_export_clean(packet: Any, *, destination: str) -> None:
     """Check shared JSON or text without rewriting authoritative local evidence."""
     task = current_privacy()

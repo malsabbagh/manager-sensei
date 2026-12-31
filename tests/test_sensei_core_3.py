@@ -24,7 +24,7 @@ from manager_sensei.planner_orchestrator import run_model_planner
 from manager_sensei.privacy_sanitizer import SanitizerSession
 from manager_sensei.rehearsal_limits import ProviderBudget
 from manager_sensei.rehearsal_routing import RehearsalCoder, review_cli_route_args
-from manager_sensei.workspace_adapter import bind_manager_run
+from manager_sensei.workspace_adapter import _recover_planner_projection, bind_manager_run
 from test_planner_orchestrator import CFG, _arch, _delivery, _pm_brief, _request
 
 EMAIL = "fixture-person@example.invalid"
@@ -268,6 +268,11 @@ class OutboundPrivacyTest(unittest.TestCase):
             with self.assertRaises(Refusal) as unconfigured:
                 run_model_planner(request, planner_config=CFG, transport=transport, prior_draft=result["draft"])
             self.assertEqual(unconfigured.exception.code, "outbound_privacy_refused")
+            with TemporaryDirectory() as directory, self.assertRaises(PrivacyRefusal):
+                run_dir = Path(directory)
+                _recover_planner_projection(run_dir, run_dir, {}, {"draft": result["draft"]},
+                                            planner_request=request, clarifications=None,
+                                            configured_stages=None, inline_prompts_sha256=None)
             with OfflinePrivacy().scope(binding="b"):
                 with self.assertRaises(Refusal) as changed_policy:
                     run_model_planner(request, planner_config=CFG, transport=transport, prior_draft=result["draft"])

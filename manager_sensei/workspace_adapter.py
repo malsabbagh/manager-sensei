@@ -29,7 +29,7 @@ from .journal_evolution import (
     export_journal_archive,
     import_journal_archive,
 )
-from .outbound_privacy import PrivacyRefusal, current_privacy, require_export_clean
+from .outbound_privacy import PrivacyRefusal, current_privacy, require_export_clean, require_saved_privacy
 from .planner_orchestrator import PLANNER_DRAFT_SCHEMA, run_model_planner
 from .planner_personas import load_persona_overlay, resolve_effective_planning_workflow
 from .review_exchange import journal_identity
@@ -1347,6 +1347,9 @@ def _recover_planner_projection(
     configured_stages: list[dict] | None, inline_prompts_sha256: str | None,
 ) -> dict:
     """Rebuild a sealed projection only while the original planner writer holds the fence."""
+    require_saved_privacy(publication["draft"])
+    require_export_clean(publication["draft"], destination="manager:workspace-planner")
+    require_export_clean(publication["receipt"], destination="manager:workspace-planner")
     require(
         publication["kind"] == _planner_projection_kind(
             publication["result"], publication["draft"], publication["receipt"], publication["exit_code"],
@@ -2618,6 +2621,8 @@ def resume_manager_run(
                     "exit_code": code, "event_bytes": len(event_bytes),
                     "event_sha256": hashlib.sha256(event_bytes).hexdigest(),
                 }
+                require_export_clean(publication["draft"], destination="manager:workspace-planner")
+                require_export_clean(publication["receipt"], destination="manager:workspace-planner")
                 journal.seal_projection(publication)
                 synced = _recover_planner_projection(
                     root, rdir, manifest, publication, planner_request=planner_request, clarifications=clarifications,
