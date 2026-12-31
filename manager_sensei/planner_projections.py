@@ -128,6 +128,10 @@ def project_product_input(
         "decision_owner": str(norm_request.get("decision_owner") or ""),
         "owner_decisions": _clean_owner_decisions(owner_decisions),
     }
+    if "selected_story_scopes" in norm_request:
+        payload["selected_criterion_ids"] = sorted({
+            cid for story in norm_request["selected_story_scopes"] for cid in story["criterion_ids"]
+        })
     if "plan_limits" in norm_request:
         payload["plan_limits"] = dict(norm_request["plan_limits"]["effective"])
     diag = _clean_repair_diagnostics(repair_diagnostics)
@@ -214,6 +218,10 @@ def project_architecture_input(
         "owner_decisions": _clean_owner_decisions(owner_decisions),
         "pinned_evidence": bounded_ev,
     }
+    if "selected_story_scopes" in norm_request:
+        payload["selected_write_paths"] = sorted({
+            path for story in norm_request["selected_story_scopes"] for path in story["write_paths"]
+        })
     if "plan_limits" in norm_request:
         payload["plan_limits"] = dict(norm_request["plan_limits"]["effective"])
     diag = _clean_repair_diagnostics(repair_diagnostics)
@@ -346,6 +354,8 @@ def project_delivery_input(
         "available_profiles": _clean_profiles(available_profiles),
         "owner_decisions": _clean_owner_decisions(owner_decisions),
     }
+    if "selected_story_scopes" in norm_request:
+        payload["selected_story_scopes"] = copy.deepcopy(norm_request["selected_story_scopes"])
     if "plan_limits" in norm_request:
         payload["plan_limits"] = dict(norm_request["plan_limits"]["effective"])
     diag = _clean_repair_diagnostics(repair_diagnostics)
@@ -524,3 +534,26 @@ __all__ = [
     "project_product_input",
     "project_pinned_evidence",
 ]
+
+
+def project_story_impact(story, facts, policies, retry, known_symbols):
+    """Project a story's verified evidence into locally reviewable persona inputs."""
+    buckets = {key: [] for key in ("interfaces", "reverse_callers", "tests", "adrs", "advisories")}
+    by_kind = {"symbol": "interfaces", "call": "reverse_callers", "import": "reverse_callers",
+               "test": "tests", "rule": "adrs", "hint": "advisories"}
+    peers = set()
+    for fact in sorted(facts, key=lambda row: row["id"]):
+        entry = {key: fact[key] for key in ("id", "kind", "repo", "path", "subject")}
+        entry["target"] = fact["target"] if fact["target"] in known_symbols else ""
+        buckets[by_kind[fact["kind"]]].append(entry)
+        if fact["kind"] != "hint":
+            peers.add(fact["repo"])
+    refs = {key: [fact["id"] for fact in values] for key, values in buckets.items() if key != "advisories"}
+    product = {"story_id": story["story_id"], "obligations": story["obligations"]}
+    architect = product | {"interfaces": story["interfaces"], "evidence": refs,
+                           "policy_digests": policies, "retry": retry,
+                           "assumptions": story["assumptions"]}
+    delivery = architect | {"edits": story["edits"], "predecessors": story["predecessors"]}
+    return buckets | {"affected_repositories": sorted(peers),
+                      "persona_digests": {"product": sha(product), "architect": sha(architect),
+                                          "tech_lead": sha(delivery)}}

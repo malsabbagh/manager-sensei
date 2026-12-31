@@ -10,17 +10,24 @@ import signal
 import subprocess
 from tempfile import TemporaryDirectory
 import time
-from typing import Mapping
+from typing import Callable, Mapping
 
 from . import planner_cli_profile
 from .core import Refusal, parse, require
+from .outbound_privacy import (
+    PrivacyRefusal, UnsentPrivacyRefusal, check_wire, current_privacy, require_active_privacy,
+)
 from .planner_cli_profile import (
     HeldMuseCLIProfile, NativeCLIProfile, executable_digest, gemini_cli_credential,
     native_input, parse_codex_version, require_native_model_id,
 )
 from .planner_contracts import ResolvedStageRoute
-from .planner_gemini_cli import gemini_reply, prepare_gemini_home
-from .planner_transport import HttpStageTransport, TransportResponse
+from .planner_provider import UnsentProviderRefusal, current_provider, ensure_intent
+from .planner_gemini_cli import gemini_home_files, gemini_reply, prepare_gemini_home
+from .planner_transport import (
+    HttpStageTransport, TransportResponse, _DeadlineBeforeSend, _credential_in_reply,
+    wire_destination, wire_route_digest,
+)
 
 
 @dataclass(frozen=True)
@@ -121,10 +128,19 @@ def _read_process(
 def _run(
     argv: list[str], *, cwd: Path, env: Mapping[str, str], payload: bytes,
     deadline: float, cap: int, include_stderr: bool = False,
+    verify: Callable[[list[str], Path, Mapping[str, str], bytes], None] | None = None,
 ) -> _Capture:
     """Preserve the primary bounded result, including on uncertain cleanup."""
     if deadline <= time.monotonic():
+        if payload and current_provider() is not None:
+            raise UnsentProviderRefusal()
+        if payload and verify is not None:
+            raise _DeadlineBeforeSend()
         return _Capture(b"", -1, "interrupted_cli_output")
+    if verify is not None:
+        verify(argv, cwd, env, payload)
+        if deadline <= time.monotonic():
+            raise UnsentPrivacyRefusal()
     try:
         proc = subprocess.Popen(
             argv, cwd=cwd, env=env, stdin=subprocess.PIPE if payload else subprocess.DEVNULL,
@@ -132,6 +148,8 @@ def _run(
             start_new_session=True, bufsize=0,
         )
     except OSError as exc:
+        if payload and current_provider() is not None:
+            raise UnsentProviderRefusal() from None
         raise Refusal("provider_transport_error", "The admitted planning CLI could not start.", 3) from exc
     cleanup_confirmed = False
     try:
@@ -219,14 +237,19 @@ class PlannerStageTransport:
         return env
 
     def _gemini_env(self, cwd: Path) -> dict[str, str]:
-        return {"PATH": self._env.get("PATH", os.defpath), "HOME": str(cwd),
-                "GEMINI_CLI_HOME": str(cwd), "GEMINI_CLI_API_KEY": gemini_cli_credential(self._env),
+        return {"PATH": os.defpath if current_privacy() is not None else self._env.get("PATH", os.defpath),
+                "HOME": str(cwd), "GEMINI_CLI_HOME": str(cwd), "GEMINI_CLI_API_KEY": gemini_cli_credential(self._env),
                 "TMPDIR": str(cwd), "TERM": "dumb", "CI": "1", "NO_COLOR": "1"}
 
     def preflight(self, route: ResolvedStageRoute, *, deadline: float) -> None:
         profile = route.cli_profile
         if profile is None:
             return
+        if current_privacy() is not None and (
+            type(profile) is not NativeCLIProfile or profile.provider != "gemini-cli"
+            or profile.live_admission != "admitted"
+        ):
+            raise PrivacyRefusal()
         if isinstance(profile, HeldMuseCLIProfile):
             planner_cli_profile.require_muse_cli_admission()
         require(profile.provider in ("codex", "gemini-cli"), "unavailable_route",
@@ -249,8 +272,8 @@ class PlannerStageTransport:
         with TemporaryDirectory(prefix="sensei-planner-cli-check-") as tmp:
             cwd = Path(tmp).resolve()
             env = self._cli_env(cwd, home) if home is not None else {
-                "PATH": self._env.get("PATH", os.defpath), "HOME": str(cwd),
-                "GEMINI_CLI_HOME": str(cwd), "TMPDIR": str(cwd), "CI": "1",
+                "PATH": os.defpath if current_privacy() is not None else self._env.get("PATH", os.defpath),
+                "HOME": str(cwd), "GEMINI_CLI_HOME": str(cwd), "TMPDIR": str(cwd), "CI": "1",
             }
             version = _run([str(profile.executable), "--version"], cwd=cwd, env=env,
                            payload=b"", deadline=deadline, cap=8192)
@@ -272,6 +295,11 @@ class PlannerStageTransport:
         profile = route.cli_profile
         if profile is None:
             return self._http.call(route, messages, max_response_bytes=max_response_bytes)
+        if current_privacy() is not None and (
+            type(profile) is not NativeCLIProfile or profile.provider != "gemini-cli"
+            or profile.live_admission != "admitted"
+        ):
+            raise PrivacyRefusal()
         if isinstance(profile, HeldMuseCLIProfile):
             planner_cli_profile.require_muse_cli_admission()
         require(profile.provider in ("codex", "gemini-cli"), "unavailable_route",
@@ -290,6 +318,8 @@ class PlannerStageTransport:
         if profile.provider == "gemini-cli":
             return self._call_gemini(route, messages, deadline=deadline, cap=max_response_bytes)
         assert home is not None
+        if current_provider() is not None:
+            raise UnsentProviderRefusal()
         with TemporaryDirectory(prefix="sensei-planner-cli-turn-") as tmp:
             cwd = Path(tmp).resolve()
             argv = [str(profile.executable), "exec", "--json", "--ephemeral", "--ignore-user-config",
@@ -321,12 +351,59 @@ class PlannerStageTransport:
         require_native_model_id(route.model, profile.provider)
         require(not route.model.startswith("-"), "incompatible_model",
                 f"{profile.provider} requires a valid native model ID.", 3)
+        payload = native_input(messages)
+        privacy = current_privacy()
+        ensure_intent(wire_route_digest(route), payload, cap)
         with TemporaryDirectory(prefix="sensei-planner-cli-turn-") as tmp:
             cwd = Path(tmp).resolve()
             prepare_gemini_home(cwd, route.model)
-            capture = _run(
-                [str(profile.executable), f"--model={route.model}", "--output-format", "json"],
-                cwd=cwd, env=self._gemini_env(cwd), payload=native_input(messages), deadline=deadline, cap=cap,
-            )
+            argv = [str(profile.executable), f"--model={route.model}", "--output-format", "json"]
+            env = self._gemini_env(cwd)
+            verify = {}
+            require_active_privacy(privacy)
+            if privacy is not None:
+                expected_argv, expected_env = tuple(argv), dict(env)
+
+                def before_spawn(args: list[str], workdir: Path, child_env: Mapping[str, str], payload: bytes) -> None:
+                    try:
+                        settings = workdir / ".gemini"
+                        expected = gemini_home_files(cwd, route.model)
+                        require_active_privacy(privacy)
+                        if expected_env["GEMINI_CLI_API_KEY"] in payload.decode("utf-8"):
+                            raise PrivacyRefusal()
+                        check_wire(wire_destination(route), wire_route_digest(route), payload, describe=lambda: {
+                            "argv": list(expected_argv), "stdin": payload.decode("utf-8"),
+                            "environment": {k: v for k, v in expected_env.items() if k != "GEMINI_CLI_API_KEY"},
+                            "workspace": {name: parse(data) for name, data in expected.items()},
+                        })
+                        ensure_intent(wire_route_digest(route), payload, cap, consume=True)
+                        if (tuple(args) != expected_argv or child_env != expected_env
+                                or workdir != cwd or workdir.resolve(strict=True) != cwd
+                                or set(workdir.iterdir()) != {settings} or settings.is_symlink()
+                                or {p.name for p in settings.iterdir()} != set(expected)
+                                or executable_digest(profile.executable) != profile.executable_sha256):
+                            raise PrivacyRefusal()
+                        for name, data in expected.items():
+                            path = settings / name
+                            if path.is_symlink() or not path.is_file() or path.stat().st_size != len(data):
+                                raise PrivacyRefusal()
+                            if path.read_bytes() != data:
+                                raise PrivacyRefusal()
+                        require_active_privacy(privacy)
+                    except UnsentProviderRefusal:
+                        raise
+                    except (OSError, RuntimeError, ValueError, Refusal):
+                        raise UnsentPrivacyRefusal() from None
+
+                verify["verify"] = before_spawn
+            capture = _run(argv, cwd=cwd, env=env, payload=payload, deadline=deadline, cap=cap, **verify)
         result = _native_result(capture)
-        return result if capture.failure or capture.status else gemini_reply(capture.raw, route.model, result)
+        if capture.failure or capture.status:
+            return result
+        reply = gemini_reply(capture.raw, route.model, result)
+        if current_privacy() is not None:
+            credential = env["GEMINI_CLI_API_KEY"]
+            if (credential in (reply.observed_model or "")
+                    or _credential_in_reply(reply.text, credential, stage=route.stage)):
+                return replace(result, finish_reason="privacy_blocked_response")
+        return reply

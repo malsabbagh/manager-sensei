@@ -790,7 +790,15 @@ if mode == 'extra-frame':
         # Reap the real fixture to avoid a process leak, then simulate the
         # absence of cleanup proof independently of the observed wire result.
         def cleanup_without_receipt(process):
-            self.assertTrue(_clean_process(process))
+            _clean_process(process)
+            # The fixture has one process. Establish its actual exit even if
+            # the bounded group cleanup did not produce a confirmed result.
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+                raise
             return False
 
         for script, cap, seconds, reason in (

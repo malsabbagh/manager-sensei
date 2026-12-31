@@ -1164,6 +1164,16 @@ def build_initiative_plan(
 ) -> dict[str, Any]:
     """Normalize a request, invoke the proposal source, and return the plan with computed digests."""
     planner = source if source is not None else DeterministicProposalSource()
+    from .outbound_privacy import PrivacyRefusal, current_privacy
+
+    if current_privacy() is not None:
+        from .initiative_mapping import MappedProposalSource
+        from .planner_orchestrator import ModelProposalSource
+
+        if type(planner) not in (
+            DeterministicProposalSource, AlternateDraftProposalSource, MappedProposalSource, ModelProposalSource,
+        ):
+            raise PrivacyRefusal()
     # Only exact classes that explicitly declare manages_local_projection = True
     # in their own body skip outer projection; untrusted subclasses do not inherit it.
     if type(planner).__dict__.get("manages_local_projection") is True:

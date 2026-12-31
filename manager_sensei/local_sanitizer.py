@@ -15,7 +15,17 @@ import secrets
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from threading import Lock
 from typing import Any, Iterator
+
+from .core import Refusal
+
+PRIVACY_REFUSAL = "outbound_privacy_refused"
+
+
+class PrivacyRefusal(Refusal):
+    def __init__(self) -> None:
+        super().__init__(PRIVACY_REFUSAL, "Required outbound privacy verification failed.", 3)
 
 VERSION = "sensei-local-sanitizer/1"
 _REMOVED = "[SENSEI_FIELD_REMOVED]"
@@ -72,18 +82,31 @@ class LocalSanitizer:
     """One instance per task; mapping and HMAC key never leave this process."""
 
     def __init__(self) -> None:
-        self._key = secrets.token_bytes(32)
+        self._key: bytes | None = secrets.token_bytes(32)
         self._labels: dict[str, str] = {}
+        self._lock = Lock()
+
+    def clear(self) -> None:
+        """Release task-owned mapping material when the outbound scope closes."""
+        with self._lock:
+            self._key = None
+            self._labels.clear()
+
+    def _require_key(self) -> bytes:
+        key = self._key
+        if key is None:
+            raise PrivacyRefusal()
+        return key
 
     def _label(self, original: str) -> str:
-        label = self._labels.get(original)
-        if label is None:
-            digest = hmac.new(
-                self._key, original.encode("utf-8"), hashlib.sha256
-            ).hexdigest()[:16]
-            label = f"[SENSEI_PRIVATE_{digest}]"
-            self._labels[original] = label
-        return label
+        with self._lock:
+            key = self._require_key()
+            label = self._labels.get(original)
+            if label is None:
+                digest = hmac.new(key, original.encode("utf-8"), hashlib.sha256).hexdigest()[:16]
+                label = f"[SENSEI_PRIVATE_{digest}]"
+                self._labels[original] = label
+            return label
 
     @staticmethod
     def _spans(value: str) -> list[tuple[int, int]]:
@@ -114,6 +137,7 @@ class LocalSanitizer:
         return accepted
 
     def text(self, value: str, *, field_name: str = "") -> Projection:
+        self._require_key()
         if not isinstance(value, str):
             raise TypeError("model-bound field must be text")
         try:
@@ -143,6 +167,7 @@ class LocalSanitizer:
 
     def project(self, value: Any, *, field_name: str = "") -> tuple[Any, int, int]:
         """Project model data while preserving object/list shape and field names."""
+        self._require_key()
         if isinstance(value, str):
             result = self.text(value, field_name=field_name)
             return result.text, result.replacements, result.removed_fields

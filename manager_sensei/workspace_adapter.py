@@ -29,7 +29,10 @@ from .journal_evolution import (
     export_journal_archive,
     import_journal_archive,
 )
+from .outbound_privacy import PrivacyRefusal, current_privacy, require_export_clean, require_saved_privacy
+from .planner_evidence import EvidenceRefusal, current_evidence, restore_evidence
 from .planner_orchestrator import PLANNER_DRAFT_SCHEMA, run_model_planner
+from .planner_provider import require_saved_provider
 from .planner_personas import load_persona_overlay, resolve_effective_planning_workflow
 from .review_exchange import journal_identity
 from .workspace_planner_journal import (
@@ -53,6 +56,7 @@ from .workspace_contract import (
     WORKSPACE_LAYOUT_VERSION,
     WORKSPACE_ROOT_FILENAME,
     _read_bytes_no_symlink,
+    _read_jsonl_events,
     derive_run_namespace,
     rebuild_derived_status,
     render_timeline_markdown,
@@ -107,6 +111,10 @@ def _serialize_planner_writer(func):
 def _serialize_planner_bind(func):
     @wraps(func)
     def locked(sensei_root, *, repository_id, native_run_id, **kwargs):
+        for name in ("planner_draft", "planner_receipt", "planner_source_request", "design_snapshot",
+                     "story_snapshots", "ticket_snapshots"):
+            if kwargs.get(name) is not None:
+                require_export_clean(kwargs[name], destination="manager:workspace-bind")
         rdir = run_directory(Path(sensei_root), MANAGER_PRODUCT, derive_run_namespace(native_run_id, repository_id))
         locator = rdir / "checkpoints" / LOCATOR_FILENAME
         if (kwargs.get("planner_draft") is not None or
@@ -244,6 +252,14 @@ def _artifact_ref(
     provenance: str,
     media_type: str = "application/json",
 ) -> dict[str, Any]:
+    if current_privacy() is not None:
+        if media_type != "application/json":
+            raise PrivacyRefusal()
+        try:
+            packet = parse(content)
+        except (Refusal, ValueError, RecursionError):
+            raise PrivacyRefusal() from None
+        require_export_clean(packet, destination="manager:workspace-artifact")
     digest, size = _write_immutable_blob(rdir, content)
     ref = {
         "schema": SCHEMA_ARTIFACT_REF,
@@ -870,6 +886,10 @@ def _write_planner_draft_artifacts(
         configured_stages=configured_stages,
     )
 
+    for document in (draft, receipt, source_request, clarifications):
+        if document is not None:
+            require_export_clean(document, destination="manager:workspace-planner")
+
     # Persist canonical draft & optional receipt inside checkpoints/ (Manager-owned).
     ckpt_dir = rdir / "checkpoints"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
@@ -1328,6 +1348,7 @@ def _recover_planner_projection(
     root: Path, rdir: Path, manifest: dict, publication: dict, *,
     planner_request: dict, clarifications: dict | None,
     configured_stages: list[dict] | None, inline_prompts_sha256: str | None,
+    journal_evidence: dict | None = None,
 ) -> dict:
     """Rebuild a sealed projection only while the original planner writer holds the fence."""
     require(
@@ -1336,6 +1357,11 @@ def _recover_planner_projection(
         ),
         "planner_revision_unsettled", "Sealed planner result and checkpoint kind disagree.", 3,
     )
+    require_saved_privacy(publication["draft"])
+    require_saved_provider(publication["draft"])
+    restore_evidence(publication["draft"], journal_evidence, sealed=True)
+    require_export_clean(publication["draft"], destination="manager:workspace-planner")
+    require_export_clean(publication["receipt"], destination="manager:workspace-planner")
     before_rev = publication["previous_revision"]
     next_rev = publication["revision"]
     current = manifest["admitted_revision"]
@@ -2086,6 +2112,14 @@ def sync_manager_exports(
                 "checkpoint_files": stage_ckpts,
                 "approvals_granted": 0,
             }
+        if current_privacy() is not None:
+            for path in sorted((rdir / "checkpoints").glob("*.checkpoint.json")):
+                require_export_clean(_read_json(path), destination="manager:workspace-export")
+            for event in _read_jsonl_events(rdir / "events"):
+                require_export_clean(event, destination="manager:workspace-export")
+            prior_derived = rebuild_derived_status(root, expected_workspace_id=ws_id, verify_artifacts=True)
+            require_export_clean(prior_derived, destination="manager:workspace-export")
+            require_export_clean(render_timeline_markdown(prior_derived), destination="manager:workspace-export")
         fresh_mode = "offline_archive" if manifest["authority_mode"] == "read_only_replica" else "fresh_readback"
         manifest["freshness"] = {"mode": fresh_mode, "observed_at": now()}
         manifest["updated_at"] = now()
@@ -2119,6 +2153,9 @@ def sync_manager_exports(
             conn.close()
 
         _fire_fault(fault_hook, "before_checkpoint_export")
+        if current_privacy() is not None:
+            for document in (*checkpoints, *events):
+                require_export_clean(document, destination="manager:workspace-export")
 
         ckpt_dir = rdir / "checkpoints"
         for old in list(ckpt_dir.glob("*.checkpoint.json")):
@@ -2151,8 +2188,12 @@ def sync_manager_exports(
 
     _fire_fault(fault_hook, "before_derived_status")
     derived = rebuild_derived_status(root, expected_workspace_id=ws_id, verify_artifacts=True)
+    timeline = render_timeline_markdown(derived)
+    if current_privacy() is not None:
+        require_export_clean(derived, destination="manager:workspace-export")
+        require_export_clean(timeline, destination="manager:workspace-export")
     _atomic_write_json(rdir / "status" / DERIVED_STATUS_FILENAME, derived)
-    _atomic_write_bytes(rdir / "status" / TIMELINE_MARKDOWN_FILENAME, render_timeline_markdown(derived).encode("utf-8"))
+    _atomic_write_bytes(rdir / "status" / TIMELINE_MARKDOWN_FILENAME, timeline.encode("utf-8"))
     return {
         "manifest": manifest,
         "effect_counts": effect_counts,
@@ -2347,6 +2388,8 @@ def resume_manager_run(
 
     # Reject stage_id or planner inputs that do not match the bound store kind (RS-FF5B2B).
     store_kind = locator.get("store_kind")
+    if current_evidence() is not None and store_kind != "planner_draft":
+        raise EvidenceRefusal()
     has_planner_args = replan_changed_stages or any(
         v is not None for v in (planner_request, planner_config, clarifications, persona_overlay, inline_prompts)
     )
@@ -2532,12 +2575,16 @@ def resume_manager_run(
             synced = _recover_planner_projection(
                 root, rdir, manifest, publication, planner_request=planner_request, clarifications=clarifications,
                 configured_stages=configured_stages, inline_prompts_sha256=incoming_inline_sha,
+                journal_evidence=journal.doc.get("checkpoint_evidence"),
             )
             journal.recovered = [
                 {"stage": saved["receipt"]["stage"], "attempt": saved["receipt"]["attempt"], "state": "completed"}
                 for saved in existing_attempts["attempts"].values() if saved["state"] == "completed"
             ]
         else:
+            require_export_clean(planner_request, destination="manager:workspace-planner")
+            if clarifications is not None:
+                require_export_clean(clarifications, destination="manager:workspace-planner")
             res, code = run_model_planner(
                 planner_request,
                 planner_config=planner_config,
@@ -2595,10 +2642,13 @@ def resume_manager_run(
                     "exit_code": code, "event_bytes": len(event_bytes),
                     "event_sha256": hashlib.sha256(event_bytes).hexdigest(),
                 }
+                require_export_clean(publication["draft"], destination="manager:workspace-planner")
+                require_export_clean(publication["receipt"], destination="manager:workspace-planner")
                 journal.seal_projection(publication)
                 synced = _recover_planner_projection(
                     root, rdir, manifest, publication, planner_request=planner_request, clarifications=clarifications,
                     configured_stages=configured_stages, inline_prompts_sha256=incoming_inline_sha,
+                    journal_evidence=journal.doc.get("checkpoint_evidence"),
                 )
         executed_stages = list(rcpt.get("executed_stages") or ())
         reused_stages = list(rcpt.get("reused_stages") or ())
@@ -2628,7 +2678,17 @@ def resume_manager_run(
                 held_resp["overlay_sha256"] = actual_overlay_sha
             return held_resp
         if synced is None:
-            synced = sync_manager_exports(root, run_namespace)
+            if current_evidence() is not None and not executed_stages and new_rev == old_rev:
+                if current_privacy() is not None:
+                    for path in sorted(ckpt_dir.glob("*.checkpoint.json")):
+                        require_export_clean(_read_json(path), destination="manager:workspace-export")
+                    for event in _read_jsonl_events(rdir / "events"):
+                        require_export_clean(event, destination="manager:workspace-export")
+                derived = rebuild_derived_status(root, expected_workspace_id=ws_id, verify_artifacts=True)
+                require_export_clean(derived, destination="manager:workspace-export")
+                synced = {"derived_status": derived}
+            else:
+                synced = sync_manager_exports(root, run_namespace)
         ok_resp = {
             "mode": "planner_stage",
             "status": rcpt["status"],

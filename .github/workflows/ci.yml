@@ -28,10 +28,13 @@ jobs:
           python -m build --no-isolation --sdist --wheel
       - name: Installed CLI smoke check
         run: |
-          python -m pip install dist/*.whl
+          python -m pip install --force-reinstall --no-deps dist/*.whl
           cd "$RUNNER_TEMP"
           manager-sensei capabilities --json
           MANAGER_SKILL_TEST_INSTALLED=1 python -I -m unittest discover -s "$GITHUB_WORKSPACE/tests" -p "test_skills_isolation.py" -v
+          for mode in standalone fixture; do
+            python -I -B "$GITHUB_WORKSPACE/tests/qualify_sensei_core_install.py" "$mode"
+          done
   native-pilot:
     name: ${{ matrix.control }}
     strategy:

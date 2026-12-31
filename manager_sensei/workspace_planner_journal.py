@@ -21,6 +21,7 @@ except ImportError:  # No cross-process directory fence on this platform.
     fcntl = None
 
 from .core import Refusal, canonical, require, sha
+from .outbound_privacy import require_export_clean
 
 JOURNAL = "planner-attempts.json"
 _SCHEMA = "sensei.manager.planner-attempts/1.0"
@@ -161,6 +162,11 @@ class PlannerAttemptJournal:
         budget.bytes_sent = sum(row["request_bytes"] for _, _, row in sent)
         budget.bytes_received = sum(row.get("response_bytes", 0) for _, _, row in sent)
         budget.attempts = [row["wire"] for _, _, row in sent if "wire" in row]
+        # A durable send marker can outlive a lost response. Retain its
+        # unsettled usage without fabricating wire evidence.
+        budget.restored_unsettled_provider_attempts = sum(
+            "provider_intent" in row and "wire" not in row for _, _, row in sent
+        )
 
     def _persist(self) -> None:
         _write(self.path, self.doc)
@@ -192,6 +198,8 @@ class PlannerAttemptJournal:
                 self.recovered.append({"stage": stage, "attempt": number, "state": state})
                 if state == "rejected":
                     raise Refusal(**saved["refusal"])
+                require_export_clean(saved["artifact"], destination="manager:planner-cache")
+                require_export_clean(saved["receipt"], destination="manager:planner-cache")
                 return copy.deepcopy(saved["artifact"]), copy.deepcopy(saved["receipt"]), {}
             require(state == "prepared", "planner_attempt_journal_invalid", "Unknown planner attempt state.", 3)
         entries[key] = {"state": "prepared"}
@@ -202,6 +210,9 @@ class PlannerAttemptJournal:
             # Each launch starts with a fresh marker. Only this launch's
             # response callback can attach wire evidence to it.
             entries[key] = {"state": "possibly_sent", "call_index": call_index, "request_bytes": request_bytes}
+            for name, binding in (("provider_intent", budget.dispatch_binding), ("checkpoint_intent", budget.evidence_binding)):
+                if binding is not None:
+                    entries[key][name] = copy.deepcopy(binding)
             self._persist()
             self.new_sends += 1
 
@@ -214,6 +225,9 @@ class PlannerAttemptJournal:
 
         def response_returned(evidence: dict) -> None:
             nonlocal response_seen
+            for name in ("provider_intent", "checkpoint_intent"):
+                require(evidence.get(name) == entries[key].get(name), "planner_attempt_journal_invalid",
+                        "The planner response does not match the durable intent.", 3)
             entries[key]["wire"] = evidence
             response_seen = (
                 evidence["finish_reason"] not in (

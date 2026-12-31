@@ -287,8 +287,11 @@ class PlannerBudget:
     attempts: list[dict[str, Any]] = field(default_factory=list, repr=False)
     optional_stage: bool = False
     restored_elapsed_seconds: float = field(default=0.0, repr=False)
+    restored_unsettled_provider_attempts: int = field(default=0, init=False, repr=False)
     before_dispatch: Callable[[int, int], Callable[[], None] | None] | None = field(default=None, repr=False)
     response_returned: Callable[[dict[str, Any]], None] | None = field(default=None, repr=False)
+    evidence_binding: dict[str, Any] | None = field(default=None, init=False, repr=False)
+    dispatch_binding: dict[str, Any] | None = field(default=None, init=False, repr=False)
 
     @property
     def total_bytes(self) -> int:
@@ -407,13 +410,32 @@ class PlannerBudget:
             return round(value, 4) if math.isfinite(value) else None
 
         elapsed = self.elapsed_seconds
-        active = sum(row["elapsed_seconds"] for row in self.attempts)
+        accounting_error = ("planner_attempt_journal_invalid", "Retained planner accounting is invalid.", 3)
+        require(all(isinstance(row, dict) and type(row.get("elapsed_seconds")) in (int, float)
+                    for row in self.attempts), *accounting_error)
         attempts = [dict(row) for row in self.attempts]
-        for row in attempts:
-            if not math.isfinite(row["elapsed_seconds"]):
-                row["elapsed_seconds"] = None
+        try:
+            active = sum(row["elapsed_seconds"] for row in attempts)
+            observed = seconds(active)
+            for row in attempts:
+                timing = row["elapsed_seconds"]
+                if math.isfinite(timing):
+                    require(timing >= 0, *accounting_error)
+                else:
+                    row["elapsed_seconds"] = None
+        except OverflowError:
+            raise Refusal(*accounting_error) from None
+        usage = {}
+        provider_attempts = [row for row in attempts if "provider_intent" in row]
+        if provider_attempts or self.restored_unsettled_provider_attempts or any("provider_usage" in row for row in attempts):
+            from .planner_provider import usage_totals
+
+            unsettled = self.restored_unsettled_provider_attempts + sum(
+                "provider_usage" not in row for row in provider_attempts
+            )
+            usage = {"provider_usage": {**usage_totals(attempts), "unsettled": unsettled}}
         return {
-            **self.explain(),
+            **self.explain(), **usage,
             "calls_used": self.calls_used,
             "attempts": attempts,
             "remaining_calls": self.max_calls - self.calls_used,
@@ -424,8 +446,8 @@ class PlannerBudget:
             "remaining_seconds": seconds(self.remaining_seconds),
             "restored_wall_seconds": seconds(self.restored_elapsed_seconds),
             "elapsed_seconds": seconds(elapsed),
-            "observed_call_seconds": seconds(active),
-            "other_wall_seconds": seconds(max(0.0, elapsed - active)) if math.isfinite(active) else None,
+            "observed_call_seconds": observed,
+            "other_wall_seconds": seconds(max(0.0, elapsed - active)) if observed is not None else None,
         }
 
 

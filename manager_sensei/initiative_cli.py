@@ -23,6 +23,7 @@ from .initiative_schema import (
     validate_initiative_plan,
 )
 from .initiative_store import InitiativeJournal, check_journal_path
+from .outbound_privacy import require_export_clean
 
 
 def _add_common_flags(cmd: argparse.ArgumentParser) -> None:
@@ -58,6 +59,7 @@ def register_initiative_parser(sub) -> None:
         choices=("deterministic", "alternate", "model"),
         default="deterministic",
     )
+    p.add_argument("--impact-input", help="Require a verified local impact proposal before model planning.")
     p.add_argument("--planner-config", help="JSON config defining default/per-stage routes and budgets for --proposal-source model.")
     _add_planner_route_flags(p)
     p.add_argument("--persona-overlay", help="Optional path to a closed sensei.manager.persona-overlay/1 JSON file.")
@@ -70,6 +72,10 @@ def register_initiative_parser(sub) -> None:
     p.add_argument("--plan-receipt-out", help="Optional path to write the non-sensitive planner run receipt (created exclusively).")
     p.add_argument("--trusted-profiles")
     p.add_argument("--render-out")
+
+    p = init_sub.add_parser("impact", help="Preview scoped impact and selective story replanning offline.")
+    _add_common_flags(p)
+    p.add_argument("--input", required=True, help="Trusted impact input bundle JSON.")
 
     p = init_sub.add_parser("plan-explain", help="Explain the effective planning persona graph and routes without making model calls.")
     _add_common_flags(p)
@@ -197,6 +203,7 @@ def _protected_paths(*paths: str | Path | None) -> tuple[Path, ...]:
 def _maybe_render(render_out: str | None, content: str, protected: tuple[Path, ...]) -> None:
     if not render_out:
         return
+    require_export_clean(content, destination="manager:initiative-markdown")
     write_render_exclusive(render_out, content, protected_paths=protected)
 
 
@@ -270,6 +277,7 @@ def _cmd_plan(args) -> tuple[dict, int]:
     request = load(args.input)
     trusted_profiles = _load_optional(args.trusted_profiles)
     model_only_flags = (
+        args.impact_input,
         args.planner_config,
         args.persona_overlay,
         args.method_pack,
@@ -283,8 +291,10 @@ def _cmd_plan(args) -> tuple[dict, int]:
     if args.proposal_source == "model":
         from .core import canonical
         from .planner_contracts import PlannerDispatchHold, PlannerReceiptWriteError
+        from .planner_impact import impact_files
         from .planner_orchestrator import run_model_planner
 
+        impact = impact_files(args.impact_input) if args.impact_input else None
         planner_cfg = load(args.planner_config) if args.planner_config is not None else {}
         persona_methods = _load_optional(args.persona_methods)
         clarifications = _load_optional(args.clarifications)
@@ -299,6 +309,7 @@ def _cmd_plan(args) -> tuple[dict, int]:
             args.persona_methods,
             args.clarifications,
             args.prior_draft,
+            args.impact_input,
         )
 
         if args.plan_receipt_out and os.path.lexists(args.plan_receipt_out):
@@ -308,6 +319,7 @@ def _cmd_plan(args) -> tuple[dict, int]:
             if not args.plan_receipt_out:
                 return None
             try:
+                require_export_clean(receipt, destination="manager:planner-receipt")
                 write_render_exclusive(
                     args.plan_receipt_out, canonical(receipt).decode("utf-8") + "\n",
                     protected_paths=model_protected,
@@ -330,6 +342,7 @@ def _cmd_plan(args) -> tuple[dict, int]:
                 clarifications=clarifications,
                 prior_draft=prior_draft,
                 replan_changed_stages=bool(args.replan_changed_stages),
+                impact_input=impact,
             )
         except PlannerDispatchHold as exc:
             failure = write_receipt(exc.receipt)
@@ -339,6 +352,8 @@ def _cmd_plan(args) -> tuple[dict, int]:
         failure = write_receipt(result["receipt"])
         if failure is not None:
             raise PlannerReceiptWriteError(failure, result)
+        if result["receipt"]["status"] == "impact_hold":
+            return result, exit_code
         if result.get("valid") and isinstance(result.get("plan"), dict):
             summary = render_summary_markdown(result["plan"])
             result["summary_markdown"] = summary
@@ -354,6 +369,7 @@ def _cmd_plan(args) -> tuple[dict, int]:
                     args.clarifications,
                     args.prior_draft,
                     args.plan_receipt_out,
+                    args.impact_input,
                 ),
             )
         else:
@@ -362,7 +378,7 @@ def _cmd_plan(args) -> tuple[dict, int]:
     require(
         all(flag is None for flag in model_only_flags),
         "invalid_cli",
-        "Planner flags (--planner-config, --persona-overlay, --method-pack, --persona-methods, --clarifications, --prior-draft, --plan-receipt-out, --llm-*) require --proposal-source model.",
+        "Planner flags (--impact-input, --planner-config, --persona-overlay, --method-pack, --persona-methods, --clarifications, --prior-draft, --plan-receipt-out, --llm-*) require --proposal-source model.",
         2,
     )
     source = (
@@ -654,7 +670,13 @@ def _cmd_plan_explain(args) -> tuple[dict, int]:
     return result, 0
 
 
+def _cmd_impact(args) -> tuple[dict, int]:
+    from .planner_impact import preview_impact_files
+    return preview_impact_files(args.input)
+
+
 _DISPATCH = {
+    "impact": _cmd_impact,
     "plan": _cmd_plan,
     "plan-explain": _cmd_plan_explain,
     "validate": _cmd_validate,

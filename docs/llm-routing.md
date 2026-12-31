@@ -475,3 +475,40 @@ and one matching terminal JSON result at sequence 2. A counted synthetic
 process exercises four typed planning roles, zero-call replay and a model
 change that dispatches only the affected stage. Serving identity, token use
 and cost stay unknown because the fixture cannot attest them.
+
+### Optional provider capability confirmation
+
+An embedding host can select `manager_sensei.planner_provider.provider_integration`
+inside an explicit outbound privacy scope. Supply a local `ProviderCapabilities`
+implementation and an `authorize(RouteRequest)` callback. Supply the SHA-256
+identities of the task and policy. The adapter confirms the closed
+`sensei.manager.provider-resolution/1` request by returning its digest, or
+refuses the whole request. The request identifies the selected provider, model,
+adapter, origin, endpoint profile, effective options, provenance and required
+capabilities. It carries no credential values. Manager rechecks the exact
+route and authorization at its own transport boundary.
+
+The planner budget still owns the call and byte limits. The workspace attempt
+journal durably records the sanitized request and route digests before it
+permits a send. Each intent authorizes one transmission. An adapter refusal
+before I/O releases the attempt. A missing acknowledgement retains the
+uncertain attempt in the original journal. A product-managed repair after
+a settled response uses a fresh intent and receives a separate usage receipt.
+Use the recorded policy and task identities on resume. To disable the adapter
+for new tasks, start them outside the provider integration scope.
+
+Usage receipts retain inclusive input, output and total tokens. Cached input
+and reasoning units are overlapping subsets. A derived total is labeled
+estimated. A provider-reported USD amount is retained as a decimal string.
+Hosts can supply a versioned `Price` for a separate local estimate when the
+measured token data supports it. Unknown provider cost stays unknown.
+`usage_totals` deduplicates identical occurrence receipts and refuses
+conflicting copies. It returns `reported_cost_usd` only when at least one
+receipt has usage and every counted receipt has a provider-reported cost.
+Otherwise the total is null, even if individual receipts have known costs.
+Use `unknown_cost_receipts` to identify a partial set. Keep local estimates
+separate from reported charges.
+
+The adapter supports Manager's screened planner HTTP
+routes and the bounded Gemini fixture. Live Gemini admission and opaque
+native routes require separate qualification.

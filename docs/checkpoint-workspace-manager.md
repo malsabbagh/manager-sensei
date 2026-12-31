@@ -175,3 +175,50 @@ promotions. Check the native journal and refresh the export after
 reconciliation. Do not dispatch the work again based on an old checkpoint.
 If post-resume sync returns issues or holds the writer, `workspace resume`
 returns `next_safe_action: "hold"` and exit 3 rather than recommending replay.
+
+### Bind required planner evidence
+
+An embedding host can scope a planner or planner workspace resume with
+`manager_sensei.planner_evidence.planner_evidence(load_snapshot, load_grant,
+selection=...)` inside an explicit outbound privacy scope. The first loader
+returns immutable snapshot bytes. The second returns the current native grant
+and its local checkout map. The selection is the trusted local input accepted
+by `initiative impact`. Supply the loaders again on restart.
+
+Manager independently verifies the current grant and exact Git objects and
+binds the verified projection to the snapshot, selection, scope, policy and
+repository-vector digests. The native attempt record binds those inputs, the
+stage role and the sanitized request before dispatch. A recorded attempt or
+draft reuses the frozen projection after checking the original evidence.
+The workspace v1 contracts retain their existing closed schemas. Source text,
+privacy mappings and checkout locators are outside the exported binding.
+
+Evict derived indexes separately from immutable snapshots and Manager's native
+records. Preserve those records and use the original grants on recovery.
+A changed grant, a damaged snapshot or an unsettled attempt holds. Terminal
+replay of the scoped workspace is read-only. To roll back, start new jobs
+outside the scope and keep the compatible reader for existing jobs. Purge
+disposable indexes independently of the stored evidence.
+
+### Offline wheel qualification
+
+Run `tests/qualify_sensei_core_install.py` from a temporary directory using the
+fresh install's interpreter with `-I -B`. Use the `standalone` and `fixture`
+modes in an environment containing Manager and its normal dependencies. Use
+`integrated` in a separate environment with explicitly supplied compatible
+local wheels. The integrated probe uses the installed task-bound privacy
+verifier, provider registry and cold/warm index. It calls Manager's installed
+CLI for the impact and workspace cases using a synthetic API opener. All
+socket operations are refused.
+
+In integrated mode the host evicts the Core index once between completing the
+workspace and replaying it. The fixture mode checks read-only terminal replay
+with no eviction. Both modes retain the snapshot and native workspace files.
+
+The probe emits revision-independent observations to stdout. Pin the
+executed Manager and optional Core source revisions and the exact installed
+wheel digests alongside those observations. Record the actual interpreter and
+platform and leave unobserved cross-product and provider cells unsupported.
+The retry controls count 27 → 9 (scope conflict), 9 → 3 (feasible), and 3 → 3
+(no change). Gateway follow-up work is advisory. The Manager probe does not
+qualify a live provider, native transport deployment, or another product.

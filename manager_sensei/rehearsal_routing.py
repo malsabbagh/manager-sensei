@@ -14,7 +14,9 @@ from .planner_contracts import (
     OPENAI_FIRST_PARTY_ENDPOINT, SUPPORTED_PROVIDERS, PlannerBudget, ResolvedStageRoute,
     validate_effective_route,
 )
-from .planner_transport import StageTransport, _build_request_body
+from .outbound_privacy import PrivacyRefusal, UnsentPrivacyRefusal, bind_wire, current_privacy, require_export_clean
+from .planner_provider import UnsentProviderRefusal
+from .planner_transport import StageTransport, _DeadlineBeforeSend, _build_request_body, compose_packet, prepare_wire
 from .privacy_sanitizer import SanitizerSession
 from .rehearsal_limits import ProviderBudget, feedback_coverage
 
@@ -172,6 +174,8 @@ def route_evidence(route: ResolvedStageRoute, tool: str) -> dict[str, Any]:
 
 def review_cli_route_args(route: ResolvedStageRoute) -> list[str]:
     """The args come from the Review namespace, not the Manager coder."""
+    if current_privacy() is not None:
+        raise PrivacyRefusal()
     args = ["--provider", route.provider, "--model", route.model]
     endpoint_suffix = "/chat/completions" if route.protocol == "openai" else "/api/chat"
     return args + ["--base-url", route.endpoint.removesuffix(endpoint_suffix)]
@@ -193,16 +197,24 @@ class RehearsalCoder:
         credential_name(route, review=False)
         self.route = route
         self.transport = transport
-        self.sanitizer = SanitizerSession()
+        self._privacy = current_privacy()
+        self.sanitizer = SanitizerSession.isolated() if self._privacy is not None else SanitizerSession()
+        if self._privacy is not None:
+            self._privacy.cleanup(lambda: self.sanitizer.clear())
         self.attempts: list[dict[str, Any]] = []
 
     def _packet(self, system_prompt: str, user_prompt: str, session: SanitizerSession) -> _CoderPacket:
+        if current_privacy() is not self._privacy:
+            raise PrivacyRefusal()
         # A size probe must not advance the task's session or a sibling probe.
         trial = deepcopy(session)
         packet, receipt = trial.sanitize_outbound_packet(
             system_prompt=system_prompt, method_guidance=None,
             envelope={"user_prompt": user_prompt}, call_path=self.route.stage,
         )
+        packet, receipt = compose_packet(packet, receipt, route=self.route)
+        if current_privacy() is not None and not isinstance(packet["envelope"].get("user_prompt"), str):
+            raise PrivacyRefusal()
         messages = [
             {"role": "system", "content": packet["system_prompt"]},
             {"role": "user", "content": packet["envelope"]["user_prompt"]},
@@ -215,7 +227,7 @@ class RehearsalCoder:
         *,
         system_prompt: str,
         user_prompt: str,
-        before_send: Callable[[], None],
+        before_send: Callable[[], Callable[[], None] | None],
         label: str,
         max_request_bytes: int | None = None,
         coverage: dict[str, Any] | None = None,
@@ -226,7 +238,7 @@ class RehearsalCoder:
         )
 
     def _dispatch(
-        self, packet: _CoderPacket, *, before_send: Callable[[], None], label: str,
+        self, packet: _CoderPacket, *, before_send: Callable[[], Callable[[], None] | None], label: str,
         max_request_bytes: int | None, coverage: dict[str, Any] | None,
     ) -> tuple[str, dict[str, Any]]:
         size, digest = packet.size, packet.digest
@@ -238,12 +250,29 @@ class RehearsalCoder:
             "request_sha256": digest, "request_bytes": size, "max_request_bytes": max_request_bytes,
             "max_response_bytes": MAX_BYTES, "coverage": coverage,
         }
-        before_send()
+        privacy = current_privacy()
+        if privacy is not self._privacy:
+            raise PrivacyRefusal()
+        if privacy is not None:
+            body = _build_request_body(self.route, packet.messages)
+            payload = canonical(body)
+            if len(payload) != size or sha(body) != digest:
+                raise PrivacyRefusal()
+            projection = prepare_wire(self.route, self.transport, payload)
+        else:
+            projection = None
+        cancel_unsent = before_send()
+        prior_session = self.sanitizer
         self.sanitizer = packet.session
         started = time.monotonic()
         self.attempts.append(evidence)
+        transport_returned = False
         try:
-            result = self.transport.call(self.route, packet.messages, max_response_bytes=MAX_BYTES)
+            if current_privacy() is not privacy or (privacy is not None and privacy.closed):
+                raise UnsentPrivacyRefusal()
+            with bind_wire(projection):
+                result = self.transport.call(self.route, packet.messages, max_response_bytes=MAX_BYTES)
+                transport_returned = True
             evidence.update(result.evidence())
             evidence["attempt_sha256"] = sha({
                 "route": route_evidence(self.route, "manager"), "label": label, "request": digest,
@@ -251,10 +280,19 @@ class RehearsalCoder:
                 "coverage": coverage, "max_request_bytes": max_request_bytes, "max_response_bytes": MAX_BYTES,
             })
             result.require_complete(self.route.stage)
+            require_export_clean({"response": result.text, "model": result.observed_model,
+                                  "provider": result.observed_provider}, destination="manager:rehearsal-response")
             require(time.monotonic() - started <= self.route.timeout_seconds, "budget_exceeded",
                     "Coder response arrived after the dispatch deadline.", 3)
         except Refusal as exc:
-            evidence.update(status="failed", error_code=exc.code, elapsed_ms=round((time.monotonic() - started) * 1000))
+            if not transport_returned and isinstance(exc, (_DeadlineBeforeSend, UnsentPrivacyRefusal, UnsentProviderRefusal)):
+                self.sanitizer = prior_session
+                self.attempts.pop()
+                if callable(cancel_unsent):
+                    cancel_unsent()
+            else:
+                evidence.update(status="failed", error_code=exc.code,
+                                elapsed_ms=round((time.monotonic() - started) * 1000))
             raise
         elapsed = time.monotonic() - started
         evidence.update({
@@ -341,10 +379,16 @@ class RehearsalCoder:
                 "pending_ids": all_feedback["ids"][start:], "dispatches": len(attempts),
             } if feedback else None
 
-        def charge(name: str) -> None:
+        def charge(name: str) -> Callable[[], None]:
             budget.consume("code", name)
             if budget.hold is not None:
                 budget.hold["dispatches"] += 1
+
+            def cancel_unsent() -> None:
+                budget.cancel_unsent_coder()
+                record_progress()
+
+            return cancel_unsent
 
         record_progress()
         for number in range(1, allowance + 1):
@@ -378,6 +422,7 @@ class RehearsalCoder:
                 error = str(exc)
                 meta.update(ok=False, error_sha256=sha(error))
                 continue
+            require_export_clean(files, destination="manager:rehearsal-files")
             meta["candidate_sha256"] = sha(files)
             if end < len(feedback):
                 previous, start, error = files, end, ""
