@@ -1,5 +1,6 @@
 from copy import deepcopy
 from pathlib import Path
+from subprocess import TimeoutExpired
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
@@ -10,6 +11,7 @@ import json
 import os
 
 from core_snapshot_fixtures import commit, documents, encode, fact, git, local_repo, repin
+from manager_sensei.architecture import git as read_git
 from manager_sensei.cli import main
 from manager_sensei.core_snapshot import SOURCE_READ_BUDGET_SECONDS, verify_snapshot
 
@@ -101,6 +103,40 @@ class CoreSnapshotTests(TestCase):
                 self.assertEqual(self.verify(), {"status": "incomplete", "reason": "source_time_budget"})
                 self.assertEqual(git_read.call_count, calls)
 
+    def test_git_subprocess_timeout_returns_redacted_source_hold(self):
+        timeout = TimeoutExpired(["git", "-C", self.roots["orchard"]], 30, stderr=b"fixture diagnostic")
+        with patch("manager_sensei.architecture.subprocess.run", side_effect=timeout) as run:
+            self.assertEqual(self.verify(), {"status": "incomplete", "reason": "local_source_unavailable"})
+        run.assert_called_once()
+
+    def test_blob_budgets_are_checked_before_content_reads(self):
+        first, second = self.snapshot["facts"]
+        sizes = [(Path(self.roots[row["repo"]]) / row["path"]).stat().st_size for row in (first, second)]
+        total_size = sum(sizes)
+        reads = [("-s", first["blob"]), ("blob", first["blob"]),
+                 ("-s", second["blob"]), ("blob", second["blob"])]
+        cases = [
+            ("per_blob", sizes[0] - 1, total_size, 1),
+            ("aggregate", max(sizes), total_size - 1, 3),
+            ("exact_limits", max(sizes), total_size, 4),
+        ]
+        for name, blob_limit, source_limit, cat_file_calls in cases:
+            with (
+                self.subTest(budget=name),
+                patch("manager_sensei.core_snapshot.MAX_BLOB_BYTES", blob_limit),
+                patch("manager_sensei.core_snapshot.MAX_SOURCE_BYTES", source_limit),
+                patch("manager_sensei.core_snapshot.git", wraps=read_git) as git_read,
+            ):
+                result = self.verify()
+                if name == "exact_limits":
+                    self.assertEqual(result["status"], "verified")
+                else:
+                    self.assertEqual(result, {"status": "incomplete", "reason": "source_budget"})
+                self.assertEqual(
+                    [call.args[2:] for call in git_read.call_args_list if call.args[1] == "cat-file"],
+                    reads[:cat_file_calls],
+                )
+
     def test_independent_source_proof_catches_resealed_false_claims(self):
         for field, value, reason in [
             ("blob", "1" * 40, "source_entry_mismatch"),
@@ -177,30 +213,31 @@ class CoreSnapshotTests(TestCase):
             self.assertNotIn(temp, output.getvalue())
 
     def test_cli_is_explicit_read_only_and_redacted(self):
-        with TemporaryDirectory() as temp:
-            paths = {}
-            for key, value in (("snapshot", self.snapshot), ("grant", self.grant), ("roots", self.roots)):
-                path = Path(temp) / (key + ".json")
-                path.write_bytes(encode(value))
-                paths[key] = path
-            argv = ["snapshot-preview"]
-            for key, path in paths.items():
-                argv.extend(("--" + key, str(path)))
-            for grant, status, exit_code in [
-                (self.grant, "verified", 0),
-                (self.grant | {"paths": {"orchard": [], "press": []}}, "denied", 3),
-                (None, "incomplete", 3),
-            ]:
-                with self.subTest(status=status):
-                    if grant is None:
-                        paths["grant"].unlink()
-                    else:
-                        paths["grant"].write_bytes(encode(grant))
-                    files_before = {p: p.read_bytes() for p in Path(temp).iterdir()}
-                    output = io.StringIO()
-                    with contextlib.redirect_stdout(output):
-                        self.assertEqual(main(argv), exit_code)
-                    self.assertEqual(json.loads(output.getvalue())["data"]["status"], status)
-                    for secret in ("orchard", "press", temp, "crush"):
-                        self.assertNotIn(secret, output.getvalue())
-                    self.assertEqual({p: p.read_bytes() for p in Path(temp).iterdir()}, files_before)
+        inputs = {"snapshot": encode(self.snapshot), "grant": encode(self.grant), "roots": encode(self.roots)}
+        denied = encode(self.grant | {"paths": {"orchard": [], "press": []}})
+        cases = [
+            ("verified", {}, "verified", None, 0),
+            ("denied", {"grant": denied}, "denied", "outside_grant", 3),
+            ("missing grant", {"grant": None}, "incomplete", "local_input_unavailable", 3),
+            ("malformed grant", {"grant": b'{"orchard":'}, "invalid", "malformed_input", 2),
+            ("malformed roots", {"roots": b'{"press":'}, "invalid", "malformed_input", 2),
+        ]
+        for name, overrides, status, reason, exit_code in cases:
+            with self.subTest(case=name), TemporaryDirectory() as temp:
+                argv = ["snapshot-preview"]
+                for key, content in (inputs | overrides).items():
+                    path = Path(temp) / (key + ".json")
+                    if content is not None:
+                        path.write_bytes(content)
+                    argv.extend(("--" + key, str(path)))
+                files_before = {p: p.read_bytes() for p in Path(temp).iterdir()}
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    self.assertEqual(main(argv), exit_code)
+                result = json.loads(output.getvalue())["data"]
+                self.assertEqual(result["status"], status)
+                if reason is not None:
+                    self.assertEqual(result, {"status": status, "reason": reason})
+                for secret in ("orchard", "press", temp, "crush", *self.roots.values()):
+                    self.assertNotIn(secret, output.getvalue())
+                self.assertEqual({p: p.read_bytes() for p in Path(temp).iterdir()}, files_before)
