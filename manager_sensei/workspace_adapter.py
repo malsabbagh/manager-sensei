@@ -1351,14 +1351,14 @@ def _recover_planner_projection(
     journal_evidence: dict | None = None,
 ) -> dict:
     """Rebuild a sealed projection only while the original planner writer holds the fence."""
-    require_saved_privacy(publication["draft"])
-    require_saved_provider(publication["draft"])
     require(
         publication["kind"] == _planner_projection_kind(
             publication["result"], publication["draft"], publication["receipt"], publication["exit_code"],
         ),
         "planner_revision_unsettled", "Sealed planner result and checkpoint kind disagree.", 3,
     )
+    require_saved_privacy(publication["draft"])
+    require_saved_provider(publication["draft"])
     restore_evidence(publication["draft"], journal_evidence, sealed=True)
     require_export_clean(publication["draft"], destination="manager:workspace-planner")
     require_export_clean(publication["receipt"], destination="manager:workspace-planner")
