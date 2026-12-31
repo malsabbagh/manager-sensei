@@ -130,10 +130,14 @@ access when granting inline evidence. Manager sends the bounded inline
 projection and does not fetch attachments.
 
 Start new standalone jobs outside the context to disable composition. Resume
-an opted-in planner with the same policy identity. Manager binds it in the
-existing workflow fingerprint and retains it in saved planner stage records.
-Closing the scope retires its in-memory mappings. Preserve the original
-journals and evidence for recovery.
+an opted-in planner with the same policy identity and current grant. Manager
+binds the policy identity in the workflow fingerprint and saved stage records.
+Projection treats unowned placeholder text as opaque input and reissues it
+with a task-local alias. Verification requires exact ownership by the current
+live scope, including for aliases in JSON keys or embedded in text. Alias
+mappings are never persisted. Closing the scope retires those aliases, so a
+fresh scope holds replay of any artifact that still contains one. The
+original settled attempt and its evidence remain available for native inspection.
 
 | Manager boundary | Treatment with the additional policy |
 | --- | --- |
@@ -145,9 +149,11 @@ journals and evidence for recovery.
 
 Native validation, approval requirements and usage limits still apply.
 Configuration errors, unknown filter state, unsupported channels and
-post-filter changes result in a local refusal. The diagnostic contains a
-fixed message. Receipts expose bounded counters and digests. Authentication
-material is carried in the selected transport's credential channel.
+post-filter changes result in a local refusal. A host denial during projection
+stops before Manager charges an attempt. The fixed diagnostic covers both
+policy denials and projection failures. Receipts expose bounded counters and
+digests. Authentication material is carried in the selected transport's
+credential channel.
 Manager preserves original private evidence for local verification. If a
 workspace operation would export a private original, use the private view
 or supply an approved clean input for a new run.
