@@ -159,6 +159,20 @@ class ImpactTests(TestCase):
         self.assertEqual(second["stories"]["pick"]["reasons"], ["unresolved_dependency"])
         self.assertNotIn("unknown.private", json.dumps(second))
 
+    def test_invalid_request_and_dependency_cycle_refuse_before_git(self):
+        first = story("pick", "orchard", "pick.py", predecessors=["label"])
+        second = story("label", "orchard", "label.py", predecessors=["pick"])
+        cases = (
+            evidence(self.roots, self.facts, [first, second]),
+            evidence(self.roots, self.facts, [story("pick", "orchard", "pick.py")]) | {"request": {}},
+        )
+        with patch("manager_sensei.core_snapshot.git") as git_read:
+            for inputs in cases:
+                with self.assertRaises(Refusal) as refused:
+                    plan_impact(**inputs)
+                self.assertEqual(refused.exception.code, "invalid_impact_input")
+            git_read.assert_not_called()
+
     def test_hidden_story_path_and_fabricated_adr_do_not_become_authority(self):
         denied = story("opaque", "never-granted", "excluded.py")
         report = plan_impact(**evidence(self.roots, self.facts, [denied]))

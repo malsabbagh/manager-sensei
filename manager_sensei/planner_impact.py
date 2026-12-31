@@ -240,16 +240,16 @@ def _conflicts(stories, ancestors, visible, views):
 
 def plan_impact(raw, *, grant, roots, request):
     """Verify the current snapshot and propose selective changes to pending work."""
+    stories, admitted = _request(request)
+    ancestors = _ancestry(stories, admitted)
     admission, snapshot = inspect_snapshot(raw, grant=grant, roots=roots)
     if snapshot is None:
         return {"schema": RESULT_SCHEMA, "status": "hold", "snapshot": admission}
-    stories, admitted = _request(request)
     if snapshot["policy_digest"] != sha(request["policies"]):
         return {"schema": RESULT_SCHEMA, "status": "hold", "reason": "impact_policy_mismatch"}
     primary = next((p for p in snapshot["repositories"] if p["id"] == request["subject"]["repo_id"]), None)
     if primary is None:
         return {"schema": RESULT_SCHEMA, "status": "hold", "reason": "primary_source_unavailable"}
-    ancestors = _ancestry(stories, admitted)
     index = _FactIndex(snapshot["facts"])
     views, visible = {}, set()
     for sid in sorted(stories.keys() - admitted):
