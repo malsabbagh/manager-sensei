@@ -11,13 +11,15 @@ import re
 import sys
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import urllib.request
 
 from manager_sensei import cli, initiative_cli, planner_cli_transport, planner_transport
 from manager_sensei.core import Refusal, canonical, sha
 from manager_sensei.journal_evolution import export_journal_archive
-from manager_sensei.outbound_privacy import PrivacyRefusal, current_privacy, outbound_privacy, require_export_clean
+from manager_sensei.outbound_privacy import (
+    PrivacyRefusal, UnsentPrivacyRefusal, current_privacy, outbound_privacy, require_export_clean,
+)
 from manager_sensei.planner_cli_profile import NativeCLIProfile, executable_digest
 from manager_sensei.planner_contracts import PlannerBudget, PlannerDispatchHold, ResolvedStageRoute, SUPPORTED_PROVIDERS
 from manager_sensei.planner_orchestrator import run_model_planner
@@ -27,6 +29,7 @@ from manager_sensei.rehearsal_routing import RehearsalCoder, review_cli_route_ar
 from manager_sensei.workspace_adapter import _recover_planner_projection, bind_manager_run, resume_manager_run
 from manager_sensei.workspace_contract import validate_checkpoint, validate_event
 from manager_sensei.workspace_planner_journal import JOURNAL
+from native_planner_fixture import NativePlannerFixtureCase
 from test_planner_orchestrator import CFG, _arch, _delivery, _pm_brief, _request
 
 EMAIL = "fixture-person@example.invalid"
@@ -135,7 +138,7 @@ def _invoke(route, transport, payload, *, budget=None):
     )
 
 
-class OutboundPrivacyTest(unittest.TestCase):
+class OutboundPrivacyTest(NativePlannerFixtureCase):
     def test_http_wire_native_parity_nested_split_linkage_and_original(self):
         payload = {"nested": [EMAIL, PHONE, KEY, PEM, {"account": PRIVATE_ID, "pieces": SPLIT}, CODE]}
         snapshot = canonical(payload)
@@ -202,12 +205,40 @@ class OutboundPrivacyTest(unittest.TestCase):
                 for packet in ({"notes": [foreign]}, {foreign: "key"}):
                     with self.subTest(alias=foreign), self.assertRaises(PrivacyRefusal):
                         require_export_clean(packet, destination="manager:fixture")
-            reissued = task.project({"notes": [previous, previous]}, destination=DESTINATION)
-            first, second = reissued.value["notes"]
-            self.assertTrue(reissued.changed)
-            self.assertEqual(first, second)
-            self.assertNotEqual(first, previous)
-            require_export_clean(reissued.value, destination="manager:fixture")
+            for source_alias in (legacy, previous):
+                with self.subTest(reissued=source_alias):
+                    reissued = task.project({"notes": [source_alias, source_alias]}, destination=DESTINATION)
+                    first, second = reissued.value["notes"]
+                    self.assertTrue(reissued.changed)
+                    self.assertEqual(first, second)
+                    self.assertNotEqual(first, source_alias)
+                    task.verify(reissued.value)
+                    require_export_clean(reissued.value, destination="manager:fixture")
+
+    def test_optional_export_verifier_and_required_planner_scope(self):
+        from manager_sensei.planner_evidence import EvidenceRefusal, planner_evidence
+        from manager_sensei.planner_provider import ProviderRefusal, provider_integration
+        from test_sensei_core_4 import LocalCapabilities
+
+        packet = {"note": PRIVATE_ID}
+        require_export_clean(packet, destination="manager:fixture")
+        with OfflinePrivacy().scope(), self.assertRaises(PrivacyRefusal):
+            require_export_clean(packet, destination="manager:fixture")
+
+        capabilities = LocalCapabilities()
+        load_snapshot = Mock(side_effect=AssertionError("snapshot read without an active privacy scope"))
+        load_grant = Mock(side_effect=AssertionError("grant read without an active privacy scope"))
+        with patch.object(planner_transport.urllib.request, "build_opener") as opener:
+            with provider_integration(
+                capabilities, policy_sha256="b" * 64, task_sha256="a" * 64, authorize=lambda request: True,
+            ), self.assertRaises(ProviderRefusal):
+                run_model_planner(_request(), planner_config=CFG)
+            with planner_evidence(load_snapshot, load_grant, selection={}), self.assertRaises(EvidenceRefusal):
+                run_model_planner(_request(), planner_config=CFG)
+        self.assertEqual(capabilities.requests, [])
+        load_snapshot.assert_not_called()
+        load_grant.assert_not_called()
+        opener.assert_not_called()
 
     def test_normal_planner_personas_and_repair_pass_the_guard(self):
         request = _request(examples=[PRIVATE_ID])
@@ -244,13 +275,6 @@ class OutboundPrivacyTest(unittest.TestCase):
         original = urllib.request.Request
         server = _HTTPDouble()
 
-        request = None
-
-        def capture(*args, **kwargs):
-            nonlocal request
-            request = original(*args, **kwargs)
-            return request
-
         with TemporaryDirectory() as directory:
             source = Path(directory) / "synthetic.txt"
             source.write_text(PRIVATE_ID)
@@ -259,6 +283,13 @@ class OutboundPrivacyTest(unittest.TestCase):
                 with self.subTest(faults=faults):
                     active = faults != "inaccessible"
                     budget = PlannerBudget()
+                    request = None
+                    original_bodies = []
+
+                    def capture(*args, **kwargs):
+                        nonlocal request
+                        request = original(*args, **kwargs)
+                        return request
 
                     def revoke(index, size):
                         nonlocal active
@@ -266,17 +297,25 @@ class OutboundPrivacyTest(unittest.TestCase):
 
                     if faults == "revoked":
                         budget.before_dispatch = revoke
+
                     def check_access(destination, paths):
                         if faults == "mutated" and request is not None:
+                            original_bodies.append(request.data)
                             request.data = b"changed after projection"
                         return active and paths == (str(source),)
 
-                    request = None
                     with patch.object(planner_transport.urllib.request, "build_opener", return_value=server), \
                             patch.object(planner_transport.urllib.request, "Request", capture), \
                             OfflinePrivacy().scope(check_access):
-                        with self.assertRaises(PrivacyRefusal):
+                        failure = PrivacyRefusal if faults == "inaccessible" else UnsentPrivacyRefusal
+                        with self.assertRaises(failure):
                             _invoke(_route(), planner_transport.HttpStageTransport(), payload, budget=budget)
+                    if faults == "mutated":
+                        self.assertIsNotNone(request)
+                        self.assertEqual(len(original_bodies), 1)
+                        self.assertIn(b'"messages"', original_bodies[0])
+                        self.assertNotIn(PRIVATE_ID.encode(), original_bodies[0])
+                        self.assertEqual(request.data, b"changed after projection")
                     self.assertEqual(budget.calls_used, 0)
                     self.assertEqual(source.read_text(), PRIVATE_ID)
             self.assertEqual(server.requests, [])
@@ -455,6 +494,8 @@ class OutboundPrivacyTest(unittest.TestCase):
                 with scoped(inputs, lambda: inputs["raw"]):
                     result = resume_manager_run(workspace, bound["run_namespace"], **opts)
                 self.assertEqual((result["calls_made"], len(server.requests)), (3, 3))
+                self.assertEqual({url for url, _, _ in server.requests}, {"http://127.0.0.1:11434/api/chat"})
+                self.assertTrue(all("Authorization" not in dict(headers) for _, _, headers in server.requests))
                 checkpoint_path = next(checkpoints.glob("*.checkpoint.json"))
                 with self.subTest(record="checkpoint"):
                     original = checkpoint_path.read_bytes()
@@ -503,10 +544,12 @@ else:
             route = _route(provider="gemini-cli", protocol="gemini-headless-json/1", endpoint="", cli_profile=profile)
             transport = planner_cli_transport.PlannerStageTransport(env={"GEMINI_CLI_API_KEY": "fixture-auth"})
             with OfflinePrivacy().scope():
-                output, receipt = _invoke(route, transport, {"source": f"{CODE}\n# {EMAIL}"})
-                self.assertNotIn(PRIVATE_ID.encode(), observed.read_bytes())
-                self.assertNotIn(EMAIL.encode(), observed.read_bytes())
-                self.assertEqual(receipt["request_sha256"], sha256(observed.read_bytes()).hexdigest())
+                output, receipt = _invoke(route, transport, {"source": f"{CODE}\n# {EMAIL}\n# {PRIVATE_ID}"})
+                stdin = observed.read_bytes()
+                self.assertNotIn(PRIVATE_ID.encode(), stdin)
+                self.assertNotIn(EMAIL.encode(), stdin)
+                self.assertIn(b"# <fixture-a>", stdin)
+                self.assertEqual(receipt["request_sha256"], sha256(stdin).hexdigest())
                 self.assertEqual(output, {})
                 self.assertTrue(receipt["process_cleanup_confirmed"])
                 for denied in (replace(profile, live_admission="held"), replace(profile, provider="codex")):
