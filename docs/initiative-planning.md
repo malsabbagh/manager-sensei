@@ -258,6 +258,10 @@ from misinterpreting coordinator tables or mutating initiative state.
 
 ## Opt-in live three-persona model planner (`--proposal-source model`)
 
+Hosts can require an additional local privacy policy by calling the CLI in
+an [outbound privacy scope](privacy-sanitization.md#require-an-additional-local-privacy-backend).
+Use the original policy identity when resuming a scoped draft or attempt.
+
 Alongside the offline `deterministic`, `alternate`, and `--mapping` paths,
 ManagerSensei supports opt-in model-driven planning. Its default recipe
 has three stages.

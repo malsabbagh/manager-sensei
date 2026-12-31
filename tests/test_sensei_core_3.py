@@ -1,0 +1,423 @@
+"""Offline evidence at the actual Manager HTTP, child-process and export boundaries."""
+from __future__ import annotations
+
+from contextlib import contextmanager, redirect_stdout
+from dataclasses import replace
+from hashlib import sha256
+from io import BytesIO, StringIO
+import json
+from pathlib import Path
+import re
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+import urllib.request
+
+from manager_sensei import cli, initiative_cli, planner_cli_transport, planner_transport
+from manager_sensei.core import Refusal, canonical, sha
+from manager_sensei.journal_evolution import export_journal_archive
+from manager_sensei.outbound_privacy import PrivacyRefusal, current_privacy, outbound_privacy
+from manager_sensei.planner_cli_profile import NativeCLIProfile, executable_digest
+from manager_sensei.planner_contracts import PlannerBudget, PlannerDispatchHold, ResolvedStageRoute, SUPPORTED_PROVIDERS
+from manager_sensei.planner_orchestrator import run_model_planner
+from manager_sensei.privacy_sanitizer import SanitizerSession
+from manager_sensei.rehearsal_limits import ProviderBudget
+from manager_sensei.rehearsal_routing import RehearsalCoder, review_cli_route_args
+from manager_sensei.workspace_adapter import bind_manager_run
+from test_planner_orchestrator import CFG, _arch, _delivery, _pm_brief, _request
+
+EMAIL = "fixture-person@example.invalid"
+PHONE = "+1 202-555-0123"
+KEY = "ghp_" + "FixtureOnly0123456789ABCDEF"
+PEM = "-----BEGIN PRIVATE KEY-----\nsynthetic-material\n-----END PRIVATE KEY-----"
+PRIVATE_ID = "fixture-account-8293"
+SPLIT = ["fixture-fragment-", "tail-2197"]
+CANARIES = (EMAIL, PHONE, KEY, "synthetic-material", PRIVATE_ID, *SPLIT)
+CODE = "def total(items):\n    return sum(items)"
+POLICY = object()
+DESTINATION = "https://provider.example.invalid/chat/completions"
+
+
+class OfflinePrivacy:
+    """Original synthetic recognizer. It tests composition, including split JSON values."""
+
+    def __init__(self, namespace="a", *, behavior=None):
+        self.namespace = namespace
+        self.behavior = behavior
+        self.calls = []
+        self.closed = False
+
+    @contextmanager
+    def session(self):
+        try:
+            yield self
+        finally:
+            self.closed = True
+
+    def sanitize(self, packet, *, native_action):
+        if native_action != "continue":
+            raise AssertionError("Native actions must stay authoritative.")
+        if self.behavior == "error":
+            raise RuntimeError(PRIVATE_ID)
+        if self.behavior == "opaque":
+            return {"wire": b"opaque"}
+        return self._replace(packet)
+
+    def _replace(self, value):
+        placeholder = f"<fixture-{self.namespace}>"
+        if value == SPLIT:
+            return [placeholder, placeholder]
+        if isinstance(value, dict):
+            return {key: self._replace(child) for key, child in value.items()}
+        if isinstance(value, list):
+            return [self._replace(child) for child in value]
+        if isinstance(value, str):
+            if self.behavior == "expand" and PRIVATE_ID in value:
+                return value.replace(PRIVATE_ID, "x" * 4096)
+            return value.replace(PRIVATE_ID, placeholder)
+        return value
+
+    def require_clean(self, packet, *, policy, native_action):
+        if policy is not POLICY or native_action != "continue":
+            raise AssertionError("Missing explicit policy or native action.")
+        self.calls.append(type(packet).__name__)
+        raw = canonical(packet).decode()
+        if any(value in raw for value in CANARIES):
+            raise RuntimeError(PRIVATE_ID)
+        if self.behavior == "mutating_verifier" and isinstance(packet, dict) and "headers" in packet:
+            packet["headers"]["Accept"] = PRIVATE_ID
+
+    def scope(self, check_access=lambda destination, paths: True, *, binding="a"):
+        return outbound_privacy(self.session, require_clean=self.require_clean, policy_sha256=binding * 64,
+                                policy=POLICY, check_access=check_access)
+
+
+class _HTTPDouble:
+    def __init__(self, *replies):
+        self.requests = []
+        self.replies = iter(replies)
+
+    def open(self, request, *, timeout):
+        self.requests.append((request.full_url, request.data, request.header_items()))
+        message = {"content": canonical(next(self.replies)).decode()}
+        if request.full_url.endswith("/api/chat"):
+            return BytesIO(canonical({"model": "synthetic-model", "done": True,
+                                      "done_reason": "stop", "message": message}))
+        return BytesIO(canonical({"model": "synthetic-model", "choices": [{
+            "finish_reason": "stop", "message": message,
+        }]}))
+
+
+def _route(**values):
+    defaults = dict(stage="product", provider="openai-compatible", protocol="openai", model="synthetic-model",
+                    endpoint=DESTINATION, api_key_env="FIXTURE_MODEL_KEY", timeout_seconds=5, overridden=False)
+    return ResolvedStageRoute(**(defaults | values))
+
+
+def _envelope(payload):
+    return {"subject": {"repo": "example/project", "base": "a" * 40, "head": None},
+            "upstream": [], "stage": "product", "request_digest": sha(payload), "payload": payload}
+
+
+def _invoke(route, transport, payload, *, budget=None):
+    task = current_privacy()
+    return planner_transport.invoke_stage_call(
+        stage=route.stage, route=route, transport=transport, budget=budget or PlannerBudget(),
+        sanitizer=task.native if task is not None else SanitizerSession(), system_prompt=f"Plan carefully. {PRIVATE_ID}",
+        prompt_version="fixture-1", envelope=_envelope(payload), projected_fields=list(payload),
+        projected_fields_digest=sha(payload), operation_id="synthetic-operation", input_schema="input",
+        output_schema="output",
+    )
+
+
+class OutboundPrivacyTest(unittest.TestCase):
+    def test_http_wire_native_parity_nested_split_linkage_and_original(self):
+        payload = {"nested": [EMAIL, PHONE, KEY, PEM, {"account": PRIVATE_ID, "pieces": SPLIT}, CODE]}
+        snapshot = canonical(payload)
+        wires = []
+        for namespace in ("first", "second"):
+            policy = OfflinePrivacy(namespace)
+            server = _HTTPDouble({"accepted": True}, {"accepted": True})
+            auth = "synthetic-auth-header-only"
+            with patch.object(planner_transport.urllib.request, "build_opener", return_value=server), policy.scope():
+                for _ in range(2):
+                    output, receipt = _invoke(_route(), planner_transport.HttpStageTransport(
+                        env={"FIXTURE_MODEL_KEY": auth}), payload)
+                    self.assertEqual(output, {"accepted": True})
+                    self.assertTrue(receipt["sanitizer"]["outbound_privacy"]["changed"])
+                    _, wire, headers = server.requests[-1]
+                    self.assertEqual(dict(headers)["Authorization"], f"Bearer {auth}")
+                    self.assertNotIn(auth.encode(), wire)
+                    self.assertEqual((receipt["request_bytes"], receipt["request_sha256"]),
+                                     (len(wire), sha256(wire).hexdigest()))
+                    self.assertTrue(all(canary.encode() not in wire for canary in CANARIES))
+                    self.assertTrue(all(canary.encode() not in canonical(receipt) for canary in CANARIES))
+                    messages = json.loads(wire)["messages"]
+                    nested = json.loads(messages[1]["content"])["envelope"]["payload"]["nested"]
+                    self.assertEqual(nested[-1], CODE)
+                    self.assertEqual(nested[-2]["pieces"], [nested[-2]["account"]] * 2)
+                    self.assertIn(nested[-2]["account"], messages[0]["content"])
+            self.assertTrue(policy.closed)
+            self.assertEqual(server.requests[0][1], server.requests[1][1])
+            self.assertEqual(server.requests[0][1].count(f"<fixture-{namespace}>".encode()), 4)
+            wires.append(server.requests[0][1])
+        self.assertNotEqual(*wires)
+        labels = [re.search(rb"<REDACTED_EMAIL_[A-Z0-9_]+>", wire) for wire in wires]
+        self.assertTrue(all(labels))
+        self.assertNotEqual(labels[0].group(), labels[1].group())
+        self.assertEqual(canonical(payload), snapshot)
+
+    def test_normal_planner_personas_and_repair_pass_the_guard(self):
+        request = _request(examples=[PRIVATE_ID])
+        product = _pm_brief(request)
+        architect = _arch(request, product)
+        delivery = _delivery(request, architect)
+        server = _HTTPDouble({}, product, architect, delivery)
+        with patch.object(planner_transport.urllib.request, "build_opener", return_value=server), OfflinePrivacy().scope():
+            result, code = run_model_planner(request, planner_config=CFG, transport=planner_transport.HttpStageTransport())
+        self.assertEqual(code, 0, result.get("diagnostics"))
+        self.assertEqual(len(server.requests), 4)
+        self.assertTrue(all(PRIVATE_ID.encode() not in body for _, body, _ in server.requests))
+        self.assertIn(b"repair_diagnostics", server.requests[1][1])
+
+    def test_refusals_leave_no_http_send_or_budget_charge(self):
+        for mode, code in (("error", "outbound_privacy_refused"), ("opaque", "outbound_privacy_refused"),
+                           ("expand", "budget_exceeded"), ("mutating_verifier", "outbound_privacy_refused")):
+            with self.subTest(mode=mode):
+                budget = PlannerBudget(max_request_bytes=2048)
+                server = _HTTPDouble()
+                output = StringIO()
+                with patch.object(planner_transport.urllib.request, "build_opener", return_value=server), \
+                        OfflinePrivacy(behavior=mode).scope(), redirect_stdout(output):
+                    with self.assertRaises(Refusal) as caught:
+                        _invoke(_route(), planner_transport.HttpStageTransport(), {"imported_task": PRIVATE_ID},
+                                budget=budget)
+                    print(caught.exception)
+                self.assertEqual(caught.exception.code, code)
+                self.assertNotIn(PRIVATE_ID, output.getvalue())
+                self.assertEqual((budget.calls_used, budget.attempts, server.requests), (0, [], []))
+
+    def test_grant_revocation_inaccessible_evidence_and_http_mutation_are_unsent(self):
+        original = urllib.request.Request
+        server = _HTTPDouble()
+
+        request = None
+
+        def capture(*args, **kwargs):
+            nonlocal request
+            request = original(*args, **kwargs)
+            return request
+
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / "synthetic.txt"
+            source.write_text(PRIVATE_ID)
+            payload = {"pinned_evidence": [{"path": str(source), "excerpt": source.read_text()}]}
+            for faults in ("inaccessible", "revoked", "mutated"):
+                with self.subTest(faults=faults):
+                    active = faults != "inaccessible"
+                    budget = PlannerBudget()
+
+                    def revoke(index, size):
+                        nonlocal active
+                        active = False
+
+                    if faults == "revoked":
+                        budget.before_dispatch = revoke
+                    def check_access(destination, paths):
+                        if faults == "mutated" and request is not None:
+                            request.data = b"changed after projection"
+                        return active and paths == (str(source),)
+
+                    request = None
+                    with patch.object(planner_transport.urllib.request, "build_opener", return_value=server), \
+                            patch.object(planner_transport.urllib.request, "Request", capture), \
+                            OfflinePrivacy().scope(check_access):
+                        with self.assertRaises(PrivacyRefusal):
+                            _invoke(_route(), planner_transport.HttpStageTransport(), payload, budget=budget)
+                    self.assertEqual(budget.calls_used, 0)
+                    self.assertEqual(source.read_text(), PRIVATE_ID)
+            self.assertEqual(server.requests, [])
+
+    def test_closed_http_wire_rejects_implicit_tools_and_opaque_attachments(self):
+        server = _HTTPDouble()
+        original_body = planner_transport._build_request_body
+
+        def add_tools(route, messages):
+            return {**original_body(route, messages), "tools": [{"type": "function"}]}
+
+        with patch.object(planner_transport.urllib.request, "build_opener", return_value=server), OfflinePrivacy().scope():
+            with patch.object(planner_transport, "_build_request_body", add_tools):
+                with self.assertRaises(PrivacyRefusal):
+                    _invoke(_route(), planner_transport.HttpStageTransport(), {})
+            with self.assertRaises(PrivacyRefusal):
+                _invoke(_route(), planner_transport.HttpStageTransport(), {"attachments": ["fixture.bin"]})
+        self.assertEqual(server.requests, [])
+
+    def test_saved_planner_stages_bind_their_privacy_policy(self):
+        request = _request()
+        product = _pm_brief(request)
+        architect = _arch(request, product)
+        delivery = _delivery(request, architect)
+        server = _HTTPDouble(product, architect, delivery)
+        transport = planner_transport.HttpStageTransport()
+        with patch.object(planner_transport.urllib.request, "build_opener", return_value=server):
+            with OfflinePrivacy().scope():
+                result, code = run_model_planner(request, planner_config=CFG, transport=transport)
+                self.assertEqual(code, 0)
+            with self.assertRaises(Refusal) as unconfigured:
+                run_model_planner(request, planner_config=CFG, transport=transport, prior_draft=result["draft"])
+            self.assertEqual(unconfigured.exception.code, "outbound_privacy_refused")
+            with OfflinePrivacy().scope(binding="b"):
+                with self.assertRaises(Refusal) as changed_policy:
+                    run_model_planner(request, planner_config=CFG, transport=transport, prior_draft=result["draft"])
+            self.assertEqual(changed_policy.exception.code, "outbound_privacy_refused")
+            with OfflinePrivacy().scope():
+                replay, code = run_model_planner(request, planner_config=CFG, transport=transport,
+                                                 prior_draft=result["draft"])
+                self.assertEqual((code, replay["receipt"]["calls_made"]), (0, 0))
+        self.assertEqual(len(server.requests), 3)
+
+    def test_response_privacy_failure_holds_without_repair(self):
+        server = _HTTPDouble({"response": PRIVATE_ID})
+        with patch.object(planner_transport.urllib.request, "build_opener", return_value=server), OfflinePrivacy().scope():
+            with self.assertRaises(PlannerDispatchHold) as failure:
+                run_model_planner(_request(), planner_config=CFG, transport=planner_transport.HttpStageTransport())
+        self.assertEqual(failure.exception.code, "outbound_privacy_refused")
+        self.assertNotIn(PRIVATE_ID, canonical(failure.exception.receipt).decode())
+        self.assertEqual(len(server.requests), 1)
+
+    def test_provider_credential_is_never_prompt_data_or_an_exported_response(self):
+        credential = "opaque-fixture-authorization"
+        transport = planner_transport.HttpStageTransport(env={"FIXTURE_MODEL_KEY": credential})
+        server = _HTTPDouble({"echo": credential})
+        with patch.object(planner_transport.urllib.request, "build_opener", return_value=server), OfflinePrivacy().scope():
+            with self.assertRaises(PrivacyRefusal):
+                _invoke(_route(), transport, {"imported_task": credential})
+            self.assertEqual(server.requests, [])
+            budget = PlannerBudget()
+            with self.assertRaises(PrivacyRefusal) as reflected:
+                _invoke(_route(), transport, {}, budget=budget)
+            self.assertNotIn(credential, str(reflected.exception))
+            self.assertEqual((len(server.requests), budget.calls_used), (1, 1))
+
+    def test_rehearsal_coder_and_opaque_peer(self):
+        spec = SUPPORTED_PROVIDERS["openai-compatible"]
+        from manager_sensei.planner_contracts import OPENAI_FIRST_PARTY_ENDPOINT
+        route = _route(stage="stage2-coder", api_key_env=spec["default_api_key_env"],
+                       endpoint=OPENAI_FIRST_PARTY_ENDPOINT)
+        server = _HTTPDouble({"files": {}})
+        with patch.object(planner_transport.urllib.request, "build_opener", return_value=server), OfflinePrivacy().scope():
+            coder = RehearsalCoder(route, planner_transport.HttpStageTransport(env={}))
+            coder.call(system_prompt="Plan a patch", user_prompt=f"{PRIVATE_ID} {KEY}", before_send=lambda: None,
+                       label="synthetic")
+            with self.assertRaises(PrivacyRefusal):
+                review_cli_route_args(route)
+        self.assertEqual(len(server.requests), 1)
+        self.assertNotIn(PRIVATE_ID.encode(), server.requests[0][1])
+        self.assertNotIn(KEY.encode(), server.requests[0][1])
+
+    def test_rehearsal_rolls_back_the_coder_charge_on_a_final_refusal(self):
+        from manager_sensei.planner_contracts import OPENAI_FIRST_PARTY_ENDPOINT
+
+        route = _route(stage="stage2-coder", endpoint=OPENAI_FIRST_PARTY_ENDPOINT,
+                       api_key_env=SUPPORTED_PROVIDERS["openai-compatible"]["default_api_key_env"])
+        server = _HTTPDouble()
+        budget = ProviderBudget()
+        policy = OfflinePrivacy(behavior="mutating_verifier")
+        with patch.object(planner_transport.urllib.request, "build_opener", return_value=server), policy.scope():
+            coder = RehearsalCoder(route, planner_transport.HttpStageTransport(env={}))
+            with self.assertRaises(PrivacyRefusal):
+                coder.generate_files(label="synthetic", feedback=["Fixture feedback"], budget=budget, default_retries=1,
+                                     render=lambda feedback, previous: ("Plan a patch", PRIVATE_ID), decode=json.loads)
+        self.assertEqual((budget.used, budget.hold["dispatches"], coder.attempts, server.requests), (0, 0, [], []))
+
+    def test_shared_export_is_withheld_and_private_source_is_untouched(self):
+        with TemporaryDirectory() as directory, OfflinePrivacy().scope():
+            original = Path(directory) / "original.json"
+            target = Path(directory) / "story.md"
+            original.write_bytes(canonical({"private": PRIVATE_ID}))
+            with self.assertRaises(PrivacyRefusal):
+                initiative_cli._maybe_render(str(target), f"# Story\n{PRIVATE_ID}", (original,))
+            self.assertFalse(target.exists())
+            initiative_cli._maybe_render(str(target), "# Story\nSynthetic", (original,))
+            self.assertEqual(target.read_text(), "# Story\nSynthetic")
+            output = StringIO()
+            with patch.object(cli, "execute", return_value=({"story": PRIVATE_ID}, 0)), redirect_stdout(output):
+                self.assertEqual(cli.main(["report", "--db", str(original)]), 3)
+            logged = json.loads(output.getvalue())
+            self.assertEqual(logged["error"]["code"], "outbound_privacy_refused")
+            self.assertNotIn(PRIVATE_ID, output.getvalue())
+            self.assertEqual(original.read_bytes(), canonical({"private": PRIVATE_ID}))
+
+    def test_workspace_story_and_opaque_archive_never_write_private_originals(self):
+        with TemporaryDirectory() as directory, OfflinePrivacy().scope():
+            root = Path(directory)
+            workspace = root / "workspace"
+            native = root / "local.sqlite"
+            archive = root / "archive"
+            native.write_bytes(PRIVATE_ID.encode())
+            with self.assertRaises(PrivacyRefusal):
+                bind_manager_run(workspace, repository_id="example/project", native_run_id="fixture",
+                                 story_snapshots=[{"title": PRIVATE_ID, "payload": {"body": "synthetic"}}])
+            with self.assertRaises(PrivacyRefusal):
+                export_journal_archive(native, archive, archive_id="fixture")
+            self.assertFalse(workspace.exists())
+            self.assertFalse(archive.exists())
+            self.assertEqual(native.read_bytes(), PRIVATE_ID.encode())
+
+    def test_native_fixture_reads_sanitized_stdin_and_held_routes_stay_closed(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            program = root / "planner-fixture"
+            observed = root / "stdin"
+            response = canonical({
+                "session_id": "fixture", "response": "{}",
+                "stats": {"models": {"synthetic-model": {"api": {"totalRequests": 1, "totalErrors": 0}}},
+                          "tools": {"totalCalls": 0}},
+            }).decode()
+            program.write_text(f"""#!{sys.executable}
+import pathlib, sys
+if sys.argv[1:] == ["--version"]:
+    print("1.2.3")
+else:
+    pathlib.Path({str(observed)!r}).write_bytes(sys.stdin.buffer.read())
+    print({response!r})
+""")
+            program.chmod(0o700)
+            profile = NativeCLIProfile(program, executable_digest(program), "1.2.3", None, None, provider="gemini-cli")
+            route = _route(provider="gemini-cli", protocol="gemini-headless-json/1", endpoint="", cli_profile=profile)
+            transport = planner_cli_transport.PlannerStageTransport(env={"GEMINI_CLI_API_KEY": "fixture-auth"})
+            with OfflinePrivacy().scope():
+                output, receipt = _invoke(route, transport, {"source": f"{CODE}\n# {EMAIL}"})
+                self.assertNotIn(PRIVATE_ID.encode(), observed.read_bytes())
+                self.assertNotIn(EMAIL.encode(), observed.read_bytes())
+                self.assertEqual(receipt["request_sha256"], sha256(observed.read_bytes()).hexdigest())
+                self.assertEqual(output, {})
+                self.assertTrue(receipt["process_cleanup_confirmed"])
+                for denied in (replace(profile, live_admission="held"), replace(profile, provider="codex")):
+                    observed.unlink(missing_ok=True)
+                    with patch.object(planner_cli_transport.subprocess, "Popen") as spawn:
+                        with self.assertRaises(PrivacyRefusal):
+                            _invoke(replace(route, provider=denied.provider, cli_profile=denied), transport, {})
+                        spawn.assert_not_called()
+                    self.assertFalse(observed.exists())
+
+            original_prepare = planner_cli_transport.prepare_gemini_home
+
+            def add_file(cwd, model):
+                original_prepare(cwd, model)
+                (cwd / "extra-context").write_text(PRIVATE_ID)
+
+            with patch.object(planner_cli_transport, "prepare_gemini_home", add_file), OfflinePrivacy().scope():
+                budget = PlannerBudget()
+                with patch.object(planner_cli_transport.subprocess, "Popen") as spawn:
+                    with self.assertRaises(PrivacyRefusal):
+                        _invoke(route, transport, {}, budget=budget)
+                    spawn.assert_not_called()
+                self.assertEqual(budget.calls_used, 0)
+                self.assertFalse(observed.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

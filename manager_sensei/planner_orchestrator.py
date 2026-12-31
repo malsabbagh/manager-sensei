@@ -76,6 +76,7 @@ from .planner_stages import (
 )
 from .planner_cli_transport import PlannerStageTransport
 from .planner_transport import StageTransport
+from .outbound_privacy import PRIVACY_REFUSAL, current_privacy, require_export_clean
 from .privacy_sanitizer import SanitizerSession
 from .workspace_planner_journal import PlannerAttemptJournal
 
@@ -1024,6 +1025,18 @@ def run_model_planner(
     pinned_evidence = project_pinned_evidence(pinned_evidence)
     routes = workflow.routes_map()
     budget = workflow.budget
+    privacy = current_privacy()
+    if privacy is not None and pinned_evidence:
+        privacy.access("manager:pinned-evidence", tuple(item["path"] for item in pinned_evidence))
+    if prior_draft is not None:
+        records = prior_draft.get("stages") if isinstance(prior_draft, dict) else None
+        saved_policies = {
+            record["outbound_privacy_sha256"] for record in (records or {}).values()
+            if isinstance(record, dict) and isinstance(record.get("outbound_privacy_sha256"), str)
+        } if isinstance(records, dict) else set()
+        if saved_policies and (privacy is None or saved_policies != {privacy.binding}):
+            raise Refusal(PRIVACY_REFUSAL, "The saved planner stages require their original privacy policy.", 3)
+        require_export_clean(prior_draft, destination="manager:planner-cache")
     if attempt_journal is not None:
         require("compile" not in workflow.stage_ids, "invalid_persona_graph",
                 "The planner workspace reserves 'compile' for deterministic compilation.", 3)
@@ -1041,6 +1054,7 @@ def run_model_planner(
             "pinned_evidence_sha256": sha(pinned_evidence),
             "non_repairable_refusals": sorted(_NON_REPAIRABLE_CODES),
             "non_skippable_advice_refusals": sorted(_OPTIONAL_ADVICE_NON_SKIPPABLE_CODES),
+            **({"outbound_privacy_sha256": privacy.binding} if privacy is not None else {}),
         }), budget)
     norm = _normalize_request(request, model_plan=True)
 
@@ -1068,7 +1082,7 @@ def run_model_planner(
     if not norm.get("oracle_sha256"):
         norm["oracle_sha256"] = sha({"oracle": norm.get("oracle_ref") or "initiative"})
 
-    sanitizer = SanitizerSession()
+    sanitizer = privacy.native if privacy is not None else SanitizerSession()
     active_transport: StageTransport = PlannerStageTransport(env=env) if transport is None else transport
     advice_stage_ids = tuple(st.stage_id for st in workflow.stages if st.kind == ADVICE_KIND)
     stage_decisions, untargeted_clarifications, has_clarifications = _prepare_stage_clarifications(
@@ -1098,6 +1112,7 @@ def run_model_planner(
             "route": st.route.public_summary(), "execution_sha256": st.route.execution_sha256(budget),
             "intake_limits_sha256": intake_limits_sha, "prompt_source": st.prompt_source,
             "prompt_version": st.prompt_version, "prompt_sha256": st.prompt_sha256,
+            **({"outbound_privacy_sha256": privacy.binding} if privacy is not None else {}),
         }
 
     def _matches_stage(st: ResolvedPersonaStage, prior: Any) -> bool:
@@ -1163,7 +1178,7 @@ def run_model_planner(
                 )
             except Refusal as exc:
                 last_exc = exc
-                if exc.code in _NON_REPAIRABLE_CODES or attempt > retries:
+                if exc.code == PRIVACY_REFUSAL or exc.code in _NON_REPAIRABLE_CODES or attempt > retries:
                     if attempt_journal is not None:
                         attempt_journal.assert_terminal_stage(stage)
                     if budget.calls_used:
@@ -1434,7 +1449,7 @@ def run_model_planner(
                     if adv_art["questions"]:
                         return _hold_for_clarification(sid, adv_art["questions"])
                 except Refusal as exc:
-                    if st.optional and exc.code not in _OPTIONAL_ADVICE_NON_SKIPPABLE_CODES:
+                    if st.optional and exc.code != PRIVACY_REFUSAL and exc.code not in _OPTIONAL_ADVICE_NON_SKIPPABLE_CODES:
                         rejected = attempt_journal.confirmed_rejections(sid) if attempt_journal else 0
                         stage_records[sid] = _stage_record(st, {
                             "status": "optional_skipped",

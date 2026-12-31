@@ -8,9 +8,8 @@ from .core import Refusal, canonical, parse
 from .planner_transport import TransportResponse
 
 
-def prepare_gemini_home(cwd: Path, model: str) -> None:
-    """Give one Manager-owned empty workspace an explicit normal trust record."""
-    settings_root = cwd / ".gemini"
+def gemini_home_files(cwd: Path, model: str) -> dict[str, bytes]:
+    """Describe the complete Manager-generated visibility for this turn."""
     failures = ("terminal", "transient", "not_found", "unknown")
     only_model = [{
         "model": model, "isLastResort": True, "maxAttempts": 1,
@@ -30,11 +29,17 @@ def prepare_gemini_home(cwd: Path, model: str) -> None:
         "billing": {"overageStrategy": "never"},
         "privacy": {"usageStatisticsEnabled": False},
     }
+    return {"settings.json": canonical(settings),
+            "trustedFolders.json": canonical({str(cwd): "TRUST_FOLDER"})}
+
+
+def prepare_gemini_home(cwd: Path, model: str) -> None:
+    """Give one Manager-owned empty workspace an explicit normal trust record."""
+    settings_root = cwd / ".gemini"
     try:
         settings_root.mkdir(exist_ok=False)
-        (settings_root / "settings.json").write_bytes(canonical(settings))
-        # Normal trust machinery: no --skip-trust, no rewriting a real user home.
-        (settings_root / "trustedFolders.json").write_bytes(canonical({str(cwd): "TRUST_FOLDER"}))
+        for name, data in gemini_home_files(cwd, model).items():
+            (settings_root / name).write_bytes(data)
     except OSError as exc:
         raise Refusal("provider_transport_error", "Could not prepare the Gemini CLI fixture workspace.", 3) from exc
 
