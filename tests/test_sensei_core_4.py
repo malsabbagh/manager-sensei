@@ -129,20 +129,29 @@ class RehearsalBoundaryTests(TestCase):
                 ))
                 coder = RehearsalCoder(self.route, planner_transport.HttpStageTransport(env={}))
                 original_sanitizer = coder.sanitizer
+                events = []
 
                 def before_send():
                     nonlocal revoked
                     budget.consume("code", "fixture")
+                    events.append("charge")
                     if change == "close_scope":
                         privacy_scope.close()
                     else:
                         revoked = True
-                    return budget.cancel_unsent_coder
+
+                    def refund():
+                        self.assertEqual(budget.used, 1)
+                        events.append("refund")
+                        budget.cancel_unsent_coder()
+
+                    return refund
 
                 with patch.object(planner_transport.urllib.request, "build_opener", return_value=server):
                     with self.assertRaises(UnsentPrivacyRefusal):
                         coder.call(system_prompt="Plan a patch", user_prompt="Synthetic input",
                                    before_send=before_send, label="fixture")
+                self.assertEqual(events, ["charge", "refund"])
                 self.assertEqual(server.sent, [])
                 self.assertEqual((budget.used, coder.attempts), (0, []))
                 self.assertIs(coder.sanitizer, original_sanitizer)
@@ -584,11 +593,13 @@ class ProviderIntegrationTests(TestCase):
         self.assertEqual(caught.exception.code, "planner_usage_conflict")
 
     def test_replayed_estimates_preserve_native_precision_and_range(self):
+        max_tokens = "9" * sys.int_info.default_max_str_digits
         for tokens, dollars, expected in (
             (1, "0.000000000000000001", "0.000000000000000000000001"),
             (1_000_001, "1000000", "1000001"),
+            (int(max_tokens), "1000000", max_tokens),
         ):
-            with self.subTest(expected=expected):
+            with self.subTest(estimate_digits=len(expected), rate=dollars):
                 rate = Decimal(dollars)
                 price = Price("openai-compatible", "synthetic-model", "c" * 64, rate, rate, rate)
                 server = HTTP(usage={"prompt_tokens": tokens, "completion_tokens": 0})
@@ -604,6 +615,18 @@ class ProviderIntegrationTests(TestCase):
                 total = usage_totals([receipt, replay])
                 self.assertEqual((total["receipts"], total["estimated_cost_usd"]), (1, expected))
                 self.assertIsNone(total["reported_cost_usd"])
+
+    def test_estimated_total_preserves_carry_and_fraction_across_retained_range(self):
+        integer_digits = sys.int_info.default_max_str_digits + 1
+        base = {"request_id": "a" * 64, "total_basis": "measured", "total_tokens": 70,
+                "cost_usd": None, "estimated_cost_usd": "9" * integer_digits + "." + "9" * 24}
+        tiny = {**base, "request_id": "b" * 64, "estimated_cost_usd": "0." + "0" * 23 + "2"}
+        reported = {**base, "request_id": "c" * 64, "cost_usd": "0.125", "estimated_cost_usd": None}
+        total = usage_totals([{"provider_usage": row} for row in (base, base, tiny, reported)])
+
+        self.assertEqual(total["receipts"], 3)
+        self.assertEqual(total["estimated_cost_usd"], "1" + "0" * integer_digits + "." + "0" * 23 + "1")
+        self.assertEqual((total["reported_cost_usd"], total["unknown_cost_receipts"]), (None, 2))
 
     def test_spawn_refusal_releases_and_uncertain_api_retains_native_attempt(self):
         with TemporaryDirectory() as directory:

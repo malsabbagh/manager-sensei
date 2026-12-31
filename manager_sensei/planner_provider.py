@@ -4,7 +4,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass
-from decimal import Decimal, InvalidOperation, localcontext
+from decimal import Context, Decimal, InvalidOperation, localcontext
 from hashlib import sha256
 from sys import int_info
 from threading import Lock
@@ -18,10 +18,12 @@ PROVIDER_REFUSAL = "planner_provider_refused"
 
 _REPORTED_COST_MAX = 1_000_000
 _REPORTED_COST_SCALE = 18
-# Per-million prices can add six places. At the maximum price, an estimate
-# is bounded by the sum of two JSON token counts.
+# Per-million prices can add six fractional places. At the maximum price,
+# the sum of two token counts can add one integer digit.
 _ESTIMATED_COST_SCALE = _REPORTED_COST_SCALE + 6
 _ESTIMATED_COST_INTEGER_DIGITS = int_info.default_max_str_digits + 1
+_ESTIMATED_COST_PRECISION = _ESTIMATED_COST_INTEGER_DIGITS + _ESTIMATED_COST_SCALE
+_ESTIMATE_TOKEN_LIMIT = 10 ** int_info.default_max_str_digits
 
 
 class ProviderRefusal(Refusal):
@@ -280,12 +282,12 @@ def usage_record(intent: _Intent, response) -> dict:
     price = intent.scope.prices.get((intent.request.provider, intent.request.model))
     estimated_cost = None
     if (cost is None and price is not None and prompt is not None and completion is not None
+            and max(prompt, completion) < _ESTIMATE_TOKEN_LIMIT
             and response.observed_model == intent.request.model
             and (cached is None or cached <= prompt)
             and (cached is not None or price.cached_input_usd == price.input_usd)):
         reuse = cached or 0
-        with localcontext() as ctx:
-            ctx.prec = 48
+        with localcontext(Context(prec=_ESTIMATED_COST_PRECISION)):
             amount = ((prompt - reuse) * price.input_usd + reuse * price.cached_input_usd
                       + completion * price.output_usd) / Decimal(1_000_000)
         # Reasoning tokens are a subset of billed output on this price schedule.
@@ -358,8 +360,9 @@ def usage_totals(receipts: list[dict]) -> dict:
     estimated = sum(row["total_tokens"] for row in rows if row["total_basis"] == "estimated")
     costs = [_retained_cost(row["cost_usd"]) for row in rows]
     unknown_cost = costs.count(None)
-    with localcontext() as ctx:
-        ctx.prec = 40
+    # Allow the integer carry from adding every distinct, bounded amount.
+    precision = _ESTIMATED_COST_PRECISION + len(str(len(rows)))
+    with localcontext(Context(prec=precision)):
         reported = sum((cost for cost in costs if cost is not None), Decimal(0))
         estimates = [_retained_cost(row["estimated_cost_usd"], estimate=True)
                      for row in rows if row["estimated_cost_usd"] is not None]
