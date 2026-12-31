@@ -2,16 +2,19 @@
 from contextlib import contextmanager
 from copy import deepcopy
 from hashlib import sha256
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 import json
+import os
 import urllib.error
 
 from core_snapshot_fixtures import fact, local_repo
 from native_planner_fixture import NativePlannerFixtureCase
 from manager_sensei import planner_transport
 from manager_sensei.core import Refusal
+from manager_sensei.planner_contracts import PlannerDispatchHold
 from manager_sensei.planner_evidence import EvidenceRefusal, planner_evidence
 from manager_sensei.planner_orchestrator import PLANNER_DRAFT_SCHEMA, run_model_planner
 from manager_sensei.planner_stages import source_requirement_digest
@@ -42,6 +45,7 @@ def initial_draft(request):
 
 
 def file_state(root):
+    """Track bytes and ordinary rewrites that leave the bytes intact."""
     return {str(path.relative_to(root)): (sha256(path.read_bytes()).hexdigest(), path.stat().st_mtime_ns)
             for path in sorted(root.rglob("*")) if path.is_file()}
 
@@ -155,16 +159,24 @@ class WorkspaceEvidenceTests(NativePlannerFixtureCase):
             with patch.object(planner_transport.urllib.request, "build_opener", return_value=server), scoped(
                 inputs, lambda: inputs["raw"]
             ):
-                with self.assertRaises(Refusal) as caught:
+                with self.assertRaises(PlannerDispatchHold) as caught:
                     resume_manager_run(workspace, bound["run_namespace"], planner_config=CFG, replan_changed_stages=True)
                 self.assertEqual(caught.exception.code, "planner_attempt_uncertain")
+                usage = caught.exception.receipt["budget"]["provider_usage"]
+                self.assertEqual((usage["receipts"], usage["unsettled"]), (0, 1))
+            journal = Path(bound["run_dir"]) / "checkpoints" / JOURNAL
+            # A fixed whole-second timestamp also detects same-byte rewrites
+            # on filesystems whose mtime cannot distinguish nearby writes.
+            os.utime(journal, (946684800, 946684800))
             retained = file_state(workspace)
             with patch.object(planner_transport.urllib.request, "build_opener", return_value=server), scoped(
                 inputs, lambda: inputs["raw"]
             ), patch("manager_sensei.planner_impact.plan_impact", side_effect=AssertionError("restart reselected")):
-                with self.assertRaises(Refusal) as caught:
+                with self.assertRaises(PlannerDispatchHold) as caught:
                     resume_manager_run(workspace, bound["run_namespace"], planner_config=CFG, replan_changed_stages=True)
                 self.assertEqual(caught.exception.code, "planner_attempt_uncertain")
+                usage = caught.exception.receipt["budget"]["provider_usage"]
+                self.assertEqual((usage["receipts"], usage["unsettled"]), (0, 1))
             self.assertEqual(file_state(workspace), retained)
             self.assertEqual(len(server.sent), 1)
             manifest_file = Path(bound["run_dir"]) / RUN_MANIFEST_FILENAME
@@ -185,6 +197,47 @@ class WorkspaceEvidenceTests(NativePlannerFixtureCase):
             self.assertEqual(file_state(workspace), inspect_only)
             self.assertEqual(len(server.sent), 1)
             opener.assert_not_called()
+
+    def test_resume_counts_unsettled_usage_alongside_a_retained_receipt(self):
+        class LostSecondResponse(_HTTPDouble):
+            def open(self, request, *, timeout):
+                if self.requests:
+                    self.requests.append((request.full_url, request.data, request.header_items()))
+                    raise urllib.error.URLError("synthetic acknowledgement lost")
+                with super().open(request, timeout=timeout) as response:
+                    envelope = json.load(response)
+                envelope.update(prompt_eval_count=50, eval_count=20)
+                return BytesIO(json.dumps(envelope).encode("utf-8"))
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            inputs, request = planning_fixture(root)
+            workspace = root / "workspace"
+            bound = bind_manager_run(workspace, repository_id=request["repository"], native_run_id="partial-usage",
+                                     planner_draft=initial_draft(request), planner_source_request=request)
+            journal = Path(bound["run_dir"]) / "checkpoints" / JOURNAL
+            server = LostSecondResponse(_pm_brief(request))
+
+            def resume_until_hold():
+                with scoped(inputs, lambda: inputs["raw"]), self.assertRaises(PlannerDispatchHold) as caught:
+                    resume_manager_run(workspace, bound["run_namespace"], planner_config=CFG, replan_changed_stages=True)
+                self.assertEqual(caught.exception.code, "planner_attempt_uncertain")
+                budget = caught.exception.receipt["budget"]
+                self.assertEqual(budget["calls_used"], 2)
+                return budget["provider_usage"]
+
+            with patch.object(planner_transport.urllib.request, "build_opener", return_value=server) as opener:
+                first_usage = resume_until_hold()
+                original = journal.read_bytes()
+                retained = json.loads(original)["attempts"]
+                self.assertEqual(retained["architect:1"]["state"], "possibly_sent")
+                self.assertNotIn("wire", retained["architect:1"])
+                self.assertEqual((first_usage["receipts"], first_usage["estimated_tokens"],
+                                  first_usage["unsettled"]), (1, 70, 1))
+                self.assertEqual(resume_until_hold(), first_usage)
+                self.assertEqual(journal.read_bytes(), original)
+                self.assertEqual(len(server.requests), 2)
+                self.assertEqual(opener.call_count, 2)
 
     def test_gateway_residual_and_feasible_control_are_advisory(self):
         for gateway, result in ((3, "residual_violation"), (1, "feasible")):
