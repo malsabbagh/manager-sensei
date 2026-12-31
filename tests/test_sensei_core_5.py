@@ -195,17 +195,32 @@ class WorkspaceEvidenceTests(NativePlannerFixtureCase):
             _, request = planning_fixture(directory)
             namespace, path = self.seal_before_export(workspace, request, nullcontext())
             saved = load_attempts(path)
-            saved["publication"]["kind"] = "held_draft"
-            saved["publication"]["draft"]["fixture_diagnostic"] = PRIVATE_ID
-            _write(path, saved)
-            before = file_state(workspace)
-            transport = Mock(spec=planner_transport.HttpStageTransport)
-            with OfflinePrivacy().scope(), self.assertRaises(Refusal) as caught:
-                resume_manager_run(workspace, namespace, planner_config=CFG, replan_changed_stages=True,
-                                   transport=transport)
-            self.assertEqual(caught.exception.code, "planner_revision_unsettled")
-            transport.call.assert_not_called()
-            self.assertEqual(file_state(workspace), before)
+            cases = (
+                ("held_draft", None, "planner_revision_unsettled"),
+                ("held_draft", "outbound_privacy_sha256", "planner_revision_unsettled"),
+                ("held_draft", "provider_binding_sha256", "planner_revision_unsettled"),
+                ("compiled_plan", "outbound_privacy_sha256", "outbound_privacy_refused"),
+                ("compiled_plan", "provider_binding_sha256", "planner_provider_refused"),
+            )
+            for kind, marker, code in cases:
+                with self.subTest(kind=kind, marker=marker):
+                    attempt = deepcopy(saved)
+                    publication = attempt["publication"]
+                    publication["kind"] = kind
+                    draft = publication["draft"]
+                    if kind == "held_draft":
+                        draft["fixture_diagnostic"] = PRIVATE_ID
+                    if marker is not None:
+                        draft["stages"]["product"][marker] = "b" * 64
+                    _write(path, attempt)
+                    before = file_state(workspace)
+                    transport = Mock(spec=planner_transport.HttpStageTransport)
+                    with OfflinePrivacy().scope(), self.assertRaises(Refusal) as caught:
+                        resume_manager_run(workspace, namespace, planner_config=CFG, replan_changed_stages=True,
+                                           transport=transport)
+                    self.assertEqual(caught.exception.code, code)
+                    transport.call.assert_not_called()
+                    self.assertEqual(file_state(workspace), before)
 
     def test_sealed_scoped_resume_uses_retained_draft_or_journal_evidence(self):
         for journal_only in (False, True):
