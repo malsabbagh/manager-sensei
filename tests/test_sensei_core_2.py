@@ -223,6 +223,29 @@ class ImpactTests(TestCase):
             self.assertEqual(json.loads(output.getvalue())["data"]["parallel_batches"], [["pick"]])
             self.assertEqual(before, {p: p.read_bytes() for p in root.iterdir()})
 
+    def test_cli_impact_preview_reports_policy_mismatch_and_missing_primary(self):
+        args = evidence(self.roots, self.facts, [story("pick", "orchard", "pick.py")])
+        request = args["request"]
+        cases = (
+            ("impact_policy_mismatch", {"policies": {
+                "orchard.policy": {"revision": "b" * 64, "adr_fact": None, "retry": None},
+            }}),
+            ("primary_source_unavailable", {"subject": request["subject"] | {"repo_id": "missing"}}),
+        )
+        for reason, changes in cases:
+            with self.subTest(reason=reason), TemporaryDirectory() as temp:
+                root = Path(temp)
+                bundle = write_impact_bundle(root, args | {"request": request | changes})
+                before = {p: p.read_bytes() for p in root.iterdir()}
+                output = StringIO()
+                with redirect_stdout(output):
+                    self.assertEqual(main(["initiative", "impact", "--input", str(bundle)]), 3)
+                self.assertEqual(json.loads(output.getvalue()), {
+                    "schema": "sensei.manager.command/1.0", "command": "initiative", "ok": True,
+                    "data": {"schema": "sensei.manager.impact-preview/1.0", "status": "hold", "reason": reason},
+                })
+                self.assertEqual(before, {p: p.read_bytes() for p in root.iterdir()})
+
 
 class RetryImpactTests(TestCase):
     def _setup(self, temp, gateway, service, *, missing_gateway=False):
