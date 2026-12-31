@@ -56,6 +56,7 @@ from .workspace_contract import (
     WORKSPACE_LAYOUT_VERSION,
     WORKSPACE_ROOT_FILENAME,
     _read_bytes_no_symlink,
+    _read_jsonl_events,
     derive_run_namespace,
     rebuild_derived_status,
     render_timeline_markdown,
@@ -2665,7 +2666,14 @@ def resume_manager_run(
             return held_resp
         if synced is None:
             if current_evidence() is not None and not executed_stages and new_rev == old_rev:
-                synced = {"derived_status": rebuild_derived_status(root, expected_workspace_id=ws_id, verify_artifacts=True)}
+                if current_privacy() is not None:
+                    for path in sorted(ckpt_dir.glob("*.checkpoint.json")):
+                        require_export_clean(_read_json(path), destination="manager:workspace-export")
+                    for event in _read_jsonl_events(rdir / "events"):
+                        require_export_clean(event, destination="manager:workspace-export")
+                derived = rebuild_derived_status(root, expected_workspace_id=ws_id, verify_artifacts=True)
+                require_export_clean(derived, destination="manager:workspace-export")
+                synced = {"derived_status": derived}
             else:
                 synced = sync_manager_exports(root, run_namespace)
         ok_resp = {

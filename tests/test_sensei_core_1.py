@@ -72,6 +72,24 @@ class CoreSnapshotTests(TestCase):
                 self.assertEqual(self.verify(snapshot, grant), {"status": status, "reason": reason})
                 git_read.assert_not_called()
 
+    def test_duplicate_repository_id_refused_in_each_vector_before_git(self):
+        first, second = self.snapshot["repositories"]
+        for placement, vector in (("adjacent", [first, first, second]),
+                                  ("repeated after another ID", [first, second, first])):
+            for source in ("snapshot", "grant"):
+                with self.subTest(placement=placement, source=source):
+                    snapshot, grant = deepcopy(self.snapshot), deepcopy(self.grant)
+                    if source == "snapshot":
+                        snapshot["repositories"] = deepcopy(vector)
+                        repin(snapshot)
+                        grant["snapshot_digest"] = snapshot["digest"]
+                    else:
+                        grant["repositories"] = deepcopy(vector)
+                    with patch("manager_sensei.core_snapshot.git") as git_read:
+                        self.assertEqual(self.verify(snapshot, grant),
+                                         {"status": "invalid", "reason": "unordered_repository_vector"})
+                        git_read.assert_not_called()
+
     def test_independent_source_proof_catches_resealed_false_claims(self):
         for field, value, reason in [
             ("blob", "1" * 40, "source_entry_mismatch"),
