@@ -17,14 +17,16 @@ import urllib.request
 from manager_sensei import cli, initiative_cli, planner_cli_transport, planner_transport
 from manager_sensei.core import Refusal, canonical, sha
 from manager_sensei.journal_evolution import export_journal_archive
-from manager_sensei.outbound_privacy import PrivacyRefusal, current_privacy, outbound_privacy
+from manager_sensei.outbound_privacy import PrivacyRefusal, current_privacy, outbound_privacy, require_export_clean
 from manager_sensei.planner_cli_profile import NativeCLIProfile, executable_digest
 from manager_sensei.planner_contracts import PlannerBudget, PlannerDispatchHold, ResolvedStageRoute, SUPPORTED_PROVIDERS
 from manager_sensei.planner_orchestrator import run_model_planner
 from manager_sensei.privacy_sanitizer import SanitizerSession
 from manager_sensei.rehearsal_limits import ProviderBudget
 from manager_sensei.rehearsal_routing import RehearsalCoder, review_cli_route_args
-from manager_sensei.workspace_adapter import _recover_planner_projection, bind_manager_run
+from manager_sensei.workspace_adapter import _recover_planner_projection, bind_manager_run, resume_manager_run
+from manager_sensei.workspace_contract import validate_checkpoint, validate_event
+from manager_sensei.workspace_planner_journal import JOURNAL
 from test_planner_orchestrator import CFG, _arch, _delivery, _pm_brief, _request
 
 EMAIL = "fixture-person@example.invalid"
@@ -62,6 +64,8 @@ class OfflinePrivacy:
             raise RuntimeError(PRIVATE_ID)
         if self.behavior == "opaque":
             return {"wire": b"opaque"}
+        if self.behavior == "forged_alias":
+            return {"wire": "<REDACTED_EMAIL_1>"}
         return self._replace(packet)
 
     def _replace(self, value):
@@ -168,6 +172,43 @@ class OutboundPrivacyTest(unittest.TestCase):
         self.assertNotEqual(labels[0].group(), labels[1].group())
         self.assertEqual(canonical(payload), snapshot)
 
+    def test_closed_local_sanitizer_refuses_clean_data_and_planner_dispatch(self):
+        with OfflinePrivacy().scope():
+            local = current_privacy().local
+            local.project({"contact": EMAIL})
+            local.clear()
+            for item in ("benign", EMAIL, {}, []):
+                with self.subTest(kind=type(item).__name__), self.assertRaises(PrivacyRefusal):
+                    local.project(item)
+            with self.assertRaises(PrivacyRefusal):
+                local.text("benign")
+            budget = PlannerBudget()
+            with patch.object(planner_transport.urllib.request, "build_opener") as opener:
+                with self.assertRaises(PrivacyRefusal):
+                    _invoke(_route(), planner_transport.HttpStageTransport(), {}, budget=budget)
+                opener.assert_not_called()
+            self.assertEqual((budget.calls_used, budget.attempts), (0, []))
+
+    def test_native_aliases_require_exact_current_task_at_export(self):
+        legacy = SanitizerSession().sanitize_payload(EMAIL, call_path="test")[0]
+        with OfflinePrivacy().scope():
+            previous = current_privacy().native.sanitize_payload(EMAIL, call_path="test")[0]
+        with OfflinePrivacy().scope():
+            task = current_privacy()
+            issued = task.native.sanitize_payload(EMAIL, call_path="test")[0]
+            unissued = re.sub(r"_\d+>$", "_999>", issued)
+            require_export_clean({"notes": [issued]}, destination="manager:fixture")
+            for foreign in (legacy, previous, unissued):
+                for packet in ({"notes": [foreign]}, {foreign: "key"}):
+                    with self.subTest(alias=foreign), self.assertRaises(PrivacyRefusal):
+                        require_export_clean(packet, destination="manager:fixture")
+            reissued = task.project({"notes": [previous, previous]}, destination=DESTINATION)
+            first, second = reissued.value["notes"]
+            self.assertTrue(reissued.changed)
+            self.assertEqual(first, second)
+            self.assertNotEqual(first, previous)
+            require_export_clean(reissued.value, destination="manager:fixture")
+
     def test_normal_planner_personas_and_repair_pass_the_guard(self):
         request = _request(examples=[PRIVATE_ID])
         product = _pm_brief(request)
@@ -183,6 +224,7 @@ class OutboundPrivacyTest(unittest.TestCase):
 
     def test_refusals_leave_no_http_send_or_budget_charge(self):
         for mode, code in (("error", "outbound_privacy_refused"), ("opaque", "outbound_privacy_refused"),
+                           ("forged_alias", "outbound_privacy_refused"),
                            ("expand", "budget_exceeded"), ("mutating_verifier", "outbound_privacy_refused")):
             with self.subTest(mode=mode):
                 budget = PlannerBudget(max_request_bytes=2048)
@@ -322,6 +364,28 @@ class OutboundPrivacyTest(unittest.TestCase):
         self.assertNotIn(PRIVATE_ID.encode(), server.requests[0][1])
         self.assertNotIn(KEY.encode(), server.requests[0][1])
 
+    def test_rehearsal_projects_its_native_alias_for_reply_verification(self):
+        from manager_sensei.planner_contracts import OPENAI_FIRST_PARTY_ENDPOINT
+
+        route = _route(stage="stage2-coder", endpoint=OPENAI_FIRST_PARTY_ENDPOINT,
+                       api_key_env=SUPPORTED_PROVIDERS["openai-compatible"]["default_api_key_env"])
+
+        class EchoHTTP:
+            def open(self, request, *, timeout):
+                prompt = json.loads(request.data)["messages"][-1]["content"]
+                return BytesIO(canonical({"choices": [{"finish_reason": "stop",
+                                                       "message": {"content": prompt}}]}))
+
+        with OfflinePrivacy().scope(), patch.object(
+            planner_transport.urllib.request, "build_opener", return_value=EchoHTTP()
+        ):
+            coder = RehearsalCoder(route, planner_transport.HttpStageTransport(env={}))
+            text, _ = coder.call(system_prompt="Plan a patch", user_prompt=EMAIL,
+                                 before_send=lambda: None, label="synthetic")
+            self.assertNotIn(EMAIL, text)
+            self.assertRegex(text, r"^<REDACTED_FIELD_[0-9A-F]{32}_1>$")
+            require_export_clean(text, destination="manager:fixture")
+
     def test_rehearsal_rolls_back_the_coder_charge_on_a_final_refusal(self):
         from manager_sensei.planner_contracts import OPENAI_FIRST_PARTY_ENDPOINT
 
@@ -370,6 +434,51 @@ class OutboundPrivacyTest(unittest.TestCase):
             self.assertFalse(workspace.exists())
             self.assertFalse(archive.exists())
             self.assertEqual(native.read_bytes(), PRIVATE_ID.encode())
+
+    def test_terminal_read_only_replay_screens_existing_workspace_records(self):
+        from test_sensei_core_5 import JournalHTTP, file_state, initial_draft, planning_fixture, scoped
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            inputs, request = planning_fixture(root)
+            workspace = root / "workspace"
+            bound = bind_manager_run(workspace, repository_id=request["repository"], native_run_id="privacy-replay",
+                                     planner_draft=initial_draft(request), planner_source_request=request)
+            run_dir = Path(bound["run_dir"])
+            checkpoints = run_dir / "checkpoints"
+            events_path = run_dir / "events" / "events.jsonl"
+            brief = _pm_brief(request)
+            arch = _arch(request, brief)
+            server = JournalHTTP(checkpoints / JOURNAL, brief, arch, _delivery(request, arch))
+            opts = {"planner_config": CFG, "replan_changed_stages": True}
+            with patch.object(planner_transport.urllib.request, "build_opener", return_value=server):
+                with scoped(inputs, lambda: inputs["raw"]):
+                    result = resume_manager_run(workspace, bound["run_namespace"], **opts)
+                self.assertEqual((result["calls_made"], len(server.requests)), (3, 3))
+                checkpoint_path = next(checkpoints.glob("*.checkpoint.json"))
+                with self.subTest(record="checkpoint"):
+                    original = checkpoint_path.read_bytes()
+                    doc = json.loads(original)
+                    doc["redacted_reason"] = PRIVATE_ID
+                    validate_checkpoint(doc, run_dir=run_dir, verify_bytes=True)
+                    checkpoint_path.write_bytes(canonical(doc) + b"\n")
+                    state = file_state(workspace)
+                    with scoped(inputs, lambda: inputs["raw"]), self.assertRaises(PrivacyRefusal):
+                        resume_manager_run(workspace, bound["run_namespace"], **opts)
+                    self.assertEqual(file_state(workspace), state)
+                    checkpoint_path.write_bytes(original)
+                with self.subTest(record="event"):
+                    lines = events_path.read_bytes().splitlines()
+                    event = json.loads(lines[0])
+                    event["summary"] = PRIVATE_ID
+                    validate_event(event)
+                    lines[0] = canonical(event)
+                    events_path.write_bytes(b"\n".join(lines) + b"\n")
+                    state = file_state(workspace)
+                    with scoped(inputs, lambda: inputs["raw"]), self.assertRaises(PrivacyRefusal):
+                        resume_manager_run(workspace, bound["run_namespace"], **opts)
+                    self.assertEqual(file_state(workspace), state)
+                self.assertEqual(len(server.requests), 3)
 
     def test_native_fixture_reads_sanitized_stdin_and_held_routes_stay_closed(self):
         with TemporaryDirectory() as directory:

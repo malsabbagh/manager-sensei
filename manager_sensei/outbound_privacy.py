@@ -7,10 +7,8 @@ from dataclasses import dataclass
 from typing import Any, Callable, Iterator, Protocol
 
 from .core import HEX, MAX_BYTES, Refusal, canonical, parse
-from .local_sanitizer import LocalSanitizer
-from .privacy_sanitizer import SanitizerSession
-
-PRIVACY_REFUSAL = "outbound_privacy_refused"
+from .local_sanitizer import PRIVACY_REFUSAL, LocalSanitizer, PrivacyRefusal
+from .privacy_sanitizer import _PLACEHOLDER_PREFIX_RE, SanitizerSession
 
 
 class PrivacySession(Protocol):
@@ -19,11 +17,6 @@ class PrivacySession(Protocol):
 
 class CleanVerifier(Protocol):
     def __call__(self, packet: Any, *, policy: Any = None, native_action: str = "continue") -> None: ...
-
-
-class PrivacyRefusal(Refusal):
-    def __init__(self) -> None:
-        super().__init__(PRIVACY_REFUSAL, "Required outbound privacy verification failed.", 3)
 
 
 class UnsentPrivacyRefusal(PrivacyRefusal):
@@ -59,6 +52,23 @@ class _Projection:
     changed: bool
 
 
+class _TaskNativeSanitizer(SanitizerSession):
+    """Track the exact aliases issued by this Manager privacy task."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.issued: set[str] = set()
+
+    def placeholder_for(self, category: str, raw_value: str) -> str:
+        alias = super().placeholder_for(category, raw_value)
+        self.issued.add(alias)
+        return alias
+
+    def clear(self) -> None:
+        super().clear()
+        self.issued.clear()
+
+
 class _Task:
     def __init__(self, session: PrivacySession, verify: CleanVerifier, policy: Any, binding: str,
                  check_access: Callable[[str, tuple[str, ...]], bool], stack: ExitStack) -> None:
@@ -67,7 +77,7 @@ class _Task:
         self._policy = policy
         self._check_access = check_access
         self.binding = binding
-        self.native = SanitizerSession.isolated()
+        self.native = _TaskNativeSanitizer.isolated()
         self.local = LocalSanitizer()
         self.closed = False
         self.cleanup = stack.callback
@@ -84,7 +94,17 @@ class _Task:
         self.access(destination, paths)
         try:
             original = _json_bytes(packet)
-            projected = self._session.sanitize(parse(original), native_action="continue")
+
+            def local_alias(match) -> str:
+                alias = match.group()
+                if alias in self.native.issued:
+                    return alias
+                # An independently sanitized input can carry a native token
+                # without an issuance record here. Treat it as opaque text.
+                return self.native.placeholder_for("sensitive_field", alias)
+
+            local = _PLACEHOLDER_PREFIX_RE.sub(local_alias, original.decode("utf-8"))
+            projected = self._session.sanitize(parse(local.encode("utf-8")), native_action="continue")
             encoded = _json_bytes(projected)
         except Exception:
             raise PrivacyRefusal() from None
@@ -94,10 +114,14 @@ class _Task:
 
     def verify(self, packet: Any) -> None:
         try:
+            if self.closed:
+                raise PrivacyRefusal()
             before = _json_bytes(packet)
+            if not set(_PLACEHOLDER_PREFIX_RE.findall(before.decode("utf-8"))) <= self.native.issued:
+                raise PrivacyRefusal()
             candidate = parse(before)
-            if not self.closed and self._verify(candidate, policy=self._policy, native_action="continue") is None:
-                if _json_bytes(candidate) == before:
+            if self._verify(candidate, policy=self._policy, native_action="continue") is None:
+                if not self.closed and _json_bytes(candidate) == before:
                     return
         except Exception:
             pass
