@@ -15,6 +15,7 @@ from .planner_contracts import (
     validate_effective_route,
 )
 from .outbound_privacy import PrivacyRefusal, UnsentPrivacyRefusal, bind_wire, current_privacy, require_export_clean
+from .planner_provider import UnsentProviderRefusal
 from .planner_transport import StageTransport, _build_request_body, compose_packet, prepare_wire
 from .privacy_sanitizer import SanitizerSession
 from .rehearsal_limits import ProviderBudget, feedback_coverage
@@ -249,7 +250,10 @@ class RehearsalCoder:
             "request_sha256": digest, "request_bytes": size, "max_request_bytes": max_request_bytes,
             "max_response_bytes": MAX_BYTES, "coverage": coverage,
         }
-        if current_privacy() is not None:
+        privacy = current_privacy()
+        if privacy is not self._privacy:
+            raise PrivacyRefusal()
+        if privacy is not None:
             body = _build_request_body(self.route, packet.messages)
             payload = canonical(body)
             if len(payload) != size or sha(body) != digest:
@@ -262,9 +266,13 @@ class RehearsalCoder:
         self.sanitizer = packet.session
         started = time.monotonic()
         self.attempts.append(evidence)
+        transport_returned = False
         try:
+            if current_privacy() is not privacy or (privacy is not None and privacy.closed):
+                raise UnsentPrivacyRefusal()
             with bind_wire(projection):
                 result = self.transport.call(self.route, packet.messages, max_response_bytes=MAX_BYTES)
+                transport_returned = True
             evidence.update(result.evidence())
             evidence["attempt_sha256"] = sha({
                 "route": route_evidence(self.route, "manager"), "label": label, "request": digest,
@@ -276,14 +284,15 @@ class RehearsalCoder:
                                   "provider": result.observed_provider}, destination="manager:rehearsal-response")
             require(time.monotonic() - started <= self.route.timeout_seconds, "budget_exceeded",
                     "Coder response arrived after the dispatch deadline.", 3)
-        except UnsentPrivacyRefusal:
-            self.sanitizer = prior_session
-            self.attempts.pop()
-            if callable(cancel_unsent):
-                cancel_unsent()
-            raise
         except Refusal as exc:
-            evidence.update(status="failed", error_code=exc.code, elapsed_ms=round((time.monotonic() - started) * 1000))
+            if not transport_returned and isinstance(exc, (UnsentPrivacyRefusal, UnsentProviderRefusal)):
+                self.sanitizer = prior_session
+                self.attempts.pop()
+                if callable(cancel_unsent):
+                    cancel_unsent()
+            else:
+                evidence.update(status="failed", error_code=exc.code,
+                                elapsed_ms=round((time.monotonic() - started) * 1000))
             raise
         elapsed = time.monotonic() - started
         evidence.update({
