@@ -155,9 +155,12 @@ structure and concrete edit paths through the normal sanitizer. Snapshot
 facts, observations and hints stay local. Manager checks the resulting
 delivery against the selected stories, criteria, edit sets and ordering.
 A failed or no-change impact preflight makes zero planner calls.
-If requested with `--plan-receipt-out`, Manager writes the `impact_hold`
-receipt through its exclusive receipt writer. A write failure reports
-the error and keeps the hold and receipt in the CLI output.
+An `impact_hold` exits with code 3 and returns `ok: true` on stdout,
+with the receipt in `data.receipt` and `data.plan` set to null.
+Manager writes a receipt file only when `--plan-receipt-out` is supplied.
+If the exclusive writer fails with a local I/O error, the CLI exits with
+code 4 and returns `ok: false` with `error.code: local_operation_failed`.
+The same hold and receipt remain in `data` for inspection.
 
 The planner keeps the impact binding in the draft and rechecks it on replay.
 Changed persona projections require the existing explicit replan switch

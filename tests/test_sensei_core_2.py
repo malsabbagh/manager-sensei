@@ -267,29 +267,51 @@ class RetryImpactTests(TestCase):
             intake, receipt, render = (root / name for name in ("intake.json", "receipt.json", "render.md"))
             intake.write_bytes(encode(_request()))
             argv = ["initiative", "plan", "--proposal-source", "model", "--input", str(intake),
-                    "--impact-input", str(bundle), "--plan-receipt-out", str(receipt), "--render-out", str(render)]
-            with patch("manager_sensei.planner_orchestrator.resolve_planning_workflow_for_transport") as route:
+                    "--impact-input", str(bundle), "--render-out", str(render)]
+            with_receipt = argv + ["--plan-receipt-out", str(receipt)]
+            envelope = {"schema": "sensei.manager.command/1.0", "command": "initiative"}
+
+            def artifacts():
+                return {path: path.read_bytes() if path.is_file() else None for path in root.rglob("*")}
+
+            before = artifacts()
+            with (patch("manager_sensei.planner_orchestrator.resolve_planning_workflow_for_transport") as route,
+                  patch("manager_sensei.planner_provider._Integration.reserve") as reserve):
                 output = StringIO()
                 with redirect_stdout(output):
-                    self.assertEqual(main(argv), 3)
-                held = json.loads(output.getvalue())["data"]
+                    self.assertEqual(main(with_receipt), 3)
+                result = json.loads(output.getvalue())
+                held = result["data"]
+                self.assertEqual(result, {**envelope, "ok": True, "data": held})
+                self.assertIs(held["valid"], False)
                 self.assertEqual(held["receipt"]["status"], "impact_hold")
                 self.assertEqual(held["receipt"]["calls_made"], 0)
+                self.assertIs(held["receipt"]["delivery_authorized"], False)
                 self.assertIsNone(held["plan"])
                 self.assertEqual(json.loads(receipt.read_bytes()), held["receipt"])
                 self.assertFalse(render.exists())
-
-                # An opted-in receipt failure still returns the original hold evidence.
                 receipt.unlink()
+
+                output = StringIO()
+                with redirect_stdout(output), patch("manager_sensei.initiative_cli.write_render_exclusive") as writer:
+                    self.assertEqual(main(argv), 3)
+                writer.assert_not_called()
+                self.assertEqual(json.loads(output.getvalue()), result)
+                self.assertEqual(artifacts(), before)
+
                 output = StringIO()
                 with redirect_stdout(output), patch("manager_sensei.initiative_cli.write_render_exclusive",
-                                                   side_effect=OSError("fixture")):
-                    self.assertEqual(main(argv), 4)
-                failed = json.loads(output.getvalue())
-                self.assertEqual(failed["error"]["code"], "local_operation_failed")
-                self.assertEqual(failed["data"], held)
-                self.assertFalse(receipt.exists())
+                                                   side_effect=OSError("fixture")) as writer:
+                    self.assertEqual(main(with_receipt), 4)
+                writer.assert_called_once()
+                self.assertEqual(json.loads(output.getvalue()), {
+                    **envelope, "ok": False, "data": held,
+                    "error": {"code": "local_operation_failed",
+                              "message": "Could not save the plan receipt. Preserve the CLI result."},
+                })
+                self.assertEqual(artifacts(), before)
                 route.assert_not_called()
+                reserve.assert_not_called()
 
     def test_retry_delay_obligations_require_evidence_for_surviving_layers(self):
         with TemporaryDirectory() as temp:
