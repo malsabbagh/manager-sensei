@@ -142,7 +142,8 @@ class OutboundPrivacyTest(NativePlannerFixtureCase):
     def test_http_wire_native_parity_nested_split_linkage_and_original(self):
         payload = {"nested": [EMAIL, PHONE, KEY, PEM, {"account": PRIVATE_ID, "pieces": SPLIT}, CODE]}
         snapshot = canonical(payload)
-        wires = []
+        normalized_wires = []
+        task_ids = []
         for namespace in ("first", "second"):
             policy = OfflinePrivacy(namespace)
             server = _HTTPDouble({"accepted": True}, {"accepted": True})
@@ -168,11 +169,17 @@ class OutboundPrivacyTest(NativePlannerFixtureCase):
             self.assertTrue(policy.closed)
             self.assertEqual(server.requests[0][1], server.requests[1][1])
             self.assertEqual(server.requests[0][1].count(f"<fixture-{namespace}>".encode()), 4)
-            wires.append(server.requests[0][1])
-        self.assertNotEqual(*wires)
-        labels = [re.search(rb"<REDACTED_EMAIL_[A-Z0-9_]+>", wire) for wire in wires]
-        self.assertTrue(all(labels))
-        self.assertNotEqual(labels[0].group(), labels[1].group())
+            wire = server.requests[0][1]
+            label = re.search(rb"<REDACTED_EMAIL_([0-9A-F]{32})_1>", wire)
+            self.assertIsNotNone(label, f"Missing task-local email alias in {namespace} request")
+            task_ids.append(label.group(1))
+            # Keep field order, alias categories, ordinals and all non-alias bytes.
+            normalized_wires.append(
+                wire.replace(f"<fixture-{namespace}>".encode(), b"<fixture>")
+                .replace(b"_" + label.group(1) + b"_", b"_TASK_")
+            )
+        self.assertNotEqual(*task_ids)
+        self.assertEqual(*normalized_wires)
         self.assertEqual(canonical(payload), snapshot)
 
     def test_closed_local_sanitizer_refuses_clean_data_and_planner_dispatch(self):
