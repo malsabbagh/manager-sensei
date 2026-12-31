@@ -49,6 +49,7 @@ from .planner_contracts import (
     ResolvedStageRoute,
 )
 from .planner_methods import method_omission_references
+from .planner_evidence import current_evidence
 from .planner_provider import (
     ProviderRefusal, UnsentProviderRefusal, bind_intent, current_provider, decimal_cost, ensure_intent,
     route_request, usage_record,
@@ -752,11 +753,20 @@ def invoke_stage_call(
     if route.cli_profile is not None and preflight is not None:
         budget.check_before_call(request_bytes=request_bytes)
         preflight(route, deadline=time.monotonic() + min(route.timeout_seconds, budget.remaining_seconds))
+    checkpoint = current_evidence()
+    if checkpoint is not None:
+        checkpoint.check()
+        evidence["checkpoint_intent"] = {
+            **checkpoint.record["binding"], "evidence_sha256": checkpoint.record["digest"],
+            "stage": stage, "attempt": attempt, "request_sha256": evidence["request_sha256"],
+            "route_sha256": wire_route_digest(route),
+        }
     intent = (provider.reserve(route_selection, operation_id, stage, attempt, wire_bytes, wire_route_digest(route))
               if provider is not None else None)
     if intent is not None:
         evidence["provider_intent"] = intent.binding()
         budget.dispatch_binding = evidence["provider_intent"]
+    budget.evidence_binding = evidence.get("checkpoint_intent")
     try:
         window = budget.begin_dispatch(request_bytes=request_bytes, timeout_seconds=route.timeout_seconds)
     except Refusal:
@@ -765,6 +775,7 @@ def invoke_stage_call(
         raise
     finally:
         budget.dispatch_binding = None
+        budget.evidence_binding = None
     started = window.started
     timeout = window.deadline - started
     evidence.update(call_index=window.index, dispatch_timeout_seconds=timeout)

@@ -289,6 +289,7 @@ class PlannerBudget:
     restored_elapsed_seconds: float = field(default=0.0, repr=False)
     before_dispatch: Callable[[int, int], Callable[[], None] | None] | None = field(default=None, repr=False)
     response_returned: Callable[[dict[str, Any]], None] | None = field(default=None, repr=False)
+    evidence_binding: dict[str, Any] | None = field(default=None, init=False, repr=False)
     dispatch_binding: dict[str, Any] | None = field(default=None, init=False, repr=False)
 
     @property

@@ -77,6 +77,7 @@ from .planner_stages import (
 from .planner_cli_transport import PlannerStageTransport
 from .planner_transport import StageTransport
 from .outbound_privacy import PRIVACY_REFUSAL, current_privacy, require_export_clean, require_saved_privacy
+from .planner_evidence import EVIDENCE_REFUSAL, EvidenceRefusal, current_evidence, restore_evidence
 from .planner_provider import PROVIDER_REFUSAL, ProviderRefusal, current_provider, require_saved_provider, route_request
 from .privacy_sanitizer import SanitizerSession
 from .workspace_planner_journal import PlannerAttemptJournal
@@ -1005,20 +1006,27 @@ def run_model_planner(
     impact_input: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Run the validated persona planning workflow with repair, clarification holds, selective replan, and zero-call replay."""
-    impact = None
+    scoped = current_evidence()
+    if scoped is not None and (impact_input is not None or current_privacy() is None):
+        raise EvidenceRefusal()
+    saved_evidence = attempt_journal.doc.get("checkpoint_evidence") if attempt_journal is not None else None
+    impact = restore_evidence(prior_draft, saved_evidence)
     prior_stages_input = (prior_draft or {}).get("stages") if isinstance(prior_draft, dict) else None
     prior_impact = isinstance(prior_draft, dict) and (
         "impact_binding" in prior_draft or (isinstance(prior_stages_input, dict) and any(
             isinstance(row, dict) and "impact_sha256" in row for row in prior_stages_input.values()))
     )
-    require(not prior_impact or impact_input is not None, "impact_input_required",
+    require(not prior_impact or impact_input is not None or impact is not None, "impact_input_required",
             "Recheck the required impact inputs before replaying this draft.", 3)
     if impact_input is not None:
-        from .planner_impact import plan_impact, validate_native_delivery, validate_native_scope
+        from .planner_impact import plan_impact
 
         require(attempt_journal is None and resume_stage is None, "impact_entrypoint_unsupported",
                 "Use the standalone initiative planner for this impact proposal.", 3)
         impact = plan_impact(**impact_input)
+    if impact is not None:
+        from .planner_impact import validate_native_delivery, validate_native_scope
+
         if impact["status"] != "ready":
             return {
                 "valid": False, "plan": None, "impact": impact,
@@ -1033,6 +1041,8 @@ def run_model_planner(
              "criterion_ids": story["obligations"], "predecessor_story_ids": story["predecessors"]}
             for sid, story in impact["stories"].items() if story["status"] == "ready"
         ]
+        if scoped is not None and attempt_journal is not None:
+            attempt_journal.doc["checkpoint_evidence"] = copy.deepcopy(scoped.record)
     available_profiles = trusted_profiles if trusted_profiles is not None else KNOWN_INITIATIVE_PROFILES
     if max_repairs_per_stage is not None:
         invocation_route = {**(invocation_route or {}), "max_retries": max_repairs_per_stage}
@@ -1086,6 +1096,7 @@ def run_model_planner(
                 for st in workflow.stages if (selection := st.method_selection) is not None
             },
             "pinned_evidence_sha256": sha(pinned_evidence),
+            **({"checkpoint_evidence_sha256": scoped.record["digest"]} if scoped is not None else {}),
             **({"provider_binding_sha256": provider.binding} if provider is not None else {}),
             "non_repairable_refusals": sorted(_NON_REPAIRABLE_CODES),
             "non_skippable_advice_refusals": sorted(_OPTIONAL_ADVICE_NON_SKIPPABLE_CODES),
@@ -1149,6 +1160,7 @@ def run_model_planner(
             "prompt_version": st.prompt_version, "prompt_sha256": st.prompt_sha256,
             **({"outbound_privacy_sha256": privacy.binding} if privacy is not None else {}),
             **({"provider_binding_sha256": provider.binding} if provider is not None else {}),
+            **({"checkpoint_evidence_sha256": scoped.record["digest"]} if scoped is not None else {}),
         }
 
         if impact is not None and st.stage_id in PLANNER_STAGES:
@@ -1221,7 +1233,7 @@ def run_model_planner(
                 )
             except Refusal as exc:
                 last_exc = exc
-                if exc.code in (PRIVACY_REFUSAL, PROVIDER_REFUSAL) or exc.code in _NON_REPAIRABLE_CODES or attempt > retries:
+                if exc.code in (PRIVACY_REFUSAL, PROVIDER_REFUSAL, EVIDENCE_REFUSAL) or exc.code in _NON_REPAIRABLE_CODES or attempt > retries:
                     if attempt_journal is not None:
                         attempt_journal.assert_terminal_stage(stage)
                     if budget.calls_used:
@@ -1275,6 +1287,8 @@ def run_model_planner(
         }
         if impact is not None:
             draft["impact_binding"] = impact["binding"]
+        if scoped is not None:
+            draft["checkpoint_evidence"] = copy.deepcopy(scoped.record)
         receipt = {
             "schema": PLANNER_RUN_RECEIPT_SCHEMA,
             "status": "needs_owner_clarification",
@@ -1494,7 +1508,7 @@ def run_model_planner(
                     if adv_art["questions"]:
                         return _hold_for_clarification(sid, adv_art["questions"])
                 except Refusal as exc:
-                    if (st.optional and exc.code not in (PRIVACY_REFUSAL, PROVIDER_REFUSAL)
+                    if (st.optional and exc.code not in (PRIVACY_REFUSAL, PROVIDER_REFUSAL, EVIDENCE_REFUSAL)
                             and exc.code not in _OPTIONAL_ADVICE_NON_SKIPPABLE_CODES):
                         rejected = attempt_journal.confirmed_rejections(sid) if attempt_journal else 0
                         stage_records[sid] = _stage_record(st, {
@@ -1759,6 +1773,9 @@ def run_model_planner(
             "compiled_plan": None,
             "effective_plan_digest": None,
         }
+        if scoped is not None:
+            draft["checkpoint_evidence"] = copy.deepcopy(scoped.record)
+            draft["impact_binding"] = impact["binding"]
         status = "replayed"
         if executed_stages:
             status = "stage_completed"
@@ -1860,6 +1877,8 @@ def run_model_planner(
     }
     if impact is not None:
         draft["impact_binding"] = impact["binding"]
+    if scoped is not None:
+        draft["checkpoint_evidence"] = copy.deepcopy(scoped.record)
     receipt = {
         "schema": PLANNER_RUN_RECEIPT_SCHEMA,
         "status": ("replayed" if all_reused else "ok") if valid else "invalid",

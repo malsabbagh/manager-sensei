@@ -30,6 +30,7 @@ from .journal_evolution import (
     import_journal_archive,
 )
 from .outbound_privacy import PrivacyRefusal, current_privacy, require_export_clean, require_saved_privacy
+from .planner_evidence import EvidenceRefusal, current_evidence, restore_evidence
 from .planner_orchestrator import PLANNER_DRAFT_SCHEMA, run_model_planner
 from .planner_provider import require_saved_provider
 from .planner_personas import load_persona_overlay, resolve_effective_planning_workflow
@@ -1350,6 +1351,7 @@ def _recover_planner_projection(
     """Rebuild a sealed projection only while the original planner writer holds the fence."""
     require_saved_privacy(publication["draft"])
     require_saved_provider(publication["draft"])
+    restore_evidence(publication["draft"])
     require_export_clean(publication["draft"], destination="manager:workspace-planner")
     require_export_clean(publication["receipt"], destination="manager:workspace-planner")
     require(
@@ -2372,6 +2374,8 @@ def resume_manager_run(
 
     # Reject stage_id or planner inputs that do not match the bound store kind (RS-FF5B2B).
     store_kind = locator.get("store_kind")
+    if current_evidence() is not None and store_kind != "planner_draft":
+        raise EvidenceRefusal()
     has_planner_args = replan_changed_stages or any(
         v is not None for v in (planner_request, planner_config, clarifications, persona_overlay, inline_prompts)
     )
@@ -2393,6 +2397,8 @@ def resume_manager_run(
         attempt_path = ckpt_dir / PLANNER_JOURNAL
         existing_attempts = load_attempts(attempt_path)
         publication = (existing_attempts or {}).get("publication")
+        if publication is not None:
+            restore_evidence(publication["draft"], existing_attempts.get("checkpoint_evidence"))
         require(
             manifest["workspace_id"] == ws_id and manifest["storage_backend"] == ws_manifest["storage_backend"]
             and manifest["storage_backend"].get("single_writer_fenced", False),
@@ -2658,7 +2664,10 @@ def resume_manager_run(
                 held_resp["overlay_sha256"] = actual_overlay_sha
             return held_resp
         if synced is None:
-            synced = sync_manager_exports(root, run_namespace)
+            if current_evidence() is not None and not executed_stages and new_rev == old_rev:
+                synced = {"derived_status": rebuild_derived_status(root, expected_workspace_id=ws_id, verify_artifacts=True)}
+            else:
+                synced = sync_manager_exports(root, run_namespace)
         ok_resp = {
             "mode": "planner_stage",
             "status": rcpt["status"],

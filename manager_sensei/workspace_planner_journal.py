@@ -205,8 +205,9 @@ class PlannerAttemptJournal:
             # Each launch starts with a fresh marker. Only this launch's
             # response callback can attach wire evidence to it.
             entries[key] = {"state": "possibly_sent", "call_index": call_index, "request_bytes": request_bytes}
-            if budget.dispatch_binding is not None:
-                entries[key]["provider_intent"] = copy.deepcopy(budget.dispatch_binding)
+            for name, binding in (("provider_intent", budget.dispatch_binding), ("checkpoint_intent", budget.evidence_binding)):
+                if binding is not None:
+                    entries[key][name] = copy.deepcopy(binding)
             self._persist()
             self.new_sends += 1
 
@@ -219,9 +220,9 @@ class PlannerAttemptJournal:
 
         def response_returned(evidence: dict) -> None:
             nonlocal response_seen
-            if "provider_intent" in entries[key]:
-                require(evidence.get("provider_intent") == entries[key]["provider_intent"],
-                        "planner_attempt_journal_invalid", "The planner response does not match the durable intent.", 3)
+            for name in ("provider_intent", "checkpoint_intent"):
+                require(evidence.get(name) == entries[key].get(name), "planner_attempt_journal_invalid",
+                        "The planner response does not match the durable intent.", 3)
             entries[key]["wire"] = evidence
             response_seen = (
                 evidence["finish_reason"] not in (

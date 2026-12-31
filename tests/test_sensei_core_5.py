@@ -1,0 +1,186 @@
+"""Native workspace and independent installed-probe fixtures for scoped evidence."""
+from contextlib import ExitStack, contextmanager
+from copy import deepcopy
+from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import patch
+import json
+import urllib.error
+
+from core_snapshot_fixtures import fact, local_repo
+from manager_sensei import planner_transport
+from manager_sensei.core import Refusal
+from manager_sensei.planner_evidence import EvidenceRefusal, planner_evidence
+from manager_sensei.planner_orchestrator import PLANNER_DRAFT_SCHEMA, run_model_planner
+from manager_sensei.planner_stages import source_requirement_digest
+from manager_sensei.workspace_adapter import bind_manager_run, resume_manager_run
+from manager_sensei.workspace_contract import RUN_MANIFEST_FILENAME
+from manager_sensei.workspace_planner_journal import JOURNAL
+from test_planner_orchestrator import CFG, _arch, _delivery, _pm_brief, _request
+import test_sensei_core_2 as impact_fixtures
+from test_sensei_core_2 import evidence, story
+from test_sensei_core_3 import _HTTPDouble
+from test_sensei_core_4 import HTTP, adapters
+
+
+def planning_fixture(root):
+    source_root = local_repo(root, "orchard", {"src/evidence/anchors.py": b"def anchors(): pass\n",
+                                               "src/evidence/renames.py": b"def renames(): pass\n"})
+    facts = [fact(source_root, "orchard", f"src/evidence/{name}.py", name) for name in ("anchors", "renames")]
+    scopes = [story("S1", "orchard", "src/evidence/anchors.py", obligations=["C-R1"]),
+              story("S2", "orchard", "src/evidence/renames.py", obligations=["C-R2"], predecessors=["S1"])]
+    inputs = evidence({"orchard": source_root}, facts, scopes)
+    request = _request(repository="example/orchard", base_commit=inputs["grant"]["repositories"][0]["commit"])
+    return inputs, request
+
+
+def initial_draft(request):
+    return {"schema": PLANNER_DRAFT_SCHEMA, "source_requirement_sha256": source_requirement_digest(request),
+            "effective_plan_digest": None, "stages": {}, "compiled_plan": None}
+
+
+def file_state(root):
+    return {str(path.relative_to(root)): (sha256(path.read_bytes()).hexdigest(), path.stat().st_mtime_ns)
+            for path in sorted(root.rglob("*")) if path.is_file()}
+
+
+@contextmanager
+def scoped(inputs, load_snapshot, *, integrations=adapters):
+    with integrations(), planner_evidence(load_snapshot, lambda: (inputs["grant"], inputs["roots"]),
+                                           selection=inputs["request"]):
+        yield
+
+
+class JournalHTTP(_HTTPDouble):
+    def __init__(self, path, *responses):
+        super().__init__(*responses)
+        self.path = path
+        self.bindings = []
+
+    def open(self, request, *, timeout):
+        state = json.loads(self.path.read_bytes())
+        current, = (row for row in state["attempts"].values() if row["state"] == "possibly_sent")
+        self.bindings.append(current["checkpoint_intent"])
+        assert current["checkpoint_intent"]["request_sha256"] == sha256(request.data).hexdigest()
+        return super().open(request, timeout=timeout)
+
+
+def run_workspace(root, inputs, request, *, integrations=adapters, resume=resume_manager_run, evict=None):
+    """Common offline probe used by source tests and the explicit installed runner."""
+    root = Path(root)
+    artifact = root / "snapshot.json"
+    artifact.write_bytes(inputs["raw"])
+    cache = root / "disposable-index"
+    if evict is None:
+        cache.write_bytes(b"fixture cache")
+        evict = cache.unlink
+    workspace = root / "ws"
+    bound = bind_manager_run(workspace, repository_id=request["repository"], native_run_id="fixture-plan",
+                             planner_draft=initial_draft(request), planner_source_request=request)
+    run_root = Path(bound["run_dir"])
+    journal = run_root / "checkpoints" / JOURNAL
+    brief = _pm_brief(request)
+    arch = _arch(request, brief)
+    server = JournalHTTP(journal, brief, arch, _delivery(request, arch))
+    kwargs = {"planner_config": CFG, "replan_changed_stages": True}
+    with patch.object(planner_transport.urllib.request, "build_opener", return_value=server):
+        with scoped(inputs, artifact.read_bytes, integrations=integrations):
+            initial = resume(workspace, bound["run_namespace"], **kwargs)
+        assert initial["status"] == "ok" and initial["calls_made"] == len(server.requests) == 3
+        retained = file_state(workspace)
+        evict()
+        with scoped(inputs, artifact.read_bytes, integrations=integrations), patch(
+            "manager_sensei.planner_impact.plan_impact", side_effect=AssertionError("terminal replay reselected")
+        ):
+            replay = resume(workspace, bound["run_namespace"], **kwargs)
+        assert replay["calls_made"] == 0 and len(server.requests) == 3 and file_state(workspace) == retained
+        assert replay["approvals_granted"] == 0 and replay["delivery_authorized"] is False
+        without = deepcopy(inputs)
+        without["grant"]["paths"]["orchard"].pop()
+        drifted = deepcopy(inputs)
+        drifted["grant"]["repositories"][0]["tree"] = "f" * 40
+        for candidate, loader in ((without, artifact.read_bytes), (drifted, artifact.read_bytes),
+                                  (inputs, lambda: b"truncated")):
+            try:
+                with scoped(candidate, loader, integrations=integrations):
+                    resume(workspace, bound["run_namespace"], **kwargs)
+            except EvidenceRefusal:
+                pass
+            else:
+                raise AssertionError("changed required evidence was accepted")
+        try:
+            resume(workspace, bound["run_namespace"], **kwargs)
+        except EvidenceRefusal:
+            pass
+        else:
+            raise AssertionError("required extension was silently disabled")
+        assert file_state(workspace) == retained
+    expected_pin = inputs["grant"]["snapshot_digest"]
+    assert {row["stage"] for row in server.bindings} == {"product", "architect", "tech_lead"}
+    assert all(row["snapshot_digest"] == expected_pin for row in server.bindings)
+    return {"dispatches": len(server.requests), "replay_dispatches": replay["calls_made"],
+            "replay_writes": 0, "approvals": replay["approvals_granted"], "snapshot": expected_pin,
+            "intent_digests": [sha256(json.dumps(doc, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+                               for doc in server.bindings]}
+
+
+class WorkspaceEvidenceTests(TestCase):
+    def test_completed_workspace_replays_read_only_across_eviction_and_scope_change(self):
+        with TemporaryDirectory() as directory:
+            inputs, request = planning_fixture(directory)
+            report = run_workspace(directory, inputs, request)
+            self.assertEqual((report["dispatches"], report["replay_dispatches"], report["replay_writes"]), (3, 0, 0))
+
+    def test_lost_acknowledgement_and_read_only_authority_hold(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            inputs, request = planning_fixture(root)
+            workspace = root / "workspace"
+            bound = bind_manager_run(workspace, repository_id=request["repository"], native_run_id="lost-ack",
+                                     planner_draft=initial_draft(request), planner_source_request=request)
+            server = HTTP(error=urllib.error.URLError("synthetic acknowledgement lost"))
+            with patch.object(planner_transport.urllib.request, "build_opener", return_value=server), scoped(
+                inputs, lambda: inputs["raw"]
+            ):
+                with self.assertRaises(Refusal) as caught:
+                    resume_manager_run(workspace, bound["run_namespace"], planner_config=CFG, replan_changed_stages=True)
+                self.assertEqual(caught.exception.code, "planner_attempt_uncertain")
+            retained = file_state(workspace)
+            with patch.object(planner_transport.urllib.request, "build_opener", return_value=server), scoped(
+                inputs, lambda: inputs["raw"]
+            ), patch("manager_sensei.planner_impact.plan_impact", side_effect=AssertionError("restart reselected")):
+                with self.assertRaises(Refusal) as caught:
+                    resume_manager_run(workspace, bound["run_namespace"], planner_config=CFG, replan_changed_stages=True)
+                self.assertEqual(caught.exception.code, "planner_attempt_uncertain")
+            self.assertEqual(file_state(workspace), retained)
+            self.assertEqual(len(server.sent), 1)
+            manifest_file = Path(bound["run_dir"]) / RUN_MANIFEST_FILENAME
+            manifest = json.loads(manifest_file.read_bytes())
+            manifest["authority_mode"] = "read_only_replica"
+            manifest["writer_eligibility"] = "inspect_only"
+            manifest_file.write_text(json.dumps(manifest))
+            with self.assertRaises(Refusal) as caught:
+                resume_manager_run(workspace, bound["run_namespace"], planner_config=CFG, replan_changed_stages=True)
+            self.assertEqual(caught.exception.code, "inspect_only_replica")
+
+    def test_gateway_residual_and_feasible_control_are_advisory(self):
+        for gateway, result in ((3, "residual_violation"), (1, "feasible")):
+            with TemporaryDirectory() as directory:
+                inputs = impact_fixtures.RetryImpactTests()._setup(directory, gateway, 3)
+                from manager_sensei.planner_impact import plan_impact
+                preview = plan_impact(**inputs)
+                path = preview["stories"]["repair"]["retry"]["retry-policy"]
+                self.assertEqual((path["projected"], path["status"]), (gateway * 3, result))
+                self.assertFalse(preview["delivery_authorized"])
+                if gateway == 3:
+                    self.assertEqual(path["followups"][0]["layer"], "gateway")
+                    self.assertFalse(path["followups"][0]["scheduled"])
+                    self.assertFalse(path["followups"][0]["authorized"])
+                    with scoped(inputs, lambda: inputs["raw"]), patch.object(
+                        planner_transport.urllib.request, "build_opener"
+                    ) as provider:
+                        report, code = run_model_planner({}, planner_config={})
+                    self.assertEqual((code, report["receipt"]["calls_made"]), (3, 0))
+                    provider.assert_not_called()

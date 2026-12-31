@@ -215,6 +215,11 @@ def check_wire(
         verify_native(channels)
         task.verify(channels)
         task.access(destination, projection.paths)
+        from .planner_evidence import current_evidence
+
+        checkpoint = current_evidence()
+        if checkpoint is not None:
+            checkpoint.check()
         _wire.set(None)
     except (Refusal, TypeError, ValueError, RecursionError):
         raise UnsentPrivacyRefusal() from None
