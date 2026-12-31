@@ -265,5 +265,13 @@ def main(argv=None):
         exit_code = 2
         result = {"schema": "sensei.manager.command/1.0", "command": cmd, "ok": False,
                   "error": {"code": "invalid_contract", "message": "Malformed or unsupported input shape."}}
+    from .outbound_privacy import PrivacyRefusal, require_export_clean
+
+    try:
+        require_export_clean(result, destination="manager:cli-stdout")
+    except PrivacyRefusal as exc:
+        exit_code = exc.exit_code
+        result = {"schema": "sensei.manager.command/1.0", "command": cmd, "ok": False,
+                  "error": {"code": exc.code, "message": exc.message}}
     print(canonical(result).decode())
     return exit_code

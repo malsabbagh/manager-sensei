@@ -72,12 +72,19 @@ class LocalSanitizer:
     """One instance per task; mapping and HMAC key never leave this process."""
 
     def __init__(self) -> None:
-        self._key = secrets.token_bytes(32)
+        self._key: bytes | None = secrets.token_bytes(32)
         self._labels: dict[str, str] = {}
+
+    def clear(self) -> None:
+        """Release task-owned mapping material when the outbound scope closes."""
+        self._labels.clear()
+        self._key = None
 
     def _label(self, original: str) -> str:
         label = self._labels.get(original)
         if label is None:
+            if self._key is None:
+                raise RuntimeError("The local privacy session has ended.")
             digest = hmac.new(
                 self._key, original.encode("utf-8"), hashlib.sha256
             ).hexdigest()[:16]

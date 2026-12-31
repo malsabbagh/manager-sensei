@@ -21,6 +21,7 @@ except ImportError:  # No cross-process directory fence on this platform.
     fcntl = None
 
 from .core import Refusal, canonical, require, sha
+from .outbound_privacy import require_export_clean
 
 JOURNAL = "planner-attempts.json"
 _SCHEMA = "sensei.manager.planner-attempts/1.0"
@@ -192,6 +193,8 @@ class PlannerAttemptJournal:
                 self.recovered.append({"stage": stage, "attempt": number, "state": state})
                 if state == "rejected":
                     raise Refusal(**saved["refusal"])
+                require_export_clean(saved["artifact"], destination="manager:planner-cache")
+                require_export_clean(saved["receipt"], destination="manager:planner-cache")
                 return copy.deepcopy(saved["artifact"]), copy.deepcopy(saved["receipt"]), {}
             require(state == "prepared", "planner_attempt_journal_invalid", "Unknown planner attempt state.", 3)
         entries[key] = {"state": "prepared"}

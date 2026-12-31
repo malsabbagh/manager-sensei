@@ -29,9 +29,14 @@ import urllib.request
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import Any, Protocol
+from urllib.parse import urlsplit
 
-from .core import Refusal, canonical, require, sha
-from .planner_cli_profile import native_input
+from .core import Refusal, canonical, parse, require, sha
+from .outbound_privacy import (
+    PrivacyRefusal, UnsentPrivacyRefusal, WireProjection, bind_wire, check_wire, current_privacy,
+    require_export_clean, verify_native,
+)
+from .planner_cli_profile import NativeCLIProfile, native_input
 from .planner_connection import connect_before_deadline
 from .planner_contracts import (
     OPENAI_FIRST_PARTY_ENDPOINT,
@@ -70,6 +75,8 @@ class TransportResponse:
 
     def require_complete(self, stage: str) -> None:
         reason = self.completion()
+        if reason == "privacy_blocked_response":
+            raise PrivacyRefusal()
         require(reason in ("stop", "not_reported"), "incomplete_stage_output",
                 f"Stage {stage!r} returned {self.response_bytes} bytes with finish reason {reason}. "
                 "Output is incomplete. No automatic retry.", 3)
@@ -135,6 +142,131 @@ def _build_request_body(route: ResolvedStageRoute, messages: list[dict[str, str]
     # separately; the adapter never invents a completion-token default.
     body.update(route.options.request_fields)
     return body
+
+
+def wire_destination(route: ResolvedStageRoute) -> str:
+    return route.endpoint if route.cli_profile is None else f"native:{route.provider}"
+
+
+def wire_route_digest(route: ResolvedStageRoute) -> str:
+    return sha([
+        route.stage, route.provider, route.protocol, route.endpoint, route.model, route.api_key_env,
+        dict(route.options.request_fields), route.cli_profile.route_binding() if route.cli_profile else None,
+    ])
+
+
+def _wire_channels(route: ResolvedStageRoute, payload: bytes) -> dict[str, Any]:
+    if route.cli_profile is not None:
+        return {"destination": wire_destination(route), "payload": payload.decode("utf-8")}
+    body = parse(payload)
+    if type(body) is not dict:
+        raise PrivacyRefusal()
+    messages = body.get("messages")
+    if (not isinstance(messages, list) or len(messages) != 2 or any(
+        type(message) is not dict or set(message) != {"role", "content"} or message["role"] != role
+        or type(message["content"]) is not str
+        for message, role in zip(messages, ("system", "user"), strict=True)
+    )):
+        raise PrivacyRefusal()
+    # The HTTP adapter assembles only this closed single-turn payload. Reject
+    # newly introduced tool, history, attachment or routing fields.
+    expected = {"model": route.model, "messages": messages}
+    if route.protocol == "ollama":
+        expected.update(stream=False, format="json", options={"temperature": 0})
+    else:
+        expected["response_format"] = {"type": "json_object"}
+        if route.provider not in ("openai", "openai-compatible") or route.endpoint != OPENAI_FIRST_PARTY_ENDPOINT:
+            expected["temperature"] = 0
+        expected.update(route.options.request_fields)
+    if canonical(expected) != payload:
+        raise PrivacyRefusal()
+    return {"destination": wire_destination(route), "payload": body}
+
+
+def prepare_wire(
+    route: ResolvedStageRoute, transport: StageTransport, payload: bytes, *, paths: tuple[str, ...] = (),
+) -> WireProjection | None:
+    task = current_privacy()
+    if task is None:
+        return None
+    from .planner_cli_transport import PlannerStageTransport
+
+    profile = route.cli_profile
+    if profile is None:
+        try:
+            url = urlsplit(route.endpoint)
+        except ValueError:
+            raise PrivacyRefusal() from None
+        fields = dict(route.options.request_fields)
+        supported = (type(transport) in (HttpStageTransport, PlannerStageTransport)
+                     and route.protocol in ("ollama", "openai")
+                     and (url.scheme == "https" or
+                          (url.scheme == "http" and url.hostname in ("localhost", "127.0.0.1", "::1")))
+                     and url.hostname and not (url.username or url.password or url.query or url.fragment)
+                     and "@" not in url.netloc and not any(c in route.endpoint for c in "\r\n\t")
+                     and set(fields) <= {"reasoning_effort", "max_completion_tokens"})
+    else:
+        # A Codex read-only sandbox can still read host files. Neither it nor
+        # a separately managed child can prove the exact provider-bound bytes.
+        supported = (type(transport) is PlannerStageTransport and type(profile) is NativeCLIProfile
+                     and route.provider == profile.provider == "gemini-cli" and profile.live_admission == "admitted")
+    if not supported:
+        raise PrivacyRefusal()
+    destination = wire_destination(route)
+    task.access(destination, paths)
+    try:
+        channels = _wire_channels(route, payload)
+    except (Refusal, UnicodeError, RecursionError):
+        raise PrivacyRefusal() from None
+    verify_native(channels)
+    task.verify(channels)
+    return WireProjection(destination, wire_route_digest(route), payload, paths)
+
+
+def compose_packet(
+    packet: dict[str, Any], receipt: dict[str, Any], *, route: ResolvedStageRoute,
+    paths: tuple[str, ...] = (),
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    task = current_privacy()
+    if task is None:
+        return packet, receipt
+    projection = task.project(packet, destination=wire_destination(route), paths=paths)
+    result = projection.value
+    if (type(result) is not dict or set(result) != set(packet)
+            or type(result["system_prompt"]) is not str or type(result["envelope"]) is not dict
+            or set(result["envelope"]) != set(packet["envelope"])
+            or any(result["envelope"][key] != value for key, value in packet["envelope"].items()
+                   if key not in ("payload", "user_prompt"))
+            or any(result[key] is not None and type(result[key]) is not list
+                   for key in ("method_guidance", "repair_diagnostics"))):
+        raise PrivacyRefusal()
+    # A second recognizer may impose a stricter action. Newly introduced
+    # native-sensitive content is refused at the same boundary.
+    verify_native(result)
+    return result, dict(
+        receipt, field_replacements=[], category_counts={},
+        outbound_privacy={
+            "changed": projection.changed,
+            "native_whole_field_replacements": len(receipt["field_replacements"]),
+            "native_categories": [{"category": category, "count": count}
+                                  for category, count in receipt["category_counts"].items()],
+        },
+    )
+
+
+def evidence_paths(envelope: dict[str, Any]) -> tuple[str, ...]:
+    if current_privacy() is None:
+        return ()
+    payload = envelope.get("payload", {})
+    if type(payload) is not dict or "attachments" in payload:
+        raise PrivacyRefusal()
+    pinned = payload.get("pinned_evidence", [])
+    if type(pinned) is not list or any(
+        type(item) is not dict or type(item.get("path")) is not str or not item["path"]
+        or type(item.get("excerpt")) is not str for item in pinned
+    ):
+        raise PrivacyRefusal()
+    return tuple(item["path"] for item in pinned)
 
 
 def _extract_int_or_none(value: Any) -> int | None:
@@ -241,10 +373,13 @@ class HttpStageTransport:
             "Content-Type": "application/json",
             "Accept": "application/json",
         }
+        api_key = ""
         if route.api_key_env:
             source_env = os.environ if self._env is None else self._env
             api_key = (source_env.get(route.api_key_env) or "").strip()
             if api_key:
+                if current_privacy() is not None and re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", api_key) is None:
+                    raise UnsentPrivacyRefusal()
                 headers["Authorization"] = f"Bearer {api_key}"
 
         req = urllib.request.Request(
@@ -256,10 +391,30 @@ class HttpStageTransport:
         buffer = bytearray()
         now = time.monotonic()
         deadline = route.dispatch_deadline if route.dispatch_deadline is not None else now + route.timeout_seconds
-        opener = urllib.request.build_opener(_DeadlineHandler(deadline), _NoRedirect())
+        privacy = current_privacy()
+        handlers = [urllib.request.ProxyHandler({})] if privacy is not None else []
+        opener = urllib.request.build_opener(*handlers, _DeadlineHandler(deadline), _NoRedirect())
         wait = min(route.timeout_seconds, deadline - time.monotonic())
         if wait <= 0:
             raise _DeadlineBeforeSend()
+        if privacy is not None:
+            expected_headers = {key.capitalize(): val for key, val in headers.items()}
+
+            def check_request_identity() -> None:
+                if (req.full_url != route.endpoint or req.get_method() != "POST" or req.data != body_bytes
+                        or dict(req.header_items()) != expected_headers):
+                    raise UnsentPrivacyRefusal()
+
+            check_request_identity()
+            if api_key and (api_key in req.full_url or api_key in body_bytes.decode("utf-8")):
+                raise UnsentPrivacyRefusal()
+            headers_to_screen = {key: val for key, val in req.header_items() if key != "Authorization"}
+            check_wire(wire_destination(route), wire_route_digest(route), req.data,
+                       describe=lambda: {**_wire_channels(route, req.data), "headers": headers_to_screen})
+            check_request_identity()
+            wait = min(route.timeout_seconds, deadline - time.monotonic())
+            if wait <= 0:
+                raise _DeadlineBeforeSend()
         try:
             with opener.open(req, timeout=wait) as resp:
                 while len(buffer) <= max_response_bytes:
@@ -301,7 +456,6 @@ class HttpStageTransport:
             parsed = None
         if not isinstance(parsed, dict):
             return TransportResponse("", len(raw), finish_reason="invalid_envelope", response_sha256=digest)
-
         observed_model = parsed.get("model") if isinstance(parsed.get("model"), str) else None
         if route.protocol == "ollama":
             finish = _finish_reason(parsed, "done_reason")
@@ -327,6 +481,9 @@ class HttpStageTransport:
                 tot_tok = p_tok + c_tok
             cost = _extract_cost_or_none(usage.get("cost")) or _extract_cost_or_none(usage.get("cost_usd"))
 
+        if privacy is not None and api_key and (api_key in (observed_model or "")
+                                                or isinstance(content, str) and api_key in content):
+            return TransportResponse("", len(raw), finish_reason="privacy_blocked_response", response_sha256=digest)
         return TransportResponse(
             text=content if isinstance(content, str) else "",
             finish_reason=finish,
@@ -352,7 +509,8 @@ def _apply_optional_local_sanitizer(packet: dict[str, Any]) -> tuple[dict[str, A
     except ImportError:
         return packet, None
     try:
-        sec = LocalSanitizer()
+        task = current_privacy()
+        sec = task.local if task is not None else LocalSanitizer()
         projected = dict(packet)
         replacements = 0
         removed = 0
@@ -401,8 +559,12 @@ def _parse_json_object(text: str, *, stage: str) -> dict[str, Any]:
     if fence:
         stripped = fence.group(1).strip()
     try:
-        obj = json.loads(stripped)
-    except ValueError as exc:
+        obj = parse(stripped.encode("utf-8")) if current_privacy() is not None else json.loads(stripped)
+    except (Refusal, UnicodeError, RecursionError, ValueError) as exc:
+        if current_privacy() is not None and not (isinstance(exc, Refusal) and exc.code == "invalid_json"):
+            raise PrivacyRefusal() from None
+        if not isinstance(exc, (Refusal, ValueError)):
+            raise
         raise Refusal(
             "malformed_stage_output",
             f"Stage {stage!r} model output was not valid JSON.",
@@ -488,6 +650,10 @@ def invoke_stage_call(
     output_schema: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Sanitize, budget-fence, invoke one single-turn stage call, and emit its receipt."""
+    paths = evidence_paths(envelope)
+    task = current_privacy()
+    if task is not None:
+        task.access(wire_destination(route), paths)
     # Step 1: sanitize ALL outbound components together in one task-scoped session.
     sanitized_packet, sanitizer_receipt = sanitizer.sanitize_outbound_packet(
         system_prompt=system_prompt,
@@ -501,6 +667,10 @@ def invoke_stage_call(
     if extra_sec is not None:
         sanitizer_receipt = dict(sanitizer_receipt, coordinated_local_sanitizer=extra_sec)
 
+    sanitized_packet, sanitizer_receipt = compose_packet(sanitized_packet, sanitizer_receipt, route=route, paths=paths)
+    if task is not None and not isinstance(sanitized_packet["envelope"].get("payload"), dict):
+        raise PrivacyRefusal()
+
     # Step 3: construct strictly single-turn messages (zero chat history).
     user_text = _build_user_message(sanitized_packet)
     messages = [
@@ -512,6 +682,9 @@ def invoke_stage_call(
     else:
         wire_bytes = canonical(_build_request_body(route, messages))
     request_bytes = len(wire_bytes)
+    if task is not None:
+        budget.check_before_call(request_bytes=request_bytes)
+    projection = prepare_wire(route, transport, wire_bytes, paths=paths)
 
     # Compute durable evidence before reserving the send. The HTTP adapter
     # receives the absolute deadline so preparation cannot renew its timeout.
@@ -540,8 +713,9 @@ def invoke_stage_call(
         if remaining <= 0:
             raise _DeadlineBeforeSend()
         dispatch_route = replace(route, timeout_seconds=remaining, dispatch_deadline=window.deadline)
-        resp = transport.call(dispatch_route, messages, max_response_bytes=budget.max_response_bytes)
-    except _DeadlineBeforeSend:
+        with bind_wire(projection):
+            resp = transport.call(dispatch_route, messages, max_response_bytes=budget.max_response_bytes)
+    except (_DeadlineBeforeSend, UnsentPrivacyRefusal):
         budget.attempts.pop()
         window.cancel_unsent()
         raise
@@ -561,7 +735,11 @@ def invoke_stage_call(
     resp.require_complete(stage)
 
     # Step 5: parse strict JSON object output.
+    if task is not None:
+        require_export_clean({"response": resp.text, "model": resp.observed_model,
+                              "provider": resp.observed_provider}, destination="manager:planner-response")
     parsed_output = _parse_json_object(resp.text, stage=stage)
+    require_export_clean(parsed_output, destination="manager:planner-response")
 
     observed_route = (
         {"provider": resp.observed_provider or route.provider, "model": resp.observed_model}
@@ -588,7 +766,7 @@ def invoke_stage_call(
         "observed_route": observed_route,
         "prompt_version": prompt_version,
         "method_guidance": _extract_method_receipt(
-            sanitized_packet.get("method_guidance"),
+            method_guidance if task is not None else sanitized_packet.get("method_guidance"),
             omitted_methods,
             user_text,
         ),
@@ -602,6 +780,7 @@ def invoke_stage_call(
         "status": "ok",
         "limitations": limitations,
     }
+    require_export_clean(receipt, destination="manager:planner-receipt")
     return parsed_output, receipt
 
 

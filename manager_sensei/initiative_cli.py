@@ -23,6 +23,7 @@ from .initiative_schema import (
     validate_initiative_plan,
 )
 from .initiative_store import InitiativeJournal, check_journal_path
+from .outbound_privacy import require_export_clean
 
 
 def _add_common_flags(cmd: argparse.ArgumentParser) -> None:
@@ -202,6 +203,7 @@ def _protected_paths(*paths: str | Path | None) -> tuple[Path, ...]:
 def _maybe_render(render_out: str | None, content: str, protected: tuple[Path, ...]) -> None:
     if not render_out:
         return
+    require_export_clean(content, destination="manager:initiative-markdown")
     write_render_exclusive(render_out, content, protected_paths=protected)
 
 
@@ -317,6 +319,7 @@ def _cmd_plan(args) -> tuple[dict, int]:
             if not args.plan_receipt_out:
                 return None
             try:
+                require_export_clean(receipt, destination="manager:planner-receipt")
                 write_render_exclusive(
                     args.plan_receipt_out, canonical(receipt).decode("utf-8") + "\n",
                     protected_paths=model_protected,

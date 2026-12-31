@@ -14,6 +14,7 @@ in without duplicating or bypassing existing restrictions.
 from __future__ import annotations
 
 import re
+from secrets import token_hex
 from typing import Any, Callable, Protocol, runtime_checkable
 
 from .core import Refusal, require
@@ -330,6 +331,17 @@ class SanitizerSession:
         self._categories_checked = tuple(categories_checked)
         self._mapping: dict[tuple[str, str], str] = {}
         self._counters: dict[str, int] = {}
+        self._namespace = ""
+
+    @classmethod
+    def isolated(cls) -> SanitizerSession:
+        session = cls()
+        session._namespace = token_hex(16).upper() + "_"
+        return session
+
+    def clear(self) -> None:
+        self._mapping.clear()
+        self._counters.clear()
 
     def placeholder_for(self, category: str, raw_value: str) -> str:
         """Return a stable opaque task-local placeholder for ``(category, raw_value)``."""
@@ -340,7 +352,7 @@ class SanitizerSession:
             return existing
         count = self._counters.get(cat, 0) + 1
         self._counters[cat] = count
-        token = f"<REDACTED_{_CATEGORY_LABELS[cat]}_{count}>"
+        token = f"<REDACTED_{_CATEGORY_LABELS[cat]}_{self._namespace}{count}>"
         self._mapping[key] = token
         return token
 

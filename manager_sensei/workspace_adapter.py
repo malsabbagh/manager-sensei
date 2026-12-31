@@ -29,6 +29,7 @@ from .journal_evolution import (
     export_journal_archive,
     import_journal_archive,
 )
+from .outbound_privacy import PrivacyRefusal, current_privacy, require_export_clean
 from .planner_orchestrator import PLANNER_DRAFT_SCHEMA, run_model_planner
 from .planner_personas import load_persona_overlay, resolve_effective_planning_workflow
 from .review_exchange import journal_identity
@@ -107,6 +108,10 @@ def _serialize_planner_writer(func):
 def _serialize_planner_bind(func):
     @wraps(func)
     def locked(sensei_root, *, repository_id, native_run_id, **kwargs):
+        for name in ("planner_draft", "planner_receipt", "planner_source_request", "design_snapshot",
+                     "story_snapshots", "ticket_snapshots"):
+            if kwargs.get(name) is not None:
+                require_export_clean(kwargs[name], destination="manager:workspace-bind")
         rdir = run_directory(Path(sensei_root), MANAGER_PRODUCT, derive_run_namespace(native_run_id, repository_id))
         locator = rdir / "checkpoints" / LOCATOR_FILENAME
         if (kwargs.get("planner_draft") is not None or
@@ -244,6 +249,14 @@ def _artifact_ref(
     provenance: str,
     media_type: str = "application/json",
 ) -> dict[str, Any]:
+    if current_privacy() is not None:
+        if media_type != "application/json":
+            raise PrivacyRefusal()
+        try:
+            packet = parse(content)
+        except (Refusal, ValueError, RecursionError):
+            raise PrivacyRefusal() from None
+        require_export_clean(packet, destination="manager:workspace-artifact")
     digest, size = _write_immutable_blob(rdir, content)
     ref = {
         "schema": SCHEMA_ARTIFACT_REF,
@@ -869,6 +882,10 @@ def _write_planner_draft_artifacts(
         receipt=receipt,
         configured_stages=configured_stages,
     )
+
+    for document in (draft, receipt, source_request, clarifications):
+        if document is not None:
+            require_export_clean(document, destination="manager:workspace-planner")
 
     # Persist canonical draft & optional receipt inside checkpoints/ (Manager-owned).
     ckpt_dir = rdir / "checkpoints"
@@ -2119,6 +2136,9 @@ def sync_manager_exports(
             conn.close()
 
         _fire_fault(fault_hook, "before_checkpoint_export")
+        if current_privacy() is not None:
+            for document in (*checkpoints, *events):
+                require_export_clean(document, destination="manager:workspace-export")
 
         ckpt_dir = rdir / "checkpoints"
         for old in list(ckpt_dir.glob("*.checkpoint.json")):
@@ -2538,6 +2558,9 @@ def resume_manager_run(
                 for saved in existing_attempts["attempts"].values() if saved["state"] == "completed"
             ]
         else:
+            require_export_clean(planner_request, destination="manager:workspace-planner")
+            if clarifications is not None:
+                require_export_clean(clarifications, destination="manager:workspace-planner")
             res, code = run_model_planner(
                 planner_request,
                 planner_config=planner_config,
