@@ -380,21 +380,51 @@ class OutboundPrivacyTest(NativePlannerFixtureCase):
         self.assertNotIn(PRIVATE_ID, canonical(failure.exception.receipt).decode())
         self.assertEqual(len(server.requests), 1)
 
-    def test_provider_credential_is_never_prompt_data_or_an_exported_response(self):
+    def test_http_transport_refuses_a_prompt_with_the_configured_credential(self):
+        credential = "opaque-fixture-authorization"
+        transport = planner_transport.HttpStageTransport(env={"FIXTURE_MODEL_KEY": credential})
+        server = _HTTPDouble()
+        budget = PlannerBudget()
+        with (patch.object(planner_transport.urllib.request, "build_opener", return_value=server),
+              patch.object(transport, "call", wraps=transport.call) as call,
+              OfflinePrivacy().scope(), self.assertRaises(UnsentPrivacyRefusal) as refused):
+            _invoke(_route(), transport, {"imported_task": credential}, budget=budget)
+
+        call.assert_called_once()
+        messages = call.call_args.args[1]
+        payload = json.loads(messages[1]["content"])["envelope"]["payload"]
+        self.assertEqual(payload["imported_task"], credential)
+        self.assertNotIn(credential, str(refused.exception))
+        self.assertEqual(server.requests, [])
+        self.assertEqual((budget.calls_used, budget.bytes_sent, budget.attempts), (0, 0, []))
+
+    def test_reflected_http_credential_is_withheld_from_attempt_and_journal(self):
         credential = "opaque-fixture-authorization"
         transport = planner_transport.HttpStageTransport(env={"FIXTURE_MODEL_KEY": credential})
         server = _HTTPDouble({"echo": credential})
-        with patch.object(planner_transport.urllib.request, "build_opener", return_value=server), OfflinePrivacy().scope():
-            with self.assertRaises(PrivacyRefusal):
-                _invoke(_route(), transport, {"imported_task": credential})
-            self.assertEqual(server.requests, [])
-            budget = PlannerBudget()
-            with self.assertRaises(PrivacyRefusal) as reflected:
-                _invoke(_route(), transport, {}, budget=budget)
-            self.assertNotIn(credential, str(reflected.exception))
-            self.assertEqual((len(server.requests), budget.calls_used), (1, 1))
-            self.assertNotIn(credential.encode(), server.requests[0][1])
-            self.assertEqual([row["finish_reason"] for row in budget.attempts], ["privacy_blocked_response"])
+        path = Path(self.enterContext(TemporaryDirectory())) / "reflected-attempt.json"
+        budget = PlannerBudget()
+        journal = PlannerAttemptJournal(path, binding={}, context_sha="a" * 64)
+        journal.bind_workflow("b" * 64, budget)
+
+        with (patch.object(planner_transport.urllib.request, "build_opener", return_value=server),
+              OfflinePrivacy().scope(), self.assertRaises(PrivacyRefusal) as reflected):
+            journal.invoke("product", 1, budget, lambda: (*_invoke(_route(), transport, {}, budget=budget), {}))
+
+        self.assertNotIn(credential, str(reflected.exception))
+        self.assertEqual((len(server.requests), budget.calls_used, journal.new_sends), (1, 1, 1))
+        _, wire, headers = server.requests[0]
+        self.assertEqual(dict(headers)["Authorization"], f"Bearer {credential}")
+        self.assertNotIn(credential.encode(), wire)
+
+        attempt, = budget.attempts
+        self.assertEqual(attempt["finish_reason"], "privacy_blocked_response")
+        self.assertGreater(attempt["response_bytes"], 0)
+        self.assertNotIn(credential.encode(), canonical(attempt))
+        receipt, = journal.receipts()
+        self.assertEqual((receipt["state"], receipt["finish_reason"], receipt["refusal_code"]),
+                         ("rejected", "privacy_blocked_response", "outbound_privacy_refused"))
+        self.assertNotIn(credential.encode(), path.read_bytes())
 
     def test_decoded_provider_credential_is_withheld_from_stage_and_receipt(self):
         root = Path(self.enterContext(TemporaryDirectory()))
