@@ -14,7 +14,7 @@ from core_snapshot_fixtures import fact, local_repo
 from native_planner_fixture import NativePlannerFixtureCase
 from manager_sensei import planner_transport
 from manager_sensei.core import Refusal, canonical, sha
-from manager_sensei.planner_contracts import PlannerDispatchHold
+from manager_sensei.planner_contracts import PlannerBudget, PlannerDispatchHold
 from manager_sensei.planner_evidence import EvidenceRefusal, current_evidence, planner_evidence
 from manager_sensei.planner_orchestrator import PLANNER_DRAFT_SCHEMA, run_model_planner
 from manager_sensei.planner_stages import source_requirement_digest
@@ -386,6 +386,38 @@ class WorkspaceEvidenceTests(NativePlannerFixtureCase):
                         self.assertEqual(journal.read_bytes(), damaged)
                         self.assertEqual(len(server.requests), 2)
                         self.assertEqual(opener.call_count, 2)
+
+                for label, timing in (
+                    ("missing", None), ("null", None), ("bool", True),
+                    ("text", "0.125"), ("negative", -0.125), ("unrepresentable_int", 10**400),
+                ):
+                    with self.subTest(timing=label):
+                        document = json.loads(original)
+                        del document["digest"]
+                        wire = document["attempts"]["product:1"]["wire"]
+                        if label == "missing":
+                            del wire["elapsed_seconds"]
+                        else:
+                            wire["elapsed_seconds"] = timing
+                        damaged = canonical(document | {"digest": sha(document)}) + b"\n"
+                        journal.write_bytes(damaged)
+                        with scoped(inputs, lambda: inputs["raw"]), self.assertRaises(Refusal) as refused:
+                            resume_manager_run(workspace, bound["run_namespace"], planner_config=CFG,
+                                               replan_changed_stages=True)
+                        self.assertEqual(refused.exception.code, "planner_attempt_journal_invalid")
+                        self.assertEqual(journal.read_bytes(), damaged)
+                        self.assertEqual(len(server.requests), 2)
+                        self.assertEqual(opener.call_count, 2)
+
+    def test_budget_snapshot_keeps_charged_attempt_with_nonfinite_timing(self):
+        for timing in (float("inf"), float("-inf"), float("nan")):
+            with self.subTest(timing=timing):
+                budget = PlannerBudget(calls_used=1, bytes_sent=8, attempts=[{"elapsed_seconds": timing}])
+                result = json.loads(canonical(budget.snapshot()))
+                self.assertEqual((result["calls_used"], result["bytes_sent"]), (1, 8))
+                self.assertIsNone(result["attempts"][0]["elapsed_seconds"])
+                self.assertIsNone(result["observed_call_seconds"])
+                self.assertIsNone(result["other_wall_seconds"])
 
     def test_gateway_residual_and_feasible_control_are_advisory(self):
         for gateway, result in ((3, "residual_violation"), (1, "feasible")):

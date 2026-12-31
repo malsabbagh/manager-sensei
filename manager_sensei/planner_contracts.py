@@ -410,13 +410,21 @@ class PlannerBudget:
             return round(value, 4) if math.isfinite(value) else None
 
         elapsed = self.elapsed_seconds
-        require(all(isinstance(row, dict) for row in self.attempts),
-                "planner_attempt_journal_invalid", "Retained planner accounting is invalid.", 3)
-        active = sum(row["elapsed_seconds"] for row in self.attempts)
+        accounting_error = ("planner_attempt_journal_invalid", "Retained planner accounting is invalid.", 3)
+        require(all(isinstance(row, dict) and type(row.get("elapsed_seconds")) in (int, float)
+                    for row in self.attempts), *accounting_error)
         attempts = [dict(row) for row in self.attempts]
-        for row in attempts:
-            if not math.isfinite(row["elapsed_seconds"]):
-                row["elapsed_seconds"] = None
+        try:
+            active = sum(row["elapsed_seconds"] for row in attempts)
+            observed = seconds(active)
+            for row in attempts:
+                timing = row["elapsed_seconds"]
+                if math.isfinite(timing):
+                    require(timing >= 0, *accounting_error)
+                else:
+                    row["elapsed_seconds"] = None
+        except OverflowError:
+            raise Refusal(*accounting_error) from None
         usage = {}
         provider_attempts = [row for row in attempts if "provider_intent" in row]
         if provider_attempts or self.restored_unsettled_provider_attempts or any("provider_usage" in row for row in attempts):
@@ -438,8 +446,8 @@ class PlannerBudget:
             "remaining_seconds": seconds(self.remaining_seconds),
             "restored_wall_seconds": seconds(self.restored_elapsed_seconds),
             "elapsed_seconds": seconds(elapsed),
-            "observed_call_seconds": seconds(active),
-            "other_wall_seconds": seconds(max(0.0, elapsed - active)) if math.isfinite(active) else None,
+            "observed_call_seconds": observed,
+            "other_wall_seconds": seconds(max(0.0, elapsed - active)) if observed is not None else None,
         }
 
 
