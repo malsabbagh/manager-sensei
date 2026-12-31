@@ -93,16 +93,26 @@ class RehearsalBoundaryTests(TestCase):
     def test_coder_rolls_back_provider_refusal_before_http(self):
         budget = ProviderBudget()
         server = HTTP()
-        with adapters(), patch.object(
-            planner_transport.urllib.request, "build_opener", return_value=server,
-        ) as opener:
-            coder = RehearsalCoder(self.route, planner_transport.HttpStageTransport(env={}))
-            original_sanitizer = coder.sanitizer
+        with adapters():
             # Rehearsal has no bound planner intent in this provider scope.
-            with self.assertRaises(UnsentProviderRefusal):
-                coder.generate_files(label="fixture", feedback=["Synthetic finding"], budget=budget, default_retries=1,
-                                     render=lambda feedback, previous: ("Plan a patch", "Synthetic input"),
-                                     decode=json.loads)
+            provider = current_provider()
+            with (
+                patch.object(provider, "reserve", wraps=provider.reserve) as reserve,
+                patch.object(budget, "consume", wraps=budget.consume) as debit,
+                patch.object(budget, "cancel_unsent_coder", wraps=budget.cancel_unsent_coder) as refund,
+                patch.object(planner_transport.urllib.request, "build_opener", return_value=server) as opener,
+            ):
+                coder = RehearsalCoder(self.route, planner_transport.HttpStageTransport(env={}))
+                original_sanitizer = coder.sanitizer
+                with self.assertRaises(UnsentProviderRefusal):
+                    coder.generate_files(
+                        label="fixture", feedback=["Synthetic finding"], budget=budget, default_retries=1,
+                        render=lambda feedback, previous: ("Plan a patch", "Synthetic input"), decode=json.loads,
+                    )
+            self.assertEqual(provider.used, set())
+        debit.assert_called_once_with("code", "fixture-a1")
+        refund.assert_called_once_with()
+        reserve.assert_not_called()
         opener.assert_not_called()
         self.assertEqual(server.sent, [])
         self.assertEqual((budget.used, budget.hold["dispatches"], coder.attempts), (0, 0, []))
