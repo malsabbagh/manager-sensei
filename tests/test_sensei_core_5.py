@@ -73,14 +73,10 @@ class JournalHTTP(_HTTPDouble):
 
 
 def run_workspace(root, inputs, request, *, integrations=adapters, resume=resume_manager_run, evict=None):
-    """Common offline probe used by source tests and the explicit installed runner."""
+    """Replay the completed workspace, optionally after host-owned cache eviction."""
     root = Path(root)
     artifact = root / "snapshot.json"
     artifact.write_bytes(inputs["raw"])
-    cache = root / "disposable-index"
-    if evict is None:
-        cache.write_bytes(b"fixture cache")
-        evict = cache.unlink
     workspace = root / "ws"
     bound = bind_manager_run(workspace, repository_id=request["repository"], native_run_id="fixture-plan",
                              planner_draft=initial_draft(request), planner_source_request=request)
@@ -98,13 +94,14 @@ def run_workspace(root, inputs, request, *, integrations=adapters, resume=resume
         if {url for url, _, _ in server.requests} != {"http://127.0.0.1:11434/api/chat"}:
             raise AssertionError("Workspace qualification must exercise only the selected offline HTTP route.")
         retained = file_state(workspace)
-        evict()
+        if evict is not None:
+            evict()
         with scoped(inputs, artifact.read_bytes, integrations=integrations), patch(
             "manager_sensei.planner_impact.plan_impact", side_effect=AssertionError("terminal replay reselected")
         ):
             replay = resume(workspace, bound["run_namespace"], **kwargs)
         if replay["calls_made"] != 0 or len(server.requests) != 3 or file_state(workspace) != retained:
-            raise AssertionError("Terminal replay after eviction must preserve the original dispatches and files.")
+            raise AssertionError("Terminal replay must preserve the original dispatches and files.")
         if replay.keys() != initial.keys() or replay["derived_status"] != initial["derived_status"]:
             raise AssertionError("Terminal replay must retain the workspace resume response and derived view.")
         if replay["approvals_granted"] != 0 or replay["delivery_authorized"] is not False:
@@ -241,11 +238,26 @@ class WorkspaceEvidenceTests(NativePlannerFixtureCase):
                 transport.call.assert_not_called()
                 self.assertFalse(path.exists())
 
-    def test_completed_workspace_replays_read_only_across_eviction_and_scope_change(self):
+    def test_completed_workspace_replays_read_only_without_cache_eviction(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            inputs, request = planning_fixture(root)
+
+            def resume_without_cache(workspace, namespace, **options):
+                self.assertFalse((root / "disposable-index").exists())
+                return resume_manager_run(workspace, namespace, **options)
+
+            report = run_workspace(root, inputs, request, resume=resume_without_cache, evict=None)
+            self.assertEqual((report["dispatches"], report["replay_dispatches"], report["replay_writes"]), (3, 0, 0))
+
+    def test_workspace_probe_invokes_external_eviction_once_before_terminal_replay(self):
         with TemporaryDirectory() as directory:
             inputs, request = planning_fixture(directory)
-            report = run_workspace(directory, inputs, request)
-            self.assertEqual((report["dispatches"], report["replay_dispatches"], report["replay_writes"]), (3, 0, 0))
+            calls = Mock()
+            calls.resume.side_effect = resume_manager_run
+            run_workspace(directory, inputs, request, resume=calls.resume, evict=calls.evict)
+            calls.evict.assert_called_once_with()
+            self.assertEqual([call[0] for call in calls.mock_calls[:3]], ["resume", "evict", "resume"])
 
     def test_lost_acknowledgement_and_read_only_authority_hold(self):
         with TemporaryDirectory() as directory:
