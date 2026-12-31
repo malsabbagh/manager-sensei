@@ -104,8 +104,9 @@ class _Integration:
         raise ProviderRefusal()
 
     def reserve(self, request: RouteRequest, operation: str, stage: str, attempt: int,
-                wire: bytes, route_sha256: str, *, privacy: _Task | None) -> _Intent:
-        if privacy is None or privacy.closed or current_privacy() is not privacy:
+                wire: bytes, route_sha256: str) -> _Intent:
+        privacy = current_privacy()
+        if privacy is None or privacy.closed:
             raise UnsentProviderRefusal()
         self.confirm(request)
         operation_digest = sha(operation)

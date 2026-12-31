@@ -801,8 +801,11 @@ def invoke_stage_call(
             "stage": stage, "attempt": attempt, "request_sha256": evidence["request_sha256"],
             "route_sha256": wire_route_digest(route),
         }
-    intent = (provider.reserve(route_selection, operation_id, stage, attempt, wire_bytes, wire_route_digest(route),
-                               privacy=task) if provider is not None else None)
+    intent = None
+    if provider is not None:
+        route_digest = wire_route_digest(route)
+        require_active_privacy(task)
+        intent = provider.reserve(route_selection, operation_id, stage, attempt, wire_bytes, route_digest)
     if intent is not None:
         evidence["provider_intent"] = intent.binding()
         budget.dispatch_binding = evidence["provider_intent"]
