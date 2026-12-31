@@ -35,6 +35,7 @@ from urllib.parse import urlsplit
 from .core import Refusal, canonical, parse, require, sha
 from .outbound_privacy import (
     PrivacyRefusal, UnsentPrivacyRefusal, WireProjection, bind_wire, check_wire, current_privacy,
+    require_active_privacy,
     require_export_clean, verify_native,
 )
 from .planner_cli_profile import NativeCLIProfile, native_input
@@ -231,6 +232,7 @@ def prepare_wire(
         raise PrivacyRefusal() from None
     verify_native(channels)
     task.verify(channels)
+    require_active_privacy(task)
     return WireProjection(destination, wire_route_digest(route), payload, paths)
 
 
@@ -385,7 +387,8 @@ class HttpStageTransport:
             "Accept": "application/json",
         }
         provider = current_provider()
-        if provider is not None and current_privacy() is None:
+        privacy = current_privacy()
+        if provider is not None and privacy is None:
             raise UnsentProviderRefusal()
         route_sha256 = wire_route_digest(route)
         ensure_intent(route_sha256, body_bytes, max_response_bytes)
@@ -394,7 +397,7 @@ class HttpStageTransport:
             source_env = os.environ if self._env is None else self._env
             api_key = (source_env.get(route.api_key_env) or "").strip()
             if api_key:
-                if current_privacy() is not None and re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", api_key) is None:
+                if privacy is not None and re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", api_key) is None:
                     raise UnsentPrivacyRefusal()
                 headers["Authorization"] = f"Bearer {api_key}"
         if provider is not None and (route.provider not in SUPPORTED_PROVIDERS
@@ -410,7 +413,7 @@ class HttpStageTransport:
         buffer = bytearray()
         now = time.monotonic()
         deadline = route.dispatch_deadline if route.dispatch_deadline is not None else now + route.timeout_seconds
-        privacy = current_privacy()
+        require_active_privacy(privacy)
         handlers = [urllib.request.ProxyHandler({})] if privacy is not None else []
         opener = urllib.request.build_opener(*handlers, _DeadlineHandler(deadline), _NoRedirect())
         wait = min(route.timeout_seconds, deadline - time.monotonic())
@@ -420,6 +423,7 @@ class HttpStageTransport:
             expected_headers = {key.capitalize(): val for key, val in headers.items()}
 
             def check_request_identity() -> None:
+                require_active_privacy(privacy)
                 if (req.full_url != route.endpoint or req.get_method() != "POST" or req.data != body_bytes
                         or dict(req.header_items()) != expected_headers):
                     raise UnsentPrivacyRefusal()
@@ -440,6 +444,7 @@ class HttpStageTransport:
             wait = min(route.timeout_seconds, deadline - time.monotonic())
             if wait <= 0:
                 raise _DeadlineBeforeSend()
+        require_active_privacy(privacy)
         try:
             with opener.open(req, timeout=wait) as resp:
                 while len(buffer) <= max_response_bytes:
@@ -754,6 +759,7 @@ def invoke_stage_call(
     request_bytes = len(wire_bytes)
     if task is not None:
         budget.check_before_call(request_bytes=request_bytes)
+    require_active_privacy(task)
     projection = prepare_wire(route, transport, wire_bytes, paths=paths)
 
     method_receipt = _extract_method_receipt(
@@ -778,6 +784,7 @@ def invoke_stage_call(
     }
     if route.cli_profile is not None:
         evidence["native_cli_profile"] = route.cli_profile.public_summary()
+    require_active_privacy(task)
     route_selection = None
     if provider is not None:
         route_selection = route_request(route, budget, provider.extras)
@@ -794,8 +801,8 @@ def invoke_stage_call(
             "stage": stage, "attempt": attempt, "request_sha256": evidence["request_sha256"],
             "route_sha256": wire_route_digest(route),
         }
-    intent = (provider.reserve(route_selection, operation_id, stage, attempt, wire_bytes, wire_route_digest(route))
-              if provider is not None else None)
+    intent = (provider.reserve(route_selection, operation_id, stage, attempt, wire_bytes, wire_route_digest(route),
+                               privacy=task) if provider is not None else None)
     if intent is not None:
         evidence["provider_intent"] = intent.binding()
         budget.dispatch_binding = evidence["provider_intent"]
@@ -819,6 +826,7 @@ def invoke_stage_call(
             raise _DeadlineBeforeSend()
         dispatch_route = replace(route, timeout_seconds=remaining, dispatch_deadline=window.deadline)
         with bind_wire(projection), bind_intent(intent):
+            require_active_privacy(task)
             resp = transport.call(dispatch_route, messages, max_response_bytes=budget.max_response_bytes)
         if intent is not None and not intent.consumed:
             raise ProviderRefusal()

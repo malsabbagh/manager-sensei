@@ -1,5 +1,5 @@
 """Scoped Manager proposals, independent retry policy, and native planning preflight."""
-from contextlib import redirect_stdout
+from contextlib import ExitStack, redirect_stdout
 from copy import deepcopy
 from io import StringIO
 import json
@@ -506,3 +506,105 @@ class NativeImpactTests(TestCase):
                 run_model_planner(req, planner_config=CFG, impact_input=args,
                                   transport=ScriptedTransport([brief, arch, delivery]))
             self.assertEqual(exc.exception.code, "impact_delivery_mismatch")
+
+
+class LivePrivacyScopeTests(TestCase):
+    def test_replaced_scope_cannot_send_a_prepared_stage(self):
+        for native in (False, True):
+            for boundary in ("confirmation", "reservation", "final_confirmation"):
+                with self.subTest(native=native, boundary=boundary):
+                    self._assert_scope_replacement_refused(native=native, boundary=boundary)
+
+    def _assert_scope_replacement_refused(self, *, native, boundary):
+        from test_sensei_core_3 import OfflinePrivacy, _invoke, _route
+        from test_sensei_core_4 import HTTP, LocalCapabilities, native_route
+
+        from manager_sensei import planner_cli_transport, planner_transport
+        from manager_sensei.outbound_privacy import current_privacy
+        from manager_sensei.planner_contracts import PlannerBudget
+        from manager_sensei.planner_provider import (
+            current_provider,
+            provider_integration,
+        )
+        from manager_sensei.workspace_planner_journal import PlannerAttemptJournal
+
+        with (
+            TemporaryDirectory() as directory,
+            ExitStack() as original_scope,
+            ExitStack() as replacement_scope,
+            ExitStack() as mocks,
+        ):
+            root = Path(directory)
+            path = root / "attempts.json"
+            original_scope.enter_context(OfflinePrivacy().scope(binding="a"))
+            original = current_privacy()
+            # The same stable policy digest in a new session is still
+            # a different live task and cannot inherit the intent.
+            replacement_binding = "a" if boundary == "reservation" else "b"
+
+            def switch_scope():
+                original_scope.close()
+                replacement_scope.enter_context(OfflinePrivacy().scope(binding=replacement_binding))
+
+            authorizations = 0
+
+            def authorize(_):
+                nonlocal authorizations
+                authorizations += 1
+                if boundary == "confirmation" and authorizations == 1:
+                    switch_scope()
+                if boundary == "final_confirmation" and authorizations == 4:
+                    switch_scope()
+                return True
+
+            mocks.enter_context(provider_integration(
+                LocalCapabilities(), policy_sha256="c" * 64, task_sha256="d" * 64, authorize=authorize,
+            ))
+            server = HTTP()
+            mocks.enter_context(patch.object(
+                planner_transport.urllib.request, "build_opener", return_value=server,
+            ))
+            launch = mocks.enter_context(patch.object(
+                planner_cli_transport.subprocess, "Popen", side_effect=AssertionError("unexpected launch"),
+            ))
+            route = native_route(root) if native else _route()
+            if native:
+                transport = planner_cli_transport.PlannerStageTransport(env={"GEMINI_CLI_API_KEY": "fixture-auth"})
+                profile = route.cli_profile
+                transport._checked_profiles.add((profile.provider, profile.executable,
+                                                 profile.executable_sha256, profile.version, None, route.model))
+            else:
+                transport = planner_transport.HttpStageTransport(env={"FIXTURE_MODEL_KEY": "fixture-auth"})
+
+            budget = PlannerBudget()
+            journal = PlannerAttemptJournal(path, binding={}, context_sha="e" * 64)
+            journal.bind_workflow("f" * 64, budget)
+            begin_dispatch = budget.begin_dispatch
+
+            def begin_then_switch(**kwargs):
+                window = begin_dispatch(**kwargs)
+                self.assertEqual(json.loads(path.read_bytes())["attempts"]["product:1"]["state"],
+                                 "possibly_sent")
+                switch_scope()
+                return window
+
+            if boundary == "reservation":
+                mocks.enter_context(patch.object(budget, "begin_dispatch", side_effect=begin_then_switch))
+            def invoke():
+                artifact, receipt = _invoke(route, transport, {}, budget=budget)
+                return artifact, receipt, {}
+
+            with self.assertRaises(Refusal) as refusal:
+                journal.invoke("product", 1, budget, invoke)
+            expected = "outbound_privacy_refused" if boundary == "reservation" else "planner_provider_refused"
+            self.assertEqual(refusal.exception.code, expected)
+            self.assertTrue(original.closed)
+            self.assertIsNot(current_privacy(), original)
+            self.assertEqual(current_privacy().binding, replacement_binding * 64)
+            self.assertEqual(current_provider().used, set())
+            launch.assert_not_called()
+            self.assertEqual(server.sent, [])
+            self.assertEqual((budget.calls_used, budget.bytes_sent, budget.bytes_received, journal.new_sends),
+                             (0, 0, 0, 0))
+            self.assertEqual(budget.attempts, [])
+            self.assertFalse(path.exists())
