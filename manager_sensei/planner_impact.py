@@ -305,7 +305,12 @@ def impact_files(path):
         bundle = parse_document(read_document(path))
         _closed(bundle, "snapshot", "grant", "roots", "request")
         parent = Path(path).resolve().parent
-        paths = [parent / bundle[key] for key in ("snapshot", "grant", "roots")]
+        paths = []
+        for key in ("snapshot", "grant", "roots"):
+            rel = bundle[key]
+            if not permitted_path(rel) or not (parent / rel).resolve().is_relative_to(parent):
+                raise ValueError("impact bundle path must stay within bundle directory")
+            paths.append(parent / rel)
         raw, grant, roots = (read_document(p) for p in paths)
         return {"raw": raw, "grant": parse_document(grant), "roots": parse_document(roots),
                 "request": bundle["request"]}

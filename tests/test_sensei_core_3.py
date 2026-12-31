@@ -26,7 +26,9 @@ from manager_sensei.planner_orchestrator import run_model_planner
 from manager_sensei.privacy_sanitizer import SanitizerSession
 from manager_sensei.rehearsal_limits import ProviderBudget
 from manager_sensei.rehearsal_routing import RehearsalCoder, review_cli_route_args
-from manager_sensei.workspace_adapter import _recover_planner_projection, bind_manager_run, resume_manager_run
+from manager_sensei.workspace_adapter import (
+    _recover_planner_projection, bind_manager_run, resume_manager_run, sync_manager_exports,
+)
 from manager_sensei.workspace_contract import validate_checkpoint, validate_event
 from manager_sensei.workspace_planner_journal import JOURNAL, PlannerAttemptJournal
 from native_planner_fixture import NativePlannerFixtureCase
@@ -848,6 +850,138 @@ else:
             self.assertEqual((probe.raw, probe.status, probe.failure), (b"", -1, "interrupted_cli_output"))
             spawn.assert_not_called()
             verify.assert_not_called()
+
+    def test_decoded_gemini_cli_credential_is_withheld_from_stage_and_receipt(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        sentinel = "opaque-fixture-marker"
+        encoded = canonical({"items": [{"echo": sentinel}]}).decode().replace(
+            sentinel, sentinel.replace("-", r"\u002d")
+        )
+        self.assertNotIn(sentinel, encoded)
+        envelope = canonical({
+            "session_id": "fixture", "response": encoded,
+            "stats": {"models": {"synthetic-model": {"api": {"totalRequests": 1, "totalErrors": 0}}},
+                      "tools": {"totalCalls": 0}},
+        }).decode()
+        program = root / "gemini-reflect-fixture"
+        program.write_text(f"""#!{sys.executable}
+import sys
+if sys.argv[1:] == ["--version"]:
+    print("1.2.3")
+else:
+    sys.stdin.read()
+    print({envelope!r})
+""")
+        program.chmod(0o700)
+        profile = NativeCLIProfile(program, executable_digest(program), "1.2.3", None, None, provider="gemini-cli")
+        route = _route(provider="gemini-cli", protocol="gemini-headless-json/1", endpoint="", cli_profile=profile)
+        transport = planner_cli_transport.PlannerStageTransport(env={"GEMINI_CLI_API_KEY": sentinel})
+        path = root / "gemini-reflected.json"
+        budget = PlannerBudget()
+        journal = PlannerAttemptJournal(path, binding={}, context_sha="a" * 64)
+        journal.bind_workflow("b" * 64, budget)
+
+        with OfflinePrivacy().scope(), self.assertRaises(PrivacyRefusal) as refused:
+            journal.invoke("product", 1, budget, lambda: (*_invoke(route, transport, {}, budget=budget), {}))
+
+        self.assertNotIn(sentinel, str(refused.exception))
+        self.assertEqual((budget.calls_used, journal.new_sends), (1, 1))
+        receipt, = journal.receipts()
+        self.assertEqual((receipt["state"], receipt["finish_reason"], receipt["refusal_code"]),
+                         ("rejected", "privacy_blocked_response", "outbound_privacy_refused"))
+        self.assertNotIn(sentinel.encode(), path.read_bytes())
+
+    def test_sync_manager_exports_screens_planner_draft_and_derived_status(self):
+        from test_sensei_core_5 import JournalHTTP, file_state, initial_draft, planning_fixture, scoped
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            inputs, request = planning_fixture(root)
+            workspace = root / "workspace"
+            bound = bind_manager_run(workspace, repository_id=request["repository"], native_run_id="privacy-sync",
+                                     planner_draft=initial_draft(request), planner_source_request=request)
+            run_dir = Path(bound["run_dir"])
+            checkpoints = run_dir / "checkpoints"
+            events_path = run_dir / "events" / "events.jsonl"
+            brief = _pm_brief(request)
+            arch = _arch(request, brief)
+            server = JournalHTTP(checkpoints / JOURNAL, brief, arch, _delivery(request, arch))
+            opts = {"planner_config": CFG, "replan_changed_stages": True}
+            with patch.object(planner_transport.urllib.request, "build_opener", return_value=server):
+                with scoped(inputs, lambda: inputs["raw"]):
+                    resume_manager_run(workspace, bound["run_namespace"], **opts)
+
+            # Clean sync screens derived and rendered timeline markdown.
+            seen: list[object] = []
+            real_clean = require_export_clean
+
+            def spy(packet, *, destination):
+                seen.append(packet)
+                return real_clean(packet, destination=destination)
+
+            with (scoped(inputs, lambda: inputs["raw"]),
+                  patch("manager_sensei.workspace_adapter.require_export_clean", side_effect=spy)):
+                synced = sync_manager_exports(workspace, bound["run_namespace"])
+            self.assertIn(synced["derived_status"], seen)
+            self.assertTrue(any(isinstance(item, str) and item.startswith("# Sensei Workspace Timeline ") for item in seen))
+
+            checkpoint_path = next(checkpoints.glob("*.checkpoint.json"))
+            with self.subTest(record="checkpoint"):
+                original = checkpoint_path.read_bytes()
+                doc = json.loads(original)
+                doc["redacted_reason"] = PRIVATE_ID
+                validate_checkpoint(doc, run_dir=run_dir, verify_bytes=True)
+                checkpoint_path.write_bytes(canonical(doc) + b"\n")
+                state = file_state(workspace)
+                with scoped(inputs, lambda: inputs["raw"]), self.assertRaises(PrivacyRefusal):
+                    sync_manager_exports(workspace, bound["run_namespace"])
+                self.assertEqual(file_state(workspace), state)
+                checkpoint_path.write_bytes(original)
+
+            with self.subTest(record="event"):
+                original_events = events_path.read_bytes()
+                lines = original_events.splitlines()
+                event = json.loads(lines[0])
+                event["summary"] = PRIVATE_ID
+                validate_event(event)
+                lines[0] = canonical(event)
+                events_path.write_bytes(b"\n".join(lines) + b"\n")
+                state = file_state(workspace)
+                with scoped(inputs, lambda: inputs["raw"]), self.assertRaises(PrivacyRefusal):
+                    sync_manager_exports(workspace, bound["run_namespace"])
+                self.assertEqual(file_state(workspace), state)
+                events_path.write_bytes(original_events)
+
+            with self.subTest(record="sibling_derived"):
+                sibling = bind_manager_run(workspace, repository_id=request["repository"], native_run_id="sibling-run",
+                                           planner_draft=initial_draft(request), planner_source_request=request)
+                sib_events = Path(sibling["run_dir"]) / "events" / "events.jsonl"
+                sib_event = json.loads(events_path.read_bytes().splitlines()[0])
+                sib_event["event_id"] = "ev-sibling-canary"
+                sib_event["run_id"] = sibling["manifest"]["native_run_id"]
+                sib_event["run_namespace"] = sibling["run_namespace"]
+                sib_event["summary"] = PRIVATE_ID
+                validate_event(sib_event)
+                sib_events.parent.mkdir(parents=True, exist_ok=True)
+                sib_events.write_bytes(canonical(sib_event) + b"\n")
+                state = file_state(workspace)
+                with scoped(inputs, lambda: inputs["raw"]), self.assertRaises(PrivacyRefusal):
+                    sync_manager_exports(workspace, bound["run_namespace"])
+                self.assertEqual(file_state(workspace), state)
+
+    def test_explicit_zero_cost_does_not_fall_through_to_cost_usd(self):
+        transport = planner_transport.HttpStageTransport(env={"FIXTURE_MODEL_KEY": "fixture-auth"})
+        for zero in (0, 0.0):
+            with self.subTest(cost=zero):
+                response = canonical({
+                    "choices": [{"message": {"content": "{}"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "cost": zero, "cost_usd": 5.0},
+                })
+                opener = Mock()
+                opener.open.return_value = BytesIO(response)
+                with patch.object(planner_transport.urllib.request, "build_opener", return_value=opener):
+                    result = transport.call(_route(), [{"role": "user", "content": "{}"}], max_response_bytes=8192)
+                self.assertEqual(result.cost_usd, 0.0)
 
 
 if __name__ == "__main__":

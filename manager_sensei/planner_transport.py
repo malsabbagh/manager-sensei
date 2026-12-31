@@ -522,7 +522,9 @@ class HttpStageTransport:
             if tot_tok is None and p_tok is not None and c_tok is not None:
                 tot_tok = p_tok + c_tok
                 inferred_total = True
-            cost = _extract_cost_or_none(usage.get("cost")) or _extract_cost_or_none(usage.get("cost_usd"))
+            cost = _extract_cost_or_none(usage.get("cost"))
+            if cost is None:
+                cost = _extract_cost_or_none(usage.get("cost_usd"))
             if provider is not None:
                 amount = decimal_cost(usage.get("cost")) or decimal_cost(usage.get("cost_usd"))
                 prompt_details = usage.get("prompt_tokens_details")

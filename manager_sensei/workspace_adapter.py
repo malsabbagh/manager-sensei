@@ -2112,6 +2112,14 @@ def sync_manager_exports(
                 "checkpoint_files": stage_ckpts,
                 "approvals_granted": 0,
             }
+        if current_privacy() is not None:
+            for path in sorted((rdir / "checkpoints").glob("*.checkpoint.json")):
+                require_export_clean(_read_json(path), destination="manager:workspace-export")
+            for event in _read_jsonl_events(rdir / "events"):
+                require_export_clean(event, destination="manager:workspace-export")
+            prior_derived = rebuild_derived_status(root, expected_workspace_id=ws_id, verify_artifacts=True)
+            require_export_clean(prior_derived, destination="manager:workspace-export")
+            require_export_clean(render_timeline_markdown(prior_derived), destination="manager:workspace-export")
         fresh_mode = "offline_archive" if manifest["authority_mode"] == "read_only_replica" else "fresh_readback"
         manifest["freshness"] = {"mode": fresh_mode, "observed_at": now()}
         manifest["updated_at"] = now()
@@ -2180,8 +2188,12 @@ def sync_manager_exports(
 
     _fire_fault(fault_hook, "before_derived_status")
     derived = rebuild_derived_status(root, expected_workspace_id=ws_id, verify_artifacts=True)
+    timeline = render_timeline_markdown(derived)
+    if current_privacy() is not None:
+        require_export_clean(derived, destination="manager:workspace-export")
+        require_export_clean(timeline, destination="manager:workspace-export")
     _atomic_write_json(rdir / "status" / DERIVED_STATUS_FILENAME, derived)
-    _atomic_write_bytes(rdir / "status" / TIMELINE_MARKDOWN_FILENAME, render_timeline_markdown(derived).encode("utf-8"))
+    _atomic_write_bytes(rdir / "status" / TIMELINE_MARKDOWN_FILENAME, timeline.encode("utf-8"))
     return {
         "manifest": manifest,
         "effect_counts": effect_counts,

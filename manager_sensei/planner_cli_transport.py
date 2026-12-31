@@ -24,7 +24,10 @@ from .planner_cli_profile import (
 from .planner_contracts import ResolvedStageRoute
 from .planner_provider import UnsentProviderRefusal, current_provider, ensure_intent
 from .planner_gemini_cli import gemini_home_files, gemini_reply, prepare_gemini_home
-from .planner_transport import HttpStageTransport, TransportResponse, _DeadlineBeforeSend, wire_destination, wire_route_digest
+from .planner_transport import (
+    HttpStageTransport, TransportResponse, _DeadlineBeforeSend, _credential_in_reply,
+    wire_destination, wire_route_digest,
+)
 
 
 @dataclass(frozen=True)
@@ -400,6 +403,7 @@ class PlannerStageTransport:
         reply = gemini_reply(capture.raw, route.model, result)
         if current_privacy() is not None:
             credential = env["GEMINI_CLI_API_KEY"]
-            if credential in reply.text or credential in (reply.observed_model or ""):
+            if (credential in (reply.observed_model or "")
+                    or _credential_in_reply(reply.text, credential, stage=route.stage)):
                 return replace(result, finish_reason="privacy_blocked_response")
         return reply
