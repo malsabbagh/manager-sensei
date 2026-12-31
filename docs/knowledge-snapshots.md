@@ -121,6 +121,15 @@ observation has `attempts` (including the initial attempt), `backoff` and
 observations to committed evidence. The preview does not measure runtime
 attempts.
 
+Each observed `attempts` value is an integer from 1 through 1,000,001.
+An observation can exceed the policy's `max_total_attempts` ceiling of
+1,000,000 so that the preview can report a violation. The `before` and
+`projected` fields multiply the factors across up to 64 layers. The
+largest product has 385 decimal digits. Use a JSON parser that preserves
+arbitrary-precision integers when reading these fields. Converting a
+product to a JavaScript `Number` can lose precision or yield `Infinity`.
+For the policy decision, use the returned `status` and `violations`.
+
 When a story explicitly selects `retry_repair`, Manager projects a reduction
 to one attempt for non-owners whose exact path appears in its edit set. It
 checks the residual multiplicative bound, owner and other retry obligations
