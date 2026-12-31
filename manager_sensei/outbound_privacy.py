@@ -184,7 +184,12 @@ def require_saved_privacy(draft: Any) -> None:
 
 
 def require_export_clean(packet: Any, *, destination: str) -> None:
-    """Check shared JSON or text without rewriting authoritative local evidence."""
+    """Apply the host's opt-in export verifier without rewriting local evidence.
+
+    Standalone callers use the sink's existing native policy. Embedding hosts
+    must keep the outbound privacy scope open through export to require the
+    additional verifier.
+    """
     task = current_privacy()
     if task is not None:
         verify_native(packet)
