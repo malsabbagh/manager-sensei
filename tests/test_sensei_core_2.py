@@ -345,6 +345,28 @@ class RetryImpactTests(TestCase):
                 plan_impact(**args)
             self.assertEqual(refused.exception.code, "invalid_architecture")
 
+    def test_retry_observations_are_bounded_before_projection(self):
+        with TemporaryDirectory() as temp:
+            inputs = self._setup(temp, 1, 3)
+            request = inputs["request"]
+            retry = request["policies"]["retry-policy"]["retry"]
+            factors = {name: {"attempts": 1, "backoff": None, "jitter": None}
+                       for name in ("gateway", "service", "client")}
+            observed = next(iter(request["observations"].values()))
+            for invalid in (0, -1, True, 1.5, "3", 1_000_002):
+                with self.subTest(attempts=invalid):
+                    observed["attempts"] = factors["service"]["attempts"] = invalid
+                    with self.assertRaises(Refusal) as direct:
+                        project_retry_scope(retry, factors, {("worker", "worker.py")}, repair=True)
+                    self.assertEqual(direct.exception.code, "invalid_architecture")
+                    with self.assertRaises(Refusal) as planner:
+                        plan_impact(**inputs)
+                    self.assertEqual(planner.exception.code, "invalid_impact_input")
+            for limit in (1, 1_000_001):
+                factors["service"]["attempts"] = limit
+                result = project_retry_scope(retry, factors, set(), repair=False)
+                self.assertEqual(result["projected"], limit)
+
     def test_retry_path_rejects_duplicate_layers_and_an_unlisted_owner(self):
         with TemporaryDirectory() as temp:
             original = self._setup(temp, 1, 3)

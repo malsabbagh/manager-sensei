@@ -263,6 +263,13 @@ def request(run, rid):
                 evaluated_at=run["evaluated_at"], mode=run["mode"], profile=m["profile"])
 
 
+def valid_retry_observation(value):
+    """Accept a bounded initial attempt count and optional delay evidence."""
+    return (type(value) is dict and value.keys() == {"attempts", "backoff", "jitter"}
+            and type(value["attempts"]) is int and 1 <= value["attempts"] <= 1_000_001
+            and all(value[key] is None or type(value[key]) is bool for key in ("backoff", "jitter")))
+
+
 def project_retry_scope(policy, observations, edit_paths, *, repair):
     """Evaluate one native retry policy from independently bound attempt observations.
 
@@ -281,6 +288,8 @@ def project_retry_scope(policy, observations, edit_paths, *, repair):
     if any(layer not in observations for layer in layers):
         return {"status": "unknown", "before": None, "projected": None,
                 "limit": ceiling, "reason": "missing_retry_evidence", "followups": []}
+    check(all(valid_retry_observation(observations[layer]) for layer in layers),
+          "Invalid retry observation.")
     before = {layer: observations[layer]["attempts"] for layer in layers}
     after = before.copy()
     for step in policy["path"]:

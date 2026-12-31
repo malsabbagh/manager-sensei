@@ -5,7 +5,7 @@ from collections import defaultdict
 from itertools import combinations
 from pathlib import Path
 
-from .architecture import _validate_retry_policy, project_retry_scope
+from .architecture import _validate_retry_policy, project_retry_scope, valid_retry_observation
 from .core import HEX, ID, Refusal, path_scope, require, sha
 from .core_snapshot import inspect_snapshot, parse_document, permitted_path, read_document
 from .planner_projections import project_story_impact
@@ -83,10 +83,7 @@ def _request(request):
             _check(len(layers) == len(set(layers)) and retry["retry_owner"] in layers
                    and all((step.get("default_unit") or "attempts") == "attempts" for step in retry["path"]))
     _check(type(observations) is dict and len(observations) <= 2048 and all(_digest(k) for k in observations))
-    for obs in observations.values():
-        _closed(obs, "attempts", "backoff", "jitter")
-        _check(type(obs["attempts"]) is int and 1 <= obs["attempts"] <= 1_000_001
-               and all(obs[k] is None or type(obs[k]) is bool for k in ("backoff", "jitter")))
+    _check(all(valid_retry_observation(obs) for obs in observations.values()))
     _check(type(prior) is dict and len(prior) <= 32 and all(_matches(ID, k) for k in prior))
     for binding in prior.values():
         _closed(binding, "proposal_digest", "snapshot_digest")
