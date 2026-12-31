@@ -21,6 +21,11 @@ mode, blob identity, evidence byte hash and line bounds. Local limits are
 1 MiB per interchange document, 4 MiB per source blob and 32 MiB of distinct
 source blobs per preview. The result omits repository IDs, paths and content.
 
+Source verification checks one shared 30-second budget before and after
+each Git command. A command already running has its own 30-second timeout,
+so elapsed time can exceed the shared budget. Manager discards late results
+and starts no further reads once the budget expires.
+
 | Status | Meaning |
 | --- | --- |
 | `verified` | Complete scoped snapshot with verified source bindings |

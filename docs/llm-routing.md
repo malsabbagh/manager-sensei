@@ -503,6 +503,12 @@ estimated. A provider-reported USD amount is retained as a decimal string.
 Hosts can supply a versioned `Price` for a separate local estimate when the
 measured token data supports it. Unknown provider cost stays unknown.
 `usage_totals` deduplicates identical occurrence receipts and refuses
-conflicting copies. The adapter supports Manager's screened planner HTTP
+conflicting copies. It returns `reported_cost_usd` only when at least one
+receipt has usage and every counted receipt has a provider-reported cost.
+Otherwise the total is null, even if individual receipts have known costs.
+Use `unknown_cost_receipts` to identify a partial set. Keep local estimates
+separate from reported charges.
+
+The adapter supports Manager's screened planner HTTP
 routes and the bounded Gemini fixture. Live Gemini admission and opaque
 native routes require separate qualification.
