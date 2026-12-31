@@ -356,9 +356,14 @@ class OutboundPrivacyTest(NativePlannerFixtureCase):
             with self.assertRaises(Refusal) as unconfigured:
                 run_model_planner(request, planner_config=CFG, transport=transport, prior_draft=result["draft"])
             self.assertEqual(unconfigured.exception.code, "outbound_privacy_refused")
+            publication = {
+                "kind": "compiled_plan", "exit_code": code,
+                "draft": result["draft"], "receipt": result["receipt"],
+                "result": {k: v for k, v in result.items() if k not in ("draft", "receipt")},
+            }
             with TemporaryDirectory() as directory, self.assertRaises(PrivacyRefusal):
                 run_dir = Path(directory)
-                _recover_planner_projection(run_dir, run_dir, {}, {"draft": result["draft"]},
+                _recover_planner_projection(run_dir, run_dir, {}, publication,
                                             planner_request=request, clarifications=None,
                                             configured_stages=None, inline_prompts_sha256=None)
             with OfflinePrivacy().scope(binding="b"):
