@@ -3,7 +3,7 @@ from pathlib import Path
 from subprocess import TimeoutExpired
 from tempfile import TemporaryDirectory
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import contextlib
 import errno
 import io
@@ -14,6 +14,7 @@ from core_snapshot_fixtures import commit, documents, encode, fact, git, local_r
 from manager_sensei.architecture import git as read_git
 from manager_sensei.cli import main
 from manager_sensei.core_snapshot import SOURCE_READ_BUDGET_SECONDS, verify_snapshot
+from manager_sensei.outbound_privacy import outbound_privacy
 
 
 class CoreSnapshotTests(TestCase):
@@ -253,3 +254,49 @@ class CoreSnapshotTests(TestCase):
                 for secret in ("orchard", "press", "src/branch.py", "press.py", temp, "crush", *self.roots.values()):
                     self.assertNotIn(secret, output.getvalue())
                 self.assertEqual({p: p.read_bytes() for p in Path(temp).iterdir()}, files_before)
+
+    def test_snapshot_preview_verifies_cli_export_before_printing(self):
+        with TemporaryDirectory() as temp:
+            argv = ["snapshot-preview"]
+            for key, value in (("snapshot", self.snapshot), ("grant", self.grant), ("roots", self.roots)):
+                path = Path(temp) / (key + ".json")
+                path.write_bytes(encode(value))
+                argv.extend(("--" + key, str(path)))
+
+            expected = {
+                "schema": "sensei.manager.command/1.0",
+                "command": "snapshot-preview",
+                "ok": True,
+                "data": {
+                    "status": "verified", "coverage": "complete", "omissions": 0, "fact_count": 2,
+                    "repository_count": 2, "snapshot_digest": self.snapshot["digest"],
+                },
+            }
+            policy = object()
+            for refused in (False, True):
+                with self.subTest(refused=refused):
+                    session = Mock(spec=["sanitize"])
+                    verifier = Mock(return_value=None)
+                    if refused:
+                        verifier.side_effect = RuntimeError("fixture host refusal")
+                    access = Mock(return_value=True)
+                    output = io.StringIO()
+                    with contextlib.redirect_stdout(output), outbound_privacy(
+                        lambda: contextlib.nullcontext(session), require_clean=verifier,
+                        policy_sha256="a" * 64, policy=policy, check_access=access,
+                    ):
+                        self.assertEqual(main(argv), 3 if refused else 0)
+                    verifier.assert_called_once_with(expected, policy=policy, native_action="continue")
+                    session.sanitize.assert_not_called()
+                    result = json.loads(output.getvalue())
+                    if refused:
+                        self.assertEqual(result, {
+                            "schema": expected["schema"], "command": expected["command"], "ok": False,
+                            "error": {
+                                "code": "outbound_privacy_refused",
+                                "message": "Required outbound privacy verification failed.",
+                            },
+                        })
+                    else:
+                        access.assert_called_once_with("manager:cli-stdout", ())
+                        self.assertEqual(result, expected)
