@@ -162,6 +162,11 @@ class PlannerAttemptJournal:
         budget.bytes_sent = sum(row["request_bytes"] for _, _, row in sent)
         budget.bytes_received = sum(row.get("response_bytes", 0) for _, _, row in sent)
         budget.attempts = [row["wire"] for _, _, row in sent if "wire" in row]
+        # A durable send marker can outlive a lost response. Retain its
+        # unsettled usage without fabricating wire evidence.
+        budget.restored_unsettled_provider_attempts = sum(
+            "provider_intent" in row and "wire" not in row for _, _, row in sent
+        )
 
     def _persist(self) -> None:
         _write(self.path, self.doc)

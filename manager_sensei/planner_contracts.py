@@ -287,6 +287,7 @@ class PlannerBudget:
     attempts: list[dict[str, Any]] = field(default_factory=list, repr=False)
     optional_stage: bool = False
     restored_elapsed_seconds: float = field(default=0.0, repr=False)
+    restored_unsettled_provider_attempts: int = field(default=0, init=False, repr=False)
     before_dispatch: Callable[[int, int], Callable[[], None] | None] | None = field(default=None, repr=False)
     response_returned: Callable[[dict[str, Any]], None] | None = field(default=None, repr=False)
     evidence_binding: dict[str, Any] | None = field(default=None, init=False, repr=False)
@@ -415,11 +416,14 @@ class PlannerBudget:
             if not math.isfinite(row["elapsed_seconds"]):
                 row["elapsed_seconds"] = None
         usage = {}
-        if any("provider_intent" in row for row in attempts):
+        provider_attempts = [row for row in attempts if "provider_intent" in row]
+        if provider_attempts or self.restored_unsettled_provider_attempts:
             from .planner_provider import usage_totals
 
-            usage = {"provider_usage": {**usage_totals(attempts),
-                                        "unsettled": sum("provider_usage" not in row for row in attempts)}}
+            unsettled = self.restored_unsettled_provider_attempts + sum(
+                "provider_usage" not in row for row in provider_attempts
+            )
+            usage = {"provider_usage": {**usage_totals(attempts), "unsettled": unsettled}}
         return {
             **self.explain(), **usage,
             "calls_used": self.calls_used,
