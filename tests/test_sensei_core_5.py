@@ -4,7 +4,7 @@ from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import json
 import urllib.error
 
@@ -101,6 +101,8 @@ def run_workspace(root, inputs, request, *, integrations=adapters, resume=resume
             replay = resume(workspace, bound["run_namespace"], **kwargs)
         if replay["calls_made"] != 0 or len(server.requests) != 3 or file_state(workspace) != retained:
             raise AssertionError("Terminal replay after eviction must preserve the original dispatches and files.")
+        if replay.keys() != initial.keys() or replay["derived_status"] != initial["derived_status"]:
+            raise AssertionError("Terminal replay must retain the workspace resume response and derived view.")
         if replay["approvals_granted"] != 0 or replay["delivery_authorized"] is not False:
             raise AssertionError("Terminal replay must retain the original authority.")
         without = deepcopy(inputs)
@@ -170,9 +172,19 @@ class WorkspaceEvidenceTests(NativePlannerFixtureCase):
             manifest["authority_mode"] = "read_only_replica"
             manifest["writer_eligibility"] = "inspect_only"
             manifest_file.write_text(json.dumps(manifest))
-            with self.assertRaises(Refusal) as caught:
+            inspect_only = file_state(workspace)
+            manifest_path = str(manifest_file.relative_to(workspace))
+            self.assertEqual(inspect_only, retained | {manifest_path: inspect_only[manifest_path]})
+            with (
+                patch.object(planner_transport.urllib.request, "build_opener", return_value=server) as opener,
+                scoped(inputs, lambda: inputs["raw"]),
+                self.assertRaises(Refusal) as caught,
+            ):
                 resume_manager_run(workspace, bound["run_namespace"], planner_config=CFG, replan_changed_stages=True)
             self.assertEqual(caught.exception.code, "inspect_only_replica")
+            self.assertEqual(file_state(workspace), inspect_only)
+            self.assertEqual(len(server.sent), 1)
+            opener.assert_not_called()
 
     def test_gateway_residual_and_feasible_control_are_advisory(self):
         for gateway, result in ((3, "residual_violation"), (1, "feasible")):
@@ -187,9 +199,19 @@ class WorkspaceEvidenceTests(NativePlannerFixtureCase):
                     self.assertEqual(path["followups"][0]["layer"], "gateway")
                     self.assertFalse(path["followups"][0]["scheduled"])
                     self.assertFalse(path["followups"][0]["authorized"])
-                    with scoped(inputs, lambda: inputs["raw"]), patch.object(
-                        planner_transport.urllib.request, "build_opener"
-                    ) as provider:
+                    load_snapshot = Mock(return_value=inputs["raw"])
+                    with (
+                        scoped(inputs, load_snapshot),
+                        patch("manager_sensei.planner_orchestrator.resolve_planning_workflow_for_transport") as route,
+                        patch.object(planner_transport.urllib.request, "build_opener") as provider,
+                    ):
                         report, code = run_model_planner({}, planner_config={})
-                    self.assertEqual((code, report["receipt"]["calls_made"]), (3, 0))
+                    self.assertEqual(code, 3)
+                    self.assertEqual(report["receipt"]["status"], "impact_hold")
+                    self.assertEqual(report["receipt"]["calls_made"], 0)
+                    self.assertIs(report["receipt"]["delivery_authorized"], False)
+                    self.assertIsNone(report["plan"])
+                    self.assertEqual(report["impact"], preview)
+                    load_snapshot.assert_called_once_with()
+                    route.assert_not_called()
                     provider.assert_not_called()
