@@ -36,6 +36,16 @@ def evidence(roots, facts, stories, *, policies=None, observations=None, subject
     return {"raw": encode(snapshot), "grant": grant, "roots": roots, "request": request}
 
 
+def write_impact_bundle(root, inputs):
+    (root / "snapshot.json").write_bytes(inputs["raw"])
+    for key in ("grant", "roots"):
+        (root / f"{key}.json").write_bytes(encode(inputs[key]))
+    bundle = root / "bundle.json"
+    bundle.write_bytes(encode({"snapshot": "snapshot.json", "grant": "grant.json",
+                               "roots": "roots.json", "request": inputs["request"]}))
+    return bundle
+
+
 class ImpactTests(TestCase):
     @classmethod
     def setUpClass(cls):
@@ -159,16 +169,25 @@ class ImpactTests(TestCase):
         report = plan_impact(**evidence(self.roots, self.facts, [a], policies=policy))
         self.assertEqual(report["stories"]["pick"]["reasons"], ["unresolved_adr"])
 
+    def test_unobserved_granted_edit_never_enters_parallel_batches(self):
+        requested = [story("label", "orchard", "label.py")]
+        observed = [row for row in self.facts if row["path"] != "label.py"]
+        hint = fact(self.orchard, "orchard", "label.py", "advisory.label", target="orchard.pick", kind="hint")
+        for facts in (observed, observed + [hint]):
+            with self.subTest(hint_only=hint in facts):
+                inputs = evidence(self.roots, facts, requested)
+                if "label.py" not in inputs["grant"]["paths"]["orchard"]:
+                    inputs["grant"]["paths"]["orchard"].append("label.py")
+                result = plan_impact(**inputs)
+                self.assertEqual(result["stories"]["label"]["status"], "hold")
+                self.assertEqual(result["stories"]["label"]["reasons"], ["unobserved_edit"])
+                self.assertEqual(result["parallel_batches"], [])
+
     def test_cli_impact_preview_reads_but_does_not_write(self):
         args = evidence(self.roots, self.facts, [story("pick", "orchard", "pick.py")])
         with TemporaryDirectory() as temp:
             root = Path(temp)
-            (root / "snapshot.json").write_bytes(args["raw"])
-            for key in ("grant", "roots"):
-                (root / f"{key}.json").write_bytes(encode(args[key]))
-            bundle = root / "bundle.json"
-            bundle.write_bytes(encode({"snapshot": "snapshot.json", "grant": "grant.json",
-                                       "roots": "roots.json", "request": args["request"]}))
+            bundle = write_impact_bundle(root, args)
             before = {p: p.read_bytes() for p in root.iterdir()}
             output = StringIO()
             with redirect_stdout(output):
@@ -227,6 +246,37 @@ class RetryImpactTests(TestCase):
                         self.assertEqual((code, result["receipt"]["calls_made"]), (3, 0))
                         route.assert_not_called()
 
+    def test_impact_hold_writes_requested_zero_call_receipt(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            bundle = write_impact_bundle(root, self._setup(root, 3, 3))
+            intake, receipt, render = (root / name for name in ("intake.json", "receipt.json", "render.md"))
+            intake.write_bytes(encode(_request()))
+            argv = ["initiative", "plan", "--proposal-source", "model", "--input", str(intake),
+                    "--impact-input", str(bundle), "--plan-receipt-out", str(receipt), "--render-out", str(render)]
+            with patch("manager_sensei.planner_orchestrator.resolve_planning_workflow_for_transport") as route:
+                output = StringIO()
+                with redirect_stdout(output):
+                    self.assertEqual(main(argv), 3)
+                held = json.loads(output.getvalue())["data"]
+                self.assertEqual(held["receipt"]["status"], "impact_hold")
+                self.assertEqual(held["receipt"]["calls_made"], 0)
+                self.assertIsNone(held["plan"])
+                self.assertEqual(json.loads(receipt.read_bytes()), held["receipt"])
+                self.assertFalse(render.exists())
+
+                # An opted-in receipt failure still returns the original hold evidence.
+                receipt.unlink()
+                output = StringIO()
+                with redirect_stdout(output), patch("manager_sensei.initiative_cli.write_render_exclusive",
+                                                   side_effect=OSError("fixture")):
+                    self.assertEqual(main(argv), 4)
+                failed = json.loads(output.getvalue())
+                self.assertEqual(failed["error"]["code"], "local_operation_failed")
+                self.assertEqual(failed["data"], held)
+                self.assertFalse(receipt.exists())
+                route.assert_not_called()
+
     def test_retry_delay_obligations_require_evidence_for_surviving_layers(self):
         with TemporaryDirectory() as temp:
             fixture = self._setup(temp, 1, 3)
@@ -239,9 +289,13 @@ class RetryImpactTests(TestCase):
             "unrelated": {"attempts": 99, "backoff": False, "jitter": False},
         }
         edits = {("worker", "worker.py")}
-        result = project_retry_scope(policy, observations, edits, repair=True)
-        self.assertEqual((result["status"], result["projected"], result["violations"]), ("feasible", 3, []))
-        self.assertEqual([row["layer"] for row in result["factors"]], ["gateway", "service", "client"])
+        for delay in (False, None):
+            with self.subTest(removed_retry_delay=delay):
+                observations["service"].update(backoff=delay, jitter=delay)
+                result = project_retry_scope(policy, observations, edits, repair=True)
+                self.assertEqual((result["status"], result["projected"], result["violations"]), ("feasible", 3, []))
+                self.assertEqual(result["unknown_obligations"], [])
+                self.assertEqual([row["layer"] for row in result["factors"]], ["gateway", "service", "client"])
 
         observations["client"]["jitter"] = None
         result = project_retry_scope(policy, observations, edits, repair=True)
@@ -276,6 +330,25 @@ class RetryImpactTests(TestCase):
             with self.assertRaises(Refusal) as refused:
                 plan_impact(**args)
             self.assertEqual(refused.exception.code, "invalid_architecture")
+
+    def test_retry_path_rejects_duplicate_layers_and_an_unlisted_owner(self):
+        with TemporaryDirectory() as temp:
+            original = self._setup(temp, 1, 3)
+            facts = json.loads(original["raw"])["facts"]
+            request = original["request"]
+            for invalid in ("duplicate_layer", "unlisted_owner"):
+                with self.subTest(invalid=invalid):
+                    policies = deepcopy(request["policies"])
+                    retry = policies["retry-policy"]["retry"]
+                    if invalid == "duplicate_layer":
+                        retry["path"][1]["layer"] = retry["path"][0]["layer"]
+                    else:
+                        retry["retry_owner"] = "unlisted"
+                    inputs = evidence(original["roots"], facts, request["stories"], policies=policies,
+                                      observations=request["observations"], subject=request["subject"]["repo_id"])
+                    with self.assertRaises(Refusal) as refused:
+                        plan_impact(**inputs)
+                    self.assertEqual(refused.exception.code, "invalid_impact_input")
 
     def test_missing_peer_stays_unknown_without_disclosing_name(self):
         with TemporaryDirectory() as temp:

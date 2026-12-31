@@ -77,6 +77,8 @@ or absolute. The inline request uses `sensei.manager.impact-request/1.0`.
 ```
 
 Each story has 1–64 concrete edits to paths with verified scoped evidence.
+A granted edit without observed evidence holds the story out of
+`parallel_batches`, including when the snapshot supplies only generated hints.
 `interfaces` identifies changed symbolic interfaces and `obligations`
 identifies acceptance criteria. The preview follows reverse callers,
 imports and test links, flags unresolved targets without naming them, and
@@ -118,10 +120,13 @@ attempts.
 When a story explicitly selects `retry_repair`, Manager projects a reduction
 to one attempt for non-owners whose exact path appears in its edit set. It
 checks the residual multiplicative bound, owner and other retry obligations
-against the approved native policy. Missing peer observations yield an
-unknown result. A remaining out-of-scope non-owner can appear as a
-separate proposal with no scheduling or authorization. A compliant retry
-control reports `no_change`.
+against the approved native policy. Backoff and jitter apply only to
+layers still retrying after the projection. A layer reduced to its
+initial attempt has no remaining retry delay. Missing attempt observations,
+or unknown required delay evidence on layers still retrying, leave the
+corresponding result or obligation unknown. Manager can suggest separate
+work for a remaining out-of-scope non-owner. The suggestion carries no
+scheduling or authorization. A compliant retry control reports `no_change`.
 
 ### Model planner preflight
 
@@ -137,6 +142,9 @@ structure and concrete edit paths through the normal sanitizer. Snapshot
 facts, observations and hints stay local. Manager checks the resulting
 delivery against the selected stories, criteria, edit sets and ordering.
 A failed or no-change impact preflight makes zero planner calls.
+If requested with `--plan-receipt-out`, Manager writes the `impact_hold`
+receipt through its exclusive receipt writer. A write failure reports
+the error and keeps the hold and receipt in the CLI output.
 
 The planner keeps the impact binding in the draft and rechecks it on replay.
 Changed persona projections require the existing explicit replan switch

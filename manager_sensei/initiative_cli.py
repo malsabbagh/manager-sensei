@@ -349,11 +349,11 @@ def _cmd_plan(args) -> tuple[dict, int]:
             if failure is not None:
                 exc.receipt_write_error = {"code": failure.code, "message": failure.message}
             raise
-        if result["receipt"]["status"] == "impact_hold":
-            return result, exit_code
         failure = write_receipt(result["receipt"])
         if failure is not None:
             raise PlannerReceiptWriteError(failure, result)
+        if result["receipt"]["status"] == "impact_hold":
+            return result, exit_code
         if result.get("valid") and isinstance(result.get("plan"), dict):
             summary = render_summary_markdown(result["plan"])
             result["summary_markdown"] = summary

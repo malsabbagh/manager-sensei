@@ -264,7 +264,11 @@ def request(run, rid):
 
 
 def project_retry_scope(policy, observations, edit_paths, *, repair):
-    """Evaluate one native retry policy from independently bound attempt observations."""
+    """Evaluate one native retry policy from independently bound attempt observations.
+
+    Backoff and jitter apply between attempts on the projected path. A
+    layer reduced to its initial attempt has no remaining retry delay.
+    """
     from math import prod
 
     ceiling = policy["max_total_attempts"]
