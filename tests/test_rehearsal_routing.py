@@ -552,6 +552,57 @@ class RehearsalRoutingTests(unittest.TestCase):
         self.assertEqual(attempt["usage"]["completion_tokens"], 50)
         self.assertEqual(attempt["status"], "failed")
 
+    def test_final_presend_deadline_refunds_only_the_unsent_coder_charge(self):
+        from manager_sensei import planner_transport
+        from manager_sensei.rehearsal_limits import ProviderBudget
+        from test_sensei_core_3 import OfflinePrivacy
+
+        env = {"SENSEI_MANAGER_PROVIDER": "cloud-ollama", "SENSEI_MANAGER_MODEL": "code-fixture",
+               "OLLAMA_API_KEY": "symbolic-ollama"}
+        route = resolve_rehearsal_routes("stage2-coder", ROOT, env=env).coder
+        check_wire = planner_transport.check_wire
+
+        for expires_before_send in (True, False):
+            with self.subTest(expires_before_send=expires_before_send):
+                now = 0.0
+                budget = ProviderBudget()
+                budget.consume("code", "earlier-coder")
+                opener = Mock()
+                opener.open.side_effect = TimeoutError("synthetic uncertain write")
+
+                def verify_wire(*args, **kwargs):
+                    nonlocal now
+                    self.assertEqual(budget.used, 2)
+                    check_wire(*args, **kwargs)
+                    if expires_before_send:
+                        now = route.timeout_seconds + 1
+
+                with (OfflinePrivacy().scope(),
+                      patch("time.monotonic", side_effect=lambda: now),
+                      patch.object(planner_transport, "check_wire", side_effect=verify_wire) as check,
+                      patch.object(planner_transport.urllib.request, "build_opener", return_value=opener)):
+                    coder = RehearsalCoder(route, HttpStageTransport(env=env))
+                    original_session = coder.sanitizer
+                    with self.assertRaises(Refusal) as held:
+                        coder.generate_files(
+                            label="deadline-fixture", feedback=["Synthetic finding"], budget=budget,
+                            default_retries=1, render=lambda *_: ("Plan a patch.", "Synthetic input."),
+                            decode=json.loads,
+                        )
+                check.assert_called_once()
+                if expires_before_send:
+                    self.assertIs(type(held.exception), planner_transport._DeadlineBeforeSend)
+                    opener.open.assert_not_called()
+                    self.assertEqual((budget.used, budget.hold["dispatches"], coder.attempts), (1, 0, []))
+                    self.assertIs(coder.sanitizer, original_session)
+                else:
+                    self.assertEqual(held.exception.code, "provider_transport_error")
+                    opener.open.assert_called_once()
+                    self.assertEqual((budget.used, budget.hold["dispatches"]), (2, 1))
+                    attempt, = coder.attempts
+                    self.assertEqual((attempt["status"], attempt["error_code"]),
+                                     ("failed", "provider_transport_error"))
+
     def test_coder_sizing_only_commits_the_exact_dispatched_packet(self):
         from manager_sensei.core import canonical, sha
         from manager_sensei.planner_transport import _build_request_body

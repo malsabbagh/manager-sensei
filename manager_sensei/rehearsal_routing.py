@@ -16,7 +16,7 @@ from .planner_contracts import (
 )
 from .outbound_privacy import PrivacyRefusal, UnsentPrivacyRefusal, bind_wire, current_privacy, require_export_clean
 from .planner_provider import UnsentProviderRefusal
-from .planner_transport import StageTransport, _build_request_body, compose_packet, prepare_wire
+from .planner_transport import StageTransport, _DeadlineBeforeSend, _build_request_body, compose_packet, prepare_wire
 from .privacy_sanitizer import SanitizerSession
 from .rehearsal_limits import ProviderBudget, feedback_coverage
 
@@ -285,7 +285,7 @@ class RehearsalCoder:
             require(time.monotonic() - started <= self.route.timeout_seconds, "budget_exceeded",
                     "Coder response arrived after the dispatch deadline.", 3)
         except Refusal as exc:
-            if not transport_returned and isinstance(exc, (UnsentPrivacyRefusal, UnsentProviderRefusal)):
+            if not transport_returned and isinstance(exc, (_DeadlineBeforeSend, UnsentPrivacyRefusal, UnsentProviderRefusal)):
                 self.sanitizer = prior_session
                 self.attempts.pop()
                 if callable(cancel_unsent):
