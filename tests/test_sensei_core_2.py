@@ -248,8 +248,10 @@ class ImpactTests(TestCase):
 
 
 class RetryImpactTests(TestCase):
-    def _setup(self, temp, gateway, service, *, missing_gateway=False):
+    def _setup(self, temp, gateway, service, *, missing_gateway=False, worker_path="worker.py",
+               obligations=("CHECK",)):
         attempts = {"entry": gateway, "worker": service, "leaf": 3}
+        paths = {"entry": "entry.py", "worker": worker_path, "leaf": "leaf.py"}
         roots = {}
         facts = []
         observations = {}
@@ -257,8 +259,8 @@ class RetryImpactTests(TestCase):
             if missing_gateway and layer == "entry":
                 continue
             source = f"def {layer}():\n    return range({count})\n".encode()
-            roots[layer] = local_repo(temp, layer, {f"{layer}.py": source})
-            row = fact(roots[layer], layer, f"{layer}.py", layer, end=2)
+            roots[layer] = local_repo(temp, layer, {paths[layer]: source})
+            row = fact(roots[layer], layer, paths[layer], layer, end=2)
             facts.append(row)
             # Local fixture observations are supplied by the trusted caller, not the snapshot.
             observations[row["id"]] = {"attempts": count, "backoff": None, "jitter": None}
@@ -266,11 +268,11 @@ class RetryImpactTests(TestCase):
             "id": "retry-policy", "operation": "read", "dependency": "archive",
             "max_total_attempts": 3, "max_retry_layers": 1, "retry_owner": "client",
             "require_backoff": False, "require_jitter": False,
-            "path": [{"layer": layer, "repo_id": repo, "module": f"{repo}.py", "entry": repo}
+            "path": [{"layer": layer, "repo_id": repo, "module": paths[repo], "entry": repo}
                      for layer, repo in zip(("gateway", "service", "client"), attempts)],
         }
         policies = {"retry-policy": {"revision": "a" * 64, "adr_fact": None, "retry": policy}}
-        work = [story("repair", "worker", "worker.py", policies=list(policies), repair=True)]
+        work = [story("repair", "worker", worker_path, policies=list(policies), obligations=obligations, repair=True)]
         return evidence(roots, facts, work, policies=policies, observations=observations, subject="worker")
 
     def test_client_owner_retry_controls(self):
@@ -296,6 +298,57 @@ class RetryImpactTests(TestCase):
                         result, code = run_model_planner({}, planner_config={}, impact_input=args)
                         self.assertEqual((code, result["receipt"]["calls_made"]), (3, 0))
                         route.assert_not_called()
+
+    def test_feasible_retry_repair_runs_planner_with_exact_worker_scope(self):
+        criteria = ["C-R1", "C-R2"]
+        worker_path = "src/worker.py"
+        with TemporaryDirectory() as temp:
+            inputs = self._setup(temp, 1, 3, worker_path=worker_path, obligations=criteria)
+            subject = inputs["request"]["subject"]
+            pin = next(row for row in inputs["grant"]["repositories"] if row["id"] == "worker")
+            request = _request(
+                title="Repair worker retry amplification", slice_mode="single_story",
+                repository=subject["repository"], base_commit=pin["commit"], write_paths=[worker_path],
+                requirements=["Keep retries owned by the client.", "Limit the retry path to three attempts."],
+            )
+            brief = _pm_brief(request)
+            architecture = _arch(request, brief)
+            architecture.update(
+                summary="Reduce worker attempts while preserving client retries.",
+                modules=[{
+                    "module_id": "M-worker", "name": "Worker", "responsibility": "Make one downstream attempt.",
+                    "allowed_paths": [worker_path], "criterion_ids": criteria,
+                }],
+                interfaces=[], dependencies=[],
+            )
+            delivery = _delivery(request, architecture)
+            repair, second = delivery["stories"]
+            repair.update(
+                story_id="repair", title="Reduce worker attempts", outcome="Only the client retries.",
+                module_ids=["M-worker"], criterion_ids=criteria, write_paths=[worker_path],
+                independent_checks=repair["independent_checks"] + second["independent_checks"],
+            )
+            delivery.update(summary="One scoped worker retry repair.", stories=[repair])
+            transport = ScriptedTransport([brief, architecture, delivery])
+            result, code = run_model_planner(
+                request, planner_config=CFG, transport=transport, impact_input=inputs, env={},
+            )
+
+        self.assertEqual(code, 0, result["diagnostics"])
+        self.assertTrue(result["valid"])
+        retry = result["impact"]["stories"]["repair"]["retry"]["retry-policy"]
+        self.assertEqual((retry["status"], retry["before"], retry["projected"]), ("feasible", 9, 3))
+        self.assertEqual(result["receipt"]["calls_made"], 3)
+        self.assertIs(result["receipt"]["delivery_authorized"], False)
+        self.assertEqual([call["route"].stage for call in transport.calls], ["product", "architect", "tech_lead"])
+        payloads = [json.loads(call["messages"][1]["content"])["envelope"]["payload"] for call in transport.calls]
+        self.assertEqual(payloads[0]["selected_criterion_ids"], criteria)
+        self.assertEqual(payloads[1]["selected_write_paths"], [worker_path])
+        self.assertEqual(payloads[2]["selected_story_scopes"], [{
+            "story_id": "repair", "write_paths": [worker_path], "criterion_ids": criteria, "predecessor_story_ids": [],
+        }])
+        generated, = result["plan"]["stories"]
+        self.assertEqual((generated["story_id"], generated["write_paths"]), ("repair", [worker_path]))
 
     def test_impact_hold_writes_requested_zero_call_receipt(self):
         with TemporaryDirectory() as temp:
