@@ -214,6 +214,98 @@ class ProviderIntegrationTests(TestCase):
         with self.assertRaises(PrivacyRefusal):
             task.native.placeholder_for("sensitive_field", aliases[0])
 
+    def test_retained_alias_holds_replay_after_issuing_scope_closes(self):
+        route = _route()
+        transport = planner_transport.HttpStageTransport(env={})
+        legacy = "<REDACTED_EMAIL_9001>"
+
+        class EchoRecord(_HTTPDouble):
+            def open(self, request, *, timeout):
+                message = json.loads(request.data)["messages"][-1]["content"]
+                payload = json.loads(message)["envelope"]["payload"]
+                self.replies = iter([payload])
+                return super().open(request, timeout=timeout)
+
+        for record in ({"marker": "plain"}, {legacy: [legacy, f'Quoted "{legacy}"']}):
+            has_alias = legacy in record
+            with self.subTest(has_alias=has_alias), TemporaryDirectory() as directory:
+                path = Path(directory) / "planner-attempts.json"
+                server = EchoRecord()
+
+                def reopen():
+                    journal = PlannerAttemptJournal(path, binding={}, context_sha="a" * 64)
+                    budget = PlannerBudget()
+                    journal.bind_workflow("b" * 64, budget)
+                    return journal, budget
+
+                with patch.object(planner_transport.urllib.request, "build_opener", return_value=server):
+                    journal, budget = reopen()
+                    with OfflinePrivacy().scope(binding="a"):
+                        def send():
+                            artifact, receipt = _invoke(route, transport, {"record": record}, budget=budget)
+                            return artifact, receipt, {}
+
+                        output, receipt, _ = journal.invoke("product", 1, budget, send)
+                        if has_alias:
+                            issued, = output["record"]
+                            self.assertNotEqual(issued, legacy)
+                            self.assertEqual(output["record"][issued], [issued, f'Quoted "{issued}"'])
+                        self.assertEqual((journal.new_sends, len(server.requests)), (1, 1))
+
+                        original = path.read_bytes(), path.stat().st_mtime_ns
+                        self.assertNotIn(legacy.encode(), original[0])
+                        live, live_budget = reopen()
+                        self.assertEqual(live.invoke("product", 1, live_budget, self.fail), (output, receipt, {}))
+                        self.assertEqual(live.new_sends, 0)
+
+                    restarted, restored = reopen()
+                    with OfflinePrivacy().scope(binding="a"):
+                        if has_alias:
+                            with self.assertRaises(PrivacyRefusal) as refused:
+                                restarted.invoke("product", 1, restored, self.fail)
+                            self.assertEqual(refused.exception.code, "outbound_privacy_refused")
+                        else:
+                            self.assertEqual(restarted.invoke("product", 1, restored, self.fail), (output, receipt, {}))
+
+                self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), original)
+                self.assertEqual((restarted.new_sends, len(server.requests), restored.calls_used), (0, 1, 1))
+                self.assertEqual(restarted.receipts(), journal.receipts())
+                self.assertEqual([entry["state"] for entry in restarted.doc["attempts"].values()], ["completed"])
+
+    def test_host_projection_denial_stops_before_planner_and_coder_accounting(self):
+        class DenyingPolicy(OfflinePrivacy):
+            def sanitize(self, packet, *, native_action):
+                raise PrivacyRefusal()
+
+        transport = planner_transport.HttpStageTransport(env={})
+        budget = PlannerBudget()
+        policy = DenyingPolicy()
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "planner-attempts.json"
+            journal = PlannerAttemptJournal(path, binding={}, context_sha="a" * 64)
+            journal.bind_workflow("b" * 64, budget)
+            with (
+                policy.scope(),
+                patch.object(policy, "sanitize", wraps=policy.sanitize) as sanitize,
+                patch.object(planner_transport.urllib.request, "build_opener") as opener,
+            ):
+                with self.assertRaises(PrivacyRefusal) as planner_refusal:
+                    journal.invoke(
+                        "product", 1, budget, lambda: (*_invoke(_route(), transport, {}, budget=budget), {}),
+                    )
+                coder = RehearsalCoder(RehearsalBoundaryTests.route, transport)
+                with self.assertRaises(PrivacyRefusal) as coder_refusal:
+                    coder.call(system_prompt="Synthetic plan", user_prompt="Synthetic task",
+                               before_send=self.fail, label="fixture")
+            self.assertFalse(path.exists())
+        for refusal in (planner_refusal.exception, coder_refusal.exception):
+            self.assertIs(type(refusal), PrivacyRefusal)
+            self.assertEqual(refusal.code, "outbound_privacy_refused")
+        self.assertEqual([call.kwargs for call in sanitize.call_args_list], [{"native_action": "continue"}] * 2)
+        opener.assert_not_called()
+        self.assertEqual((budget.calls_used, budget.bytes_sent, budget.attempts), (0, 0, []))
+        self.assertEqual((journal.new_sends, journal.receipts(), coder.attempts), (0, [], []))
+
     def test_api_and_native_match_their_standalone_controls(self):
         with TemporaryDirectory() as directory:
             cli_route = native_route(Path(directory))
