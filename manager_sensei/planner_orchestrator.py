@@ -1100,13 +1100,16 @@ def run_model_planner(
                 for st in workflow.stages if (selection := st.method_selection) is not None
             },
             "pinned_evidence_sha256": sha(pinned_evidence),
-            **({"checkpoint_evidence_sha256": scoped.record["digest"]} if scoped is not None else {}),
+            **({
+                "checkpoint_evidence_sha256": scoped.record["digest"],
+                "selected_story_scopes_sha256": sha(norm_with_impact["selected_story_scopes"]),
+            } if scoped is not None else {}),
             **({"provider_binding_sha256": provider.binding} if provider is not None else {}),
             "non_repairable_refusals": sorted(_NON_REPAIRABLE_CODES),
             "non_skippable_advice_refusals": sorted(_OPTIONAL_ADVICE_NON_SKIPPABLE_CODES),
             **({"outbound_privacy_sha256": privacy.binding} if privacy is not None else {}),
         }), budget)
-    norm = norm_with_impact if impact_input is not None else _normalize_request(request, model_plan=True)
+    norm = norm_with_impact if impact is not None else _normalize_request(request, model_plan=True)
 
     def check_capacity(bounds: dict[str, Any], *, after_product: bool = False) -> None:
         if not bounds["insufficient"]:
