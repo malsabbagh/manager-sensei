@@ -127,14 +127,14 @@ def _envelope(payload):
             "upstream": [], "stage": "product", "request_digest": sha(payload), "payload": payload}
 
 
-def _invoke(route, transport, payload, *, budget=None):
+def _invoke(route, transport, payload, *, budget=None, method_guidance=None):
     task = current_privacy()
     return planner_transport.invoke_stage_call(
         stage=route.stage, route=route, transport=transport, budget=budget or PlannerBudget(),
         sanitizer=task.native if task is not None else SanitizerSession(), system_prompt=f"Plan carefully. {PRIVATE_ID}",
         prompt_version="fixture-1", envelope=_envelope(payload), projected_fields=list(payload),
         projected_fields_digest=sha(payload), operation_id="synthetic-operation", input_schema="input",
-        output_schema="output",
+        output_schema="output", method_guidance=method_guidance,
     )
 
 
@@ -397,6 +397,47 @@ class OutboundPrivacyTest(NativePlannerFixtureCase):
         self.assertNotIn(credential, str(refused.exception))
         self.assertEqual(server.requests, [])
         self.assertEqual((budget.calls_used, budget.bytes_sent, budget.attempts), (0, 0, []))
+
+    def test_private_method_receipt_reference_refuses_before_dispatch(self):
+        text = "Check the proposed plan against the requirements."
+        method = {"skill_id": PRIVATE_ID, "version": "1.0", "content_sha256": sha256(text.encode()).hexdigest(),
+                  "text": text}
+        transport = planner_transport.HttpStageTransport(env={"FIXTURE_MODEL_KEY": "fixture-authorization"})
+        server = _HTTPDouble({"accepted": True})
+        path = Path(self.enterContext(TemporaryDirectory())) / "method-attempt.json"
+        budget = PlannerBudget()
+        journal = PlannerAttemptJournal(path, binding={}, context_sha="a" * 64)
+        journal.bind_workflow("b" * 64, budget)
+
+        with (patch.object(planner_transport.urllib.request, "build_opener", return_value=server),
+              OfflinePrivacy().scope(), self.assertRaises(PrivacyRefusal) as refused):
+            journal.invoke("product", 1, budget, lambda: (*_invoke(
+                _route(), transport, {}, budget=budget, method_guidance=[method],
+            ), {}))
+
+        self.assertEqual(refused.exception.code, "outbound_privacy_refused")
+        self.assertNotIn(PRIVATE_ID, str(refused.exception))
+        self.assertEqual(server.requests, [])
+        self.assertEqual((budget.calls_used, budget.bytes_sent, budget.bytes_received), (0, 0, 0))
+        self.assertEqual((budget.attempts, journal.new_sends, journal.receipts()), ([], 0, []))
+        self.assertFalse(path.exists())
+
+    def test_projected_method_text_keeps_selection_without_claiming_observation(self):
+        text = f"Check the proposed plan against {PRIVATE_ID}."
+        reference = {"skill_id": "fixture.method", "version": "1.0", "content_sha256": sha256(text.encode()).hexdigest()}
+        server = _HTTPDouble({"accepted": True})
+        transport = planner_transport.HttpStageTransport(env={"FIXTURE_MODEL_KEY": "fixture-authorization"})
+
+        with patch.object(planner_transport.urllib.request, "build_opener", return_value=server), OfflinePrivacy().scope():
+            output, receipt = _invoke(_route(), transport, {}, method_guidance=[{**reference, "text": text}])
+
+        self.assertEqual(output, {"accepted": True})
+        (_, wire, _), = server.requests
+        message = json.loads(json.loads(wire)["messages"][1]["content"])
+        self.assertEqual(message["method_guidance"], [{**reference, "text": text.replace(PRIVATE_ID, "<fixture-a>")}])
+        self.assertEqual(receipt["method_guidance"], {"selected": [reference], "observed": [], "omitted": []})
+        self.assertNotIn(PRIVATE_ID.encode(), canonical(receipt))
+        self.assertNotIn(b"Check the proposed plan", canonical(receipt))
 
     def test_reflected_http_credential_is_withheld_from_attempt_and_journal(self):
         credential = "opaque-fixture-authorization"
