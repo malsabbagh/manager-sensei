@@ -31,6 +31,10 @@ def parser():
     p = command("capabilities")
     p.add_argument("--keyed", action="store_true", help="Read installed keyed settlement requirements.")
     p.add_argument("--require-live", action="store_true", help="Require a live settlement reader with --keyed.")
+    p = command("snapshot-preview")
+    p.add_argument("--snapshot", required=True, help="Local knowledge snapshot JSON.")
+    p.add_argument("--grant", required=True, help="Independent trusted grant JSON.")
+    p.add_argument("--roots", required=True, help="Trusted local checkout map JSON.")
     p = command("proposal-owner")
     p.add_argument("--repository", required=True)
     p.add_argument("--state-dir", required=True)
@@ -92,7 +96,7 @@ def capabilities():
             "qualified_review_versions": {"independent": REVIEW_VERSION, "code_sensei_fixture": REVIEW_VERSION},
             "review_wheel": review_provenance(),
             "typed_fixture_wheel": review_provenance(typed=True),
-            "operations": ["plan", "validate", "interview", "init", "claim", "dispatch", "submit", "proposal-owner", "qualify-proposal", "propose", "handoff", "record", "observe", "status", "resume", "report", "gate", "events", "export-artifact", "initiative", "architecture", "workspace"],
+            "operations": ["plan", "validate", "interview", "init", "claim", "dispatch", "submit", "proposal-owner", "qualify-proposal", "propose", "handoff", "record", "observe", "status", "resume", "report", "gate", "events", "export-artifact", "initiative", "architecture", "workspace", "snapshot-preview"],
             "schemas": ["sensei.manager.plan/1.0", "sensei.manager.handoff/1.0", "sensei.manager.receipt/1.0", "sensei.candidate/1.0", "sensei.manager.initiative.plan/1.0", "sensei.manager.initiative.status/1.0", "sensei.manager.initiative.decision/1.0", "sensei.workspace.root/1.0", "sensei.workspace.run-manifest/1.0", "sensei.workspace.artifact-ref/1.0", "sensei.workspace.checkpoint/1.0", "sensei.workspace.event/1.0", "sensei.workspace.capabilities/1.0", "sensei.workspace.derived-status/1.0"],
             "initiative_limits": DEFAULT_INITIATIVE_LIMITS,
             "initiative_starts_enabled": initiative_starts_enabled(),
@@ -108,6 +112,9 @@ def capabilities():
 
 def execute(args):
     cmd = args.command
+    if cmd == "snapshot-preview":
+        from .core_snapshot import preview_files
+        return preview_files(args.snapshot, args.grant, args.roots)
     if cmd == "architecture":
         from .architecture_cli import execute as architecture
         return architecture(args)

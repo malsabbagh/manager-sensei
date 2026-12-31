@@ -50,7 +50,8 @@ def unique(items, field, *, optional=False):
 def git(path, *args):
     """Only read committed objects. Never inherit the caller's Git directory."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    env.update(GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1", GIT_OPTIONAL_LOCKS="0")
+    env.update(GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1", GIT_OPTIONAL_LOCKS="0",
+               GIT_ALLOW_PROTOCOL="", GIT_TERMINAL_PROMPT="0")
     try:
         result = subprocess.run(["git", "-C", path, *args], capture_output=True, env=env,
                                 timeout=30, check=True, stdin=subprocess.DEVNULL)

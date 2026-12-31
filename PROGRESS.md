@@ -2,6 +2,13 @@
 
 December 16, 2026. The native pilot and the original operator workflow are alpha source capabilities.
 
+## Offline knowledge snapshot admission (#170)
+
+The standalone [snapshot preview](docs/knowledge-snapshots.md) checks the
+operator's separate grant and verifies committed evidence across local
+repositories. Local synthetic controls cover complete, incomplete, denied,
+stale and incompatible inputs. Installed cross-product qualification is open.
+
 ## Explicit planning and rehearsal routes
 
 [Model routing](docs/llm-routing.md) now supports explicit provider, model

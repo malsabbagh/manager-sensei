@@ -83,6 +83,9 @@ digests, and distinguishes a historical result from a current evaluation.
 
 ## Public commands and contracts
 
+Use the [offline knowledge snapshot preview](docs/knowledge-snapshots.md)
+with an explicit local snapshot, current trusted grant and Git checkout map.
+
 `plan --input request.json` emits a fixed dependency graph:
 
 ```text
