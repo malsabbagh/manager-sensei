@@ -11,6 +11,7 @@ from typing import Callable, Protocol
 from urllib.parse import urlsplit
 
 from .core import HEX, Refusal, canonical, sha
+from .outbound_privacy import current_privacy
 
 PROVIDER_REFUSAL = "planner_provider_refused"
 
@@ -212,12 +213,17 @@ def ensure_intent(route_sha256: str, payload: bytes, response_cap: int, *, consu
     if (intent is None or intent.scope is not scope or intent.route_sha256 != route_sha256
             or intent.payload_sha256 != sha256(payload).hexdigest() or intent.request.response_bytes != response_cap):
         raise UnsentProviderRefusal()
+    privacy = current_privacy()
+    if privacy is None or privacy.closed:
+        raise UnsentProviderRefusal()
     try:
         scope.confirm(intent.request)
     except ProviderRefusal:
         raise UnsentProviderRefusal() from None
     with scope.lock:
-        if scope.closed or intent.key not in scope.used or intent.consumed:
+        # A host callback can close either scope during confirmation.
+        if (current_provider() is not scope or scope.closed or current_privacy() is not privacy
+                or privacy.closed or intent.key not in scope.used or intent.consumed):
             raise UnsentProviderRefusal()
         if consume:
             intent.consumed = True

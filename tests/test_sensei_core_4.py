@@ -397,6 +397,32 @@ class ProviderIntegrationTests(TestCase):
             with self.subTest(boundary=boundary):
                 exercise(boundary)
 
+    def test_provider_confirmation_cannot_outlive_the_privacy_scope(self):
+        for boundary in ("entry", "final"):
+            with self.subTest(boundary=boundary), ExitStack() as privacy_scope:
+                server = HTTP()
+                budget = PlannerBudget()
+                privacy_scope.enter_context(OfflinePrivacy().scope())
+
+                def authorize(_):
+                    # Only confirmation of a reserved intent runs inside the adapter.
+                    if current_provider().used and (boundary == "entry" or opener.called):
+                        privacy_scope.close()
+                    return True
+
+                with (
+                    patch.object(planner_transport.urllib.request, "build_opener", return_value=server) as opener,
+                    provider_integration(LocalCapabilities(), policy_sha256="b" * 64,
+                                         task_sha256="a" * 64, authorize=authorize),
+                ):
+                    with self.assertRaises(UnsentProviderRefusal):
+                        _invoke(_route(), planner_transport.HttpStageTransport(env={"FIXTURE_MODEL_KEY": "fixture-auth"}),
+                                {}, budget=budget)
+                    self.assertIsNone(current_privacy())
+                    self.assertEqual(current_provider().used, set())
+                    self.assertEqual(opener.called, boundary == "final")
+                    self.assertEqual((server.sent, budget.calls_used, budget.bytes_sent, budget.attempts), ([], 0, 0, []))
+
     def test_duplicate_intent_and_usage_replay_and_inclusive_details(self):
         usage = {"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70,
                  "prompt_tokens_details": {"cached_tokens": 15},
