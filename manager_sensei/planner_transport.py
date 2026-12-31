@@ -522,7 +522,8 @@ class HttpStageTransport:
             cost = float(amount)
 
         if privacy is not None and api_key and (api_key in (observed_model or "")
-                                                or isinstance(content, str) and api_key in content):
+                                                or isinstance(content, str)
+                                                and _credential_in_reply(content, api_key, stage=route.stage)):
             content = None
             observed_model = None
             finish = "privacy_blocked_response"
@@ -620,6 +621,29 @@ def _parse_json_object(text: str, *, stage: str) -> dict[str, Any]:
         3,
     )
     return obj
+
+
+def _credential_in_reply(content: str, credential: str, *, stage: str) -> bool:
+    if credential in content:
+        return True
+    # JSON escapes can hide a credential from the literal check.
+    if "\\" not in content:
+        return False
+    try:
+        pending: list[Any] = [_parse_json_object(content, stage=stage)]
+    except Refusal:
+        # The stage parser reports malformed responses after wire accounting.
+        return False
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            pending.extend(value)
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+        elif isinstance(value, str) and credential in value:
+            return True
+    return False
 
 
 def _build_user_message(sanitized_packet: dict[str, Any]) -> str:
