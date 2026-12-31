@@ -37,6 +37,16 @@ ARCHITECT_PROMPT_VERSION = "sensei.manager.prompt.architect/1.0"
 TECH_LEAD_PROMPT_VERSION = "sensei.manager.prompt.tech-lead/1.0"
 DEFAULT_ADVICE_PROMPT_VERSION = "sensei.manager.prompt.advice/1.0"
 
+# Scoped replay binds the same clauses that the stage runners send.
+_IMPACT_PROMPT_CLAUSES = {
+    "product": "\nUse precisely payload.selected_criterion_ids for the supplied acceptance criteria.",
+    "architect": "\nUse payload.selected_write_paths as the concrete source edit boundaries.",
+    "tech_lead": (
+        "\nUse exactly the story IDs, write paths, criteria and predecessors in "
+        "payload.selected_story_scopes. Flag any incompatibility for owner clarification."
+    ),
+}
+
 DEFAULT_ADVICE_SYSTEM_PROMPT = (
     "You are a read-only advisory specialist in ManagerSensei planning. "
     "Analyze ONLY the declared input ports in the envelope. Do NOT write source code, "
@@ -799,7 +809,7 @@ def run_product_stage(
     base_prompt = system_prompt_override or PRODUCT_SYSTEM_PROMPT
     prompt = f"{base_prompt}\nEcho source_requirement_sha256 verbatim: {src_sha}"
     if "selected_criterion_ids" in env["payload"]:
-        prompt += "\nUse precisely payload.selected_criterion_ids for the supplied acceptance criteria."
+        prompt += _IMPACT_PROMPT_CLAUSES["product"]
     pver = prompt_version_override or PRODUCT_PROMPT_VERSION
     raw_out, receipt = invoke_stage_call(
         stage="product",
@@ -869,7 +879,7 @@ def run_architect_stage(
         f"Echo product_brief_digest verbatim: {pm_digest}"
     )
     if "selected_write_paths" in env["payload"]:
-        prompt += "\nUse payload.selected_write_paths as the concrete source edit boundaries."
+        prompt += _IMPACT_PROMPT_CLAUSES["architect"]
     pver = prompt_version_override or ARCHITECT_PROMPT_VERSION
     raw_out, receipt = invoke_stage_call(
         stage="architect",
@@ -953,8 +963,7 @@ def run_tech_lead_stage(
         f"{budget_note}"
     )
     if "selected_story_scopes" in env["payload"]:
-        prompt += ("\nUse exactly the story IDs, write paths, criteria and predecessors in "
-                   "payload.selected_story_scopes. Flag any incompatibility for owner clarification.")
+        prompt += _IMPACT_PROMPT_CLAUSES["tech_lead"]
     pver = prompt_version_override or TECH_LEAD_PROMPT_VERSION
     raw_out, receipt = invoke_stage_call(
         stage="tech_lead",

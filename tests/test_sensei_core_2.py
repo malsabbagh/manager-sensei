@@ -15,6 +15,7 @@ from manager_sensei.cli import main
 from manager_sensei.core import Refusal, sha
 from manager_sensei.planner_impact import REQUEST_SCHEMA, plan_impact
 from manager_sensei.planner_orchestrator import run_model_planner
+from manager_sensei.planner_stages import _IMPACT_PROMPT_CLAUSES
 
 
 def story(sid, repo, path, *, interfaces=(), policies=(), predecessors=(), obligations=("CHECK",),
@@ -460,7 +461,9 @@ class NativeImpactTests(TestCase):
             self.assertEqual(result["draft"]["impact_binding"], result["impact"]["binding"])
             for call, field in zip(tx.calls, ("selected_criterion_ids", "selected_write_paths",
                                               "selected_story_scopes")):
-                self.assertIn(field, json.dumps(call["messages"]))
+                self.assertIn(_IMPACT_PROMPT_CLAUSES[call["route"].stage], call["messages"][0]["content"])
+                payload = json.loads(call["messages"][1]["content"])["envelope"]["payload"]
+                self.assertIn(field, payload)
                 self.assertNotIn("snapshot_digest", json.dumps(call["messages"]))
             replay, code = run_model_planner(req, planner_config=CFG, transport=tx,
                                              impact_input=args, prior_draft=result["draft"])
@@ -468,6 +471,36 @@ class NativeImpactTests(TestCase):
             with self.assertRaises(Refusal) as exc:
                 run_model_planner(req, planner_config=CFG, transport=tx, prior_draft=result["draft"])
             self.assertEqual(exc.exception.code, "impact_input_required")
+
+            standalone_transport = ScriptedTransport([brief, arch, delivery])
+            standalone, code = run_model_planner(req, planner_config=CFG, transport=standalone_transport)
+            self.assertEqual(code, 0)
+            for call in standalone_transport.calls:
+                self.assertNotIn(_IMPACT_PROMPT_CLAUSES[call["route"].stage], call["messages"][0]["content"])
+
+            changed_clause = _IMPACT_PROMPT_CLAUSES["tech_lead"] + " Ask the owner about conflicts."
+            no_dispatch = ScriptedTransport([])
+            replan_transport = ScriptedTransport([delivery])
+            with patch.dict(_IMPACT_PROMPT_CLAUSES, tech_lead=changed_clause):
+                with self.assertRaises(Refusal) as exc:
+                    run_model_planner(req, planner_config=CFG, transport=no_dispatch,
+                                      impact_input=args, prior_draft=result["draft"])
+                self.assertEqual(exc.exception.code, "planner_replay_context_changed")
+                self.assertEqual(no_dispatch.calls, [])
+                replayed, code = run_model_planner(req, planner_config=CFG, transport=no_dispatch,
+                                                   prior_draft=standalone["draft"])
+                self.assertEqual((code, replayed["receipt"]["calls_made"]), (0, 0))
+                self.assertEqual(no_dispatch.calls, [])
+                replanned, code = run_model_planner(
+                    req, planner_config=CFG, transport=replan_transport, impact_input=args,
+                    prior_draft=result["draft"], replan_changed_stages=True,
+                )
+            self.assertEqual((code, replanned["receipt"]["calls_made"]), (0, 1))
+            self.assertEqual(replanned["receipt"]["reused_stages"], ["product", "architect"])
+            (replanned_call,) = replan_transport.calls
+            self.assertEqual(replanned_call["route"].stage, "tech_lead")
+            self.assertIn(changed_clause, replanned_call["messages"][0]["content"])
+
             policies["format"]["revision"] = "b" * 64
             revised = evidence({"orchard": root}, facts, work, policies=policies,
                                prior=result["impact"]["binding"]["stories"])

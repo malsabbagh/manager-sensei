@@ -62,6 +62,7 @@ from .planner_personas import (
     resolve_planning_workflow_for_transport,
 )
 from .planner_stages import (
+    _IMPACT_PROMPT_CLAUSES,
     _check_no_prompt_override_or_approval,
     _has_unnegated_match,
     run_advice_stage,
@@ -1172,8 +1173,11 @@ def run_model_planner(
 
         if impact is not None and st.stage_id in PLANNER_STAGES:
             record["impact_sha256"] = sha({
-                sid: story["persona_digests"][st.stage_id]
-                for sid, story in impact["stories"].items() if story["status"] == "ready"
+                "prompt_clause": _IMPACT_PROMPT_CLAUSES[st.stage_id],
+                "story_digests": {
+                    sid: story["persona_digests"][st.stage_id]
+                    for sid, story in impact["stories"].items() if story["status"] == "ready"
+                },
             })
         return record
 
