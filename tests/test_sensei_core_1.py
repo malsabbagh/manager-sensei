@@ -215,9 +215,21 @@ class CoreSnapshotTests(TestCase):
     def test_cli_is_explicit_read_only_and_redacted(self):
         inputs = {"snapshot": encode(self.snapshot), "grant": encode(self.grant), "roots": encode(self.roots)}
         denied = encode(self.grant | {"paths": {"orchard": [], "press": []}})
+        stale = deepcopy(self.snapshot)
+        stale["repositories"][0]["tree"] = stale["repositories"][1]["tree"]
+        repin(stale)
+        stale_grant = self.grant | {"repositories": stale["repositories"], "snapshot_digest": stale["digest"]}
+        incompatible = deepcopy(self.snapshot)
+        incompatible["schema"] = "sensei.knowledge/99"
+        repin(incompatible)
+        incompatible_grant = self.grant | {"snapshot_digest": incompatible["digest"]}
         cases = [
             ("verified", {}, "verified", None, 0),
             ("denied", {"grant": denied}, "denied", "outside_grant", 3),
+            ("stale tree", {"snapshot": encode(stale), "grant": encode(stale_grant)},
+             "stale", "repository_tree_mismatch", 3),
+            ("unsupported schema", {"snapshot": encode(incompatible), "grant": encode(incompatible_grant)},
+             "incompatible", "unsupported_protocol", 3),
             ("missing grant", {"grant": None}, "incomplete", "local_input_unavailable", 3),
             ("malformed grant", {"grant": b'{"orchard":'}, "invalid", "malformed_input", 2),
             ("malformed roots", {"roots": b'{"press":'}, "invalid", "malformed_input", 2),
@@ -238,6 +250,6 @@ class CoreSnapshotTests(TestCase):
                 self.assertEqual(result["status"], status)
                 if reason is not None:
                     self.assertEqual(result, {"status": status, "reason": reason})
-                for secret in ("orchard", "press", temp, "crush", *self.roots.values()):
+                for secret in ("orchard", "press", "src/branch.py", "press.py", temp, "crush", *self.roots.values()):
                     self.assertNotIn(secret, output.getvalue())
                 self.assertEqual({p: p.read_bytes() for p in Path(temp).iterdir()}, files_before)
