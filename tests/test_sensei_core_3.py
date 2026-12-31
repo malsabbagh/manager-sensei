@@ -389,6 +389,52 @@ class OutboundPrivacyTest(NativePlannerFixtureCase):
             self.assertNotIn(credential.encode(), server.requests[0][1])
             self.assertEqual([row["finish_reason"] for row in budget.attempts], ["privacy_blocked_response"])
 
+    def test_decoded_provider_credential_is_withheld_from_stage_and_receipt(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        sentinel = "opaque-fixture-marker"
+        transport = planner_transport.HttpStageTransport(env={"FIXTURE_MODEL_KEY": sentinel})
+        for form, artifact in (
+            ("nested-value", {"items": [{"echo": sentinel}]}),
+            ("fenced-key", {"items": [{sentinel: "fixture"}]}),
+        ):
+            with self.subTest(form=form):
+                encoded = canonical(artifact).decode().replace(sentinel, sentinel.replace("-", r"\u002d"))
+                self.assertNotIn(sentinel, encoded)
+                reply = f"```json\n{encoded}\n```" if form == "fenced-key" else encoded
+                response = canonical({
+                    "choices": [{"message": {"content": reply}, "finish_reason": "stop"}],
+                })
+                opener = Mock()
+                opener.open.return_value = BytesIO(response)
+                path = root / f"{form}.json"
+                budget = PlannerBudget()
+                journal = PlannerAttemptJournal(path, binding={}, context_sha="a" * 64)
+                journal.bind_workflow("b" * 64, budget)
+
+                with (patch.object(planner_transport.urllib.request, "build_opener", return_value=opener),
+                      OfflinePrivacy().scope(), self.assertRaises(PrivacyRefusal) as refused):
+                    journal.invoke("product", 1, budget, lambda: (*_invoke(_route(), transport, {}, budget=budget), {}))
+                self.assertNotIn(sentinel, str(refused.exception))
+                opener.open.assert_called_once()
+                outbound = opener.open.call_args.args[0]
+                self.assertNotIn(sentinel.encode(), outbound.data)
+                self.assertEqual(dict(outbound.header_items())["Authorization"], f"Bearer {sentinel}")
+                self.assertEqual((budget.calls_used, budget.bytes_received, journal.new_sends), (1, len(response), 1))
+                receipt, = journal.receipts()
+                self.assertEqual((receipt["state"], receipt["finish_reason"], receipt["refusal_code"]),
+                                 ("rejected", "privacy_blocked_response", "outbound_privacy_refused"))
+                self.assertEqual((receipt["response_bytes"], receipt["response_sha256"]),
+                                 (len(response), sha256(response).hexdigest()))
+                self.assertNotIn(sentinel.encode(), path.read_bytes())
+
+                reopened = PlannerAttemptJournal(path, binding={}, context_sha="a" * 64)
+                resumed_budget = PlannerBudget()
+                reopened.bind_workflow("b" * 64, resumed_budget)
+                with self.assertRaises(Refusal) as replay:
+                    reopened.invoke("product", 1, resumed_budget, self.fail)
+                self.assertEqual(replay.exception.code, "outbound_privacy_refused")
+                self.assertEqual((resumed_budget.calls_used, reopened.new_sends), (1, 0))
+
     def test_rehearsal_coder_and_opaque_peer(self):
         spec = SUPPORTED_PROVIDERS["openai-compatible"]
         from manager_sensei.planner_contracts import OPENAI_FIRST_PARTY_ENDPOINT
