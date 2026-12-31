@@ -109,6 +109,10 @@ of that policy map serialized with sorted keys, compact separators and
 UTF-8 JSON. A snapshot rule becomes an ADR reference only when the trusted
 policy binds its exact fact ID and the rule's subject matches the policy ID.
 
+Each step in a retry path must have a distinct layer ID. The retry owner
+must name one of those layers. Both the planner and `project_retry_scope`
+reject a path that would collapse two steps into one attempt count.
+
 For retry policies, each native path step specifies an `entry` that names
 the exact observed fact symbol for the step. Provide independently observed
 attempt counts in `observations`, keyed by verified symbol fact ID. Each

@@ -272,11 +272,16 @@ def project_retry_scope(policy, observations, edit_paths, *, repair):
     from math import prod
 
     ceiling = policy["max_total_attempts"]
-    if any(step["layer"] not in observations for step in policy["path"]):
+    layers = [step["layer"] for step in policy["path"]]
+    owner = policy["retry_owner"]
+    # Each path step must keep its own factor when indexed by layer.
+    check(all(type(layer) is str and layer for layer in layers)
+          and len(layers) == len(set(layers)) and owner in layers,
+          "Retry layers must be unique and include the retry owner")
+    if any(layer not in observations for layer in layers):
         return {"status": "unknown", "before": None, "projected": None,
                 "limit": ceiling, "reason": "missing_retry_evidence", "followups": []}
-    owner = policy["retry_owner"]
-    before = {step["layer"]: observations[step["layer"]]["attempts"] for step in policy["path"]}
+    before = {layer: observations[layer]["attempts"] for layer in layers}
     after = before.copy()
     for step in policy["path"]:
         if repair and step["layer"] != owner and (step["repo_id"], step["module"]) in edit_paths:

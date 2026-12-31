@@ -358,6 +358,11 @@ class RetryImpactTests(TestCase):
                         retry["path"][1]["layer"] = retry["path"][0]["layer"]
                     else:
                         retry["retry_owner"] = "unlisted"
+                    observations = {name: {"attempts": 3, "backoff": True, "jitter": True}
+                                    for name in ("gateway", "service", "client")}
+                    with self.assertRaises(Refusal) as direct:
+                        project_retry_scope(retry, observations, {("worker", "worker.py")}, repair=True)
+                    self.assertEqual(direct.exception.code, "invalid_architecture")
                     inputs = evidence(original["roots"], facts, request["stories"], policies=policies,
                                       observations=request["observations"], subject=request["subject"]["repo_id"])
                     with self.assertRaises(Refusal) as refused:
