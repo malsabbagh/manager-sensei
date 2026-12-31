@@ -275,25 +275,53 @@ def usage_record(intent: _Intent, response) -> dict:
     }
 
 
+def _usage_conflict() -> Refusal:
+    return Refusal("planner_usage_conflict", "Provider usage replay does not match the retained occurrence.", 3)
+
+
+def _retained_cost(value: str | None) -> Decimal | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise _usage_conflict()
+    # Native receipts store USD amounts in fixed-point form.
+    digits = value.removeprefix("-").replace(".", "", 1)
+    if not digits.isascii() or not digits.isdecimal():
+        raise _usage_conflict()
+    amount = Decimal(value)
+    if amount < 0:
+        raise _usage_conflict()
+    return amount
+
+
 def usage_totals(receipts: list[dict]) -> dict:
     """Count each exact settled occurrence once, keeping unknown money and estimated units separate."""
     unique = {}
     for receipt in receipts:
-        usage = receipt.get("provider_usage")
-        if usage is None:
+        if not isinstance(receipt, dict):
+            raise _usage_conflict()
+        if "provider_usage" not in receipt:
             continue
-        key = usage.get("request_id") if isinstance(usage, dict) else None
+        usage = receipt["provider_usage"]
+        if not isinstance(usage, dict) or not {"total_basis", "total_tokens", "cost_usd", "estimated_cost_usd"} <= usage.keys():
+            raise _usage_conflict()
+        basis, total = usage["total_basis"], usage["total_tokens"]
+        if (basis not in ("measured", "estimated", "unknown") or (basis == "unknown" and total is not None)
+                or (basis != "unknown" and (type(total) is not int or total < 0))):
+            raise _usage_conflict()
+        key = usage.get("request_id")
         if not _pin(key) or (key in unique and canonical(unique[key]) != canonical(usage)):
-            raise Refusal("planner_usage_conflict", "Provider usage replay does not match the retained occurrence.", 3)
+            raise _usage_conflict()
         unique[key] = usage
     rows = list(unique.values())
     measured = sum(row["total_tokens"] for row in rows if row["total_basis"] == "measured")
     estimated = sum(row["total_tokens"] for row in rows if row["total_basis"] == "estimated")
-    unknown_cost = sum(row["cost_usd"] is None for row in rows)
+    costs = [_retained_cost(row["cost_usd"]) for row in rows]
+    unknown_cost = costs.count(None)
     with localcontext() as ctx:
         ctx.prec = 40
-        reported = sum((Decimal(row["cost_usd"]) for row in rows if row["cost_usd"] is not None), Decimal(0))
-        estimates = [Decimal(row["estimated_cost_usd"]) for row in rows if row["estimated_cost_usd"] is not None]
+        reported = sum((cost for cost in costs if cost is not None), Decimal(0))
+        estimates = [_retained_cost(row["estimated_cost_usd"]) for row in rows if row["estimated_cost_usd"] is not None]
         estimated_cost = format(sum(estimates, Decimal(0)), "f") if estimates else None
     return {"receipts": len(rows), "measured_tokens": measured, "estimated_tokens": estimated,
             "unknown_token_receipts": sum(row["total_basis"] == "unknown" for row in rows),

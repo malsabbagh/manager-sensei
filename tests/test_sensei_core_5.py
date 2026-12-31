@@ -13,7 +13,7 @@ import urllib.error
 from core_snapshot_fixtures import fact, local_repo
 from native_planner_fixture import NativePlannerFixtureCase
 from manager_sensei import planner_transport
-from manager_sensei.core import Refusal
+from manager_sensei.core import Refusal, canonical, sha
 from manager_sensei.planner_contracts import PlannerDispatchHold
 from manager_sensei.planner_evidence import EvidenceRefusal, planner_evidence
 from manager_sensei.planner_orchestrator import PLANNER_DRAFT_SCHEMA, run_model_planner
@@ -238,6 +238,28 @@ class WorkspaceEvidenceTests(NativePlannerFixtureCase):
                 self.assertEqual(journal.read_bytes(), original)
                 self.assertEqual(len(server.requests), 2)
                 self.assertEqual(opener.call_count, 2)
+
+                valid_usage = retained["product:1"]["wire"]["provider_usage"]
+                for label, malformed in (
+                    ("incomplete", {"request_id": valid_usage["request_id"]}),
+                    ("token_type", valid_usage | {"total_tokens": "70"}),
+                    ("invalid_cost", valid_usage | {"cost_usd": "invalid"}),
+                    ("nonfinite_estimate", valid_usage | {"estimated_cost_usd": "NaN"}),
+                    ("null_usage", None),
+                ):
+                    with self.subTest(usage=label):
+                        document = json.loads(original)
+                        del document["digest"]
+                        document["attempts"]["product:1"]["wire"]["provider_usage"] = malformed
+                        damaged = canonical(document | {"digest": sha(document)}) + b"\n"
+                        journal.write_bytes(damaged)
+                        with scoped(inputs, lambda: inputs["raw"]), self.assertRaises(Refusal) as refused:
+                            resume_manager_run(workspace, bound["run_namespace"], planner_config=CFG,
+                                               replan_changed_stages=True)
+                        self.assertEqual(refused.exception.code, "planner_usage_conflict")
+                        self.assertEqual(journal.read_bytes(), damaged)
+                        self.assertEqual(len(server.requests), 2)
+                        self.assertEqual(opener.call_count, 2)
 
     def test_gateway_residual_and_feasible_control_are_advisory(self):
         for gateway, result in ((3, "residual_violation"), (1, "feasible")):
