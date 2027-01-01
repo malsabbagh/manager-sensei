@@ -593,6 +593,40 @@ class W3QualificationHarnessTests(NativePlannerFixtureCase):
             "outside_checkout": True, "standalone_without_core": False, "explicit_opt_in": False,
         })
 
+    def test_loopback_audit_hook_empirical_cpython_sendmsg(self):
+        import subprocess
+        import sys
+
+        tests_dir = str(Path(__file__).resolve().parent)
+        probe = (
+            "import socket, sys\n"
+            f"sys.path.insert(0, {tests_dir!r})\n"
+            "import qualify_sensei_core_install as q\n"
+            "observed = []\n"
+            "def record(ev, args):\n"
+            "    if ev == 'socket.sendmsg':\n"
+            "        observed.append((len(args), type(args[1]).__name__, args[1]))\n"
+            "sys.addaudithook(record)\n"
+            "sys.addaudithook(q.loopback_only)\n"
+            "sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+            "try:\n"
+            "    sock.bind(('127.0.0.1', 0))\n"
+            "    addr = sock.getsockname()\n"
+            "    sent = sock.sendmsg([b'hi'], [], 0, addr)\n"
+            "    assert sent == 2, sent\n"
+            "    assert observed == [(2, 'tuple', addr)], observed\n"
+            "    try:\n"
+            "        sock.sendmsg([b'hi'], [], 0, ('8.8.8.8', 53))\n"
+            "    except AssertionError:\n"
+            "        pass\n"
+            "    else:\n"
+            "        raise SystemExit('external sendmsg was not blocked')\n"
+            "finally:\n"
+            "    sock.close()\n"
+        )
+        proc = subprocess.run([sys.executable, "-B", "-c", probe], capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
     def test_verify_repo_pin_handles_symlinked_root_and_rejects_mismatch(self):
         import qualify_sensei_core_install as q
         from core_snapshot_fixtures import git as fixture_git

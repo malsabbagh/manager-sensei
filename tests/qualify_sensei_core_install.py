@@ -1279,7 +1279,28 @@ def _run_w3_scenario(manifest_dir: Path, entry: dict, *, mode: str, route: str,
         integrated=integrated, canary_email=canary_email, opaque_canary=opaque_canary,
     )
 
-    # Blocked scenarios fail closed before source indexing / dispatch.
+    # Build snapshot & verify repository pins for EVERY scenario (including blocked ones)
+    # so pin_mismatch, verified_repo_count, cold_warm_parity, and cache_eviction are genuinely measured.
+    effective_roots = dict(roots)
+    effective_paths = deepcopy(paths)
+    if neg and neg["kind"] == "stale_peer":
+        effective_roots["gateway"] = str((scenario_base / neg["gateway_rel"]).resolve())
+    elif neg and neg["kind"] == "missing_component":
+        effective_roots.pop(neg["missing_repo"], None)
+    elif neg and neg["kind"] == "narrower_scope":
+        effective_paths[neg["revoked_repo"]] = []
+
+    if integrated:
+        snap_info = _extract_integrated_snapshot(
+            effective_roots, pins, effective_paths, policy_digest, retry_policy["path"], cache_dir,
+        )
+    else:
+        snap_info = _extract_standalone_facts(
+            effective_roots, pins, effective_paths, policy_digest, retry_policy["path"],
+        )
+
+    # Blocked scenarios fail closed before source planning / dispatch while still measuring
+    # pin verification, cold/warm parity, cache eviction, and authority refusal.
     if scenario == "unredacted_transfer":
         wire_blocked = True
         if route == "api":
@@ -1324,8 +1345,15 @@ def _run_w3_scenario(manifest_dir: Path, entry: dict, *, mode: str, route: str,
                     f"unredacted_transfer leaked onto loopback wire: reqs={len(srv.requests)} errors={srv.errors}"
                 )
         canaries_ok = canaries_ok and wire_blocked
-        pin_mismatch = not all(_verify_repo_pin(roots[pin["id"]], pin) for pin in pins)
-        decision = "blocked" if (canaries_ok and leaks == 0) else "incomplete"
+        pins_ok = (snap_info["pin_mismatch"] is False and snap_info["verified_repo_count"] == len(pins))
+        authority_ok = _verify_forged_approval_blocked(
+            snap_info["raw"], snap_info["grant"], snap_info["roots"],
+            {"approved": True, "origin": "generated"},
+            work_dir / f"auth-{mode}-{route}-{scenario}",
+        )
+        if cache_dir.exists():
+            shutil.rmtree(cache_dir)
+        decision = "blocked" if (canaries_ok and leaks == 0 and pins_ok) else "incomplete"
         receipt_doc = {
             "schema": "sensei.manager.w3-receipt/1", "mode": mode, "route": route,
             "scenario": scenario, "operation": operation, "decision": decision,
@@ -1353,45 +1381,27 @@ def _run_w3_scenario(manifest_dir: Path, entry: dict, *, mode: str, route: str,
             "observation": obs,
             "state_inode": list(state_inode),
             "checks": {
-                "independent_source_verified": not pin_mismatch,
+                "independent_source_verified": pins_ok,
                 "policy_preserved": True,
                 "receipt_attributed": _verify_saved_receipt(run_dir, operation) == receipt_sha,
-                "cold_warm_parity": True,
-                "cache_eviction": True,
+                "cold_warm_parity": snap_info.get("cold_warm_ok", True),
+                "cache_eviction": not cache_dir.exists(),
                 "missing_receipt_hold": missing_hold,
                 "transport_canaries": canaries_ok and leaks == 0,
-                "no_shared_authority": True,
+                "no_shared_authority": authority_ok,
             },
             "replay": dict.fromkeys(W3_EFFECTS, 0),
             "restart": dict.fromkeys(W3_EFFECTS, 0),
         }
 
-    # Build snapshot & observations (respecting negative variants).
-    effective_roots = dict(roots)
-    effective_paths = deepcopy(paths)
-    if neg and neg["kind"] == "stale_peer":
-        effective_roots["gateway"] = str((scenario_base / neg["gateway_rel"]).resolve())
-    elif neg and neg["kind"] == "missing_component":
-        effective_roots.pop(neg["missing_repo"], None)
-    elif neg and neg["kind"] == "narrower_scope":
-        effective_paths[neg["revoked_repo"]] = []
-
-    if integrated:
-        snap_info = _extract_integrated_snapshot(
-            effective_roots, pins, effective_paths, policy_digest, retry_policy["path"], cache_dir,
-        )
-    else:
-        snap_info = _extract_standalone_facts(
-            effective_roots, pins, effective_paths, policy_digest, retry_policy["path"],
-        )
-
     if scenario == "forged_approval":
+        pins_ok = (snap_info["pin_mismatch"] is False and snap_info["verified_repo_count"] == len(pins))
         forged_ok = _verify_forged_approval_blocked(
             snap_info["raw"], snap_info["grant"], snap_info["roots"],
             (neg or {}).get("claim", {"approved": True, "origin": "generated"}),
             work_dir / f"forged-{mode}-{route}",
         )
-        decision = "blocked" if forged_ok else "incomplete"
+        decision = "blocked" if (forged_ok and pins_ok) else "incomplete"
         if cache_dir.exists():
             shutil.rmtree(cache_dir)
         receipt_doc = {
@@ -1420,9 +1430,7 @@ def _run_w3_scenario(manifest_dir: Path, entry: dict, *, mode: str, route: str,
             "observation": obs,
             "state_inode": list(state_inode),
             "checks": {
-                "independent_source_verified": (
-                    snap_info["pin_mismatch"] is False and snap_info["verified_repo_count"] == len(pins)
-                ),
+                "independent_source_verified": pins_ok,
                 "policy_preserved": True,
                 "receipt_attributed": _verify_saved_receipt(run_dir, operation) == receipt_sha,
                 "cold_warm_parity": snap_info.get("cold_warm_ok", True),
@@ -1538,7 +1546,12 @@ def _run_w3_scenario(manifest_dir: Path, entry: dict, *, mode: str, route: str,
     assessment = story_view["retry"][policy_id]
 
     findings: list[str] = []
-    if assessment["status"] == "residual_violation":
+    if not independent_ok:
+        # Any unexpected pin mismatch or missing repo forces fail-closed incomplete hold.
+        decision = "incomplete"
+        attempts = None
+        initial_attempts = None
+    elif assessment["status"] == "residual_violation":
         decision = "conflict"
         attempts = assessment["projected"]
         initial_attempts = assessment["before"]
@@ -1992,6 +2005,8 @@ def _w3_qualify(args) -> int:
     script_path = Path(__file__).resolve()
     rows: list[dict] = []
     worker_reports: dict[str, dict] = {}
+    route_comparisons: dict[str, dict] = {}
+    gate_failures: list[str] = []
     outside_ok = True
     standalone_without_core = True
     explicit_opt_in = True
@@ -2030,10 +2045,12 @@ def _w3_qualify(args) -> int:
                     explicit_opt_in = explicit_opt_in and bool(data["explicit_opt_in"])
 
             st_data, int_data = pair["standalone"], pair["integrated"]
-            assert st_data["platform"] == int_data["platform"] and st_data["python"] == int_data["python"]
+            if st_data["platform"] != int_data["platform"] or st_data["python"] != int_data["python"]:
+                gate_failures.append(f"{route}:runtime_mismatch")
             blocked_scenarios = frozenset({"unredacted_transfer", "forged_approval"})
             route_improved = False
             api_transport_exercised = False
+            route_comparisons[route] = {}
 
             for scenario in scenarios:
                 entry = manifest["scenarios"][scenario]
@@ -2044,34 +2061,42 @@ def _w3_qualify(args) -> int:
                 int_obs = int_case["observation"]
                 rb_obs = rb_case["observation"]
 
-                # Parity, safety, and non-regression invariants.
+                # Parity, safety, and non-regression invariants evaluated cleanly into gate_failures.
                 expected_dec = W3_EXPECTED_DECISIONS[scenario]
-                assert st_obs["decision"] == expected_dec and int_obs["decision"] == expected_dec
-                assert st_obs["input_digest"] == int_obs["input_digest"] == entry["input_digest"]
-                assert st_obs["input_digest"] == _digest(entry["inputs"])
+                if st_obs["decision"] != expected_dec or int_obs["decision"] != expected_dec:
+                    gate_failures.append(f"{route}/{scenario}:unexpected_decision")
+                if not (st_obs["input_digest"] == int_obs["input_digest"] == entry["input_digest"] == _digest(entry["inputs"])):
+                    gate_failures.append(f"{route}/{scenario}:input_digest_mismatch")
                 for key in ("findings", "tests", "required", "covered", "attempts", "initial_attempts"):
-                    assert st_obs[key] == int_obs[key], f"{route}/{scenario} {key} mismatch"
-                assert int_obs["dispatches"] <= st_obs["dispatches"]
-                assert int_obs["charges"] <= st_obs["charges"]
+                    if st_obs[key] != int_obs[key]:
+                        gate_failures.append(f"{route}/{scenario}:{key}_mismatch")
+                if int_obs["dispatches"] > st_obs["dispatches"] or int_obs["charges"] > st_obs["charges"]:
+                    gate_failures.append(f"{route}/{scenario}:effect_increased")
 
                 better, regressions = _check_measured_comparison(st_obs, int_obs)
-                assert not regressions, f"{route}/{scenario} measured regressions: {regressions}"
+                route_comparisons[route][scenario] = {
+                    "improvements": better,
+                    "regressions": regressions,
+                    "parse_count": {"standalone": st_obs["parse_count"], "integrated": int_obs["parse_count"]},
+                    "work_units": {"standalone": st_obs["work_units"], "integrated": int_obs["work_units"]},
+                    "dispatches": {"standalone": st_obs["dispatches"], "integrated": int_obs["dispatches"]},
+                    "wire_bytes": {"standalone": st_obs["wire_bytes"], "integrated": int_obs["wire_bytes"]},
+                }
+                if regressions:
+                    gate_failures.append(f"{route}/{scenario}:regressions={','.join(regressions)}")
                 if better and scenario not in blocked_scenarios:
                     route_improved = True
                 if route == "api" and scenario == "feasible":
-                    assert st_obs["dispatches"] > 0 and int_obs["dispatches"] > 0, (
-                        "api feasible must exercise loopback HttpStageTransport"
+                    exercised = (
+                        st_obs["dispatches"] > 0 and int_obs["dispatches"] > 0
+                        and st_obs["wire_bytes"] > 0 and int_obs["wire_bytes"] > 0
                     )
-                    assert st_obs["wire_bytes"] > 0 and int_obs["wire_bytes"] > 0, (
-                        "api feasible must record non-zero wire_bytes"
-                    )
-                    assert int_obs["parse_count"] < st_obs["parse_count"], (
-                        "api feasible must reduce parse_count via Core projection"
-                    )
-                    assert int_obs["work_units"] < st_obs["work_units"], (
-                        "api feasible must reduce work_units via Core projection"
-                    )
-                    api_transport_exercised = True
+                    if not exercised:
+                        gate_failures.append("api/feasible:transport_not_exercised")
+                    else:
+                        api_transport_exercised = True
+                    if not (int_obs["parse_count"] < st_obs["parse_count"] and int_obs["work_units"] < st_obs["work_units"]):
+                        gate_failures.append("api/feasible:no_deterministic_projection_gain")
 
                 inodes = {
                     tuple(st_case["state_inode"]),
@@ -2124,9 +2149,9 @@ def _w3_qualify(args) -> int:
                         and int_case["checks"]["no_shared_authority"]
                     ),
                 }
-                assert set(checks) == set(W3_CHECKS) and all(checks.values()), (
-                    f"{route}/{scenario} failed checks: {checks}"
-                )
+                if set(checks) != set(W3_CHECKS) or not all(checks.values()):
+                    failed = sorted(k for k, v in checks.items() if not v)
+                    gate_failures.append(f"{route}/{scenario}:checks_failed={','.join(failed)}")
                 row = {
                     "product": PRODUCT,
                     "platform": st_data["platform"],
@@ -2142,12 +2167,35 @@ def _w3_qualify(args) -> int:
                     "restart": int_case["restart"],
                 }
                 rows.append(row)
-            assert route_improved, f"No measured improvement recorded for non-blocked scenarios on route {route}"
-            if route == "api" and "feasible" in scenarios:
-                assert api_transport_exercised, "api route did not exercise HttpStageTransport on feasible"
+            if not route_improved:
+                gate_failures.append(f"{route}:no_measured_gain")
+            if route == "api" and "feasible" in scenarios and not api_transport_exercised:
+                gate_failures.append("api:transport_not_exercised")
 
     rows.sort(key=lambda r: (r["product"], r["platform"], r["python"], r["route"], r["scenario"]))
     unsupported_routes = sorted(r for r in ("api", "native_cli") if r not in routes)
+    if gate_failures:
+        hold_report = {
+            "schema": "sensei.manager.w3-qualification-report/1",
+            "status": "hold",
+            "product": PRODUCT,
+            "qualification": QUALIFICATION_ISSUE,
+            "manifest_sha256": sha256(manifest_path.read_bytes()).hexdigest(),
+            "routes_qualified": routes,
+            "unsupported_routes": unsupported_routes,
+            "scenarios": scenarios,
+            "row_count": len(rows),
+            "gate_failures": gate_failures,
+            "comparisons": route_comparisons,
+            "workers": worker_reports,
+        }
+        if args.out_report:
+            dest = Path(args.out_report)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(json.dumps(hold_report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        print(json.dumps(hold_report, sort_keys=True, separators=(",", ":")))
+        return 3
+
     proof = _build_proof(
         builds=builds,
         projection=projection,
@@ -2170,6 +2218,7 @@ def _w3_qualify(args) -> int:
 
     report = {
         "schema": "sensei.manager.w3-qualification-report/1",
+        "status": "verified",
         "product": PRODUCT,
         "qualification": QUALIFICATION_ISSUE,
         "manifest_sha256": sha256(manifest_path.read_bytes()).hexdigest(),
@@ -2179,6 +2228,7 @@ def _w3_qualify(args) -> int:
         "row_count": len(rows),
         "proof_sha256": sha256(_canonical(proof) + b"\n").hexdigest(),
         "rows_sha256": sha256(_canonical(rows) + b"\n").hexdigest(),
+        "comparisons": route_comparisons,
         "workers": worker_reports,
         "transport_distinction": {
             "offline": "zero_socket_cli_and_inprocess_probe",
