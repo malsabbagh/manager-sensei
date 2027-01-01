@@ -536,26 +536,62 @@ class W3QualificationHarnessTests(NativePlannerFixtureCase):
     def test_loopback_audit_hook_refuses_non_loopback_socket_events(self):
         import qualify_sensei_core_install as q
 
-        # Loopback targets pass cleanly.
-        for event in ("socket.connect", "socket.connect_ex", "socket.sendto", "socket.sendmsg", "socket.bind"):
+        # Loopback targets pass cleanly across realistic event shapes.
+        for event in ("socket.connect", "socket.connect_ex", "socket.bind", "socket.sendmsg"):
             q.loopback_only(event, (object(), ("127.0.0.1", 53000)))
             q.loopback_only(event, (object(), ("::1", 53000)))
-        q.loopback_only("socket.sendmsg", (object(), None))
+        for args in (
+            (object(), ("127.0.0.1", 53000)),
+            (object(), b"payload", ("127.0.0.1", 53000)),
+            (object(), b"payload", 0, ("::1", 53000)),
+        ):
+            q.loopback_only("socket.sendto", args)
         q.loopback_only("socket.getaddrinfo", ("127.0.0.1", 53000, 0, 0, 0))
         q.loopback_only("socket.getaddrinfo", ("localhost", 53000, 0, 0, 0))
+        q.loopback_only("socket.gethostbyaddr", ("127.0.0.1",))
+        q.loopback_only("socket.getnameinfo", (("127.0.0.1", 53000), 0))
+        q.loopback_only("socket.__new__", (object(), 2, 1, 0))
 
-        # External addresses and non-tuple addresses are refused fail-closed.
-        for event in ("socket.connect", "socket.connect_ex", "socket.sendto", "socket.sendmsg", "socket.bind"):
+        # External addresses, non-tuple addresses, missing/None sendmsg address, and unexpected socket events fail closed.
+        for event in ("socket.connect", "socket.connect_ex", "socket.bind", "socket.sendmsg"):
             with self.assertRaises(AssertionError):
                 q.loopback_only(event, (object(), ("8.8.8.8", 53)))
             with self.assertRaises(AssertionError):
                 q.loopback_only(event, (object(), "/tmp/external.sock"))
+            with self.assertRaises(AssertionError):
+                q.loopback_only(event, (object(),))
+        with self.assertRaises(AssertionError):
+            q.loopback_only("socket.sendmsg", (object(), None))
+        for bad_sendto in (
+            (object(), ("8.8.8.8", 53)),
+            (object(), b"payload", ("8.8.8.8", 53)),
+            (object(), b"payload", 0, ("8.8.8.8", 53)),
+            (object(), b"payload", "/tmp/external.sock"),
+        ):
+            with self.assertRaises(AssertionError):
+                q.loopback_only("socket.sendto", bad_sendto)
         with self.assertRaises(AssertionError):
             q.loopback_only("socket.getaddrinfo", ("example.invalid", 443, 0, 0, 0))
         with self.assertRaises(AssertionError):
             q.loopback_only("socket.gethostbyname", ("example.invalid",))
         with self.assertRaises(AssertionError):
             q.loopback_only("socket.getnameinfo", (("8.8.8.8", 53), 0))
+        with self.assertRaises(AssertionError):
+            q.loopback_only("socket.sethostname", ("external",))
+
+        # Missing install check key in _build_proof fails closed to False instead of KeyError.
+        builds = {
+            "manager-sensei": {"revision": "a" * 40, "version": "0.1.0a1", "sha256": "1" * 64},
+            "sensei-core": {"revision": "b" * 40, "version": "0.1.0", "sha256": "2" * 64},
+        }
+        proj = {"snapshot_digest": "3" * 64, "extractions": 1, "readers": {}, "evidence": "installed_offline"}
+        proof = q._build_proof(
+            builds=builds, projection=proj, rows=[], checks={"outside_checkout": True},
+            unsupported_routes=["native_cli"],
+        )
+        self.assertEqual(proof["checks"], {
+            "outside_checkout": True, "standalone_without_core": False, "explicit_opt_in": False,
+        })
 
     def test_verify_repo_pin_handles_symlinked_root_and_rejects_mismatch(self):
         import qualify_sensei_core_install as q

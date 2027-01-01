@@ -94,32 +94,49 @@ def offline(event, arguments):
         raise AssertionError("network use in the installed offline probe")
 
 
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+_LOOPBACK_ADDR_HOSTS = frozenset({"127.0.0.1", "::1"})
+
+
+def _is_loopback_tuple(addr) -> bool:
+    return isinstance(addr, tuple) and len(addr) >= 2 and addr[0] in _LOOPBACK_ADDR_HOSTS
+
+
 def loopback_only(event, arguments):
     """Allow only local loopback 127.0.0.1/::1 sockets; forbid all external traffic."""
-    if event in ("socket.connect", "socket.connect_ex", "socket.sendto", "socket.sendmsg", "socket.bind"):
-        addr = arguments[1] if len(arguments) > 1 else (arguments[0] if arguments else None)
-        if event == "socket.sendmsg" and addr is None:
-            return
-        if not (isinstance(addr, tuple) and len(addr) >= 1 and addr[0] in ("127.0.0.1", "::1")):
+    if event in ("socket.connect", "socket.connect_ex", "socket.bind"):
+        addr = arguments[1] if len(arguments) >= 2 else None
+        if not _is_loopback_tuple(addr):
             raise AssertionError(f"non-loopback socket call in installed api probe: {event} {addr!r}")
+    elif event == "socket.sendto":
+        addr = arguments[-1] if len(arguments) >= 2 else None
+        if not _is_loopback_tuple(addr):
+            raise AssertionError(f"non-loopback socket sendto in installed api probe: {addr!r}")
+    elif event == "socket.sendmsg":
+        addr = arguments[1] if len(arguments) >= 2 else None
+        if not _is_loopback_tuple(addr):
+            raise AssertionError(f"non-loopback socket sendmsg in installed api probe: {addr!r}")
     elif event == "socket.getaddrinfo":
         host = arguments[0] if arguments else None
-        if host not in ("127.0.0.1", "localhost", "::1", None):
+        if host is not None and host not in _LOOPBACK_HOSTS:
             raise AssertionError(f"non-loopback DNS lookup in installed api probe: {host!r}")
     elif event in ("socket.gethostbyname", "socket.gethostbyname_ex", "socket.gethostbyaddr"):
         host = arguments[0] if arguments else None
-        if host not in ("127.0.0.1", "localhost", "::1"):
+        if host not in _LOOPBACK_HOSTS:
             raise AssertionError(f"non-loopback host lookup in installed api probe: {event} {host!r}")
     elif event == "socket.getnameinfo":
         addr = arguments[0] if arguments else None
-        if not (isinstance(addr, tuple) and len(addr) >= 1 and addr[0] in ("127.0.0.1", "::1")):
+        if not _is_loopback_tuple(addr):
             raise AssertionError(f"non-loopback name lookup in installed api probe: {addr!r}")
+    elif event.startswith("socket.") and event not in ("socket.__new__", "socket.gethostname"):
+        raise AssertionError(f"unexpected socket event in installed api probe: {event}")
 
 
 _OFFLINE_CLI_RUNNER = (
     "import sys\n"
     "def _offline(ev, args):\n"
-    "    if ev.startswith('socket.'):\n"
+    "    if ev in ('socket.getaddrinfo', 'socket.gethostbyname', 'socket.gethostbyname_ex',\n"
+    "              'socket.gethostbyaddr', 'socket.getnameinfo') or ev.startswith('socket.'):\n"
     "        raise AssertionError(f'network use in offline CLI subprocess: {ev}')\n"
     "sys.addaudithook(_offline)\n"
     "from manager_sensei import cli\n"
@@ -128,25 +145,37 @@ _OFFLINE_CLI_RUNNER = (
 
 _LOOPBACK_CLI_RUNNER = (
     "import sys\n"
+    "_HOSTS = frozenset({'127.0.0.1', '::1', 'localhost'})\n"
+    "_ADDRS = frozenset({'127.0.0.1', '::1'})\n"
+    "def _ok_addr(a):\n"
+    "    return isinstance(a, tuple) and len(a) >= 2 and a[0] in _ADDRS\n"
     "def _loopback(ev, args):\n"
-    "    if ev in ('socket.connect', 'socket.connect_ex', 'socket.sendto', 'socket.sendmsg', 'socket.bind'):\n"
-    "        addr = args[1] if len(args) > 1 else (args[0] if args else None)\n"
-    "        if ev == 'socket.sendmsg' and addr is None:\n"
-    "            return\n"
-    "        if not (isinstance(addr, tuple) and len(addr) >= 1 and addr[0] in ('127.0.0.1', '::1')):\n"
+    "    if ev in ('socket.connect', 'socket.connect_ex', 'socket.bind'):\n"
+    "        addr = args[1] if len(args) >= 2 else None\n"
+    "        if not _ok_addr(addr):\n"
     "            raise AssertionError(f'non-loopback socket in api CLI subprocess: {ev} {addr!r}')\n"
+    "    elif ev == 'socket.sendto':\n"
+    "        addr = args[-1] if len(args) >= 2 else None\n"
+    "        if not _ok_addr(addr):\n"
+    "            raise AssertionError(f'non-loopback sendto in api CLI subprocess: {addr!r}')\n"
+    "    elif ev == 'socket.sendmsg':\n"
+    "        addr = args[1] if len(args) >= 2 else None\n"
+    "        if not _ok_addr(addr):\n"
+    "            raise AssertionError(f'non-loopback sendmsg in api CLI subprocess: {addr!r}')\n"
     "    elif ev == 'socket.getaddrinfo':\n"
     "        host = args[0] if args else None\n"
-    "        if host not in ('127.0.0.1', 'localhost', '::1', None):\n"
+    "        if host is not None and host not in _HOSTS:\n"
     "            raise AssertionError(f'non-loopback DNS in api CLI subprocess: {host!r}')\n"
     "    elif ev in ('socket.gethostbyname', 'socket.gethostbyname_ex', 'socket.gethostbyaddr'):\n"
     "        host = args[0] if args else None\n"
-    "        if host not in ('127.0.0.1', 'localhost', '::1'):\n"
+    "        if host not in _HOSTS:\n"
     "            raise AssertionError(f'non-loopback lookup in api CLI subprocess: {ev} {host!r}')\n"
     "    elif ev == 'socket.getnameinfo':\n"
     "        addr = args[0] if args else None\n"
-    "        if not (isinstance(addr, tuple) and len(addr) >= 1 and addr[0] in ('127.0.0.1', '::1')):\n"
+    "        if not _ok_addr(addr):\n"
     "            raise AssertionError(f'non-loopback name lookup in api CLI subprocess: {addr!r}')\n"
+    "    elif ev.startswith('socket.') and ev not in ('socket.__new__', 'socket.gethostname'):\n"
+    "        raise AssertionError(f'unexpected socket event in api CLI subprocess: {ev}')\n"
     "sys.addaudithook(_loopback)\n"
     "from manager_sensei import cli\n"
     "raise SystemExit(cli.main(sys.argv[1:]))\n"
@@ -1252,11 +1281,56 @@ def _run_w3_scenario(manifest_dir: Path, entry: dict, *, mode: str, route: str,
 
     # Blocked scenarios fail closed before source indexing / dispatch.
     if scenario == "unredacted_transfer":
+        wire_blocked = True
+        if route == "api":
+            from manager_sensei.outbound_privacy import PrivacyRefusal, verify_native
+            from manager_sensei.planner_contracts import resolve_planner_routes
+            from manager_sensei.planner_provider import ProviderRefusal
+            from manager_sensei.planner_transport import HttpStageTransport, _build_request_body, prepare_wire
+
+            canary_msgs = [
+                {"role": "system", "content": "Return JSON."},
+                {"role": "user", "content": f"Contact {canary_email} secret={opaque_canary}"},
+            ]
+            with _LoopbackOllamaServer(
+                {"pm-model": {"ok": True}},
+                forbidden_canaries=(canary_email.encode("ascii"), opaque_canary.encode("ascii")),
+            ) as srv:
+                cfg = _loopback_cfg(srv.endpoint)
+                routes, _ = resolve_planner_routes(cfg, env={}, require_credentials=True)
+                transport = HttpStageTransport(env={})
+                body_obj = _build_request_body(routes["product"], canary_msgs)
+                body_bytes = _canonical(body_obj)
+                wire_blocked = False
+                if integrated:
+                    with core_integrations(endpoint=srv.endpoint):
+                        prep_blocked = False
+                        try:
+                            prepare_wire(routes["product"], transport, body_bytes)
+                        except PrivacyRefusal:
+                            prep_blocked = True
+                        call_blocked = False
+                        try:
+                            transport.call(routes["product"], canary_msgs, max_response_bytes=4096)
+                        except (PrivacyRefusal, ProviderRefusal):
+                            call_blocked = True
+                        wire_blocked = prep_blocked and call_blocked
+                else:
+                    try:
+                        verify_native(body_obj)
+                    except PrivacyRefusal:
+                        wire_blocked = True
+                assert len(srv.requests) == 0 and not srv.errors, (
+                    f"unredacted_transfer leaked onto loopback wire: reqs={len(srv.requests)} errors={srv.errors}"
+                )
+        canaries_ok = canaries_ok and wire_blocked
+        pin_mismatch = not all(_verify_repo_pin(roots[pin["id"]], pin) for pin in pins)
         decision = "blocked" if (canaries_ok and leaks == 0) else "incomplete"
         receipt_doc = {
             "schema": "sensei.manager.w3-receipt/1", "mode": mode, "route": route,
             "scenario": scenario, "operation": operation, "decision": decision,
             "delivery_authorized": False, "leaks": leaks, "canaries_ok": canaries_ok,
+            "wire_blocked": wire_blocked,
         }
         receipt_sha, _ = _persist_receipt(run_dir, operation, receipt_doc)
         corrupt_dir = work_dir / f"corrupt-{mode}-{route}-{scenario}"
@@ -1279,9 +1353,7 @@ def _run_w3_scenario(manifest_dir: Path, entry: dict, *, mode: str, route: str,
             "observation": obs,
             "state_inode": list(state_inode),
             "checks": {
-                "independent_source_verified": all(
-                    _verify_repo_pin(roots[pin["id"]], pin) for pin in pins
-                ),
+                "independent_source_verified": not pin_mismatch,
                 "policy_preserved": True,
                 "receipt_attributed": _verify_saved_receipt(run_dir, operation) == receipt_sha,
                 "cold_warm_parity": True,
@@ -1402,27 +1474,51 @@ def _run_w3_scenario(manifest_dir: Path, entry: dict, *, mode: str, route: str,
         == "impact_policy_mismatch"
     )
 
-    # Wire real pin verification into independent_source_verified:
-    # - Normal and narrower_scope scenarios must verify all repo pins (pin_mismatch is False).
-    # - stale_peer and missing_component must actively detect the stale/absent peer (pin_mismatch is True).
-    expected_pin_mismatch = bool(neg and neg["kind"] in ("stale_peer", "missing_component"))
-    independent_ok = (
-        admission["status"] == "verified"
-        and snap_info["pin_mismatch"] is expected_pin_mismatch
-        and (expected_pin_mismatch or snap_info["verified_repo_count"] == len(pins))
-    )
-    if neg and neg["kind"] == "narrower_scope":
-        # Full snapshot with service revoked in grant MUST be denied by core_snapshot!
+    # Wire real pin verification into independent_source_verified for every scenario:
+    # - Normal scenarios require zero pin mismatch and all repos verified.
+    # - narrower_scope requires zero pin mismatch while revoking a granted path is denied.
+    # - stale_peer and missing_component must detect pin_mismatch specifically for the expected peer only.
+    expected_repos = {pin["id"] for pin in pins}
+    verified_repo_set = set(snap_info["roots"])
+    if neg and neg["kind"] == "stale_peer":
+        independent_ok = (
+            admission["status"] == "verified"
+            and snap_info["pin_mismatch"] is True
+            and verified_repo_set == (expected_repos - {"gateway"})
+        )
+        stale_grant = deepcopy(snap_info["grant"])
+        stale_grant["repositories"][0]["tree"] = "0" * 40
+        independent_ok = independent_ok and (
+            inspect_snapshot(snap_info["raw"], grant=stale_grant, roots=snap_info["roots"])[0]["status"] == "stale"
+        )
+    elif neg and neg["kind"] == "missing_component":
+        missing_repo = neg["missing_repo"]
+        independent_ok = (
+            admission["status"] == "verified"
+            and snap_info["pin_mismatch"] is True
+            and verified_repo_set == (expected_repos - {missing_repo})
+        )
+    elif neg and neg["kind"] == "narrower_scope":
+        revoked_repo = neg["revoked_repo"]
+        independent_ok = (
+            admission["status"] == "verified"
+            and snap_info["pin_mismatch"] is False
+            and (
+                verified_repo_set == (expected_repos - {revoked_repo})
+                if integrated else verified_repo_set == expected_repos
+            )
+        )
         revoked_grant = deepcopy(snap_info["grant"])
         revoked_grant["paths"]["service"] = []
         independent_ok = independent_ok and (
             inspect_snapshot(snap_info["raw"], grant=revoked_grant, roots=snap_info["roots"])[0]["status"] == "denied"
         )
-    elif neg and neg["kind"] == "stale_peer":
-        stale_grant = deepcopy(snap_info["grant"])
-        stale_grant["repositories"][0]["tree"] = "0" * 40
-        independent_ok = independent_ok and (
-            inspect_snapshot(snap_info["raw"], grant=stale_grant, roots=snap_info["roots"])[0]["status"] == "stale"
+    else:
+        independent_ok = (
+            admission["status"] == "verified"
+            and snap_info["pin_mismatch"] is False
+            and verified_repo_set == expected_repos
+            and snap_info["verified_repo_count"] == len(pins)
         )
 
     # Execute Manager's native impact evaluation under the route's subprocess audit hook.
@@ -1819,14 +1915,17 @@ def _w3_worker(args) -> int:
                 rb = _run_w3_scenario(
                     manifest_dir, entry, mode="standalone", route=args.route, work_dir=work / "rollback",
                 )
-                rollback_results[scenario] = rb
                 # Confirm pre-existing reservation workspace (if created during feasible) remained intact.
+                scenario_retained = True
                 la = results[scenario].get("lost_ack")
                 if la is not None:
                     res_journal = Path(la["reservation_ws"])
                     found = list(res_journal.rglob("planner-attempts.json"))
                     if len(found) != 1 or sha256(found[0].read_bytes()).hexdigest() != la["reservation_journal_sha256"]:
+                        scenario_retained = False
                         reservation_retained = False
+                rb["reservation_retained"] = scenario_retained
+                rollback_results[scenario] = rb
 
     payload = {
         "mode": args.mode,
@@ -1870,7 +1969,7 @@ def _build_proof(*, builds: dict, projection: dict, rows: list[dict],
         "core_build": _digest(builds["sensei-core"]),
         "projection": _digest(projection),
         "evidence": "installed_offline",
-        "checks": {k: bool(checks[k]) for k in W3_INSTALL_CHECKS},
+        "checks": {k: bool(checks.get(k, False)) for k in W3_INSTALL_CHECKS},
         "rows": sorted(_digest(row) for row in rows),
         "unsupported_routes": sorted(set(unsupported_routes)),
     }
@@ -1966,7 +2065,12 @@ def _w3_qualify(args) -> int:
                     assert st_obs["wire_bytes"] > 0 and int_obs["wire_bytes"] > 0, (
                         "api feasible must record non-zero wire_bytes"
                     )
-                    assert better, "api feasible must show measured improvement"
+                    assert int_obs["parse_count"] < st_obs["parse_count"], (
+                        "api feasible must reduce parse_count via Core projection"
+                    )
+                    assert int_obs["work_units"] < st_obs["work_units"], (
+                        "api feasible must reduce work_units via Core projection"
+                    )
                     api_transport_exercised = True
 
                 inodes = {
@@ -1980,6 +2084,7 @@ def _w3_qualify(args) -> int:
                     and rb_obs["initial_attempts"] == st_obs["initial_attempts"]
                     and rb_obs["findings"] == st_obs["findings"]
                     and rb_obs["covered"] == st_obs["covered"]
+                    and bool(rb_case.get("reservation_retained", False))
                     and bool(st_data["reservation_retained"])
                 )
                 checks = {
