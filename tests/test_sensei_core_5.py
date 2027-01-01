@@ -448,3 +448,96 @@ class WorkspaceEvidenceTests(NativePlannerFixtureCase):
                     load_snapshot.assert_called_once_with()
                     route.assert_not_called()
                     provider.assert_not_called()
+
+
+class W3QualificationHarnessTests(NativePlannerFixtureCase):
+    def test_ast_retry_observer_reads_verified_source_without_hardcoding(self):
+        import qualify_sensei_core_install as q
+        from manager_sensei.architecture import valid_retry_observation
+
+        with_backoff = (
+            b"import random, time\n"
+            b"ATTEMPT_LIMIT = 3\n"
+            b"def gateway_invoke():\n"
+            b"    for _ in range(ATTEMPT_LIMIT):\n"
+            b"        try:\n"
+            b"            return call()\n"
+            b"        except TimeoutError:\n"
+            b"            time.sleep(random.uniform(0.001, 0.002))\n"
+        )
+        obs = q.observe_retry_from_source(with_backoff, "gateway_invoke")
+        self.assertEqual(obs, {"attempts": 3, "backoff": True, "jitter": True})
+        self.assertTrue(valid_retry_observation(obs))
+
+        no_delay = b"def svc():\n    for _ in range(4):\n        return call()\n"
+        self.assertEqual(q.observe_retry_from_source(no_delay, "svc"),
+                         {"attempts": 4, "backoff": False, "jitter": False})
+
+        passthrough = b"def gateway_invoke():\n    return service_invoke()\n"
+        self.assertEqual(q.observe_retry_from_source(passthrough, "gateway_invoke"),
+                         {"attempts": 1, "backoff": None, "jitter": None})
+
+        stale_two = (
+            b"import random, time\nATTEMPT_LIMIT = 2\n"
+            b"def gateway_invoke():\n    for _ in range(ATTEMPT_LIMIT):\n"
+            b"        time.sleep(random.random())\n"
+        )
+        self.assertEqual(q.observe_retry_from_source(stale_two, "gateway_invoke"),
+                         {"attempts": 2, "backoff": True, "jitter": True})
+
+        dynamic = b"def gateway_invoke():\n    for _ in range(get_limit()):\n        pass\n"
+        self.assertIsNone(q.observe_retry_from_source(dynamic, "gateway_invoke"))
+        self.assertIsNone(q.observe_retry_from_source(passthrough, "missing_entry"))
+        self.assertIsNone(q.observe_retry_from_source(b"def broken(:\n", "broken"))
+
+    def test_w3_proof_and_measured_comparison_schema(self):
+        import qualify_sensei_core_install as q
+
+        builds = {
+            "manager-sensei": {"revision": "a" * 40, "version": "0.1.0a1", "sha256": "1" * 64},
+            "sensei-core": {"revision": "b" * 40, "version": "0.1.0", "sha256": "2" * 64},
+        }
+        projection = {"snapshot_digest": "3" * 64, "extractions": 1, "readers": {"manager-sensei": "verified"},
+                      "evidence": "installed_offline"}
+        sample_row = {"product": "manager-sensei", "route": "offline", "scenario": "feasible"}
+        proof = q._build_proof(
+            builds=builds, projection=projection, rows=[sample_row],
+            checks={"outside_checkout": True, "standalone_without_core": True, "explicit_opt_in": True},
+            unsupported_routes=["native_cli"],
+        )
+        self.assertEqual(set(proof), {
+            "schema", "product", "qualification", "build", "core_build", "projection",
+            "evidence", "checks", "rows", "unsupported_routes",
+        })
+        self.assertEqual((proof["schema"], proof["product"], proof["qualification"], proof["evidence"]),
+                         ("sensei.integration-proof/1", "manager-sensei", 174, "installed_offline"))
+        self.assertEqual(proof["unsupported_routes"], ["native_cli"])
+        self.assertEqual(proof["rows"], [q._digest(sample_row)])
+        self.assertEqual(len(q.W3_MODE_FIELDS), 26)
+        self.assertEqual(len(q.W3_CHECKS), 10)
+        self.assertEqual(len(q.W3_EFFECTS), 5)
+
+        before = {"parse_count": 7, "work_units": 14, "wire_bytes": 1000, "source_bytes": 500,
+                  "wall_ms": None, "peak_bytes": None, "disk_bytes": None, "usage_units": 210, "index_units": 7}
+        after = {**before, "parse_count": 3, "work_units": 3, "index_units": 0}
+        better, regressions = q._check_measured_comparison(before, after)
+        self.assertEqual(regressions, [])
+        self.assertEqual(set(better), {"parse_count", "work_units", "total_cost_units"})
+
+    def test_loopback_ollama_server_works_with_unpatched_http_transport(self):
+        import qualify_sensei_core_install as q
+        from manager_sensei.planner_contracts import resolve_planner_routes
+
+        with q._LoopbackOllamaServer({"pm-model": {"ok": True}}) as srv:
+            cfg = q._loopback_cfg(srv.endpoint)
+            routes, _ = resolve_planner_routes(cfg, env={}, require_credentials=True)
+            transport = planner_transport.HttpStageTransport(env={})
+            response = transport.call(
+                routes["product"],
+                [{"role": "system", "content": "sys"}, {"role": "user", "content": "usr"}],
+                max_response_bytes=4096,
+            )
+            self.assertEqual(json.loads(response.text), {"ok": True})
+            self.assertEqual((response.prompt_tokens, response.completion_tokens, response.total_tokens), (50, 20, 70))
+            self.assertEqual(len(srv.requests), 1)
+            self.assertEqual(srv.errors, [])
