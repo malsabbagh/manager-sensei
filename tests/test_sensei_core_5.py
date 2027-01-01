@@ -513,16 +513,63 @@ class W3QualificationHarnessTests(NativePlannerFixtureCase):
                          ("sensei.integration-proof/1", "manager-sensei", 174, "installed_offline"))
         self.assertEqual(proof["unsupported_routes"], ["native_cli"])
         self.assertEqual(proof["rows"], [q._digest(sample_row)])
-        self.assertEqual(len(q.W3_MODE_FIELDS), 26)
-        self.assertEqual(len(q.W3_CHECKS), 10)
-        self.assertEqual(len(q.W3_EFFECTS), 5)
 
-        before = {"parse_count": 7, "work_units": 14, "wire_bytes": 1000, "source_bytes": 500,
-                  "wall_ms": None, "peak_bytes": None, "disk_bytes": None, "usage_units": 210, "index_units": 7}
-        after = {**before, "parse_count": 3, "work_units": 3, "index_units": 0}
-        better, regressions = q._check_measured_comparison(before, after)
+        # Validate an actual constructed observation dict, checks dict, and effects dict against the closed schemas.
+        obs = {
+            "input_digest": "a" * 64, "decision": "feasible", "attempts": 3, "initial_attempts": 9,
+            "findings": [], "tests": [], "required": 3, "covered": 3, "unsafe_omissions": 0,
+            "scope_escapes": 0, "leaks": 0, "dispatches": 3, "charges": 3, "parse_count": 3,
+            "source_bytes": 500, "wire_bytes": 1000, "work_units": 3, "usage_units": 210,
+            "index_units": 0, "first_attempt_success": True, "repair_count": 0,
+            "wall_ms": None, "peak_bytes": None, "disk_bytes": None,
+            "receipt": "b" * 64, "operation": "c" * 64,
+        }
+        self.assertEqual(set(obs), set(q.W3_MODE_FIELDS))
+        self.assertEqual(set(proof["checks"]), set(q.W3_INSTALL_CHECKS))
+        self.assertEqual(set(dict.fromkeys(q.W3_EFFECTS, 0)), {"dispatches", "charges", "tests", "approvals", "writes"})
+
+        before = {**obs, "parse_count": 7, "work_units": 14, "index_units": 7}
+        better, regressions = q._check_measured_comparison(before, obs)
         self.assertEqual(regressions, [])
         self.assertEqual(set(better), {"parse_count", "work_units", "total_cost_units"})
+
+    def test_loopback_audit_hook_refuses_non_loopback_socket_events(self):
+        import qualify_sensei_core_install as q
+
+        # Loopback targets pass cleanly.
+        for event in ("socket.connect", "socket.connect_ex", "socket.sendto", "socket.sendmsg", "socket.bind"):
+            q.loopback_only(event, (object(), ("127.0.0.1", 53000)))
+            q.loopback_only(event, (object(), ("::1", 53000)))
+        q.loopback_only("socket.sendmsg", (object(), None))
+        q.loopback_only("socket.getaddrinfo", ("127.0.0.1", 53000, 0, 0, 0))
+        q.loopback_only("socket.getaddrinfo", ("localhost", 53000, 0, 0, 0))
+
+        # External addresses and non-tuple addresses are refused fail-closed.
+        for event in ("socket.connect", "socket.connect_ex", "socket.sendto", "socket.sendmsg", "socket.bind"):
+            with self.assertRaises(AssertionError):
+                q.loopback_only(event, (object(), ("8.8.8.8", 53)))
+            with self.assertRaises(AssertionError):
+                q.loopback_only(event, (object(), "/tmp/external.sock"))
+        with self.assertRaises(AssertionError):
+            q.loopback_only("socket.getaddrinfo", ("example.invalid", 443, 0, 0, 0))
+        with self.assertRaises(AssertionError):
+            q.loopback_only("socket.gethostbyname", ("example.invalid",))
+        with self.assertRaises(AssertionError):
+            q.loopback_only("socket.getnameinfo", (("8.8.8.8", 53), 0))
+
+    def test_verify_repo_pin_handles_symlinked_root_and_rejects_mismatch(self):
+        import qualify_sensei_core_install as q
+        from core_snapshot_fixtures import git as fixture_git
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = Path(local_repo(root, "svc", {"retry_service.py": b"def service_invoke():\n    return 1\n"}))
+            commit = fixture_git(repo, "rev-parse", "HEAD")
+            tree = fixture_git(repo, "rev-parse", "HEAD^{tree}")
+            link = root / "svc-link"
+            link.symlink_to(repo)
+            self.assertTrue(q._verify_repo_pin(link, {"id": "svc", "commit": commit, "tree": tree}))
+            self.assertFalse(q._verify_repo_pin(link, {"id": "svc", "commit": commit, "tree": "0" * 40}))
 
     def test_loopback_ollama_server_works_with_unpatched_http_transport(self):
         import qualify_sensei_core_install as q

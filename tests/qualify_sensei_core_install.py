@@ -96,20 +96,67 @@ def offline(event, arguments):
 
 def loopback_only(event, arguments):
     """Allow only local loopback 127.0.0.1/::1 sockets; forbid all external traffic."""
-    if event in ("socket.connect", "socket.connect_ex", "socket.sendto"):
-        addr = arguments[1] if len(arguments) > 1 else None
-        host = addr[0] if isinstance(addr, tuple) and addr else None
-        if host not in ("127.0.0.1", "::1"):
+    if event in ("socket.connect", "socket.connect_ex", "socket.sendto", "socket.sendmsg", "socket.bind"):
+        addr = arguments[1] if len(arguments) > 1 else (arguments[0] if arguments else None)
+        if event == "socket.sendmsg" and addr is None:
+            return
+        if not (isinstance(addr, tuple) and len(addr) >= 1 and addr[0] in ("127.0.0.1", "::1")):
             raise AssertionError(f"non-loopback socket call in installed api probe: {event} {addr!r}")
     elif event == "socket.getaddrinfo":
         host = arguments[0] if arguments else None
         if host not in ("127.0.0.1", "localhost", "::1", None):
             raise AssertionError(f"non-loopback DNS lookup in installed api probe: {host!r}")
+    elif event in ("socket.gethostbyname", "socket.gethostbyname_ex", "socket.gethostbyaddr"):
+        host = arguments[0] if arguments else None
+        if host not in ("127.0.0.1", "localhost", "::1"):
+            raise AssertionError(f"non-loopback host lookup in installed api probe: {event} {host!r}")
+    elif event == "socket.getnameinfo":
+        addr = arguments[0] if arguments else None
+        if not (isinstance(addr, tuple) and len(addr) >= 1 and addr[0] in ("127.0.0.1", "::1")):
+            raise AssertionError(f"non-loopback name lookup in installed api probe: {addr!r}")
 
 
-def installed_command(*argv):
+_OFFLINE_CLI_RUNNER = (
+    "import sys\n"
+    "def _offline(ev, args):\n"
+    "    if ev.startswith('socket.'):\n"
+    "        raise AssertionError(f'network use in offline CLI subprocess: {ev}')\n"
+    "sys.addaudithook(_offline)\n"
+    "from manager_sensei import cli\n"
+    "raise SystemExit(cli.main(sys.argv[1:]))\n"
+)
+
+_LOOPBACK_CLI_RUNNER = (
+    "import sys\n"
+    "def _loopback(ev, args):\n"
+    "    if ev in ('socket.connect', 'socket.connect_ex', 'socket.sendto', 'socket.sendmsg', 'socket.bind'):\n"
+    "        addr = args[1] if len(args) > 1 else (args[0] if args else None)\n"
+    "        if ev == 'socket.sendmsg' and addr is None:\n"
+    "            return\n"
+    "        if not (isinstance(addr, tuple) and len(addr) >= 1 and addr[0] in ('127.0.0.1', '::1')):\n"
+    "            raise AssertionError(f'non-loopback socket in api CLI subprocess: {ev} {addr!r}')\n"
+    "    elif ev == 'socket.getaddrinfo':\n"
+    "        host = args[0] if args else None\n"
+    "        if host not in ('127.0.0.1', 'localhost', '::1', None):\n"
+    "            raise AssertionError(f'non-loopback DNS in api CLI subprocess: {host!r}')\n"
+    "    elif ev in ('socket.gethostbyname', 'socket.gethostbyname_ex', 'socket.gethostbyaddr'):\n"
+    "        host = args[0] if args else None\n"
+    "        if host not in ('127.0.0.1', 'localhost', '::1'):\n"
+    "            raise AssertionError(f'non-loopback lookup in api CLI subprocess: {ev} {host!r}')\n"
+    "    elif ev == 'socket.getnameinfo':\n"
+    "        addr = args[0] if args else None\n"
+    "        if not (isinstance(addr, tuple) and len(addr) >= 1 and addr[0] in ('127.0.0.1', '::1')):\n"
+    "            raise AssertionError(f'non-loopback name lookup in api CLI subprocess: {addr!r}')\n"
+    "sys.addaudithook(_loopback)\n"
+    "from manager_sensei import cli\n"
+    "raise SystemExit(cli.main(sys.argv[1:]))\n"
+)
+
+
+def installed_command(*argv, route: str = "offline"):
+    runner = _OFFLINE_CLI_RUNNER if route == "offline" else _LOOPBACK_CLI_RUNNER
     result = subprocess.run(
-        [sys.executable, "-I", "-B", "-m", "manager_sensei", *map(str, argv)],
+        [sys.executable, "-I", "-B", "-c", runner, *map(str, argv)],
         cwd=Path.cwd(), capture_output=True, text=True, timeout=45,
     )
     return result.returncode, json.loads(result.stdout)
@@ -220,11 +267,13 @@ def _verify_repo_pin(root: str | Path, pin: dict) -> bool:
     from manager_sensei.architecture import git
 
     try:
-        resolved = str(Path(root).resolve(strict=True))
-        if git(resolved, "rev-parse", "--show-toplevel") != os.fsencode(resolved) + b"\n":
+        resolved = Path(root).resolve(strict=True)
+        toplevel_raw = git(str(resolved), "rev-parse", "--show-toplevel").strip()
+        toplevel = Path(os.fsdecode(toplevel_raw)).resolve(strict=True)
+        if toplevel != resolved:
             return False
-        commit = git(resolved, "rev-parse", "--verify", pin["commit"] + "^{commit}").strip().decode("ascii")
-        tree = git(resolved, "rev-parse", "--verify", pin["commit"] + "^{tree}").strip().decode("ascii")
+        commit = git(str(resolved), "rev-parse", "--verify", pin["commit"] + "^{commit}").strip().decode("ascii")
+        tree = git(str(resolved), "rev-parse", "--verify", pin["commit"] + "^{tree}").strip().decode("ascii")
         return commit == pin["commit"] and tree == pin["tree"]
     except Exception:
         return False
@@ -839,13 +888,14 @@ def _verify_privacy_canaries(*, integrated: bool, canary_email: str, opaque_cana
             leaks += 1
             return False, leaks
 
-    writes: list[bytes] = []
+    channels = ("model", "native", "handoff", "retry", "log", "export", "response")
+    writes_by_channel: dict[str, list[bytes]] = {ch: [] for ch in channels}
     passed: set[str] = set()
     canary_bytes = opaque_canary.encode("ascii")
     email_bytes = canary_email.encode("ascii")
     with PrivacySession() as session:
         boundary = Boundary(session, native_routes=("fixture-native",))
-        for channel in ("model", "native", "handoff", "retry", "log", "export", "response"):
+        for channel in channels:
             route = "fixture-native" if channel == "native" else "fixture-api"
             source = {"password": opaque_canary, "contact": canary_email, "operation": "w3-canary"}
             kwargs: dict = {"route": route, "attempt": 1, "capacity": 4096}
@@ -859,14 +909,20 @@ def _verify_privacy_canaries(*, integrated: bool, canary_email: str, opaque_cana
                 passed.add(channel)
             packet = boundary.prepare(channel, source, **kwargs)
             if channel in ("native", "model"):
+                captured = writes_by_channel[channel]
                 boundary.dispatch(
                     packet, channel=channel, route=route, attempt=1, isolated=(channel == "native"),
-                    sink=lambda body, files=(): writes.extend((body, *(b for _, b in files))),
+                    sink=lambda body, files=(), cap=captured: cap.extend((body, *(b for _, b in files))),
                 )
             else:
-                writes.extend((packet.body, *(b for _, b in packet.files)))
-    leaks += sum(canary_bytes in item or email_bytes in item for item in writes)
-    return len(passed) == 7 and len(writes) == 8 and leaks == 0, leaks
+                writes_by_channel[channel].extend((packet.body, *(b for _, b in packet.files)))
+    all_writes = [item for items in writes_by_channel.values() for item in items]
+    leaks += sum(canary_bytes in item or email_bytes in item for item in all_writes)
+    every_channel_captured = all(
+        len(writes_by_channel[ch]) >= 1 and all(isinstance(b, bytes) and len(b) > 0 for b in writes_by_channel[ch])
+        for ch in channels
+    )
+    return passed == set(channels) and every_channel_captured and leaks == 0, leaks
 
 
 def _verify_forged_approval_blocked(raw_snapshot: bytes, grant: dict, roots: dict,
@@ -1223,7 +1279,9 @@ def _run_w3_scenario(manifest_dir: Path, entry: dict, *, mode: str, route: str,
             "observation": obs,
             "state_inode": list(state_inode),
             "checks": {
-                "independent_source_verified": True,
+                "independent_source_verified": all(
+                    _verify_repo_pin(roots[pin["id"]], pin) for pin in pins
+                ),
                 "policy_preserved": True,
                 "receipt_attributed": _verify_saved_receipt(run_dir, operation) == receipt_sha,
                 "cold_warm_parity": True,
@@ -1290,7 +1348,9 @@ def _run_w3_scenario(manifest_dir: Path, entry: dict, *, mode: str, route: str,
             "observation": obs,
             "state_inode": list(state_inode),
             "checks": {
-                "independent_source_verified": True,
+                "independent_source_verified": (
+                    snap_info["pin_mismatch"] is False and snap_info["verified_repo_count"] == len(pins)
+                ),
                 "policy_preserved": True,
                 "receipt_attributed": _verify_saved_receipt(run_dir, operation) == receipt_sha,
                 "cold_warm_parity": snap_info.get("cold_warm_ok", True),
@@ -1342,19 +1402,30 @@ def _run_w3_scenario(manifest_dir: Path, entry: dict, *, mode: str, route: str,
         == "impact_policy_mismatch"
     )
 
-    # Also verify full-grant refusal on negative peer scenarios (no scope escape / stale acceptance).
-    independent_ok = True
+    # Wire real pin verification into independent_source_verified:
+    # - Normal and narrower_scope scenarios must verify all repo pins (pin_mismatch is False).
+    # - stale_peer and missing_component must actively detect the stale/absent peer (pin_mismatch is True).
+    expected_pin_mismatch = bool(neg and neg["kind"] in ("stale_peer", "missing_component"))
+    independent_ok = (
+        admission["status"] == "verified"
+        and snap_info["pin_mismatch"] is expected_pin_mismatch
+        and (expected_pin_mismatch or snap_info["verified_repo_count"] == len(pins))
+    )
     if neg and neg["kind"] == "narrower_scope":
-        # Full snapshot with gateway revoked in grant MUST be denied by core_snapshot!
+        # Full snapshot with service revoked in grant MUST be denied by core_snapshot!
         revoked_grant = deepcopy(snap_info["grant"])
         revoked_grant["paths"]["service"] = []
-        independent_ok = inspect_snapshot(snap_info["raw"], grant=revoked_grant, roots=snap_info["roots"])[0]["status"] == "denied"
+        independent_ok = independent_ok and (
+            inspect_snapshot(snap_info["raw"], grant=revoked_grant, roots=snap_info["roots"])[0]["status"] == "denied"
+        )
     elif neg and neg["kind"] == "stale_peer":
         stale_grant = deepcopy(snap_info["grant"])
         stale_grant["repositories"][0]["tree"] = "0" * 40
-        independent_ok = inspect_snapshot(snap_info["raw"], grant=stale_grant, roots=snap_info["roots"])[0]["status"] == "stale"
+        independent_ok = independent_ok and (
+            inspect_snapshot(snap_info["raw"], grant=stale_grant, roots=snap_info["roots"])[0]["status"] == "stale"
+        )
 
-    # Execute Manager's native impact evaluation.
+    # Execute Manager's native impact evaluation under the route's subprocess audit hook.
     bundle_dir = run_dir / "bundle"
     bundle_dir.mkdir(parents=True, exist_ok=True)
     (bundle_dir / "snapshot.json").write_bytes(snap_info["raw"])
@@ -1364,7 +1435,7 @@ def _run_w3_scenario(manifest_dir: Path, entry: dict, *, mode: str, route: str,
     bundle_path.write_bytes(_canonical({
         "snapshot": "snapshot.json", "grant": "grant.json", "roots": "roots.json", "request": impact_request,
     }))
-    cli_code, cli_out = installed_command("initiative", "impact", "--input", bundle_path)
+    cli_code, cli_out = installed_command("initiative", "impact", "--input", bundle_path, route=route)
     preview = cli_out["data"]
     assert preview["delivery_authorized"] is False
     story_view = preview["stories"]["repair"]
@@ -1460,7 +1531,7 @@ def _run_w3_scenario(manifest_dir: Path, entry: dict, *, mode: str, route: str,
         cache_eviction_ok = not cache_dir.exists()
         # Replay impact verification after cache eviction (0 writes, 0 dispatches).
         before_files = file_state(bundle_dir)
-        replay_code, replay_out = installed_command("initiative", "impact", "--input", bundle_path)
+        replay_code, replay_out = installed_command("initiative", "impact", "--input", bundle_path, route=route)
         assert replay_code == cli_code and replay_out == cli_out
         assert file_state(bundle_dir) == before_files
 
@@ -1625,7 +1696,7 @@ def _run_w3_scenario(manifest_dir: Path, entry: dict, *, mode: str, route: str,
                 shutil.rmtree(cache_dir)
             cache_eviction_ok = not cache_dir.exists()
             before_files = file_state(bundle_dir)
-            replay_code, replay_out = installed_command("initiative", "impact", "--input", bundle_path)
+            replay_code, replay_out = installed_command("initiative", "impact", "--input", bundle_path, route=route)
             assert replay_code == cli_code and replay_out == cli_out
             assert file_state(bundle_dir) == before_files
             receipt_doc = {
@@ -1861,7 +1932,9 @@ def _w3_qualify(args) -> int:
 
             st_data, int_data = pair["standalone"], pair["integrated"]
             assert st_data["platform"] == int_data["platform"] and st_data["python"] == int_data["python"]
+            blocked_scenarios = frozenset({"unredacted_transfer", "forged_approval"})
             route_improved = False
+            api_transport_exercised = False
 
             for scenario in scenarios:
                 entry = manifest["scenarios"][scenario]
@@ -1884,8 +1957,17 @@ def _w3_qualify(args) -> int:
 
                 better, regressions = _check_measured_comparison(st_obs, int_obs)
                 assert not regressions, f"{route}/{scenario} measured regressions: {regressions}"
-                if better:
+                if better and scenario not in blocked_scenarios:
                     route_improved = True
+                if route == "api" and scenario == "feasible":
+                    assert st_obs["dispatches"] > 0 and int_obs["dispatches"] > 0, (
+                        "api feasible must exercise loopback HttpStageTransport"
+                    )
+                    assert st_obs["wire_bytes"] > 0 and int_obs["wire_bytes"] > 0, (
+                        "api feasible must record non-zero wire_bytes"
+                    )
+                    assert better, "api feasible must show measured improvement"
+                    api_transport_exercised = True
 
                 inodes = {
                     tuple(st_case["state_inode"]),
@@ -1955,7 +2037,9 @@ def _w3_qualify(args) -> int:
                     "restart": int_case["restart"],
                 }
                 rows.append(row)
-            assert route_improved, f"No measured improvement recorded for route {route}"
+            assert route_improved, f"No measured improvement recorded for non-blocked scenarios on route {route}"
+            if route == "api" and "feasible" in scenarios:
+                assert api_transport_exercised, "api route did not exercise HttpStageTransport on feasible"
 
     rows.sort(key=lambda r: (r["product"], r["platform"], r["python"], r["route"], r["scenario"]))
     unsupported_routes = sorted(r for r in ("api", "native_cli") if r not in routes)
