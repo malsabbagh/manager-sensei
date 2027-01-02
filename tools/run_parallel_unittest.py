@@ -78,25 +78,31 @@ def _discover_suite(
     if proc.returncode != 0:
         raise ValueError(f"Discovery failed in {root} ({pattern}):\n{proc.stderr}")
     discovered = json.loads(proc.stdout.strip().splitlines()[-1])
+    loader_matched: set[str] = set()
     by_module: dict[str, list[str]] = {}
     all_ids: set[str] = set()
+    pre_exclusion_count = 0
     for test_id in discovered:
         if "._FailedTest." in test_id:
             raise ValueError(f"Failed test discovery: {test_id}")
+        pre_exclusion_count += 1
         module = test_id.split(".", 1)[0]
         if module in excluded_modules:
+            loader_matched.add(module)
             continue
         by_module.setdefault(module, []).append(test_id)
         all_ids.add(test_id)
     tasks: list[tuple[str, list[str], int]] = []
+    split_matched: set[str] = set()
     for module, ids in sorted(by_module.items()):
         sorted_ids = sorted(ids)
         if module in split_methods:
+            split_matched.add(module)
             for test_id in sorted_ids:
                 tasks.append((test_id, [test_id], 1))
         else:
             tasks.append((module, sorted_ids, len(sorted_ids)))
-    return tasks, all_ids
+    return tasks, all_ids, pre_exclusion_count, loader_matched, split_matched
 
 
 def _run_task(root: Path, label: str, target_ids: list[str], *, isolated: bool, forbid_skips: bool) -> dict:
@@ -105,14 +111,23 @@ def _run_task(root: Path, label: str, target_ids: list[str], *, isolated: bool, 
         "import json, sys, unittest\n"
         "root, targets = sys.argv[1], sys.argv[2:]\n"
         "sys.path.insert(0, root)\n"
+        "class RecordingResult(unittest.TextTestResult):\n"
+        "    def __init__(self, *args, **kwargs):\n"
+        "        super().__init__(*args, **kwargs)\n"
+        "        self.executed_ids = []\n"
+        "    def startTest(self, test):\n"
+        "        self.executed_ids.append(test.id())\n"
+        "        super().startTest(test)\n"
         "loader = unittest.TestLoader()\n"
         "suite = loader.loadTestsFromNames(targets)\n"
         "if loader.errors:\n"
         "    sys.stderr.write('\\n'.join(loader.errors) + '\\n')\n"
+        "    print(json.dumps({'tests_run': 0, 'skipped': 0, 'failures': 0, 'errors': len(loader.errors), 'ok': False, 'executed_ids': []}))\n"
         "    raise SystemExit(2)\n"
-        "result = unittest.TextTestRunner(stream=sys.stderr, verbosity=2).run(suite)\n"
+        "result = unittest.TextTestRunner(stream=sys.stderr, verbosity=2, resultclass=RecordingResult).run(suite)\n"
         "print(json.dumps({'tests_run': result.testsRun, 'skipped': len(result.skipped), "
-        "'failures': len(result.failures), 'errors': len(result.errors), 'ok': result.wasSuccessful()}))\n"
+        "'failures': len(result.failures), 'errors': len(result.errors), 'ok': result.wasSuccessful(), "
+        "'executed_ids': result.executed_ids}))\n"
         "raise SystemExit(0 if result.wasSuccessful() else 1)\n"
     )
     cmd = [sys.executable]
@@ -131,10 +146,21 @@ def _run_task(root: Path, label: str, target_ids: list[str], *, isolated: bool, 
     ok = proc.returncode == 0 and isinstance(payload, dict) and payload.get("ok") is True
     tests_run = payload["tests_run"] if isinstance(payload, dict) else 0
     skipped = payload["skipped"] if isinstance(payload, dict) else 0
+    executed_ids = payload.get("executed_ids", []) if isinstance(payload, dict) else []
+    if not isinstance(executed_ids, list):
+        executed_ids = []
+    exact_match = (
+        len(executed_ids) == len(target_ids)
+        and sorted(executed_ids) == sorted(target_ids)
+        and all("._FailedTest." not in tid for tid in executed_ids)
+    )
     if forbid_skips and skipped > 0:
         ok = False
-    if ok and tests_run != len(target_ids):
+    if ok and (tests_run != len(target_ids) or not exact_match):
         ok = False
+    stderr = proc.stderr
+    if not exact_match and proc.returncode == 0:
+        stderr += f"\n[ERROR] executed_ids mismatch for {label}: got={len(executed_ids)} expected={len(target_ids)}\n"
     return {
         "label": label,
         "ok": ok,
@@ -142,8 +168,10 @@ def _run_task(root: Path, label: str, target_ids: list[str], *, isolated: bool, 
         "tests_run": tests_run,
         "expected_tests": len(target_ids),
         "skipped": skipped,
+        "ids_verified": exact_match,
+        "executed_ids": executed_ids,
         "elapsed_seconds": round(elapsed, 3),
-        "stderr": proc.stderr,
+        "stderr": stderr,
         "stdout": proc.stdout,
     }
 
@@ -163,17 +191,36 @@ def run_suites(
     required = required_tests or set()
     all_tasks: list[tuple[Path, str, list[str], int]] = []
     discovered_ids: set[str] = set()
-    suite_counts: list[tuple[str, int, int]] = []
+    suite_counts: list[dict] = []
+    matched_excluded: set[str] = set()
+    matched_split: set[str] = set()
     for root, pattern, minimum in suites:
-        tasks, ids = _discover_suite(root, pattern, excluded_modules=excluded, split_methods=split, isolated=isolated)
+        tasks, ids, pre_count, ex_hits, sp_hits = _discover_suite(
+            root, pattern, excluded_modules=excluded, split_methods=split, isolated=isolated
+        )
         discovered_ids.update(ids)
+        matched_excluded.update(ex_hits)
+        matched_split.update(sp_hits)
+        # MIN_TESTS is the post-exclusion minimum count for this suite.
         if len(ids) < minimum:
             raise ValueError(
-                f"Suite {root}:{pattern} discovered {len(ids)} tests, below required minimum {minimum}"
+                f"Suite {root}:{pattern} discovered {len(ids)} post-exclusion tests "
+                f"({pre_count} pre-exclusion), below required minimum {minimum}"
             )
-        suite_counts.append((pattern, len(ids), minimum))
+        suite_counts.append({
+            "pattern": pattern,
+            "pre_exclusion": pre_count,
+            "discovered": len(ids),
+            "minimum": minimum,
+        })
         for label, target_ids, count in tasks:
             all_tasks.append((root, label, target_ids, count))
+    unmatched_excluded = sorted(excluded - matched_excluded)
+    if unmatched_excluded:
+        raise ValueError(f"Excluded modules matched no discovered tests: {unmatched_excluded}")
+    unmatched_split = sorted(split - matched_split)
+    if unmatched_split:
+        raise ValueError(f"Split modules matched no discovered tests: {unmatched_split}")
     missing = sorted(required - discovered_ids)
     if missing:
         raise ValueError(f"Missing required tests: {missing}")
@@ -209,13 +256,21 @@ def run_suites(
     ]
     total_run = sum(r["tests_run"] for r in results)
     total_skipped = sum(r["skipped"] for r in results)
+    all_expected_ids = sorted(tid for _root, _label, target_ids, _count in all_tasks for tid in target_ids)
+    all_executed_ids = sorted(tid for r in results for tid in r["executed_ids"])
+    ids_verified = (
+        len(all_executed_ids) == len(all_expected_ids)
+        and all_executed_ids == all_expected_ids
+    )
     summary = {
         "kind": "parallel_unittest_run",
-        "ok": not failures and (not forbid_skips or total_skipped == 0),
+        "ok": not failures and ids_verified and (not forbid_skips or total_skipped == 0),
         "workers": pool_size,
-        "suites": [{"pattern": p, "discovered": d, "minimum": m} for p, d, m in suite_counts],
+        "suites": suite_counts,
         "tasks": len(results),
         "tests_run": total_run,
+        "executed_tests": len(all_executed_ids),
+        "ids_verified": ids_verified,
         "skipped": total_skipped,
         "elapsed_seconds": round(time.monotonic() - started, 3),
         "failures": failures,
@@ -230,7 +285,7 @@ def run_suites(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--suite", action="append", required=True, help="ROOT:PATTERN:MIN_TESTS")
+    parser.add_argument("--suite", action="append", required=True, help="ROOT:PATTERN:MIN_TESTS (post-exclusion minimum)")
     parser.add_argument("--exclude", action="append", default=[], help="Top-level module name to exclude")
     parser.add_argument("--split-methods", action="append", default=[], help="Module to run one test method per task")
     parser.add_argument("--require-test", action="append", default=[], help="Exact unittest ID that must be discovered and run")

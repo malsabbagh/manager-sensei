@@ -54,9 +54,26 @@ class RunParallelUnittestTests(unittest.TestCase):
                     workers=2,
                 )
             self.assertTrue(summary["ok"])
+            self.assertTrue(summary["ids_verified"])
             self.assertEqual(summary["tests_run"], 1)
-            with self.assertRaisesRegex(ValueError, "below required minimum"):
-                runner.run_suites([(root, "test_*.py", 5)], workers=2)
+            self.assertEqual(summary["suites"][0]["pre_exclusion"], 3)
+            self.assertEqual(summary["suites"][0]["discovered"], 1)
+            # Post-exclusion minimum fails when remaining tests < minimum
+            with self.assertRaisesRegex(ValueError, "post-exclusion"):
+                runner.run_suites([(root, "test_*.py", 2)], excluded_modules={"test_alpha"}, workers=2)
+            # Unmatched --exclude or --split-methods fails closed
+            with self.assertRaisesRegex(ValueError, "Excluded modules matched no"):
+                runner.run_suites([(root, "test_*.py", 1)], excluded_modules={"test_nonexistent"}, workers=2)
+            with self.assertRaisesRegex(ValueError, "Split modules matched no"):
+                runner.run_suites([(root, "test_*.py", 1)], split_methods={"test_nonexistent"}, workers=2)
+            # Requiring a test from an excluded module fails closed
+            with self.assertRaisesRegex(ValueError, "Missing required tests"):
+                runner.run_suites(
+                    [(root, "test_*.py", 1)],
+                    excluded_modules={"test_alpha"},
+                    required_tests={"test_alpha.Alpha.test_one"},
+                    workers=2,
+                )
             with self.assertRaisesRegex(ValueError, "Missing required tests"):
                 runner.run_suites([(root, "test_*.py", 1)], required_tests={"test_alpha.Alpha.missing"}, workers=2)
 

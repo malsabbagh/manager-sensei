@@ -148,6 +148,9 @@ jobs:
           python -m pip --python "$MANAGER_STANDALONE_BIN/python" install --no-index --find-links "$solo_deps" "$wheels"/manager_sensei-*.whl
           python -m pip --python "$MANAGER_STANDALONE_BIN/python" check
           workers="${{ matrix.os == 'macos-15' && 3 || 4 }}"
+          # test*.py matches test_pilot.py (2 tests, run in shard 1 so its journal
+          # outputs stay on the replay shard) plus the remaining test*.py modules
+          # in shard 2 (post-exclusion minimum 129; combined >= 131).
           if [[ "${{ matrix.shard }}" == "1" ]]; then
             python -I "$GITHUB_WORKSPACE/tools/run_parallel_unittest.py" \
               --workers "$workers" --forbid-skips \
