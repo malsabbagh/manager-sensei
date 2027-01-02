@@ -316,12 +316,19 @@ def _cmd_plan(args) -> tuple[dict, int]:
             return activation, int(activation["exit_code"])
 
     require(bool(args.input), "invalid_cli", "--input is required.")
+    require(
+        initiative_starts_enabled(),
+        "initiative_disabled",
+        f"Initiative starts are disabled via {INITIATIVE_DISABLED_ENV}.",
+        3,
+    )
     if activation is not None and activation["effective_mode"] == "preview":
         from .core_activation import summarize_impact_preview
         from .initiative_plan import _normalize_request
         from .planner_impact import impact_files, plan_impact, validate_native_scope
 
         request = load(args.input)
+        _load_optional(args.trusted_profiles)
         norm = _normalize_request(request, model_plan=(args.proposal_source == "model"))
         if args.impact_input:
             impact = plan_impact(**impact_files(args.impact_input))
@@ -365,12 +372,6 @@ def _cmd_plan(args) -> tuple[dict, int]:
             "effects_occurred": False,
         }, 0
 
-    require(
-        initiative_starts_enabled(),
-        "initiative_disabled",
-        f"Initiative starts are disabled via {INITIATIVE_DISABLED_ENV}.",
-        3,
-    )
     request = load(args.input)
     trusted_profiles = _load_optional(args.trusted_profiles)
     model_only_flags = (

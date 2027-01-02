@@ -375,6 +375,21 @@ class ManagedProjectionM2Tests(NativePlannerFixtureCase):
             self.assertEqual(code_ex, 3)
             self.assertEqual(out_ex["reason_code"], "unexpected_peer_root:ungranted-repo")
 
+            # RS-9E2363: Duplicate repo_id in ManagedProjectionRequest.repos is refused before pin validation!
+            dup_pin_req = ManagedProjectionRequest(
+                trust_domain="td-peer",
+                policy_digest=inputs["grant"]["policy_digest"],
+                role="manager",
+                repos=(all_pins[0], *all_pins),
+                snapshot_raw=inputs["raw"],
+                grant=inputs["grant"],
+                roots=inputs["roots"],
+                impact_request=inputs["request"],
+            )
+            out_dup, code_dup = resolve_manager_projection(dup_pin_req)
+            self.assertEqual(code_dup, 3)
+            self.assertEqual(out_dup["reason_code"], f"duplicate_repository_pin:{all_pins[0].repo_id}")
+
             # RS-AE5803: run_model_planner refuses managed_projection when core_options is omitted or standalone!
             valid_proj_req = ManagedProjectionRequest(
                 trust_domain="td-peer",

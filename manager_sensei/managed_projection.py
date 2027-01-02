@@ -76,12 +76,19 @@ def _verify_pins_match_grant(req: ManagedProjectionRequest) -> str | None:
     grant_repos = req.grant.get("repositories")
     if not isinstance(grant_repos, list) or not grant_repos:
         return "missing_grant_repositories"
-    grant_by_id = {
-        row.get("id"): row
-        for row in grant_repos
-        if isinstance(row, dict) and isinstance(row.get("id"), str)
-    }
-    pin_by_id = {pin.repo_id: pin for pin in req.repos}
+    grant_by_id: dict[str, dict[str, Any]] = {}
+    for row in grant_repos:
+        if not isinstance(row, dict) or not isinstance(row.get("id"), str):
+            return "invalid_grant_repository_entry"
+        rid = row["id"]
+        if rid in grant_by_id:
+            return f"duplicate_grant_repository:{rid}"
+        grant_by_id[rid] = row
+    pin_by_id: dict[str, ManagedRepoPin] = {}
+    for pin in req.repos:
+        if pin.repo_id in pin_by_id:
+            return f"duplicate_repository_pin:{pin.repo_id}"
+        pin_by_id[pin.repo_id] = pin
     # Every mandatory repository in the grant must be present in the supplied pins & roots,
     # and neither pins nor roots may introduce ungranted repositories or divergent root paths.
     missing_peers = sorted(set(grant_by_id) - set(pin_by_id))

@@ -90,6 +90,7 @@ def _run_manager_cli_subprocess(
     argv: list[str],
     *,
     extra_pythonpath: list[str] | None = None,
+    extra_env: dict[str, str] | None = None,
     cwd: Path | None = None,
     check_no_core_import: bool = False,
 ) -> tuple[int, str, str]:
@@ -101,6 +102,8 @@ def _run_manager_cli_subprocess(
         "PYTHONPATH": os.pathsep.join(paths),
         "PYTHONDONTWRITEBYTECODE": "1",
     }
+    if extra_env:
+        env.update(extra_env)
     if check_no_core_import:
         code = (
             "import sys\n"
@@ -608,6 +611,27 @@ class CoreActivationM1AndM5Tests(NativePlannerFixtureCase):
             self.assertFalse(p0_plan_data["delivery_authorized"])
             self.assertFalse(p0_plan_data["effects_occurred"])
             self.assertEqual(obs_p0.deltas, dict.fromkeys(ALL_COUNTERS, 0))
+
+            # RS-1B0726 / RS-58539B: Preview MUST still honor initiative_starts_enabled() and validate --input!
+            rc_dis, out_dis, _ = _run_manager_cli_subprocess(
+                ["initiative", "plan", "--input", str(req_path), "--proposal-source", "model", "--core-mode", "preview"],
+                extra_pythonpath=extra_paths,
+                extra_env={"MANAGER_INITIATIVE_DISABLED": "1"},
+                cwd=obs_dir,
+            )
+            self.assertEqual(rc_dis, 3)
+            self.assertEqual(json.loads(out_dis)["error"]["code"], "initiative_disabled")
+
+            bad_req_path = root / "bad_req.json"
+            bad_req_path.write_text('{"input_kind": "unsupported_kind"}', encoding="utf-8")
+            rc_bad_in, out_bad_in, _ = _run_manager_cli_subprocess(
+                ["initiative", "plan", "--input", str(bad_req_path), "--proposal-source", "model", "--core-mode", "preview"],
+                extra_pythonpath=extra_paths,
+                cwd=obs_dir,
+            )
+            self.assertEqual(rc_bad_in, 2)
+            self.assertFalse(json.loads(out_bad_in)["ok"])
+            self.assertEqual(json.loads(out_bad_in)["error"]["code"], "invalid_contract")
 
             # --- P1: Preview with stale baseline -> explicit hold, 0 effects ---
             with observe_native_effects([obs_dir], attempt_id="p1-cli-stale") as obs_p1:

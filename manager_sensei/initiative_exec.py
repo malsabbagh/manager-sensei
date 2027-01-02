@@ -481,6 +481,7 @@ def advance_initiative(
         "scheduler_job_created",
         attempt_id=f"{command_id}:{handoff_id}",
         stage=f"initiative:{step}",
+        dedupe_key=f"initiative_advance:{command_id}:{handoff_id}",
         detail=f"handoff:{purpose}",
     )
 
