@@ -476,6 +476,15 @@ def advance_initiative(
                       {"handoff_id": handoff_id, "step": step, "story_id": story_id, "obligation_id": resolved_ob_id,
                        "role": role, "purpose": purpose, "charged_handoffs": charge, "dispatch_state": "intent_committed"}, ts)
 
+    from .native_effects import emit_native_event
+    emit_native_event(
+        "scheduler_job_created",
+        attempt_id=f"{command_id}:{handoff_id}",
+        stage=f"initiative:{step}",
+        dedupe_key=f"initiative_advance:{command_id}:{handoff_id}",
+        detail=f"handoff:{purpose}",
+    )
+
     _fire_fault(fault_hook, "1a")
 
     # Step 2: create/pin child v1 journal + reserve first native task linked to same parent charge.

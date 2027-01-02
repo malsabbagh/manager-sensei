@@ -30,6 +30,7 @@ from .journal_evolution import (
     import_journal_archive,
 )
 from .outbound_privacy import PrivacyRefusal, current_privacy, require_export_clean, require_saved_privacy
+from .protected_planner import current_protected_scope
 from .planner_evidence import EvidenceRefusal, current_evidence, restore_evidence
 from .planner_orchestrator import PLANNER_DRAFT_SCHEMA, run_model_planner
 from .planner_provider import require_saved_provider
@@ -2342,6 +2343,8 @@ def resume_manager_run(
     transport: Any = None,
     env: dict[str, str] | None = None,
     trusted_profiles: dict[str, dict[str, Any]] | None = None,
+    core_options: Any = None,
+    managed_projection: Any = None,
 ) -> dict[str, Any]:
     """Reconcile and resume ONLY the eligible original Manager operation; never fabricate approvals."""
     root = Path(sensei_root)
@@ -2598,6 +2601,8 @@ def resume_manager_run(
                 replan_changed_stages=replan_changed_stages,
                 resume_stage=stage_id.removeprefix("planner:") if stage_id is not None else None,
                 attempt_journal=journal,
+                core_options=core_options,
+                managed_projection=managed_projection,
             )
             journal.assert_recovered()
             rcpt = res.get("receipt") if isinstance(res.get("receipt"), dict) else {}
@@ -2657,7 +2662,14 @@ def resume_manager_run(
         recovered_attempts = journal.recovered
         if publication is not None:
             _flush_planner_projection(rdir, new_rev)
-        journal.finish()
+            journal.finish()
+        else:
+            has_unsettled = any(
+                isinstance(row, dict) and row.get("state") == "possibly_sent"
+                for row in (journal.doc.get("attempts") or {}).values()
+            )
+            if code == 0 or not has_unsettled:
+                journal.finish()
         if code != 0 or not isinstance(draft_out, dict):
             held_resp = {
                 "mode": "planner_stage",
@@ -2678,7 +2690,7 @@ def resume_manager_run(
                 held_resp["overlay_sha256"] = actual_overlay_sha
             return held_resp
         if synced is None:
-            if current_evidence() is not None and not executed_stages and new_rev == old_rev:
+            if (current_evidence() is not None or current_protected_scope() is not None or core_options is not None) and not executed_stages and new_rev == old_rev:
                 if current_privacy() is not None:
                     for path in sorted(ckpt_dir.glob("*.checkpoint.json")):
                         require_export_clean(_read_json(path), destination="manager:workspace-export")

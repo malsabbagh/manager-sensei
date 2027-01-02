@@ -512,3 +512,29 @@ separate from reported charges.
 The adapter supports Manager's screened planner HTTP
 routes and the bounded Gemini fixture. Live Gemini admission and opaque
 native routes require separate qualification.
+
+### Protected planner binding and supported-route table (`EN-M3`)
+
+Use `manager_sensei.protected_planner.protected_planner_scope` with a
+`ProtectedPlannerBinding` and `ApprovedRoute` entries to bind `outbound_privacy`
+and `provider_integration` together around `run_model_planner` or
+`resume_manager_run` for one exact `(initiative_id, task_id, workflow,
+planner_roles, provider, model, destination, policy_sha256, grant_sha256)`.
+Credentials remain in Manager's established `api_key_env` environment lookup
+and are never stored in the binding, route table, or receipts.
+
+| Route class | Providers / protocols | Status under protection | Notes |
+| --- | --- | --- | --- |
+| `loopback_http_fixture` | `local-ollama` (`ollama`), `openai-compatible` (`openai`) on `http://127.0.0.1`, `localhost`, or `[::1]` | Supported fixture | Unpatched stdlib `urllib` over real loopback TCP; final bytes verified pre-send. |
+| `injected_opener` | HTTP routes using a patched `urllib.request.build_opener` | Test double only | Explicitly distinguished from `loopback_http_fixture`; refused when `require_unpatched_loopback=True`. |
+| `live_http_route` | `openai`, `openai-compatible`, `deepseek`, `openrouter`, `cloud-ollama` over `https://` | Supported with explicit approval | Offline/loopback fixtures never authorize live sends; requires exact approved destination and credentials. |
+| `native_cli_fixture` | `gemini-cli` (`live_admission == "admitted"`) | Fixture only | Isolated home and executable SHA-256 pin; live use requires separate qualification. |
+| `unsupported_native_cli` | `codex`, `muse`, held `gemini-cli` | Refused before dispatch | No substitute route, fallback, or credential lookup. |
+| `injected_transport` | Custom `StageTransport` / opaque callback | Refused before dispatch | Cannot attest exact final serialized transport bytes. |
+| `unsupported_http` | Non-loopback `http://`, userinfo/query/fragment URLs | Refused before dispatch | Unverifiable destination; no fallback. |
+
+**Rollback:** To return new work to standalone planning, run outside
+`protected_planner_scope` (no Core dependency required; user-configured routes
+remain unchanged). Previously admitted drafts, attempt journals, reservations,
+and receipts stay bound to their original policy and grant and cannot be
+silently downgraded to standalone.

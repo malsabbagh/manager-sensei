@@ -675,7 +675,15 @@ class InitiativeJournal:
                     3,
                 ) from exc
 
-            return result
+        from .native_effects import emit_native_event
+        emit_native_event(
+            "scheduler_admission",
+            attempt_id=command_id,
+            stage="initiative:admit",
+            dedupe_key=f"initiative_v2_admit:{command_id}",
+            detail="initiative_v2_admit",
+        )
+        return result
 
     def approve(
         self,
@@ -962,7 +970,15 @@ class InitiativeJournal:
                     "missing_authority": missing,
                 }).decode()),
             )
-            return result
+        from .native_effects import emit_native_event
+        emit_native_event(
+            "approval_granted",
+            attempt_id=command_id,
+            stage="initiative:approve",
+            dedupe_key=f"initiative_v2_approve:{command_id}:{kind}",
+            detail=f"approval:{kind}",
+        )
+        return result
 
     def _budget_usage(self) -> tuple[int, int, bool]:
         """Compute (used_handoffs, reserved_handoffs, unknown_usage) consistently."""
