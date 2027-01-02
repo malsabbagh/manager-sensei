@@ -143,6 +143,15 @@ class NativeEffectsM4Tests(NativePlannerFixtureCase):
                 self.assertEqual(obs_disp.channel_breakdown["dispatches"]["native"], 1)
                 self.assertFalse(evaluate_effect_verdict(obs_disp.record)["clean"])
 
+                # RS-692886: Direct raw socket.create_connection counts exactly 1 dispatch (never double-counted by audit hook).
+                import socket as _sock
+                from urllib.parse import urlsplit as _urlsplit
+                srv_port = _urlsplit(srv.endpoint).port
+                with observe_native_effects([d_dir], attempt_id="ctrl-raw-socket") as obs_sock:
+                    with _sock.create_connection(("127.0.0.1", srv_port), timeout=5):
+                        pass
+                self.assertEqual(obs_sock.deltas["dispatches"], 1)
+
             # RS-E62CF7: provider response with reported cost_usd emits billing.cost_basis == "reported".
             from io import BytesIO
             from unittest.mock import patch as _patch
@@ -270,6 +279,25 @@ class NativeEffectsM4Tests(NativePlannerFixtureCase):
                 pass
             self.assertFalse(obs_nodir.observer_status["available"])
             self.assertFalse(evaluate_effect_verdict(obs_nodir.record)["clean"])
+
+            # RS-D6CBC4 / RS-11D44D: Unrelated corrupt .db/.sqlite files do NOT disable the observer,
+            # while a corrupt known Manager journal (`initiative.sqlite`) DOES fail closed!
+            misc_dir = root / "ctrl_misc_sqlite"
+            misc_dir.mkdir()
+            (misc_dir / "scratch.db").write_bytes(b"not a sqlite file")
+            (misc_dir / "unrelated.sqlite").write_bytes(b"random garbage bytes")
+            with observe_native_effects([misc_dir], attempt_id="ctrl-unrelated-db") as obs_misc:
+                pass
+            self.assertTrue(obs_misc.observer_status["available"])
+            self.assertTrue(evaluate_effect_verdict(obs_misc.record)["clean"])
+
+            bad_init_dir = root / "ctrl_corrupt_init"
+            bad_init_dir.mkdir()
+            (bad_init_dir / "initiative.sqlite").write_bytes(b"corrupted initiative ledger")
+            with observe_native_effects([bad_init_dir], attempt_id="ctrl-corrupt-init") as obs_bad_init:
+                pass
+            self.assertFalse(obs_bad_init.observer_status["available"])
+            self.assertFalse(evaluate_effect_verdict(obs_bad_init.record)["clean"])
 
             # 7. Final run isolation: none of the control events bleed into the clean final run!
             final_dir = root / "final_clean_run"

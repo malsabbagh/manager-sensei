@@ -62,6 +62,8 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _optional_core_src() -> Path | None:
+    if os.environ.get("MANAGER_TEST_IGNORE_SIBLING_CORE") == "1":
+        return None
     env_path = os.environ.get("SENSEI_CORE_SRC")
     if env_path and Path(env_path).is_dir():
         return Path(env_path)
@@ -72,6 +74,8 @@ def _optional_core_src() -> Path | None:
 
 
 def _has_installed_core_activation() -> bool:
+    if os.environ.get("MANAGER_TEST_IGNORE_SIBLING_CORE") == "1":
+        return False
     import importlib.util
 
     try:
@@ -158,6 +162,224 @@ def _make_incompatible_same_version_core(dest: Path) -> Path:
     pkg = dest / "sensei_core"
     pkg.mkdir(parents=True)
     (pkg / "__init__.py").write_text('__version__ = "0.1.0"\n', encoding="utf-8")
+    return dest
+
+
+def _make_compatible_core_double(dest: Path) -> Path:
+    """Create a faithful in-tempdir `sensei_core` double matching `sensei.activation/1`.
+
+    Used automatically when real `sensei_core` is not installed (e.g., public CI)
+    so every activation-matrix test runs with zero skips.
+    """
+    pkg = dest / "sensei_core"
+    pkg.mkdir(parents=True, exist_ok=True)
+    (pkg / "__init__.py").write_text('__version__ = "0.1.0"\n', encoding="utf-8")
+    activation_code = f'''from __future__ import annotations
+from dataclasses import dataclass
+from hashlib import sha256
+import json
+from pathlib import Path
+from typing import Any
+
+CORE_VERSION = "0.1.0"
+CAPABILITY_DIGEST = {PINNED_CAPABILITY_DIGEST!r}
+KNOWN_CAPABILITIES = frozenset({{
+    "activation.v1",
+    "context.packing.v1",
+    "context.ranking.v1",
+    "envelope.v1",
+    "knowledge.managed_index.v1",
+    "knowledge.v1",
+    "privacy.boundary.v1",
+    "privacy.session.v1",
+    "providers.route.v1",
+    "usage.reservations.v1",
+    "workspace.v1",
+}})
+MODE_RANK = {{"standalone": 0, "preview": 1, "enabled": 2}}
+
+
+@dataclass(frozen=True)
+class ActivationRequest:
+    product: str
+    workflow: str
+    route_class: str = "offline"
+    requested_mode: str | None = None
+    profile_path: Path | None = None
+    required_capabilities: tuple[str, ...] = ()
+    admitted_mode: str | None = None
+    grant_state: str = "unspecified"
+    source_state: str = "unspecified"
+    destination_state: str = "unspecified"
+    coverage: str = "unknown"
+    cache_decision: str = "none"
+    budget_state: str = "unspecified"
+    expected_capability_digest: str | None = None
+
+
+def describe_core_build() -> dict[str, Any]:
+    return {{"core_version": CORE_VERSION, "capability_digest": CAPABILITY_DIGEST, "capabilities": sorted(KNOWN_CAPABILITIES)}}
+
+
+def check_compatibility(expected_capability_digest: str | None = None) -> dict[str, Any]:
+    if expected_capability_digest is not None and expected_capability_digest != CAPABILITY_DIGEST:
+        return {{
+            "status": "incompatible",
+            "reason_code": "incompatible_build",
+            "adapter_kind": "same_version_wrong_build",
+            "hooks_verified": False,
+            "core_version": CORE_VERSION,
+            "capability_digest": CAPABILITY_DIGEST,
+        }}
+    return {{
+        "status": "compatible",
+        "reason_code": "ok",
+        "adapter_kind": "in_process",
+        "hooks_verified": True,
+        "core_version": CORE_VERSION,
+        "capability_digest": CAPABILITY_DIGEST,
+    }}
+
+
+def _resolve_profile(path: Path | None, product: str, workflow: str):
+    mode = "standalone"
+    origins = ["builtin_default"]
+    limits = {{
+        "allow_network": False,
+        "budget_units": 0,
+        "privacy": "strict",
+        "allowed_routes": ["offline"],
+        "cache_enabled": False,
+    }}
+    fps: dict[str, str] = {{}}
+    if path is None:
+        return mode, origins, limits, fps
+    raw = Path(path).read_bytes()
+    fps["profile_sha256"] = sha256(raw).hexdigest()
+    doc = json.loads(raw.decode("utf-8"))
+    defaults = doc.get("defaults") or {{}}
+    if "mode" in defaults:
+        mode = defaults["mode"]
+        origins.append("profile:defaults")
+    if isinstance(defaults.get("limits"), dict):
+        limits.update(defaults["limits"])
+    prod = (doc.get("products") or {{}}).get(product) or {{}}
+    if "mode" in prod:
+        mode = prod["mode"]
+        origins.append(f"profile:product:{{product}}")
+    if isinstance(prod.get("limits"), dict):
+        limits.update(prod["limits"])
+    wf = (prod.get("workflows") or {{}}).get(workflow) or {{}}
+    if "mode" in wf:
+        mode = wf["mode"]
+        origins.append(f"profile:workflow:{{workflow}}")
+    if isinstance(wf.get("limits"), dict):
+        limits.update(wf["limits"])
+    return mode, origins, limits, fps
+
+
+def resolve_activation(req: ActivationRequest) -> dict[str, Any]:
+    prof_mode, origins, limits, fps = _resolve_profile(req.profile_path, req.product, req.workflow)
+    effective = req.requested_mode if req.requested_mode is not None else prof_mode
+    requested = req.requested_mode or effective
+    if req.requested_mode is not None:
+        origins = [*origins, "invocation"]
+    compat = check_compatibility(req.expected_capability_digest)
+    cap_states = {{c: ("available" if c in KNOWN_CAPABILITIES else "missing") for c in req.required_capabilities}}
+
+    status = "ready"
+    reason_code = "standalone_default" if effective == "standalone" else (
+        "preview_ready" if effective == "preview" else "enabled_ready"
+    )
+    exit_code = 0
+
+    if req.admitted_mode in MODE_RANK and MODE_RANK[effective] < MODE_RANK[req.admitted_mode]:
+        status, reason_code, exit_code = "refused", "admitted_downgrade_forbidden", 1
+    elif effective != "standalone" and compat["status"] != "compatible":
+        status, reason_code, exit_code = "hold", "incompatible_build", 1
+    elif effective != "standalone" and any(v != "available" for v in cap_states.values()):
+        status, reason_code, exit_code = "hold", "unsupported_capability", 1
+    elif effective == "enabled" and req.route_class not in limits.get("allowed_routes", ["offline"]):
+        status, reason_code, exit_code = "hold", "unsupported_route", 1
+    elif effective == "enabled" and req.route_class != "offline" and not limits.get("allow_network", False):
+        status, reason_code, exit_code = "hold", "unsupported_route", 1
+    elif effective == "enabled" and req.route_class != "offline" and int(limits.get("budget_units", 0)) <= 0:
+        status, reason_code, exit_code = "hold", "insufficient_budget", 1
+
+    return {{
+        "schema": "sensei.activation-explain/1",
+        "product": req.product,
+        "workflow": req.workflow,
+        "route_class": req.route_class,
+        "requested_mode": requested,
+        "effective_mode": effective,
+        "core_version": CORE_VERSION,
+        "capability_digest": CAPABILITY_DIGEST,
+        "adapter_compatibility": compat,
+        "capabilities": cap_states,
+        "qualification_scope": "offline_only" if req.route_class == "offline" else "local_synthetic_only",
+        "config_origins": {{"mode": origins}},
+        "effective_limits": limits,
+        "allowed_effects": {{
+            "local_read": True,
+            "local_write": effective == "enabled",
+            "network": effective == "enabled" and bool(limits.get("allow_network")),
+            "dispatch": effective == "enabled",
+            "scheduling": effective == "enabled",
+            "authorization": False,
+        }},
+        "input_fingerprints": fps,
+        "coverage": req.coverage,
+        "cache_decision": req.cache_decision,
+        "budget_state": "zero" if int(limits.get("budget_units", 0)) <= 0 else "bounded",
+        "status": status,
+        "reason_code": reason_code,
+        "affected_field": None,
+        "next_action": reason_code,
+        "remediation": reason_code,
+        "exit_code": exit_code,
+        "authorization_granted": False,
+        "effects_occurred": False,
+    }}
+
+
+def explain_activation(req: ActivationRequest) -> dict[str, Any]:
+    return resolve_activation(req)
+
+
+def format_explanation_human(doc: dict[str, Any]) -> str:
+    compat = doc["adapter_compatibility"]
+    limits = doc["effective_limits"]
+    return "\\n".join([
+        f"schema: {{doc['schema']}}",
+        f"product: {{doc['product']}}",
+        f"workflow: {{doc['workflow']}}",
+        f"route_class: {{doc['route_class']}}",
+        f"mode: requested={{doc['requested_mode']}} effective={{doc['effective_mode']}}",
+        f"core_version: {{doc['core_version'] or 'none'}}",
+        f"capability_digest: {{doc['capability_digest'] or 'none'}}",
+        (
+            "adapter_compatibility: "
+            f"status={{compat['status']}} adapter={{compat['adapter_kind']}} "
+            f"hooks_verified={{str(compat['hooks_verified']).lower()}} reason={{compat['reason_code']}}"
+        ),
+        f"qualification_scope: {{doc['qualification_scope']}}",
+        f"status: {{doc['status']}}",
+        f"reason_code: {{doc['reason_code']}}",
+        f"exit_code: {{doc['exit_code']}}",
+        f"authorization_granted: {{str(doc['authorization_granted']).lower()}}",
+        f"effects_occurred: {{str(doc['effects_occurred']).lower()}}",
+        (
+            "effective_limits: "
+            f"allow_network={{str(limits['allow_network']).lower()}} "
+            f"budget_units={{limits['budget_units']}} privacy={{limits['privacy']}} "
+            f"cache_enabled={{str(limits['cache_enabled']).lower()}} "
+            f"allowed_routes={{','.join(limits['allowed_routes'])}}"
+        ),
+        f"next_action: {{doc['next_action']}}",
+    ]) + "\\n"
+'''
+    (pkg / "activation.py").write_text(activation_code, encoding="utf-8")
     return dest
 
 
@@ -274,38 +496,46 @@ class CoreActivationM1AndM5Tests(NativePlannerFixtureCase):
             e1b_doc = json.loads(out_e1b)
             self.assertEqual((e1b_doc["status"], e1b_doc["reason_code"]), ("hold", "incompatible_build"))
             self.assertEqual(e1b_doc["adapter_compatibility"]["adapter_kind"], "same_version_wrong_build")
-            # E1c: Crashing same-version Core build (RuntimeError on import of activation) -> incompatible_build, no crash!
-            crash_core_dir = root / "crash_core"
-            crash_pkg = crash_core_dir / "sensei_core"
-            crash_pkg.mkdir(parents=True)
-            (crash_pkg / "__init__.py").write_text('__version__ = "0.1.0"\n', encoding="utf-8")
-            (crash_pkg / "activation.py").write_text('raise RuntimeError("corrupted build")\n', encoding="utf-8")
-            rc_e1c, out_e1c, err_e1c = _run_manager_cli_subprocess(
-                ["--core-explain", "--json", "--core-mode", "enabled"],
-                extra_pythonpath=[str(crash_core_dir)],
-                cwd=root,
-            )
-            self.assertEqual(rc_e1c, 1, err_e1c)
-            e1c_doc = json.loads(out_e1c)
-            self.assertEqual((e1c_doc["status"], e1c_doc["reason_code"]), ("hold", "incompatible_build"))
-            self.assertEqual(e1c_doc["core_version"], "0.1.0")
-            self.assertFalse(e1c_doc["effects_occurred"])
+            # E1c: Crashing same-version Core builds (RuntimeError / AssertionError) -> incompatible_build, no crash!
+            for idx, stmt in enumerate(('raise RuntimeError("corrupted build")\n', 'assert False, "bad assert"\n')):
+                crash_core_dir = root / f"crash_core_{idx}"
+                crash_pkg = crash_core_dir / "sensei_core"
+                crash_pkg.mkdir(parents=True)
+                (crash_pkg / "__init__.py").write_text('__version__ = "0.1.0"\n', encoding="utf-8")
+                (crash_pkg / "activation.py").write_text(stmt, encoding="utf-8")
+                rc_e1c, out_e1c, err_e1c = _run_manager_cli_subprocess(
+                    ["--core-explain", "--json", "--core-mode", "enabled"],
+                    extra_pythonpath=[str(crash_core_dir)],
+                    cwd=root,
+                )
+                self.assertEqual(rc_e1c, 1, err_e1c)
+                e1c_doc = json.loads(out_e1c)
+                self.assertEqual((e1c_doc["status"], e1c_doc["reason_code"]), ("hold", "incompatible_build"))
+                self.assertEqual(e1c_doc["core_version"], "0.1.0")
+                self.assertFalse(e1c_doc["effects_occurred"])
 
-            # RS-79AFF3: admitted_mode='enabled' with omitted core_mode/core_profile MUST refuse downgrade even without Core!
-            doc_omit = resolve_manager_activation(
-                ManagerCoreOptions(workflow="initiative", route_class="api", admitted_mode="enabled")
-            )
-            self.assertEqual((doc_omit["status"], doc_omit["reason_code"], doc_omit["exit_code"]),
-                             ("refused", "admitted_downgrade_forbidden", 1))
+            # Bare CLI without subcommand and without --core-explain still refuses with invalid_cli (exit 2).
+            rc_bare, out_bare, _ = _run_manager_cli_subprocess([], cwd=root, check_no_core_import=True)
+            self.assertEqual(rc_bare, 2)
+            self.assertEqual(json.loads(out_bare)["error"]["code"], "invalid_cli")
+
+            # RS-79AFF3 / RS-1CE9D6: admitted_mode='enabled' refuses downgrade to standalone, preview, or omitted flags!
+            for bad_mode in (None, "standalone", "preview"):
+                doc_omit = resolve_manager_activation(
+                    ManagerCoreOptions(core_mode=bad_mode, workflow="initiative", route_class="api", admitted_mode="enabled")
+                )
+                self.assertEqual((doc_omit["status"], doc_omit["reason_code"], doc_omit["exit_code"]),
+                                 ("refused", "admitted_downgrade_forbidden", 1))
 
     def test_s1_p0_p1_e0_e1_e2_r0_full_activation_matrix_and_per_workflow_rollback(self):
-        core_src = _optional_core_src()
-        if core_src is None and not _has_installed_core_activation():
-            self.skipTest("sensei-core activation module not installed in this environment")
-        extra_paths = [str(core_src)] if core_src is not None else []
-
         with TemporaryDirectory() as directory:
             root = Path(directory).resolve()
+            core_src = _optional_core_src()
+            if core_src is None and not _has_installed_core_activation():
+                # Public CI without private sensei-core checkout: run against a faithful
+                # in-tempdir compatible double so the full S1..R0 matrix runs with 0 skips!
+                core_src = _make_compatible_core_double(root / "compat_core")
+            extra_paths = [str(core_src)] if core_src is not None else []
             bundle_path, inputs, req = _write_impact_bundle(root)
             stale_dir = root / "stale_case"
             stale_dir.mkdir()
@@ -591,6 +821,26 @@ class CoreActivationM1AndM5Tests(NativePlannerFixtureCase):
                     self.assertTrue(j_path.exists())
                     self.assertEqual(j_path.read_bytes(), orig_j_bytes)
 
+                    # RS-B4349F / RS-9F769C: Once all attempts in `planner-attempts.json` are settled
+                    # (`state="completed"`), a held resume (`code != 0`) DOES finalize the journal!
+                    from manager_sensei.workspace_planner_journal import _write as _write_journal
+
+                    settled_doc = json.loads(orig_j_bytes)
+                    for row in settled_doc["attempts"].values():
+                        row.update(state="completed", response_bytes=64, artifact={"ok": True}, receipt={"status": "ok"})
+                    _write_journal(j_path, settled_doc)
+                    with patch("manager_sensei.core_activation._load_core_activation", return_value=(None, "core_absent", None)):
+                        settled_hold = resume_manager_run(
+                            ws_lost,
+                            bound_lost["run_namespace"],
+                            planner_config=cfg,
+                            replan_changed_stages=True,
+                            core_options=enabled_opts,
+                        )
+                    self.assertEqual(settled_hold["status"], "held")
+                    self.assertEqual(settled_hold["result"]["reason_code"], "core_absent")
+                    self.assertFalse(j_path.exists())
+
                     # 3. Returning `backlog` workflow (new work) to standalone works cleanly while `initiative` stays enabled!
                     backlog_doc, _, backlog_rc = explain_manager_activation(
                         ManagerCoreOptions(core_profile=profile_path, workflow="backlog", core_explain=True)
@@ -613,6 +863,9 @@ class CoreActivationM1AndM5Tests(NativePlannerFixtureCase):
             finally:
                 if core_src is not None and str(core_src) in sys.path:
                     sys.path.remove(str(core_src))
+                if core_src is not None and core_src.name == "compat_core":
+                    for mod_name in [m for m in list(sys.modules) if m == "sensei_core" or m.startswith("sensei_core.")]:
+                        sys.modules.pop(mod_name, None)
 
 
 if __name__ == "__main__":

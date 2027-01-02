@@ -335,6 +335,66 @@ class ManagedProjectionM2Tests(NativePlannerFixtureCase):
             self.assertEqual(out_peer["status"], "hold")
             self.assertTrue(out_peer["reason_code"].startswith("missing_mandatory_peer:"))
 
+            # RS-F10AF4: Mismatched pin.root vs roots[repo_id] and extra ungranted pins/roots are refused!
+            all_pins = tuple(
+                ManagedRepoPin(r["id"], inputs["roots"][r["id"]], r["commit"], r["tree"], tuple(inputs["grant"]["paths"][r["id"]]))
+                for r in grant_repos
+            )
+            bad_root_dir = root / "other_unrelated_root"
+            bad_root_dir.mkdir()
+            bad_root_pins = (
+                ManagedRepoPin(all_pins[0].repo_id, bad_root_dir, all_pins[0].commit, all_pins[0].tree, all_pins[0].allowed_paths),
+                *all_pins[1:],
+            )
+            mismatch_req = ManagedProjectionRequest(
+                trust_domain="td-peer",
+                policy_digest=inputs["grant"]["policy_digest"],
+                role="manager",
+                repos=bad_root_pins,
+                snapshot_raw=inputs["raw"],
+                grant=inputs["grant"],
+                roots=inputs["roots"],
+                impact_request=inputs["request"],
+            )
+            out_mm, code_mm = resolve_manager_projection(mismatch_req)
+            self.assertEqual(code_mm, 3)
+            self.assertEqual(out_mm["status"], "hold")
+            self.assertTrue(out_mm["reason_code"].startswith("pin_root_mismatch:"))
+
+            extra_root_req = ManagedProjectionRequest(
+                trust_domain="td-peer",
+                policy_digest=inputs["grant"]["policy_digest"],
+                role="manager",
+                repos=all_pins,
+                snapshot_raw=inputs["raw"],
+                grant=inputs["grant"],
+                roots={**inputs["roots"], "ungranted-repo": str(bad_root_dir)},
+                impact_request=inputs["request"],
+            )
+            out_ex, code_ex = resolve_manager_projection(extra_root_req)
+            self.assertEqual(code_ex, 3)
+            self.assertEqual(out_ex["reason_code"], "unexpected_peer_root:ungranted-repo")
+
+            # RS-AE5803: run_model_planner refuses managed_projection when core_options is omitted or standalone!
+            valid_proj_req = ManagedProjectionRequest(
+                trust_domain="td-peer",
+                policy_digest=inputs["grant"]["policy_digest"],
+                role="manager",
+                repos=all_pins,
+                snapshot_raw=inputs["raw"],
+                grant=inputs["grant"],
+                roots=inputs["roots"],
+                impact_request=inputs["request"],
+            )
+            for bad_core in (None, ManagerCoreOptions(core_mode="standalone", workflow="initiative", route_class="offline")):
+                ref_out, ref_code = run_model_planner(
+                    {}, planner_config={}, core_options=bad_core, managed_projection=valid_proj_req,
+                )
+                self.assertEqual(ref_code, 2)
+                self.assertEqual(ref_out["status"], "refused")
+                self.assertEqual(ref_out["reason_code"], "managed_projection_requires_core_mode")
+                self.assertFalse(ref_out["effects_occurred"])
+
             # 3. Changed baseline tree in grant -> stale snapshot hold!
             drifted_grant = json.loads(json.dumps(inputs["grant"]))
             drifted_grant["repositories"][0]["tree"] = "0" * 40

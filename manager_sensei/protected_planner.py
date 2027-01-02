@@ -228,6 +228,7 @@ def classify_route_transport(
     transport: StageTransport,
     *,
     opener_factory: Any = None,
+    opener: Any = None,
 ) -> str:
     """Classify the concrete transport boundary for a resolved planner stage route.
 
@@ -266,8 +267,17 @@ def classify_route_transport(
     ):
         return "unsupported_http"
 
-    active_opener = urllib.request.build_opener if opener_factory is None else opener_factory
+    active_opener = getattr(urllib.request, "build_opener") if opener_factory is None else opener_factory
     is_patched_opener = active_opener is not _STDLIB_BUILD_OPENER
+    if not is_patched_opener and opener is not None:
+        if type(opener) is not urllib.request.OpenerDirector:
+            is_patched_opener = True
+        else:
+            from . import native_effects as _ne
+
+            allowed_opens = (_ne._ORIG_OPENER_OPEN, _ne._tracked_opener_open)
+            if urllib.request.OpenerDirector.open not in allowed_opens:
+                is_patched_opener = True
 
     if parsed.scheme == "http" and parsed.hostname in _LOOPBACK_HOSTS:
         return "injected_opener" if is_patched_opener else "loopback_http_fixture"
@@ -626,6 +636,7 @@ class ProtectedPlannerScope:
         *,
         transport: StageTransport,
         opener_factory: Any = None,
+        opener: Any = None,
     ) -> None:
         """Final transport-boundary check immediately before HTTP transmission."""
         if not self._grant_active():
@@ -633,7 +644,12 @@ class ProtectedPlannerScope:
         matched = next((entry for entry in self.binding.approved_routes if entry.matches_route(route.stage, route)), None)
         if matched is None or req.full_url != matched.destination or req.data != body_bytes:
             raise UnsentProviderRefusal()
-        observed_class = classify_route_transport(route, transport, opener_factory=opener_factory)
+        observed_class = classify_route_transport(
+            route,
+            transport,
+            opener_factory=opener_factory,
+            opener=opener,
+        )
         if observed_class == "injected_opener" and (
             self.binding.require_unpatched_loopback or matched.transport_class != "loopback_http_fixture"
         ):

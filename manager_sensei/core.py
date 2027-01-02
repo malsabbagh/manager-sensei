@@ -522,7 +522,13 @@ class Journal:
         result = self._mutate(operation_id, {"kind": "native_init.v1" if native else "init", "plan": plan}, expected_revision, tracked_action)
         if created:
             from .native_effects import emit_native_event
-            emit_native_event("scheduler_admission", attempt_id=operation_id, stage="workflow:init", detail="workflow_v1_init")
+            emit_native_event(
+                "scheduler_admission",
+                attempt_id=operation_id,
+                stage="workflow:init",
+                dedupe_key=f"workflow_v1_init:{operation_id}",
+                detail="workflow_v1_init",
+            )
         return result
 
     def _rows(self):
@@ -840,7 +846,13 @@ class Journal:
         result = self._mutate(operation_id, {"kind": "claim", "task_id": task_id}, expected_revision, tracked_claim)
         if claimed:
             from .native_effects import emit_native_event
-            emit_native_event("scheduler_job_created", attempt_id=f"{operation_id}:{task_id}", stage="workflow:claim", detail="workflow_v1_claim")
+            emit_native_event(
+                "scheduler_job_created",
+                attempt_id=f"{operation_id}:{task_id}",
+                stage="workflow:claim",
+                dedupe_key=f"workflow_v1_claim:{operation_id}:{task_id}",
+                detail="workflow_v1_claim",
+            )
         return result
 
     def _prepare_intent(self, task_id, operation_id, settings, prepare):

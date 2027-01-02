@@ -279,14 +279,14 @@ def _load_core_activation() -> tuple[Any | None, str | None, str | None]:
         if exc.name == "sensei_core":
             return None, "core_absent", None
         return None, "incompatible_build", None
-    except (ImportError, SyntaxError, RuntimeError, ValueError, AttributeError, TypeError, OSError):
+    except Exception:
         return None, "incompatible_build", None
 
     core_ver = getattr(core_pkg, "__version__", None)
     safe_ver = core_ver if isinstance(core_ver, str) else None
     try:
         act_mod = importlib.import_module("sensei_core.activation")
-    except (ImportError, SyntaxError, RuntimeError, ValueError, AttributeError, TypeError, OSError):
+    except Exception:
         return None, "incompatible_build", safe_ver
 
     for hook in REQUIRED_ACTIVATION_HOOKS:
@@ -324,19 +324,20 @@ def resolve_manager_activation(options: ManagerCoreOptions) -> dict[str, Any]:
             affected_field="route_class",
         )
 
-    # Prevent downgrading an already-enabled admitted job back to standalone BEFORE any standalone fast path.
+    # Prevent downgrading an already-enabled admitted job back to standalone/preview BEFORE any standalone fast path.
     if options.admitted_mode == "enabled" and (
-        options.core_mode == "standalone"
+        options.core_mode in ("standalone", "preview")
         or (options.core_mode is None and options.core_profile is None)
     ):
+        req_downgrade = options.core_mode or "standalone"
         return _build_local_diagnostic(
             options,
-            requested_mode="standalone",
-            effective_mode="standalone",
+            requested_mode=req_downgrade,
+            effective_mode=req_downgrade,
             status="refused",
             reason_code="admitted_downgrade_forbidden",
             exit_code=1,
-            remediation="An already-admitted enabled operation cannot be downgraded to standalone; keep its original protection or start a new workflow.",
+            remediation="An already-admitted enabled operation cannot be downgraded to a weaker mode; keep its original protection or start a new workflow.",
             config_origins={"mode": ["admitted_job", "invocation"]},
         )
 
@@ -380,15 +381,15 @@ def resolve_manager_activation(options: ManagerCoreOptions) -> dict[str, Any]:
         effective = options.core_mode if options.core_mode is not None else profile_mode
         if options.core_mode is not None:
             origins = {"mode": [*origins.get("mode", []), "invocation"]}
-        if options.admitted_mode == "enabled" and effective == "standalone":
+        if options.admitted_mode == "enabled" and effective != "enabled":
             return _build_local_diagnostic(
                 options,
-                requested_mode="standalone",
-                effective_mode="standalone",
+                requested_mode=effective,
+                effective_mode=effective,
                 status="refused",
                 reason_code="admitted_downgrade_forbidden",
                 exit_code=1,
-                remediation="An already-admitted enabled operation cannot be downgraded to standalone.",
+                remediation="An already-admitted enabled operation cannot be downgraded to a weaker mode.",
                 config_origins=origins,
                 input_fingerprints=fps,
             )

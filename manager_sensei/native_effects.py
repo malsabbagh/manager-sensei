@@ -149,7 +149,12 @@ def _tracked_create_connection(*args, **kwargs):
     if not getattr(_ACTIVE_OBSERVERS, "in_http_open", False):
         for observer in _active_stack():
             observer._on_socket_connect(args[0] if args else None)
-    return _ORIG_CREATE_CONNECTION(*args, **kwargs)
+    prev = getattr(_ACTIVE_OBSERVERS, "in_create_connection", False)
+    _ACTIVE_OBSERVERS.in_create_connection = True
+    try:
+        return _ORIG_CREATE_CONNECTION(*args, **kwargs)
+    finally:
+        _ACTIVE_OBSERVERS.in_create_connection = prev
 
 
 def _tracked_opener_open(self_opener, *args, **kwargs):
@@ -320,9 +325,8 @@ def _snapshot_native_ledgers(
                 )
             elif name.endswith((".sqlite", ".db")):
                 is_known_manager_sqlite = (
-                    name == "initiative.sqlite"
-                    or "checkpoints" in item.parts
-                    or name.endswith(".sqlite")
+                    name in ("initiative.sqlite", "manager.sqlite", "workflow.sqlite")
+                    or ("checkpoints" in item.parts and name.endswith(".sqlite"))
                 )
                 try:
                     header = resolved.read_bytes()[:16]
@@ -331,7 +335,7 @@ def _snapshot_native_ledgers(
                         raise
                     continue
                 if header != b"SQLite format 3\x00":
-                    if is_known_manager_sqlite and name == "initiative.sqlite":
+                    if is_known_manager_sqlite:
                         raise ValueError(f"invalid_sqlite:{resolved}")
                     continue
                 try:
@@ -389,7 +393,7 @@ def _snapshot_native_ledgers(
                                 ).fetchone()[0]
                             )
                 except sqlite3.DatabaseError:
-                    if is_known_manager_sqlite and name == "initiative.sqlite":
+                    if is_known_manager_sqlite:
                         raise
                     continue
     return state
@@ -475,7 +479,11 @@ class NativeEffectObserver:
     def _on_audit(self, event: str, args: tuple) -> None:
         if event in ("socket.connect", "socket.connect_ex"):
             addr = args[1] if len(args) > 1 else None
-            if self._is_inet_address(addr) and not getattr(_ACTIVE_OBSERVERS, "in_http_open", False):
+            if (
+                self._is_inet_address(addr)
+                and not getattr(_ACTIVE_OBSERVERS, "in_http_open", False)
+                and not getattr(_ACTIVE_OBSERVERS, "in_create_connection", False)
+            ):
                 self._audit_counts["socket_connects"] += 1
         elif event == "subprocess.Popen":
             cmd = args[1] if len(args) > 1 else args
@@ -757,10 +765,19 @@ class NativeEffectObserver:
                 after_ledgers["scheduler_jobs"] - self._before_ledgers["scheduler_jobs"],
             )
 
+        raw_socket_dispatches = (
+            self._audit_counts["socket_connects"]
+            if (
+                self._native_counts["dispatches"] == 0
+                and self._audit_counts["http_opens"] == 0
+                and server_delta == 0
+            )
+            else 0
+        )
         transport_dispatches = max(
             server_delta,
             self._audit_counts["http_opens"],
-            self._audit_counts["socket_connects"] if self._native_counts["dispatches"] == 0 and self._audit_counts["http_opens"] == 0 else 0,
+            raw_socket_dispatches,
         )
         self.channel_breakdown = {
             "dispatches": {

@@ -680,6 +680,7 @@ class InitiativeJournal:
             "scheduler_admission",
             attempt_id=command_id,
             stage="initiative:admit",
+            dedupe_key=f"initiative_v2_admit:{command_id}",
             detail="initiative_v2_admit",
         )
         return result
@@ -974,6 +975,7 @@ class InitiativeJournal:
             "approval_granted",
             attempt_id=command_id,
             stage="initiative:approve",
+            dedupe_key=f"initiative_v2_approve:{command_id}:{kind}",
             detail=f"approval:{kind}",
         )
         return result

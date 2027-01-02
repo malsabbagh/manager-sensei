@@ -739,7 +739,9 @@ class ProtectedPlannerM3Tests(NativePlannerFixtureCase):
                         sub_scope.verify_wire_dispatch(loop_route, req_obj, body, transport=CustomHttpSubclass(env={}))
 
             # Zero dispatches, charges, approvals, writes, or scheduler actions across all refused attempts.
-            self.assertEqual(obs.deltas, {k: 0 for k in obs.deltas})
+            from manager_sensei.native_effects import ALL_COUNTERS
+
+            self.assertEqual(obs.deltas, dict.fromkeys(ALL_COUNTERS, 0))
 
     def test_m3_5_concurrent_initiatives_isolated_and_standalone_user_route_preserved(self):
         req_a = _request(initiative_id="INIT-CONC-A", goal="Deliver Alpha module")

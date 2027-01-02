@@ -66,7 +66,7 @@ def _load_managed_index():
     try:
         from sensei_core.knowledge.index import Grant
         from sensei_core.knowledge.managed import ManagedIndex, ManagedScope
-    except ImportError:
+    except Exception:
         return None
     return Grant, ManagedIndex, ManagedScope
 
@@ -82,17 +82,31 @@ def _verify_pins_match_grant(req: ManagedProjectionRequest) -> str | None:
         if isinstance(row, dict) and isinstance(row.get("id"), str)
     }
     pin_by_id = {pin.repo_id: pin for pin in req.repos}
-    # Every mandatory repository in the grant must be present in the supplied pins & roots.
+    # Every mandatory repository in the grant must be present in the supplied pins & roots,
+    # and neither pins nor roots may introduce ungranted repositories or divergent root paths.
     missing_peers = sorted(set(grant_by_id) - set(pin_by_id))
     if missing_peers:
         return f"missing_mandatory_peer:{','.join(missing_peers)}"
+    extra_pins = sorted(set(pin_by_id) - set(grant_by_id))
+    if extra_pins:
+        return f"unexpected_repository_pin:{','.join(extra_pins)}"
     missing_roots = sorted(set(grant_by_id) - set(req.roots))
     if missing_roots:
         return f"missing_peer_root:{','.join(missing_roots)}"
+    extra_roots = sorted(set(req.roots) - set(grant_by_id))
+    if extra_roots:
+        return f"unexpected_peer_root:{','.join(extra_roots)}"
     if req.grant.get("policy_digest") != req.policy_digest:
         return "policy_digest_mismatch"
     for repo_id, grow in grant_by_id.items():
         pin = pin_by_id[repo_id]
+        try:
+            pin_root = Path(pin.root).resolve()
+            req_root = Path(req.roots[repo_id]).resolve()
+        except (OSError, TypeError, ValueError):
+            return f"pin_root_mismatch:{repo_id}"
+        if pin_root != req_root:
+            return f"pin_root_mismatch:{repo_id}"
         if pin.commit != grow.get("commit") or pin.tree != grow.get("tree"):
             return f"stale_repository_pin:{repo_id}"
         grant_paths = set(req.grant.get("paths", {}).get(repo_id, ()))

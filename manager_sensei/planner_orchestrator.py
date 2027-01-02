@@ -1016,9 +1016,22 @@ def run_model_planner(
         else None
     )
     resolved_activation: dict[str, Any] | None = None
+    effective_core_opts: Any = core_options
     if core_options is not None or prior_activation_mode == "enabled" or managed_projection is not None:
         from dataclasses import replace as _dc_replace
         from .core_activation import ManagerCoreOptions, resolve_manager_activation, summarize_impact_preview
+
+        if managed_projection is not None and core_options is None and prior_activation_mode != "enabled":
+            return {
+                "schema": "sensei.manager.managed-projection/1.0",
+                "status": "refused",
+                "reason_code": "managed_projection_requires_core_mode",
+                "remediation": "Supply core_options resolving to preview or enabled mode when passing managed_projection.",
+                "plan": None,
+                "calls_made": 0,
+                "delivery_authorized": False,
+                "effects_occurred": False,
+            }, 2
 
         opts = core_options if core_options is not None else ManagerCoreOptions(
             core_mode="standalone",
@@ -1027,9 +1040,22 @@ def run_model_planner(
         )
         if prior_activation_mode == "enabled":
             opts = _dc_replace(opts, admitted_mode="enabled")
+        effective_core_opts = opts
         resolved_activation = resolve_manager_activation(opts)
         if resolved_activation["status"] != "ready":
             return resolved_activation, int(resolved_activation["exit_code"])
+        if managed_projection is not None and resolved_activation["effective_mode"] == "standalone":
+            return {
+                "schema": "sensei.manager.managed-projection/1.0",
+                "status": "refused",
+                "reason_code": "managed_projection_requires_core_mode",
+                "remediation": "Managed projections require preview or enabled Core mode, not standalone.",
+                "activation": resolved_activation,
+                "plan": None,
+                "calls_made": 0,
+                "delivery_authorized": False,
+                "effects_occurred": False,
+            }, 2
         if resolved_activation["effective_mode"] == "preview":
             from .planner_impact import plan_impact, validate_native_scope
 
@@ -1082,7 +1108,7 @@ def run_model_planner(
     if managed_projection is not None:
         from .managed_projection import resolve_manager_projection
 
-        proj_out, proj_code = resolve_manager_projection(managed_projection, core_options=core_options)
+        proj_out, proj_code = resolve_manager_projection(managed_projection, core_options=effective_core_opts)
         if proj_out.get("impact") is None:
             return {
                 "valid": False, "plan": None, "impact": None, "projection": proj_out,

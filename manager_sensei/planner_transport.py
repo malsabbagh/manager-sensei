@@ -458,7 +458,8 @@ class HttpStageTransport:
                 req,
                 body_bytes,
                 transport=self,
-                opener_factory=urllib.request.build_opener,
+                opener_factory=getattr(urllib.request, "build_opener"),
+                opener=opener,
             )
         ensure_intent(route_sha256, req.data, max_response_bytes, consume=True)
         if provider is not None:
@@ -583,14 +584,16 @@ class HttpStageTransport:
                 cached = _extract_int_or_none(prompt_details.get("cached_tokens")) if isinstance(prompt_details, dict) else None
                 reasoning = (_extract_int_or_none(completion_details.get("reasoning_tokens"))
                              if isinstance(completion_details, dict) else None)
-        if amount is not None:
-            cost = float(amount)
         if isinstance(amount, Decimal):
             reported_cost_str = format(amount, "f")
         elif isinstance(amount, str):
             reported_cost_str = amount
+        elif cost is not None:
+            reported_cost_str = decimal_cost(cost)
         else:
-            reported_cost_str = decimal_cost(cost) if cost is not None else None
+            reported_cost_str = None
+        if amount is not None:
+            cost = float(amount)
         emit_native_event(
             "provider_charge",
             attempt_id=attempt_key,
