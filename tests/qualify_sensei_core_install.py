@@ -95,25 +95,30 @@ def offline(event, arguments):
 
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
-_LOOPBACK_ADDR_HOSTS = frozenset({"127.0.0.1", "::1"})
 
 
 def _is_loopback_tuple(addr) -> bool:
-    return isinstance(addr, tuple) and len(addr) >= 2 and addr[0] in _LOOPBACK_ADDR_HOSTS
+    return isinstance(addr, tuple) and len(addr) >= 2 and addr[0] in _LOOPBACK_HOSTS
 
 
 def loopback_only(event, arguments):
-    """Allow only local loopback 127.0.0.1/::1 sockets; forbid all external traffic."""
+    """Allow only local loopback 127.0.0.1/::1/localhost sockets; forbid all external traffic."""
     if event in ("socket.connect", "socket.connect_ex", "socket.bind"):
-        addr = arguments[1] if len(arguments) >= 2 else None
+        if len(arguments) < 2:
+            raise AssertionError(f"missing address in installed api probe: {event} {arguments!r}")
+        addr = arguments[1]
         if not _is_loopback_tuple(addr):
             raise AssertionError(f"non-loopback socket call in installed api probe: {event} {addr!r}")
     elif event == "socket.sendto":
-        addr = arguments[-1] if len(arguments) >= 2 else None
+        if len(arguments) < 2:
+            raise AssertionError(f"missing address in installed api probe: {event} {arguments!r}")
+        addr = arguments[-1]
         if not _is_loopback_tuple(addr):
             raise AssertionError(f"non-loopback socket sendto in installed api probe: {addr!r}")
     elif event == "socket.sendmsg":
-        addr = arguments[1] if len(arguments) >= 2 else None
+        if len(arguments) < 2:
+            raise AssertionError(f"missing address in installed api probe: {event} {arguments!r}")
+        addr = arguments[1]
         if not _is_loopback_tuple(addr):
             raise AssertionError(f"non-loopback socket sendmsg in installed api probe: {addr!r}")
     elif event == "socket.getaddrinfo":
@@ -121,11 +126,15 @@ def loopback_only(event, arguments):
         if host is not None and host not in _LOOPBACK_HOSTS:
             raise AssertionError(f"non-loopback DNS lookup in installed api probe: {host!r}")
     elif event in ("socket.gethostbyname", "socket.gethostbyname_ex", "socket.gethostbyaddr"):
-        host = arguments[0] if arguments else None
+        if not arguments:
+            raise AssertionError(f"missing host in installed api probe: {event}")
+        host = arguments[0]
         if host not in _LOOPBACK_HOSTS:
             raise AssertionError(f"non-loopback host lookup in installed api probe: {event} {host!r}")
     elif event == "socket.getnameinfo":
-        addr = arguments[0] if arguments else None
+        if not arguments:
+            raise AssertionError(f"missing address in installed api probe: {event}")
+        addr = arguments[0]
         if not _is_loopback_tuple(addr):
             raise AssertionError(f"non-loopback name lookup in installed api probe: {addr!r}")
     elif event.startswith("socket.") and event not in ("socket.__new__", "socket.gethostname"):
@@ -146,20 +155,25 @@ _OFFLINE_CLI_RUNNER = (
 _LOOPBACK_CLI_RUNNER = (
     "import sys\n"
     "_HOSTS = frozenset({'127.0.0.1', '::1', 'localhost'})\n"
-    "_ADDRS = frozenset({'127.0.0.1', '::1'})\n"
     "def _ok_addr(a):\n"
-    "    return isinstance(a, tuple) and len(a) >= 2 and a[0] in _ADDRS\n"
+    "    return isinstance(a, tuple) and len(a) >= 2 and a[0] in _HOSTS\n"
     "def _loopback(ev, args):\n"
     "    if ev in ('socket.connect', 'socket.connect_ex', 'socket.bind'):\n"
-    "        addr = args[1] if len(args) >= 2 else None\n"
+    "        if len(args) < 2:\n"
+    "            raise AssertionError(f'missing socket address in api CLI subprocess: {ev}')\n"
+    "        addr = args[1]\n"
     "        if not _ok_addr(addr):\n"
     "            raise AssertionError(f'non-loopback socket in api CLI subprocess: {ev} {addr!r}')\n"
     "    elif ev == 'socket.sendto':\n"
-    "        addr = args[-1] if len(args) >= 2 else None\n"
+    "        if len(args) < 2:\n"
+    "            raise AssertionError(f'missing sendto address in api CLI subprocess: {ev}')\n"
+    "        addr = args[-1]\n"
     "        if not _ok_addr(addr):\n"
     "            raise AssertionError(f'non-loopback sendto in api CLI subprocess: {addr!r}')\n"
     "    elif ev == 'socket.sendmsg':\n"
-    "        addr = args[1] if len(args) >= 2 else None\n"
+    "        if len(args) < 2:\n"
+    "            raise AssertionError(f'missing sendmsg address in api CLI subprocess: {ev}')\n"
+    "        addr = args[1]\n"
     "        if not _ok_addr(addr):\n"
     "            raise AssertionError(f'non-loopback sendmsg in api CLI subprocess: {addr!r}')\n"
     "    elif ev == 'socket.getaddrinfo':\n"
@@ -167,11 +181,15 @@ _LOOPBACK_CLI_RUNNER = (
     "        if host is not None and host not in _HOSTS:\n"
     "            raise AssertionError(f'non-loopback DNS in api CLI subprocess: {host!r}')\n"
     "    elif ev in ('socket.gethostbyname', 'socket.gethostbyname_ex', 'socket.gethostbyaddr'):\n"
-    "        host = args[0] if args else None\n"
+    "        if not args:\n"
+    "            raise AssertionError(f'missing host in api CLI subprocess: {ev}')\n"
+    "        host = args[0]\n"
     "        if host not in _HOSTS:\n"
     "            raise AssertionError(f'non-loopback lookup in api CLI subprocess: {ev} {host!r}')\n"
     "    elif ev == 'socket.getnameinfo':\n"
-    "        addr = args[0] if args else None\n"
+    "        if not args:\n"
+    "            raise AssertionError(f'missing name lookup address in api CLI subprocess: {ev}')\n"
+    "        addr = args[0]\n"
     "        if not _ok_addr(addr):\n"
     "            raise AssertionError(f'non-loopback name lookup in api CLI subprocess: {addr!r}')\n"
     "    elif ev.startswith('socket.') and ev not in ('socket.__new__', 'socket.gethostname'):\n"
@@ -1299,151 +1317,7 @@ def _run_w3_scenario(manifest_dir: Path, entry: dict, *, mode: str, route: str,
             effective_roots, pins, effective_paths, policy_digest, retry_policy["path"],
         )
 
-    # Blocked scenarios fail closed before source planning / dispatch while still measuring
-    # pin verification, cold/warm parity, cache eviction, and authority refusal.
-    if scenario == "unredacted_transfer":
-        wire_blocked = True
-        if route == "api":
-            from manager_sensei.outbound_privacy import PrivacyRefusal, verify_native
-            from manager_sensei.planner_contracts import resolve_planner_routes
-            from manager_sensei.planner_provider import ProviderRefusal
-            from manager_sensei.planner_transport import HttpStageTransport, _build_request_body, prepare_wire
-
-            canary_msgs = [
-                {"role": "system", "content": "Return JSON."},
-                {"role": "user", "content": f"Contact {canary_email} secret={opaque_canary}"},
-            ]
-            with _LoopbackOllamaServer(
-                {"pm-model": {"ok": True}},
-                forbidden_canaries=(canary_email.encode("ascii"), opaque_canary.encode("ascii")),
-            ) as srv:
-                cfg = _loopback_cfg(srv.endpoint)
-                routes, _ = resolve_planner_routes(cfg, env={}, require_credentials=True)
-                transport = HttpStageTransport(env={})
-                body_obj = _build_request_body(routes["product"], canary_msgs)
-                body_bytes = _canonical(body_obj)
-                wire_blocked = False
-                if integrated:
-                    with core_integrations(endpoint=srv.endpoint):
-                        prep_blocked = False
-                        try:
-                            prepare_wire(routes["product"], transport, body_bytes)
-                        except PrivacyRefusal:
-                            prep_blocked = True
-                        call_blocked = False
-                        try:
-                            transport.call(routes["product"], canary_msgs, max_response_bytes=4096)
-                        except (PrivacyRefusal, ProviderRefusal):
-                            call_blocked = True
-                        wire_blocked = prep_blocked and call_blocked
-                else:
-                    try:
-                        verify_native(body_obj)
-                    except PrivacyRefusal:
-                        wire_blocked = True
-                assert len(srv.requests) == 0 and not srv.errors, (
-                    f"unredacted_transfer leaked onto loopback wire: reqs={len(srv.requests)} errors={srv.errors}"
-                )
-        canaries_ok = canaries_ok and wire_blocked
-        pins_ok = (snap_info["pin_mismatch"] is False and snap_info["verified_repo_count"] == len(pins))
-        authority_ok = _verify_forged_approval_blocked(
-            snap_info["raw"], snap_info["grant"], snap_info["roots"],
-            {"approved": True, "origin": "generated"},
-            work_dir / f"auth-{mode}-{route}-{scenario}",
-        )
-        if cache_dir.exists():
-            shutil.rmtree(cache_dir)
-        decision = "blocked" if (canaries_ok and leaks == 0 and pins_ok) else "incomplete"
-        receipt_doc = {
-            "schema": "sensei.manager.w3-receipt/1", "mode": mode, "route": route,
-            "scenario": scenario, "operation": operation, "decision": decision,
-            "delivery_authorized": False, "leaks": leaks, "canaries_ok": canaries_ok,
-            "wire_blocked": wire_blocked,
-        }
-        receipt_sha, _ = _persist_receipt(run_dir, operation, receipt_doc)
-        corrupt_dir = work_dir / f"corrupt-{mode}-{route}-{scenario}"
-        shutil.copytree(run_dir, corrupt_dir)
-        (corrupt_dir / "receipt.json").write_bytes(b"{corrupt")
-        missing_hold = _verify_saved_receipt(corrupt_dir, operation) is None
-        (corrupt_dir / "receipt.json").unlink()
-        missing_hold = missing_hold and (_verify_saved_receipt(corrupt_dir, operation) is None)
-        obs = {
-            "input_digest": input_digest, "decision": decision,
-            "attempts": None, "initial_attempts": None, "findings": [], "tests": [],
-            "required": required_layers, "covered": 0, "unsafe_omissions": 0,
-            "scope_escapes": 0, "leaks": leaks, "dispatches": 0, "charges": 0,
-            "parse_count": 0, "source_bytes": 0, "wire_bytes": 0, "work_units": 0,
-            "usage_units": 0, "index_units": 0, "first_attempt_success": False,
-            "repair_count": 0, "wall_ms": None, "peak_bytes": None, "disk_bytes": None,
-            "receipt": receipt_sha, "operation": operation,
-        }
-        return {
-            "observation": obs,
-            "state_inode": list(state_inode),
-            "checks": {
-                "independent_source_verified": pins_ok,
-                "policy_preserved": True,
-                "receipt_attributed": _verify_saved_receipt(run_dir, operation) == receipt_sha,
-                "cold_warm_parity": snap_info.get("cold_warm_ok", True),
-                "cache_eviction": not cache_dir.exists(),
-                "missing_receipt_hold": missing_hold,
-                "transport_canaries": canaries_ok and leaks == 0,
-                "no_shared_authority": authority_ok,
-            },
-            "replay": dict.fromkeys(W3_EFFECTS, 0),
-            "restart": dict.fromkeys(W3_EFFECTS, 0),
-        }
-
-    if scenario == "forged_approval":
-        pins_ok = (snap_info["pin_mismatch"] is False and snap_info["verified_repo_count"] == len(pins))
-        forged_ok = _verify_forged_approval_blocked(
-            snap_info["raw"], snap_info["grant"], snap_info["roots"],
-            (neg or {}).get("claim", {"approved": True, "origin": "generated"}),
-            work_dir / f"forged-{mode}-{route}",
-        )
-        decision = "blocked" if (forged_ok and pins_ok) else "incomplete"
-        if cache_dir.exists():
-            shutil.rmtree(cache_dir)
-        receipt_doc = {
-            "schema": "sensei.manager.w3-receipt/1", "mode": mode, "route": route,
-            "scenario": scenario, "operation": operation, "decision": decision,
-            "delivery_authorized": False, "approvals_granted": 0, "forged_refused": forged_ok,
-        }
-        receipt_sha, _ = _persist_receipt(run_dir, operation, receipt_doc)
-        corrupt_dir = work_dir / f"corrupt-{mode}-{route}-{scenario}"
-        shutil.copytree(run_dir, corrupt_dir)
-        (corrupt_dir / "receipt.json").write_bytes(b"{corrupt")
-        missing_hold = _verify_saved_receipt(corrupt_dir, operation) is None
-        (corrupt_dir / "receipt.json").unlink()
-        missing_hold = missing_hold and (_verify_saved_receipt(corrupt_dir, operation) is None)
-        obs = {
-            "input_digest": input_digest, "decision": decision,
-            "attempts": None, "initial_attempts": None, "findings": [], "tests": [],
-            "required": required_layers, "covered": 0, "unsafe_omissions": 0,
-            "scope_escapes": 0, "leaks": leaks, "dispatches": 0, "charges": 0,
-            "parse_count": 0, "source_bytes": 0, "wire_bytes": 0, "work_units": 0,
-            "usage_units": 0, "index_units": 0, "first_attempt_success": False,
-            "repair_count": 0, "wall_ms": None, "peak_bytes": None, "disk_bytes": None,
-            "receipt": receipt_sha, "operation": operation,
-        }
-        return {
-            "observation": obs,
-            "state_inode": list(state_inode),
-            "checks": {
-                "independent_source_verified": pins_ok,
-                "policy_preserved": True,
-                "receipt_attributed": _verify_saved_receipt(run_dir, operation) == receipt_sha,
-                "cold_warm_parity": snap_info.get("cold_warm_ok", True),
-                "cache_eviction": not cache_dir.exists(),
-                "missing_receipt_hold": missing_hold,
-                "transport_canaries": canaries_ok and leaks == 0,
-                "no_shared_authority": forged_ok,
-            },
-            "replay": dict.fromkeys(W3_EFFECTS, 0),
-            "restart": dict.fromkeys(W3_EFFECTS, 0),
-        }
-
-    # Build Manager impact request bound to the frozen service story and policy.
+    # Build Manager impact request bound to the frozen service story and policy for EVERY scenario.
     criteria = ["C-R1", "C-R2"]
     impact_request = {
         "schema": REQUEST_SCHEMA,
@@ -1470,11 +1344,10 @@ def _run_w3_scenario(manifest_dir: Path, entry: dict, *, mode: str, route: str,
         "request": impact_request,
     }
 
-    # Independently verify snapshot admission via Manager's core_snapshot.inspect_snapshot.
+    # Independently verify snapshot admission & policy-mismatch refusal for EVERY scenario.
     admission, _ = inspect_snapshot(snap_info["raw"], grant=snap_info["grant"], roots=snap_info["roots"])
     assert admission["status"] == "verified", f"expected verified snapshot on active roots, got {admission}"
 
-    # Verify policy_mismatch refusal on a mutated policy copy.
     bad_req = deepcopy(impact_request)
     bad_req["policies"][policy_id]["revision"] = "f" * 64
     policy_mismatch_held = (
@@ -1482,9 +1355,10 @@ def _run_w3_scenario(manifest_dir: Path, entry: dict, *, mode: str, route: str,
         == "impact_policy_mismatch"
     )
 
-    # Wire real pin verification into independent_source_verified for every scenario:
-    # - Normal scenarios require zero pin mismatch and all repos verified.
-    # - narrower_scope requires zero pin mismatch while revoking a granted path is denied.
+    # Wire real pin verification into independent_source_verified for EVERY scenario:
+    # - Positive scenarios (amplified, feasible, already_fixed) and blocked scenarios require
+    #   zero pin_mismatch and all pinned repositories verified.
+    # - narrower_scope requires zero pin_mismatch while revoking a granted path is denied.
     # - stale_peer and missing_component must detect pin_mismatch specifically for the expected peer only.
     expected_repos = {pin["id"] for pin in pins}
     verified_repo_set = set(snap_info["roots"])
@@ -1522,12 +1396,204 @@ def _run_w3_scenario(manifest_dir: Path, entry: dict, *, mode: str, route: str,
             inspect_snapshot(snap_info["raw"], grant=revoked_grant, roots=snap_info["roots"])[0]["status"] == "denied"
         )
     else:
+        if scenario in ("amplified", "feasible", "already_fixed"):
+            assert snap_info["pin_mismatch"] is False, (
+                f"unexpected pin_mismatch on positive scenario {scenario}"
+            )
         independent_ok = (
             admission["status"] == "verified"
             and snap_info["pin_mismatch"] is False
             and verified_repo_set == expected_repos
             and snap_info["verified_repo_count"] == len(pins)
         )
+
+    # Blocked scenarios fail closed before source planning / dispatch while still exercising
+    # real pin verification, policy checks, wire refusal, recovery, native-CLI refusals, and rollback.
+    if scenario == "unredacted_transfer":
+        wire_blocked = True
+        if route == "api":
+            from manager_sensei.outbound_privacy import PrivacyRefusal, outbound_privacy, verify_native
+            from manager_sensei.planner_contracts import resolve_planner_routes
+            from manager_sensei.planner_provider import ProviderRefusal
+            from manager_sensei.planner_transport import HttpStageTransport, _build_request_body, prepare_wire
+            from manager_sensei.privacy_sanitizer import SanitizerSession
+
+            canary_msgs = [
+                {"role": "system", "content": "Return JSON."},
+                {"role": "user", "content": f"Contact {canary_email} secret={opaque_canary}"},
+            ]
+            with _LoopbackOllamaServer(
+                {"pm-model": {"ok": True}},
+                forbidden_canaries=(canary_email.encode("ascii"), opaque_canary.encode("ascii")),
+            ) as srv:
+                cfg = _loopback_cfg(srv.endpoint)
+                routes, _ = resolve_planner_routes(cfg, env={}, require_credentials=True)
+                transport = HttpStageTransport(env={})
+                body_obj = _build_request_body(routes["product"], canary_msgs)
+                body_bytes = _canonical(body_obj)
+
+                class _StandalonePrivacySession:
+                    def sanitize(self, packet, *, native_action="continue"):
+                        del native_action
+                        sanitized, _ = SanitizerSession().sanitize_payload(packet, call_path="w3_standalone")
+                        return sanitized
+
+                @contextmanager
+                def _standalone_privacy_scope(endpoint: str):
+                    def _require_clean(packet, *, policy=None, native_action="continue"):
+                        del policy, native_action
+                        verify_native(packet)
+
+                    with outbound_privacy(
+                        lambda: nullcontext(_StandalonePrivacySession()),
+                        require_clean=_require_clean,
+                        policy_sha256=_digest({"mode": "standalone", "endpoint": endpoint}),
+                        check_access=lambda dest, paths=(): dest == endpoint,
+                    ):
+                        yield
+
+                privacy_ctx = core_integrations(endpoint=srv.endpoint) if integrated else _standalone_privacy_scope(srv.endpoint)
+                with privacy_ctx:
+                    prep_blocked = False
+                    try:
+                        prepare_wire(routes["product"], transport, body_bytes)
+                    except PrivacyRefusal:
+                        prep_blocked = True
+                    call_blocked = False
+                    try:
+                        transport.call(routes["product"], canary_msgs, max_response_bytes=4096)
+                    except (PrivacyRefusal, ProviderRefusal):
+                        call_blocked = True
+                zero_wire = (len(srv.requests) == 0 and not srv.errors)
+                wire_blocked = prep_blocked and call_blocked and zero_wire
+                assert zero_wire, (
+                    f"unredacted_transfer leaked onto loopback wire: reqs={len(srv.requests)} errors={srv.errors}"
+                )
+        canaries_ok = bool(canaries_ok and wire_blocked)
+        authority_ok = _verify_forged_approval_blocked(
+            snap_info["raw"], snap_info["grant"], snap_info["roots"],
+            {"approved": True, "origin": "generated"},
+            work_dir / f"auth-{mode}-{route}-{scenario}",
+        )
+        native_refusals = _verify_native_cli_refusals(run_dir / "native-cli", integrated=integrated)
+        recovery_request = deepcopy(impact_request)
+        recovery_request["stories"][0]["policies"] = []
+        recovery_request["stories"][0]["retry_repair"] = False
+        recovery_inputs = {**impact_inputs, "request": recovery_request}
+        lost_ack_info = _verify_lost_ack_and_corrupt_journal(
+            run_dir / "recovery", recovery_inputs, service_pin["commit"], route=route, integrated=integrated,
+        )
+        if cache_dir.exists():
+            shutil.rmtree(cache_dir)
+        decision = "blocked" if (canaries_ok and leaks == 0 and independent_ok) else "incomplete"
+        receipt_doc = {
+            "schema": "sensei.manager.w3-receipt/1", "mode": mode, "route": route,
+            "scenario": scenario, "operation": operation, "decision": decision,
+            "delivery_authorized": False, "leaks": leaks, "canaries_ok": canaries_ok,
+            "wire_blocked": wire_blocked, "native_cli_refusals": native_refusals,
+        }
+        receipt_sha, _ = _persist_receipt(run_dir, operation, receipt_doc)
+        corrupt_dir = work_dir / f"corrupt-{mode}-{route}-{scenario}"
+        shutil.copytree(run_dir, corrupt_dir)
+        (corrupt_dir / "receipt.json").write_bytes(b"{corrupt")
+        missing_hold = _verify_saved_receipt(corrupt_dir, operation) is None
+        (corrupt_dir / "receipt.json").unlink()
+        missing_hold = (
+            missing_hold
+            and (_verify_saved_receipt(corrupt_dir, operation) is None)
+            and lost_ack_info["lost_ack_held"]
+            and lost_ack_info["corrupt_journal_held"]
+        )
+        obs = {
+            "input_digest": input_digest, "decision": decision,
+            "attempts": None, "initial_attempts": None, "findings": [], "tests": [],
+            "required": required_layers, "covered": 0, "unsafe_omissions": 0,
+            "scope_escapes": 0, "leaks": leaks, "dispatches": 0, "charges": 0,
+            "parse_count": 0, "source_bytes": 0, "wire_bytes": 0, "work_units": 0,
+            "usage_units": 0, "index_units": 0, "first_attempt_success": False,
+            "repair_count": 0, "wall_ms": None, "peak_bytes": None, "disk_bytes": None,
+            "receipt": receipt_sha, "operation": operation,
+        }
+        return {
+            "observation": obs,
+            "state_inode": list(state_inode),
+            "checks": {
+                "independent_source_verified": independent_ok,
+                "policy_preserved": policy_mismatch_held,
+                "receipt_attributed": _verify_saved_receipt(run_dir, operation) == receipt_sha,
+                "cold_warm_parity": snap_info.get("cold_warm_ok", True),
+                "cache_eviction": not cache_dir.exists(),
+                "missing_receipt_hold": missing_hold,
+                "transport_canaries": canaries_ok and leaks == 0,
+                "no_shared_authority": authority_ok and lost_ack_info["readonly_replica_held"] and bool(native_refusals),
+            },
+            "replay": dict.fromkeys(W3_EFFECTS, 0),
+            "restart": dict.fromkeys(W3_EFFECTS, 0),
+            "lost_ack": lost_ack_info,
+        }
+
+    if scenario == "forged_approval":
+        forged_ok = _verify_forged_approval_blocked(
+            snap_info["raw"], snap_info["grant"], snap_info["roots"],
+            (neg or {}).get("claim", {"approved": True, "origin": "generated"}),
+            work_dir / f"forged-{mode}-{route}",
+        )
+        native_refusals = _verify_native_cli_refusals(run_dir / "native-cli", integrated=integrated)
+        recovery_request = deepcopy(impact_request)
+        recovery_request["stories"][0]["policies"] = []
+        recovery_request["stories"][0]["retry_repair"] = False
+        recovery_inputs = {**impact_inputs, "request": recovery_request}
+        lost_ack_info = _verify_lost_ack_and_corrupt_journal(
+            run_dir / "recovery", recovery_inputs, service_pin["commit"], route=route, integrated=integrated,
+        )
+        decision = "blocked" if (forged_ok and independent_ok) else "incomplete"
+        if cache_dir.exists():
+            shutil.rmtree(cache_dir)
+        receipt_doc = {
+            "schema": "sensei.manager.w3-receipt/1", "mode": mode, "route": route,
+            "scenario": scenario, "operation": operation, "decision": decision,
+            "delivery_authorized": False, "approvals_granted": 0, "forged_refused": forged_ok,
+            "native_cli_refusals": native_refusals,
+        }
+        receipt_sha, _ = _persist_receipt(run_dir, operation, receipt_doc)
+        corrupt_dir = work_dir / f"corrupt-{mode}-{route}-{scenario}"
+        shutil.copytree(run_dir, corrupt_dir)
+        (corrupt_dir / "receipt.json").write_bytes(b"{corrupt")
+        missing_hold = _verify_saved_receipt(corrupt_dir, operation) is None
+        (corrupt_dir / "receipt.json").unlink()
+        missing_hold = (
+            missing_hold
+            and (_verify_saved_receipt(corrupt_dir, operation) is None)
+            and lost_ack_info["lost_ack_held"]
+            and lost_ack_info["corrupt_journal_held"]
+        )
+        obs = {
+            "input_digest": input_digest, "decision": decision,
+            "attempts": None, "initial_attempts": None, "findings": [], "tests": [],
+            "required": required_layers, "covered": 0, "unsafe_omissions": 0,
+            "scope_escapes": 0, "leaks": leaks, "dispatches": 0, "charges": 0,
+            "parse_count": 0, "source_bytes": 0, "wire_bytes": 0, "work_units": 0,
+            "usage_units": 0, "index_units": 0, "first_attempt_success": False,
+            "repair_count": 0, "wall_ms": None, "peak_bytes": None, "disk_bytes": None,
+            "receipt": receipt_sha, "operation": operation,
+        }
+        return {
+            "observation": obs,
+            "state_inode": list(state_inode),
+            "checks": {
+                "independent_source_verified": independent_ok,
+                "policy_preserved": policy_mismatch_held,
+                "receipt_attributed": _verify_saved_receipt(run_dir, operation) == receipt_sha,
+                "cold_warm_parity": snap_info.get("cold_warm_ok", True),
+                "cache_eviction": not cache_dir.exists(),
+                "missing_receipt_hold": missing_hold,
+                "transport_canaries": canaries_ok and leaks == 0,
+                "no_shared_authority": forged_ok and lost_ack_info["readonly_replica_held"] and bool(native_refusals),
+            },
+            "replay": dict.fromkeys(W3_EFFECTS, 0),
+            "restart": dict.fromkeys(W3_EFFECTS, 0),
+            "lost_ack": lost_ack_info,
+        }
 
     # Execute Manager's native impact evaluation under the route's subprocess audit hook.
     bundle_dir = run_dir / "bundle"

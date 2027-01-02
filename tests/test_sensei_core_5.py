@@ -536,20 +536,25 @@ class W3QualificationHarnessTests(NativePlannerFixtureCase):
     def test_loopback_audit_hook_refuses_non_loopback_socket_events(self):
         import qualify_sensei_core_install as q
 
-        # Loopback targets pass cleanly across realistic event shapes.
+        # Loopback targets (including localhost) pass cleanly across realistic event shapes.
         for event in ("socket.connect", "socket.connect_ex", "socket.bind", "socket.sendmsg"):
             q.loopback_only(event, (object(), ("127.0.0.1", 53000)))
             q.loopback_only(event, (object(), ("::1", 53000)))
+            q.loopback_only(event, (object(), ("localhost", 53000)))
         for args in (
             (object(), ("127.0.0.1", 53000)),
+            (object(), ("localhost", 53000)),
             (object(), b"payload", ("127.0.0.1", 53000)),
+            (object(), b"payload", ("localhost", 53000)),
             (object(), b"payload", 0, ("::1", 53000)),
+            (object(), b"payload", 0, ("localhost", 53000)),
         ):
             q.loopback_only("socket.sendto", args)
         q.loopback_only("socket.getaddrinfo", ("127.0.0.1", 53000, 0, 0, 0))
         q.loopback_only("socket.getaddrinfo", ("localhost", 53000, 0, 0, 0))
         q.loopback_only("socket.gethostbyaddr", ("127.0.0.1",))
         q.loopback_only("socket.getnameinfo", (("127.0.0.1", 53000), 0))
+        q.loopback_only("socket.getnameinfo", (("localhost", 53000), 0))
         q.loopback_only("socket.__new__", (object(), 2, 1, 0))
 
         # External addresses, non-tuple addresses, missing/None sendmsg address, and unexpected socket events fail closed.
@@ -560,9 +565,13 @@ class W3QualificationHarnessTests(NativePlannerFixtureCase):
                 q.loopback_only(event, (object(), "/tmp/external.sock"))
             with self.assertRaises(AssertionError):
                 q.loopback_only(event, (object(),))
+            with self.assertRaises(AssertionError):
+                q.loopback_only(event, ())
         with self.assertRaises(AssertionError):
             q.loopback_only("socket.sendmsg", (object(), None))
         for bad_sendto in (
+            (),
+            (object(),),
             (object(), ("8.8.8.8", 53)),
             (object(), b"payload", ("8.8.8.8", 53)),
             (object(), b"payload", 0, ("8.8.8.8", 53)),
@@ -575,7 +584,11 @@ class W3QualificationHarnessTests(NativePlannerFixtureCase):
         with self.assertRaises(AssertionError):
             q.loopback_only("socket.gethostbyname", ("example.invalid",))
         with self.assertRaises(AssertionError):
+            q.loopback_only("socket.gethostbyname", ())
+        with self.assertRaises(AssertionError):
             q.loopback_only("socket.getnameinfo", (("8.8.8.8", 53), 0))
+        with self.assertRaises(AssertionError):
+            q.loopback_only("socket.getnameinfo", ())
         with self.assertRaises(AssertionError):
             q.loopback_only("socket.sethostname", ("external",))
 
@@ -592,6 +605,62 @@ class W3QualificationHarnessTests(NativePlannerFixtureCase):
         self.assertEqual(proof["checks"], {
             "outside_checkout": True, "standalone_without_core": False, "explicit_opt_in": False,
         })
+
+    def test_cli_audit_runners_block_outbound_connections(self):
+        import subprocess
+        import sys
+        import qualify_sensei_core_install as q
+
+        cli_tail = "from manager_sensei import cli\nraise SystemExit(cli.main(sys.argv[1:]))\n"
+        self.assertTrue(q._LOOPBACK_CLI_RUNNER.endswith(cli_tail))
+        self.assertTrue(q._OFFLINE_CLI_RUNNER.endswith(cli_tail))
+
+        loopback_hook = q._LOOPBACK_CLI_RUNNER[:-len(cli_tail)]
+        loopback_probe = loopback_hook + (
+            "import socket\n"
+            "s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+            "try:\n"
+            "    s.bind(('127.0.0.1', 0))\n"
+            "    addr = s.getsockname()\n"
+            "    assert s.sendmsg([b'ok'], [], 0, addr) == 2\n"
+            "    assert s.sendto(b'ok', ('localhost', addr[1])) == 2\n"
+            "    for action in (\n"
+            "        lambda: s.connect(('8.8.8.8', 53)),\n"
+            "        lambda: s.sendto(b'x', ('8.8.8.8', 53)),\n"
+            "        lambda: s.sendmsg([b'x'], [], 0, ('8.8.8.8', 53)),\n"
+            "    ):\n"
+            "        try:\n"
+            "            action()\n"
+            "        except AssertionError:\n"
+            "            pass\n"
+            "        else:\n"
+            "            raise SystemExit('non-loopback socket call was not blocked')\n"
+            "finally:\n"
+            "    s.close()\n"
+        )
+        proc = subprocess.run([sys.executable, "-I", "-B", "-c", loopback_probe],
+                              capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        offline_hook = q._OFFLINE_CLI_RUNNER[:-len(cli_tail)]
+        offline_probe = offline_hook + (
+            "import socket\n"
+            "try:\n"
+            "    socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+            "except AssertionError:\n"
+            "    pass\n"
+            "else:\n"
+            "    raise SystemExit('offline CLI hook allowed socket creation')\n"
+            "try:\n"
+            "    socket.getaddrinfo('127.0.0.1', 80)\n"
+            "except AssertionError:\n"
+            "    pass\n"
+            "else:\n"
+            "    raise SystemExit('offline CLI hook allowed getaddrinfo')\n"
+        )
+        proc2 = subprocess.run([sys.executable, "-I", "-B", "-c", offline_probe],
+                               capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc2.returncode, 0, proc2.stderr)
 
     def test_loopback_audit_hook_empirical_cpython_sendmsg(self):
         import subprocess
