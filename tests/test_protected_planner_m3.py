@@ -698,7 +698,11 @@ class ProtectedPlannerM3Tests(NativePlannerFixtureCase):
                         )
                     self.assertEqual(caught.exception.code, "unsupported_protected_transport")
 
-                # 6. Transport classification distinguishes loopback, live, injected opener, and opaque CLI.
+                # 6. Transport classification distinguishes loopback, live, injected opener, and opaque CLI;
+                #    and verify_wire_dispatch classifies using the caller's actual transport (rejecting subclasses).
+                class CustomHttpSubclass(planner_transport.HttpStageTransport):
+                    pass
+
                 loop_route = ResolvedStageRoute(
                     stage="product", provider="local-ollama", protocol="ollama", model="pm-fixture",
                     endpoint="http://127.0.0.1:11434/api/chat", api_key_env=None, timeout_seconds=5.0, overridden=False,
@@ -716,9 +720,23 @@ class ProtectedPlannerM3Tests(NativePlannerFixtureCase):
                 self.assertEqual(classify_route_transport(loop_route, http_t), "loopback_http_fixture")
                 self.assertEqual(classify_route_transport(live_route, http_t), "live_http_route")
                 self.assertEqual(classify_route_transport(loop_route, OpaqueCustomTransport()), "injected_transport")
+                self.assertEqual(classify_route_transport(loop_route, CustomHttpSubclass(env={})), "injected_transport")
                 self.assertEqual(classify_route_transport(muse_route, cli_t), "unsupported_native_cli")
                 with patch.object(urllib.request, "build_opener", return_value=object()):
                     self.assertEqual(classify_route_transport(loop_route, http_t), "injected_opener")
+
+                priv_sub = OfflinePrivacy("subclass-wire")
+                with protected_planner_scope(
+                    binding_ok,
+                    session_factory=priv_sub.session,
+                    require_clean=priv_sub.require_clean,
+                    capabilities=LocalCapabilities(),
+                    policy=self._offline_policy_sentinel(),
+                ) as sub_scope:
+                    body = canonical({"model": "pm-fixture", "messages": [{"role": "system", "content": "s"}, {"role": "user", "content": "{}"}]})
+                    req_obj = urllib.request.Request(loop_route.endpoint, data=body, method="POST")
+                    with self.assertRaises(UnsentProviderRefusal):
+                        sub_scope.verify_wire_dispatch(loop_route, req_obj, body, transport=CustomHttpSubclass(env={}))
 
             # Zero dispatches, charges, approvals, writes, or scheduler actions across all refused attempts.
             self.assertEqual(obs.deltas, {k: 0 for k in obs.deltas})

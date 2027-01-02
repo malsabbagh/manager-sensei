@@ -624,6 +624,7 @@ class ProtectedPlannerScope:
         req: urllib.request.Request,
         body_bytes: bytes,
         *,
+        transport: StageTransport,
         opener_factory: Any = None,
     ) -> None:
         """Final transport-boundary check immediately before HTTP transmission."""
@@ -632,7 +633,7 @@ class ProtectedPlannerScope:
         matched = next((entry for entry in self.binding.approved_routes if entry.matches_route(route.stage, route)), None)
         if matched is None or req.full_url != matched.destination or req.data != body_bytes:
             raise UnsentProviderRefusal()
-        observed_class = classify_route_transport(route, HttpStageTransport(), opener_factory=opener_factory)
+        observed_class = classify_route_transport(route, transport, opener_factory=opener_factory)
         if observed_class == "injected_opener" and (
             self.binding.require_unpatched_loopback or matched.transport_class != "loopback_http_fixture"
         ):

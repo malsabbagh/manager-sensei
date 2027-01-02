@@ -275,19 +275,24 @@ def _load_core_activation() -> tuple[Any | None, str | None, str | None]:
     """
     try:
         core_pkg = importlib.import_module("sensei_core")
-    except ImportError:
-        return None, "core_absent", None
+    except ModuleNotFoundError as exc:
+        if exc.name == "sensei_core":
+            return None, "core_absent", None
+        return None, "incompatible_build", None
+    except (ImportError, SyntaxError, RuntimeError, ValueError, AttributeError, TypeError, OSError):
+        return None, "incompatible_build", None
 
     core_ver = getattr(core_pkg, "__version__", None)
+    safe_ver = core_ver if isinstance(core_ver, str) else None
     try:
         act_mod = importlib.import_module("sensei_core.activation")
-    except ImportError:
-        return None, "incompatible_build", core_ver if isinstance(core_ver, str) else None
+    except (ImportError, SyntaxError, RuntimeError, ValueError, AttributeError, TypeError, OSError):
+        return None, "incompatible_build", safe_ver
 
     for hook in REQUIRED_ACTIVATION_HOOKS:
         if not callable(getattr(act_mod, hook, None)):
-            return None, "incompatible_build", core_ver if isinstance(core_ver, str) else None
-    return act_mod, None, core_ver if isinstance(core_ver, str) else None
+            return None, "incompatible_build", safe_ver
+    return act_mod, None, safe_ver
 
 
 def resolve_manager_activation(options: ManagerCoreOptions) -> dict[str, Any]:
@@ -319,6 +324,22 @@ def resolve_manager_activation(options: ManagerCoreOptions) -> dict[str, Any]:
             affected_field="route_class",
         )
 
+    # Prevent downgrading an already-enabled admitted job back to standalone BEFORE any standalone fast path.
+    if options.admitted_mode == "enabled" and (
+        options.core_mode == "standalone"
+        or (options.core_mode is None and options.core_profile is None)
+    ):
+        return _build_local_diagnostic(
+            options,
+            requested_mode="standalone",
+            effective_mode="standalone",
+            status="refused",
+            reason_code="admitted_downgrade_forbidden",
+            exit_code=1,
+            remediation="An already-admitted enabled operation cannot be downgraded to standalone; keep its original protection or start a new workflow.",
+            config_origins={"mode": ["admitted_job", "invocation"]},
+        )
+
     # Fast standalone path: ZERO Core import!
     if options.is_unchanged_standalone():
         return _build_local_diagnostic(
@@ -330,19 +351,6 @@ def resolve_manager_activation(options: ManagerCoreOptions) -> dict[str, Any]:
             exit_code=0,
             remediation="Standalone mode active; no Sensei Core integration requested.",
             config_origins={"mode": ["builtin_default"]},
-        )
-
-    # Prevent downgrading an already-enabled admitted job back to standalone even if Core is absent.
-    if options.admitted_mode == "enabled" and options.core_mode == "standalone":
-        return _build_local_diagnostic(
-            options,
-            requested_mode="standalone",
-            effective_mode="standalone",
-            status="refused",
-            reason_code="admitted_downgrade_forbidden",
-            exit_code=1,
-            remediation="An already-admitted enabled operation cannot be downgraded to standalone; keep its original protection or start a new workflow.",
-            config_origins={"mode": ["admitted_job", "invocation"]},
         )
 
     # Try lazy Core import.

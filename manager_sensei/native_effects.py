@@ -146,15 +146,21 @@ def _audit_dispatcher(event: str, args: tuple) -> None:
 
 
 def _tracked_create_connection(*args, **kwargs):
-    for observer in _active_stack():
-        observer._on_socket_connect()
+    if not getattr(_ACTIVE_OBSERVERS, "in_http_open", False):
+        for observer in _active_stack():
+            observer._on_socket_connect(args[0] if args else None)
     return _ORIG_CREATE_CONNECTION(*args, **kwargs)
 
 
 def _tracked_opener_open(self_opener, *args, **kwargs):
     for observer in _active_stack():
         observer._on_http_open()
-    return _ORIG_OPENER_OPEN(self_opener, *args, **kwargs)
+    prev = getattr(_ACTIVE_OBSERVERS, "in_http_open", False)
+    _ACTIVE_OBSERVERS.in_http_open = True
+    try:
+        return _ORIG_OPENER_OPEN(self_opener, *args, **kwargs)
+    finally:
+        _ACTIVE_OBSERVERS.in_http_open = prev
 
 
 def _tracked_suite_run(self_suite, *args, **kwargs):
@@ -313,48 +319,79 @@ def _snapshot_native_ledgers(
                     doc.get("writer_eligibility"),
                 )
             elif name.endswith((".sqlite", ".db")):
-                with closing(sqlite3.connect(f"file:{resolved}?mode=ro", uri=True)) as db:
-                    tables = {
-                        r[0]
-                        for r in db.execute(
-                            "SELECT name FROM sqlite_master WHERE type='table'"
-                        ).fetchall()
-                    }
-                    if "initiative_meta" in tables:
-                        state["scheduler_admissions"] += int(
-                            db.execute("SELECT COUNT(*) FROM initiative_meta").fetchone()[0]
-                        )
-                    if "approval_history" in tables:
-                        state["approvals_records"] += int(
-                            db.execute(
-                                "SELECT COUNT(*) FROM approval_history WHERE status='active'"
-                            ).fetchone()[0]
-                        )
-                    if "handoff" in tables:
-                        state["scheduler_jobs"] += int(
-                            db.execute("SELECT COUNT(*) FROM handoff").fetchone()[0]
-                        )
-                    if "budget_ledger" in tables:
-                        state["budget_ledger_charges"] += int(
-                            db.execute(
-                                "SELECT COUNT(*) FROM budget_ledger "
-                                "WHERE status IN ('reserved', 'consumed', 'charged', 'unknown')"
-                            ).fetchone()[0]
-                        )
-                    if "native_workflow" in tables:
-                        state["scheduler_admissions"] += int(
-                            db.execute("SELECT COUNT(*) FROM native_workflow").fetchone()[0]
-                        )
-                    elif "workflow" in tables:
-                        state["scheduler_admissions"] += int(
-                            db.execute("SELECT COUNT(*) FROM workflow").fetchone()[0]
-                        )
-                    if "task" in tables:
-                        state["scheduler_jobs"] += int(
-                            db.execute(
-                                "SELECT COUNT(*) FROM task WHERE attempts > 0 OR active_operation IS NOT NULL"
-                            ).fetchone()[0]
-                        )
+                is_known_manager_sqlite = (
+                    name == "initiative.sqlite"
+                    or "checkpoints" in item.parts
+                    or name.endswith(".sqlite")
+                )
+                try:
+                    header = resolved.read_bytes()[:16]
+                except OSError:
+                    if is_known_manager_sqlite:
+                        raise
+                    continue
+                if header != b"SQLite format 3\x00":
+                    if is_known_manager_sqlite and name == "initiative.sqlite":
+                        raise ValueError(f"invalid_sqlite:{resolved}")
+                    continue
+                try:
+                    with closing(sqlite3.connect(f"file:{resolved}?mode=ro", uri=True)) as db:
+                        tables = {
+                            r[0]
+                            for r in db.execute(
+                                "SELECT name FROM sqlite_master WHERE type='table'"
+                            ).fetchall()
+                        }
+                        known_tables = {
+                            "initiative_meta",
+                            "approval_history",
+                            "handoff",
+                            "budget_ledger",
+                            "native_workflow",
+                            "workflow",
+                            "task",
+                        }
+                        if not (tables & known_tables):
+                            continue
+                        if "initiative_meta" in tables:
+                            state["scheduler_admissions"] += int(
+                                db.execute("SELECT COUNT(*) FROM initiative_meta").fetchone()[0]
+                            )
+                        if "approval_history" in tables:
+                            state["approvals_records"] += int(
+                                db.execute(
+                                    "SELECT COUNT(*) FROM approval_history WHERE status='active'"
+                                ).fetchone()[0]
+                            )
+                        if "handoff" in tables:
+                            state["scheduler_jobs"] += int(
+                                db.execute("SELECT COUNT(*) FROM handoff").fetchone()[0]
+                            )
+                        if "budget_ledger" in tables:
+                            state["budget_ledger_charges"] += int(
+                                db.execute(
+                                    "SELECT COUNT(*) FROM budget_ledger "
+                                    "WHERE status IN ('reserved', 'consumed', 'charged', 'unknown')"
+                                ).fetchone()[0]
+                            )
+                        if "native_workflow" in tables:
+                            state["scheduler_admissions"] += int(
+                                db.execute("SELECT COUNT(*) FROM native_workflow").fetchone()[0]
+                            )
+                        elif "workflow" in tables:
+                            state["scheduler_admissions"] += int(
+                                db.execute("SELECT COUNT(*) FROM workflow").fetchone()[0]
+                            )
+                        if "task" in tables:
+                            state["scheduler_jobs"] += int(
+                                db.execute(
+                                    "SELECT COUNT(*) FROM task WHERE attempts > 0 OR active_operation IS NOT NULL"
+                                ).fetchone()[0]
+                            )
+                except sqlite3.DatabaseError:
+                    if is_known_manager_sqlite and name == "initiative.sqlite":
+                        raise
+                    continue
     return state
 
 
@@ -415,20 +452,52 @@ class NativeEffectObserver:
         self._before_diag_trees: list[dict[str, tuple[str, int]]] = []
         self._before_ledgers: dict[str, Any] | None = None
         self._before_server_requests: int = 0
+        self._last_popen_cmd: tuple[str, ...] | str | None = None
+        self.channel_breakdown: dict[str, dict[str, int]] = {}
+
+    @staticmethod
+    def _normalize_cmd_key(cmd: Any) -> tuple[str, ...] | str:
+        if isinstance(cmd, (list, tuple)):
+            return tuple(str(part) for part in cmd if part is not None)
+        if isinstance(cmd, (str, bytes)):
+            return os.fsdecode(cmd)
+        return ""
+
+    @staticmethod
+    def _is_inet_address(addr: Any) -> bool:
+        return (
+            isinstance(addr, tuple)
+            and len(addr) >= 2
+            and isinstance(addr[0], str)
+            and isinstance(addr[1], int)
+        )
 
     def _on_audit(self, event: str, args: tuple) -> None:
         if event in ("socket.connect", "socket.connect_ex"):
-            self._audit_counts["socket_connects"] += 1
+            addr = args[1] if len(args) > 1 else None
+            if self._is_inet_address(addr) and not getattr(_ACTIVE_OBSERVERS, "in_http_open", False):
+                self._audit_counts["socket_connects"] += 1
         elif event == "subprocess.Popen":
             cmd = args[1] if len(args) > 1 else args
             if _is_test_runner_command(cmd):
+                self._last_popen_cmd = self._normalize_cmd_key(cmd)
                 self._on_test_entry(detail="subprocess.Popen")
-        elif event in ("os.system", "os.posix_spawn"):
-            if _is_test_runner_command(args):
-                self._on_test_entry(detail=event)
+        elif event == "os.posix_spawn":
+            cmd = args[1] if len(args) > 1 else args
+            key = self._normalize_cmd_key(cmd)
+            if self._last_popen_cmd is not None and key == self._last_popen_cmd:
+                self._last_popen_cmd = None
+                return
+            if _is_test_runner_command(cmd):
+                self._on_test_entry(detail="os.posix_spawn")
+        elif event == "os.system":
+            cmd = args[0] if args else ""
+            if _is_test_runner_command(cmd):
+                self._on_test_entry(detail="os.system")
 
-    def _on_socket_connect(self) -> None:
-        self._audit_counts["socket_connects"] += 1
+    def _on_socket_connect(self, addr: Any = None) -> None:
+        if addr is None or self._is_inet_address(addr):
+            self._audit_counts["socket_connects"] += 1
 
     def _on_http_open(self) -> None:
         self._audit_counts["http_opens"] += 1
@@ -688,15 +757,49 @@ class NativeEffectObserver:
                 after_ledgers["scheduler_jobs"] - self._before_ledgers["scheduler_jobs"],
             )
 
-        network_dispatches = max(
+        transport_dispatches = max(
             server_delta,
             self._audit_counts["http_opens"],
-            self._audit_counts["socket_connects"],
+            self._audit_counts["socket_connects"] if self._native_counts["dispatches"] == 0 and self._audit_counts["http_opens"] == 0 else 0,
         )
+        self.channel_breakdown = {
+            "dispatches": {
+                "native": self._native_counts["dispatches"],
+                "ledger": ledger_dispatch_delta,
+                "transport": transport_dispatches,
+                "reported": self._audit_counts["reported_dispatches"],
+            },
+            "charges": {
+                "native": self._native_counts["charges"],
+                "ledger": ledger_charge_delta,
+            },
+            "tests": {
+                "native": self._native_counts["tests"],
+                "audit": self._audit_counts["test_invocations"],
+            },
+            "approvals": {
+                "native": self._native_counts["approvals"],
+                "ledger": ledger_approval_delta,
+                "reported": self._audit_counts["reported_approvals"],
+            },
+            "writes": {
+                "native": self._native_counts["writes"],
+                "filesystem": fs_writes,
+            },
+            "scheduler_admissions": {
+                "native": self._native_counts["scheduler_admissions"],
+                "ledger": ledger_admission_delta,
+            },
+            "scheduler_jobs": {
+                "native": self._native_counts["scheduler_jobs"],
+                "ledger": ledger_job_delta,
+                "reported": self._audit_counts["reported_scheduler_jobs"],
+            },
+        }
         self.deltas = {
             "dispatches": max(
                 self._native_counts["dispatches"],
-                network_dispatches,
+                transport_dispatches,
                 ledger_dispatch_delta,
                 self._audit_counts["reported_dispatches"],
             ),

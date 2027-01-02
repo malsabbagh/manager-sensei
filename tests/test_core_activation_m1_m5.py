@@ -74,7 +74,12 @@ def _optional_core_src() -> Path | None:
 def _has_installed_core_activation() -> bool:
     import importlib.util
 
-    return importlib.util.find_spec("sensei_core.activation") is not None
+    try:
+        if importlib.util.find_spec("sensei_core") is None:
+            return False
+        return importlib.util.find_spec("sensei_core.activation") is not None
+    except (ImportError, ModuleNotFoundError, ValueError):
+        return False
 
 
 def _run_manager_cli_subprocess(
@@ -269,8 +274,29 @@ class CoreActivationM1AndM5Tests(NativePlannerFixtureCase):
             e1b_doc = json.loads(out_e1b)
             self.assertEqual((e1b_doc["status"], e1b_doc["reason_code"]), ("hold", "incompatible_build"))
             self.assertEqual(e1b_doc["adapter_compatibility"]["adapter_kind"], "same_version_wrong_build")
-            self.assertEqual(e1b_doc["core_version"], "0.1.0")
-            self.assertFalse(e1b_doc["effects_occurred"])
+            # E1c: Crashing same-version Core build (RuntimeError on import of activation) -> incompatible_build, no crash!
+            crash_core_dir = root / "crash_core"
+            crash_pkg = crash_core_dir / "sensei_core"
+            crash_pkg.mkdir(parents=True)
+            (crash_pkg / "__init__.py").write_text('__version__ = "0.1.0"\n', encoding="utf-8")
+            (crash_pkg / "activation.py").write_text('raise RuntimeError("corrupted build")\n', encoding="utf-8")
+            rc_e1c, out_e1c, err_e1c = _run_manager_cli_subprocess(
+                ["--core-explain", "--json", "--core-mode", "enabled"],
+                extra_pythonpath=[str(crash_core_dir)],
+                cwd=root,
+            )
+            self.assertEqual(rc_e1c, 1, err_e1c)
+            e1c_doc = json.loads(out_e1c)
+            self.assertEqual((e1c_doc["status"], e1c_doc["reason_code"]), ("hold", "incompatible_build"))
+            self.assertEqual(e1c_doc["core_version"], "0.1.0")
+            self.assertFalse(e1c_doc["effects_occurred"])
+
+            # RS-79AFF3: admitted_mode='enabled' with omitted core_mode/core_profile MUST refuse downgrade even without Core!
+            doc_omit = resolve_manager_activation(
+                ManagerCoreOptions(workflow="initiative", route_class="api", admitted_mode="enabled")
+            )
+            self.assertEqual((doc_omit["status"], doc_omit["reason_code"], doc_omit["exit_code"]),
+                             ("refused", "admitted_downgrade_forbidden", 1))
 
     def test_s1_p0_p1_e0_e1_e2_r0_full_activation_matrix_and_per_workflow_rollback(self):
         core_src = _optional_core_src()
@@ -510,19 +536,38 @@ class CoreActivationM1AndM5Tests(NativePlannerFixtureCase):
                     self.assertEqual(j_path.read_bytes(), orig_j_bytes)
 
                     # R0: Per-workflow rollback!
-                    # 1. Previously admitted `enabled` draft refuses downgrade to `standalone`!
-                    downgrade_res = resume_manager_run(
+                    # 1. Previously admitted `enabled` draft refuses downgrade to `standalone`
+                    #    whether core_mode is explicitly standalone, omitted, or carries forged admitted_mode!
+                    for bad_opts in (
+                        ManagerCoreOptions(core_mode="standalone", workflow="initiative", route_class="api"),
+                        ManagerCoreOptions(workflow="initiative", route_class="api"),
+                        ManagerCoreOptions(core_mode="standalone", admitted_mode="standalone", workflow="initiative", route_class="api"),
+                    ):
+                        downgrade_res = resume_manager_run(
+                            workspace,
+                            bound["run_namespace"],
+                            planner_config=cfg,
+                            replan_changed_stages=True,
+                            core_options=bad_opts,
+                        )
+                        self.assertEqual(downgrade_res["status"], "held")
+                        self.assertEqual(downgrade_res["result"]["reason_code"], "admitted_downgrade_forbidden")
+                        self.assertEqual(downgrade_res["calls_made"], 0)
+                        # RS-9F769C: held resume with zero unsettled attempts leaves no stale attempt journal!
+                        self.assertFalse((Path(bound["run_dir"]) / "checkpoints" / JOURNAL).exists())
+
+                    # After held downgrade attempt, clean enabled resume still replays with calls_made == 0!
+                    post_hold_replay = resume_manager_run(
                         workspace,
                         bound["run_namespace"],
                         planner_config=cfg,
                         replan_changed_stages=True,
-                        core_options=ManagerCoreOptions(core_mode="standalone", workflow="initiative", route_class="api"),
+                        core_options=enabled_opts,
                     )
-                    self.assertEqual(downgrade_res["status"], "held")
-                    self.assertEqual(downgrade_res["result"]["reason_code"], "admitted_downgrade_forbidden")
-                    self.assertEqual(downgrade_res["calls_made"], 0)
+                    self.assertEqual((post_hold_replay["status"], post_hold_replay["calls_made"]), ("replayed", 0))
 
-                    # 2. If required Core adapter disappears while resuming enabled draft, holds cleanly!
+                    # 2. If required Core adapter disappears while resuming enabled draft, holds cleanly,
+                    #    AND on an unsettled lost-ack workspace preserves planner-attempts.json intact!
                     with patch("manager_sensei.core_activation._load_core_activation", return_value=(None, "core_absent", None)):
                         missing_res = resume_manager_run(
                             workspace,
@@ -531,9 +576,20 @@ class CoreActivationM1AndM5Tests(NativePlannerFixtureCase):
                             replan_changed_stages=True,
                             core_options=enabled_opts,
                         )
+                        missing_lost = resume_manager_run(
+                            ws_lost,
+                            bound_lost["run_namespace"],
+                            planner_config=cfg,
+                            replan_changed_stages=True,
+                            core_options=enabled_opts,
+                        )
                     self.assertEqual(missing_res["status"], "held")
                     self.assertEqual(missing_res["result"]["reason_code"], "core_absent")
                     self.assertEqual(missing_res["calls_made"], 0)
+                    self.assertEqual(missing_lost["status"], "held")
+                    self.assertEqual(missing_lost["result"]["reason_code"], "core_absent")
+                    self.assertTrue(j_path.exists())
+                    self.assertEqual(j_path.read_bytes(), orig_j_bytes)
 
                     # 3. Returning `backlog` workflow (new work) to standalone works cleanly while `initiative` stays enabled!
                     backlog_doc, _, backlog_rc = explain_manager_activation(

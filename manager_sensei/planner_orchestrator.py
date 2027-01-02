@@ -1025,7 +1025,7 @@ def run_model_planner(
             workflow="initiative",
             route_class="api",
         )
-        if prior_activation_mode == "enabled" and opts.admitted_mode is None:
+        if prior_activation_mode == "enabled":
             opts = _dc_replace(opts, admitted_mode="enabled")
         resolved_activation = resolve_manager_activation(opts)
         if resolved_activation["status"] != "ready":

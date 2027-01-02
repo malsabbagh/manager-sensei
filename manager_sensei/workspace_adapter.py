@@ -2663,8 +2663,13 @@ def resume_manager_run(
         if publication is not None:
             _flush_planner_projection(rdir, new_rev)
             journal.finish()
-        elif code == 0:
-            journal.finish()
+        else:
+            has_unsettled = any(
+                isinstance(row, dict) and row.get("state") == "possibly_sent"
+                for row in (journal.doc.get("attempts") or {}).values()
+            )
+            if code == 0 or not has_unsettled:
+                journal.finish()
         if code != 0 or not isinstance(draft_out, dict):
             held_resp = {
                 "mode": "planner_stage",

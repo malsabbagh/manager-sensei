@@ -453,7 +453,13 @@ class HttpStageTransport:
 
         protected = current_protected_scope()
         if protected is not None:
-            protected.verify_wire_dispatch(route, req, body_bytes, opener_factory=urllib.request.build_opener)
+            protected.verify_wire_dispatch(
+                route,
+                req,
+                body_bytes,
+                transport=self,
+                opener_factory=urllib.request.build_opener,
+            )
         ensure_intent(route_sha256, req.data, max_response_bytes, consume=True)
         if provider is not None:
             check_request_identity()
@@ -579,7 +585,12 @@ class HttpStageTransport:
                              if isinstance(completion_details, dict) else None)
         if amount is not None:
             cost = float(amount)
-        reported_cost_str = amount if amount is not None else (decimal_cost(cost) if cost is not None else None)
+        if isinstance(amount, Decimal):
+            reported_cost_str = format(amount, "f")
+        elif isinstance(amount, str):
+            reported_cost_str = amount
+        else:
+            reported_cost_str = decimal_cost(cost) if cost is not None else None
         emit_native_event(
             "provider_charge",
             attempt_id=attempt_key,

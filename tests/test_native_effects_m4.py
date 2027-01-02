@@ -82,6 +82,8 @@ class NativeEffectsM4Tests(NativePlannerFixtureCase):
             diag_dir.mkdir(parents=True)
             raw_attempt = "secret-user-path:/Users/private/attempt-42"
 
+            # RS-11D44D: unrelated non-SQLite .db file in observed dir must NOT disable observer.
+            (biz_dir / "unrelated-cache.db").write_bytes(b"not-a-sqlite-file\x00\x01\x02")
             with observe_native_effects(
                 [biz_dir],
                 diagnostic_exclude=frozenset({diag_dir}),
@@ -90,14 +92,33 @@ class NativeEffectsM4Tests(NativePlannerFixtureCase):
                 # Private diagnostic write must NOT count as a business write.
                 (diag_dir / "trace.log").write_text("diagnostic line\n", encoding="utf-8")
                 emit_native_event("private_diagnostic_write", attempt_id=raw_attempt, detail="private_trace")
+                # RS-316760: Unix domain socket connect is ignored; subprocess.Popen + os.posix_spawn deduped.
+                obs._on_audit("socket.connect", (object(), "/tmp/local-ipc.sock"))
+                obs._on_audit("subprocess.Popen", (sys.executable, [sys.executable, "-m", "unittest"], None, None))
+                obs._on_audit("os.posix_spawn", (sys.executable, [sys.executable, "-m", "unittest"], {}))
 
             self.assertTrue(obs.observer_status["available"])
-            self.assertEqual(obs.deltas, dict.fromkeys(ALL_COUNTERS, 0))
+            self.assertEqual(obs.deltas["dispatches"], 0)
+            self.assertEqual(obs.deltas["writes"], 0)
+            self.assertEqual(obs.deltas["tests"], 1)
             self.assertEqual(obs.private_diagnostics, 1)
             self.assertEqual(obs.record["attempt_sha256"], redact_attempt_id(raw_attempt))
             self.assertNotIn(raw_attempt, canonical(obs.record).decode())
-            verdict = evaluate_effect_verdict(obs.record)
+            verdict = evaluate_effect_verdict(obs.record, expected={"tests": 1})
             self.assertTrue(verdict["clean"], verdict)
+
+            # Clean private-diagnostic-only run passes all-zero verdict.
+            with observe_native_effects(
+                [biz_dir],
+                diagnostic_exclude=frozenset({diag_dir}),
+                attempt_id=raw_attempt,
+            ) as obs_zero:
+                (diag_dir / "trace2.log").write_text("diagnostic line 2\n", encoding="utf-8")
+                emit_native_event("private_diagnostic_write", attempt_id=raw_attempt, detail="private_trace")
+            self.assertTrue(obs_zero.observer_status["available"])
+            self.assertEqual(obs_zero.deltas, dict.fromkeys(ALL_COUNTERS, 0))
+            self.assertEqual(obs_zero.private_diagnostics, 1)
+            self.assertTrue(evaluate_effect_verdict(obs_zero.record)["clean"])
 
     def test_m4_2_positive_controls_every_counter_missing_observer_and_control_isolation(self):
         with TemporaryDirectory() as directory:
@@ -119,7 +140,36 @@ class NativeEffectsM4Tests(NativePlannerFixtureCase):
                     )
                 self.assertEqual(obs_disp.deltas["dispatches"], 1)
                 self.assertEqual(obs_disp.deltas["charges"], 1)
+                self.assertEqual(obs_disp.channel_breakdown["dispatches"]["native"], 1)
                 self.assertFalse(evaluate_effect_verdict(obs_disp.record)["clean"])
+
+            # RS-E62CF7: provider response with reported cost_usd emits billing.cost_basis == "reported".
+            from io import BytesIO
+            from unittest.mock import patch as _patch
+            c_dir = root / "ctrl_reported_cost"
+            c_dir.mkdir()
+            cost_route = ResolvedStageRoute(
+                stage="product", provider="openai-compatible", protocol="openai", model="cost-model",
+                endpoint="http://127.0.0.1:11434/v1/chat/completions", api_key_env=None,
+                timeout_seconds=10.0, overridden=False,
+            )
+            class _CostOpener:
+                def open(self, req, timeout=None):
+                    return BytesIO(canonical({
+                        "model": "cost-model",
+                        "choices": [{"finish_reason": "stop", "message": {"content": '{"ok":true}'}}],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15, "cost_usd": 0.0125},
+                    }))
+            with _patch.object(planner_transport.urllib.request, "build_opener", return_value=_CostOpener()):
+                with observe_native_effects([c_dir], attempt_id="ctrl-cost") as obs_cost:
+                    planner_transport.HttpStageTransport(env={}).call(
+                        cost_route,
+                        [{"role": "system", "content": "sys"}, {"role": "user", "content": "usr"}],
+                        max_response_bytes=8192,
+                    )
+            self.assertEqual(obs_cost.billing["cost_basis"], "reported")
+            self.assertEqual(obs_cost.billing["reported_cost_usd"], "0.0125")
+            self.assertEqual(obs_cost.billing["unknown_cost_events"], 0)
 
             # 3. Tests positive control (in-process unittest.TestSuite.run AND subprocess test runner)
             #    plus negative control proving git read of a test filename is NOT counted as a test entry.
