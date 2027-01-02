@@ -22,7 +22,7 @@ class RehearsalCI(unittest.TestCase):
     def test_automatic_jobs_are_offline_and_cannot_supply_live_checks(self):
         automatic = workflow("ci")
         self.assertEqual(set(automatic["on"]), {"pull_request", "push"})
-        self.assertEqual(set(automatic["jobs"]), {"test", "native-pilot", "stage2-offline", "m2-live-lock"})
+        self.assertEqual(set(automatic["jobs"]), {"test", "native-pilot-shard", "native-pilot", "stage2-offline", "m2-live-lock"})
         self.assertEqual(automatic["jobs"]["test"]["strategy"]["matrix"]["python-version"], ["3.11", "3.14"])
         offline = automatic["jobs"]["stage2-offline"]
         self.assertEqual(offline["name"], "stage2-offline")

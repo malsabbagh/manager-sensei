@@ -1,9 +1,13 @@
 name: CLI controls
 on:
   push:
+    branches: [main]
   pull_request:
 permissions:
   contents: read
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -15,13 +19,17 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
       - name: Test merge-approval readback policy (source only)
-        run: python -I -m unittest discover -s tools -p test_verify_merge_approvals.py -v
+        run: |
+          python -I -m unittest discover -s tools -p test_verify_merge_approvals.py -v
+          python -I -m unittest discover -s tools -p test_run_parallel_unittest.py -v
       - name: Bootstrap controls
         run: |
           python -m pip install .
           python -I -m unittest discover -s tools -p test_rehearsal_ci.py -v
-          python -m unittest discover -s tests -v
+          python tools/run_parallel_unittest.py --suite tests:test*.py:1 --split-methods test_pilot_106 --no-isolated --workers 4
       - name: Build MIT source and wheel distributions
         run: |
           python -m pip install "build>=1.2,<2" "setuptools>=77,<85" wheel
@@ -35,16 +43,20 @@ jobs:
           for mode in standalone fixture; do
             python -I -B "$GITHUB_WORKSPACE/tests/qualify_sensei_core_install.py" "$mode"
           done
-  native-pilot:
-    name: ${{ matrix.control }}
+  native-pilot-shard:
+    name: ${{ matrix.control }} (shard ${{ matrix.shard }}/3)
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {os: ubuntu-latest, control: native-pilot}
-          - {os: macos-15, control: keyed-typed-transfer}
+          - {os: ubuntu-latest, control: native-pilot, shard: 1}
+          - {os: ubuntu-latest, control: native-pilot, shard: 2}
+          - {os: ubuntu-latest, control: native-pilot, shard: 3}
+          - {os: macos-15, control: keyed-typed-transfer, shard: 1}
+          - {os: macos-15, control: keyed-typed-transfer, shard: 2}
+          - {os: macos-15, control: keyed-typed-transfer, shard: 3}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
         with:
@@ -52,6 +64,8 @@ jobs:
       - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
         with:
           python-version: '3.14.6'
+          cache: pip
+          cache-dependency-path: pyproject.toml
       - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
         with:
           repository: malsabbagh/qa-sensei
@@ -133,102 +147,83 @@ jobs:
           python -m pip download --only-binary=:all: --dest "$solo_deps" "$wheels"/manager_sensei-*.whl
           python -m pip --python "$MANAGER_STANDALONE_BIN/python" install --no-index --find-links "$solo_deps" "$wheels"/manager_sensei-*.whl
           python -m pip --python "$MANAGER_STANDALONE_BIN/python" check
-          python -I - "$tests" "$src/qa/tests" <<'PY'
-          import sys
-          import unittest
-
-          # A new test must not hide the loss of an installed catalog check.
-          catalog = {
-              "qualify_catalog.InstalledObservation.test_installed_observe_projection_matches_retained_qa_receipt",
-              "qualify_catalog.InstalledMixedInvoice.test_mixed_invoice_failure_survives_journal_replay",
-              "qualify_catalog.InstalledMixedInvoice.test_invoice_failure_before_timeout",
-              "qualify_catalog.InstalledMixedInvoice.test_invoice_failure_after_timeout",
-              "qualify_catalog.InstalledMixedInvoice.test_expected_invoice_failure_with_timeout_stays_inconclusive",
-              "qualify_catalog.InstalledMixedInvoice.test_qa_result_preserves_the_failed_check_outside_the_cart_task",
-              "qualify_catalog.InstalledMixedInvoice.test_incomplete_invoice_keeps_the_passing_cart_on_replay",
-              "qualify_catalog.InstalledMixedInvoice.test_incomplete_invoice_keeps_the_blocker_outside_the_cart_task",
-              "qualify_catalog.InstalledQAResult.test_full_qa_result_restores_all_69_references",
-              "qualify_catalog.NativeCatalog.test_proposed_records_cannot_authorize_delivery",
-              "qualify_catalog.NativeCatalog.test_schema_alone_does_not_establish_provenance",
-              "qualify_catalog.NativeCatalog.test_unsupported_state_or_ambiguous_bytes_cannot_be_imported",
-              "qualify_catalog.NativeCatalog.test_raw_identity_and_subject_are_not_interchangeable",
-              "qualify_catalog.NativeCatalog.test_frozen_and_settled_are_different_observations",
-              "qualify_catalog.NativeCatalog.test_installed_manager_preserves_code_effects_and_checkpoint_bytes",
-              "qualify_catalog.NativeCatalog.test_installed_qa_verification_and_manager_observation",
-              "qualify_catalog.NativeCatalog.test_published_inventory",
-              "qualify_catalog.NativeCatalog.test_installed_empty_review_requires_complete_coverage",
-              "qualify_catalog.NativeCatalog.test_installed_review_round_trip_preserves_producer_and_obligations",
-          }
-
-          def test_ids(suite):
-              for item in suite:
-                  if isinstance(item, unittest.TestSuite):
-                      yield from test_ids(item)
-                  else:
-                      yield item.id()
-
-          for root, pattern, minimum in (
-              (sys.argv[1], "qualify_review_version.py", 1),
-              (sys.argv[1], "test*.py", 131),
-              (sys.argv[1], "qualify_catalog.py", len(catalog)),
-              (sys.argv[1], "qualify_transfer.py", 6),
-              (sys.argv[1], "qualify_remediation.py", 3),
-              (sys.argv[1], "qualify_ownership.py", 5),
-              (sys.argv[1], "qualify_decision.py", 7),
-              (sys.argv[1], "qualify_submission.py", 9),
-              (sys.argv[1], "qualify_handoff.py", 10),
-              (sys.argv[1], "qualify_admission.py", 11),
-              (sys.argv[1], "qualify_qa_install.py", 11),
-              (sys.argv[1], "qualify_code_install.py", 5),
-              (sys.argv[1], "qualify_keyed_policy.py", 7),
-              (sys.argv[1], "qualify_proposal_admission.py", 9),
-              (sys.argv[1], "qualify_proposal.py", 14),
-              (sys.argv[1], "qualify_review_authority.py", 10),
-              (sys.argv[2], "qualify_manager_bounds.py", 1),
-          ):
-              loader = unittest.TestLoader()
-              suite = loader.discover(root, pattern=pattern)
-              if pattern == "qualify_ownership.py":
-                  replay = "qualify_ownership.InstalledOwnership.test_manager_alone_refuses_new_work_but_replays_submissions"
-                  if replay not in test_ids(suite):
-                      raise SystemExit(f"Missing standalone submission check: {replay}")
-              if pattern == "qualify_review_version.py":
-                  refusal = "qualify_review_version.InstalledReviewVersion.test_review_094_cannot_consume_a_pending_review"
-                  if refusal not in test_ids(suite):
-                      raise SystemExit(f"Missing installed version check: {refusal}")
-              if pattern == "qualify_catalog.py":
-                  if loader.errors:
-                      raise SystemExit("\n".join(loader.errors))
-                  missing = catalog.difference(test_ids(suite))
-                  if missing:
-                      raise SystemExit(f"Missing installed catalog checks: {sorted(missing)}")
-              result = unittest.TextTestRunner(verbosity=2).run(suite)
-              if result.testsRun < minimum or result.skipped or not result.wasSuccessful():
-                  raise SystemExit(f"Missing or unsuccessful installed controls in {pattern}")
-          PY
-          for suffix in '' -typed -keyed; do
-            producer="$MANAGER_PILOT_OUT$suffix"
-            if [[ ! -s "$producer/journal.db" ]]; then
-              echo "Missing required pilot journal at $producer/journal.db" >&2
-              exit 1
-            fi
-            journal="$RUNNER_TEMP/qa-replay$suffix.db"
-            cp "$producer/journal.db" "$journal"
-            mv "$producer" "$producer-offline"
-            if [[ "$suffix" == -keyed ]]; then
-              python -I "$src/qa/tests/qualify_manager.py" --require-keyed "$journal" > "$evidence/qa-replay-keyed.json"
-            else
-              python -I "$src/qa/tests/qualify_manager.py" "$journal" > "$evidence/qa-replay$suffix.json"
-            fi
-            cmp "$journal" "$producer-offline/journal.db"
-            test -s "$evidence/qa-replay$suffix.json"
-          done
-          mv "$RUNNER_TEMP/pilot-installation.json" "$evidence/installation.json"
-          cp "$lock" "$evidence/"
-          cp "$GITHUB_WORKSPACE/examples/protocol-v1/catalog.json" "$evidence/"
-          cp "$GITHUB_WORKSPACE/examples/protocol-v1/projection-lock.json" "$evidence/"
-          printf '%s  %s\n' 62f8dee0bc4ab3c5f0565fc3f855f2ef9930ff7f723892ee9b2325ad369bce24 "$evidence/projection-lock.json" | shasum -a 256 -c -
+          workers="${{ matrix.os == 'macos-15' && 3 || 4 }}"
+          if [[ "${{ matrix.shard }}" == "1" ]]; then
+            python -I "$GITHUB_WORKSPACE/tools/run_parallel_unittest.py" \
+              --workers "$workers" --forbid-skips \
+              --suite "$tests:qualify_review_version.py:1" \
+              --require-test "qualify_review_version.InstalledReviewVersion.test_review_094_cannot_consume_a_pending_review" \
+              --suite "$tests:test_pilot.py:2" \
+              --suite "$tests:qualify_transfer.py:6" \
+              --suite "$tests:qualify_keyed_policy.py:7" \
+              --suite "$tests:qualify_ownership.py:5" \
+              --require-test "qualify_ownership.InstalledOwnership.test_manager_alone_refuses_new_work_but_replays_submissions" \
+              --suite "$tests:qualify_code_install.py:5" \
+              --suite "$tests:qualify_qa_install.py:11" \
+              --suite "$src/qa/tests:qualify_manager_bounds.py:1"
+            for suffix in '' -typed -keyed; do
+              producer="$MANAGER_PILOT_OUT$suffix"
+              if [[ ! -s "$producer/journal.db" ]]; then
+                echo "Missing required pilot journal at $producer/journal.db" >&2
+                exit 1
+              fi
+              journal="$RUNNER_TEMP/qa-replay$suffix.db"
+              cp "$producer/journal.db" "$journal"
+              mv "$producer" "$producer-offline"
+              if [[ "$suffix" == -keyed ]]; then
+                python -I "$src/qa/tests/qualify_manager.py" --require-keyed "$journal" > "$evidence/qa-replay-keyed.json"
+              else
+                python -I "$src/qa/tests/qualify_manager.py" "$journal" > "$evidence/qa-replay$suffix.json"
+              fi
+              cmp "$journal" "$producer-offline/journal.db"
+              test -s "$evidence/qa-replay$suffix.json"
+            done
+            mv "$RUNNER_TEMP/pilot-installation.json" "$evidence/installation.json"
+            cp "$lock" "$evidence/"
+            cp "$GITHUB_WORKSPACE/examples/protocol-v1/catalog.json" "$evidence/"
+            cp "$GITHUB_WORKSPACE/examples/protocol-v1/projection-lock.json" "$evidence/"
+            printf '%s  %s\n' 62f8dee0bc4ab3c5f0565fc3f855f2ef9930ff7f723892ee9b2325ad369bce24 "$evidence/projection-lock.json" | shasum -a 256 -c -
+          elif [[ "${{ matrix.shard }}" == "2" ]]; then
+            python -I "$GITHUB_WORKSPACE/tools/run_parallel_unittest.py" \
+              --workers "$workers" --forbid-skips \
+              --suite "$tests:test*.py:129" \
+              --exclude test_pilot \
+              --split-methods test_pilot_106
+          else
+            python -I "$GITHUB_WORKSPACE/tools/run_parallel_unittest.py" \
+              --workers "$workers" --forbid-skips \
+              --suite "$tests:qualify_proposal.py:14" \
+              --split-methods qualify_proposal \
+              --suite "$tests:qualify_review_authority.py:10" \
+              --suite "$tests:qualify_decision.py:7" \
+              --suite "$tests:qualify_catalog.py:19" \
+              --require-test "qualify_catalog.InstalledObservation.test_installed_observe_projection_matches_retained_qa_receipt" \
+              --require-test "qualify_catalog.InstalledMixedInvoice.test_mixed_invoice_failure_survives_journal_replay" \
+              --require-test "qualify_catalog.InstalledMixedInvoice.test_invoice_failure_before_timeout" \
+              --require-test "qualify_catalog.InstalledMixedInvoice.test_invoice_failure_after_timeout" \
+              --require-test "qualify_catalog.InstalledMixedInvoice.test_expected_invoice_failure_with_timeout_stays_inconclusive" \
+              --require-test "qualify_catalog.InstalledMixedInvoice.test_qa_result_preserves_the_failed_check_outside_the_cart_task" \
+              --require-test "qualify_catalog.InstalledMixedInvoice.test_incomplete_invoice_keeps_the_passing_cart_on_replay" \
+              --require-test "qualify_catalog.InstalledMixedInvoice.test_incomplete_invoice_keeps_the_blocker_outside_the_cart_task" \
+              --require-test "qualify_catalog.InstalledQAResult.test_full_qa_result_restores_all_69_references" \
+              --require-test "qualify_catalog.NativeCatalog.test_proposed_records_cannot_authorize_delivery" \
+              --require-test "qualify_catalog.NativeCatalog.test_schema_alone_does_not_establish_provenance" \
+              --require-test "qualify_catalog.NativeCatalog.test_unsupported_state_or_ambiguous_bytes_cannot_be_imported" \
+              --require-test "qualify_catalog.NativeCatalog.test_raw_identity_and_subject_are_not_interchangeable" \
+              --require-test "qualify_catalog.NativeCatalog.test_frozen_and_settled_are_different_observations" \
+              --require-test "qualify_catalog.NativeCatalog.test_installed_manager_preserves_code_effects_and_checkpoint_bytes" \
+              --require-test "qualify_catalog.NativeCatalog.test_installed_qa_verification_and_manager_observation" \
+              --require-test "qualify_catalog.NativeCatalog.test_published_inventory" \
+              --require-test "qualify_catalog.NativeCatalog.test_installed_empty_review_requires_complete_coverage" \
+              --require-test "qualify_catalog.NativeCatalog.test_installed_review_round_trip_preserves_producer_and_obligations" \
+              --suite "$tests:qualify_proposal_admission.py:9" \
+              --suite "$tests:qualify_handoff.py:10" \
+              --suite "$tests:qualify_admission.py:11" \
+              --suite "$tests:qualify_submission.py:9" \
+              --suite "$tests:qualify_remediation.py:3"
+          fi
       - name: Reject private imports and run each wheel without its peers
+        if: matrix.shard == 1
         env:
           SENSEI_QUALIFICATION_WHEELS: ${{ runner.temp }}/qualification-wheels
           QA_SENSEI_FIXTURE_SOURCE: ${{ github.workspace }}/component-src/qa
@@ -238,10 +233,28 @@ jobs:
           cd "$RUNNER_TEMP"
           python -I "$GITHUB_WORKSPACE/tests/qualify_independence.py"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: matrix.shard == 1
         with:
           name: shared-review-qualification-${{ matrix.os }}
           path: ${{ runner.temp }}/shared-review-evidence/
           if-no-files-found: error
+
+  native-pilot:
+    name: ${{ matrix.control }}
+    needs: [native-pilot-shard]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {control: native-pilot}
+          - {control: keyed-typed-transfer}
+    steps:
+      - name: Require all shards to succeed
+        env:
+          SHARD_RESULT: ${{ needs.native-pilot-shard.result }}
+        run: test "$SHARD_RESULT" = success
 
   stage2-offline:
     name: stage2-offline
