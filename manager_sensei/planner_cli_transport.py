@@ -22,7 +22,8 @@ from .planner_cli_profile import (
     native_input, parse_codex_version, require_native_model_id,
 )
 from .planner_contracts import ResolvedStageRoute
-from .planner_provider import UnsentProviderRefusal, current_provider, ensure_intent
+from .native_effects import emit_native_event
+from .planner_provider import UnsentProviderRefusal, _intent as _active_provider_intent, current_provider, ensure_intent
 from .planner_gemini_cli import gemini_home_files, gemini_reply, prepare_gemini_home
 from .planner_transport import (
     HttpStageTransport, TransportResponse, _DeadlineBeforeSend, _credential_in_reply,
@@ -397,6 +398,18 @@ class PlannerStageTransport:
 
                 verify["verify"] = before_spawn
             capture = _run(argv, cwd=cwd, env=env, payload=payload, deadline=deadline, cap=cap, **verify)
+        active_intent = _active_provider_intent.get()
+        attempt_key = active_intent.key if active_intent is not None else sha256(payload).hexdigest()
+        emit_native_event("provider_dispatch", attempt_id=attempt_key, stage=route.stage, detail="cli:gemini-cli")
+        emit_native_event(
+            "provider_charge",
+            attempt_id=attempt_key,
+            stage=route.stage,
+            dedupe_key=attempt_key,
+            cost_basis="unknown",
+            settled=not bool(capture.failure or capture.status),
+            detail="cli:gemini-cli",
+        )
         result = _native_result(capture)
         if capture.failure or capture.status:
             return result

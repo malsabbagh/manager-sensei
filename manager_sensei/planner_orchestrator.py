@@ -78,6 +78,7 @@ from .planner_stages import (
 from .planner_cli_transport import PlannerStageTransport
 from .planner_transport import StageTransport
 from .outbound_privacy import PRIVACY_REFUSAL, current_privacy, require_export_clean, require_saved_privacy
+from .protected_planner import current_protected_scope, verify_protected_export
 from .planner_evidence import EVIDENCE_REFUSAL, EvidenceRefusal, current_evidence, restore_evidence
 from .planner_provider import PROVIDER_REFUSAL, ProviderRefusal, current_provider, require_saved_provider, route_request
 from .privacy_sanitizer import SanitizerSession
@@ -1007,6 +1008,9 @@ def run_model_planner(
     impact_input: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Run the validated persona planning workflow with repair, clarification holds, selective replan, and zero-call replay."""
+    protected = current_protected_scope()
+    if protected is not None:
+        protected.verify_request_identity(request)
     scoped = current_evidence()
     if scoped is not None and (impact_input is not None or current_privacy() is None):
         raise EvidenceRefusal()
@@ -1033,12 +1037,15 @@ def run_model_planner(
         from .planner_impact import validate_native_delivery, validate_native_scope
 
         if impact["status"] != "ready":
-            return {
+            hold_out = {
                 "valid": False, "plan": None, "impact": impact,
                 "receipt": {"schema": PLANNER_RUN_RECEIPT_SCHEMA, "status": "impact_hold",
                             "calls_made": 0, "delivery_authorized": False},
                 "diagnostics": [],
-            }, 3
+            }
+            if protected is not None:
+                verify_protected_export(hold_out["receipt"], destination="manager:planner-receipt")
+            return hold_out, 3
         norm_with_impact = _normalize_request(request, model_plan=True)
         validate_native_scope(impact, norm_with_impact)
         norm_with_impact["selected_story_scopes"] = [
@@ -1074,6 +1081,10 @@ def run_model_planner(
     routes = workflow.routes_map()
     budget = workflow.budget
     privacy = current_privacy()
+    active_transport: StageTransport = PlannerStageTransport(env=env) if transport is None else transport
+    if protected is not None:
+        for st in workflow.stages:
+            protected.verify_route_for_stage(st.stage_id, st.route, active_transport)
     if provider is not None:
         for route in routes.values():
             if route.cli_profile is not None and (route.provider != "gemini-cli"
@@ -1137,7 +1148,6 @@ def run_model_planner(
         norm["oracle_sha256"] = sha({"oracle": norm.get("oracle_ref") or "initiative"})
 
     sanitizer = privacy.native if privacy is not None else SanitizerSession()
-    active_transport: StageTransport = PlannerStageTransport(env=env) if transport is None else transport
     advice_stage_ids = tuple(st.stage_id for st in workflow.stages if st.kind == ADVICE_KIND)
     stage_decisions, untargeted_clarifications, has_clarifications = _prepare_stage_clarifications(
         clarifications, prior_draft, extra_stages=advice_stage_ids
@@ -1320,6 +1330,16 @@ def run_model_planner(
             receipt["recipe_id"] = workflow.recipe_id
             receipt["overlay_sha256"] = workflow.overlay_sha256
             receipt["ordered_stages"] = list(workflow.stage_ids)
+        interview_doc = {
+            "stage": stage,
+            "source_requirement_sha256": src_sha,
+            "questions": questions,
+            "next_action": "Supply owner answers via --clarifications and re-run to continue from the affected stage.",
+        }
+        if protected is not None:
+            verify_protected_export(draft, destination="manager:planner-draft")
+            verify_protected_export(receipt, destination="manager:planner-receipt")
+            verify_protected_export(interview_doc, destination="manager:planner-interview")
         return {
             "valid": False,
             "plan": None,
@@ -1327,12 +1347,7 @@ def run_model_planner(
             "revision_digest": None,
             "draft": draft,
             "receipt": receipt,
-            "interview": {
-                "stage": stage,
-                "source_requirement_sha256": src_sha,
-                "questions": questions,
-                "next_action": "Supply owner answers via --clarifications and re-run to continue from the affected stage.",
-            },
+            "interview": interview_doc,
             "diagnostics": diagnostics,
         }, 3
 
@@ -1811,6 +1826,9 @@ def run_model_planner(
                     overlay_sha256=workflow.overlay_sha256,
                     ordered_stages=list(workflow.stage_ids),
                 )
+        if protected is not None:
+            verify_protected_export(draft, destination="manager:planner-draft")
+            verify_protected_export(receipt, destination="manager:planner-receipt")
         return {
             "valid": False,
             "plan": None,
@@ -1910,6 +1928,11 @@ def run_model_planner(
         receipt["recipe_id"] = workflow.recipe_id
         receipt["overlay_sha256"] = workflow.overlay_sha256
         receipt["ordered_stages"] = list(workflow.stage_ids)
+    if protected is not None:
+        if valid:
+            verify_protected_export(plan, destination="manager:planner-plan")
+        verify_protected_export(draft, destination="manager:planner-draft")
+        verify_protected_export(receipt, destination="manager:planner-receipt")
     return {
         "valid": valid,
         "plan": plan if valid else None,

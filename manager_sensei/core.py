@@ -513,7 +513,17 @@ class Journal:
             for task in plan["tasks"]:
                 self.db.execute("INSERT INTO task VALUES(?, 'proposed', 0, NULL, NULL)", (task["task_id"],))
             return {"workflow_id": plan["workflow_id"], "behavior_digest": behavior_digest(plan)}
-        return self._mutate(operation_id, {"kind": "native_init.v1" if native else "init", "plan": plan}, expected_revision, action)
+        created = False
+        def tracked_action():
+            nonlocal created
+            res = action()
+            created = True
+            return res
+        result = self._mutate(operation_id, {"kind": "native_init.v1" if native else "init", "plan": plan}, expected_revision, tracked_action)
+        if created:
+            from .native_effects import emit_native_event
+            emit_native_event("scheduler_admission", attempt_id=operation_id, stage="workflow:init", detail="workflow_v1_init")
+        return result
 
     def _rows(self):
         return {row["id"]: dict(row) for row in self.db.execute("SELECT * FROM task")}
@@ -821,8 +831,17 @@ class Journal:
                 "dispatch": "not_performed", "next_action": "operator_invokes_existing_component_once_then_records_receipt"}
 
     def claim(self, task_id, operation_id, expected_revision):
-        return self._mutate(operation_id, {"kind": "claim", "task_id": task_id}, expected_revision,
-                            lambda: self._reserve(task_id, operation_id, native=False))
+        claimed = False
+        def tracked_claim():
+            nonlocal claimed
+            res = self._reserve(task_id, operation_id, native=False)
+            claimed = True
+            return res
+        result = self._mutate(operation_id, {"kind": "claim", "task_id": task_id}, expected_revision, tracked_claim)
+        if claimed:
+            from .native_effects import emit_native_event
+            emit_native_event("scheduler_job_created", attempt_id=f"{operation_id}:{task_id}", stage="workflow:claim", detail="workflow_v1_claim")
+        return result
 
     def _prepare_intent(self, task_id, operation_id, settings, prepare):
         pin = settings.get("admission") if type(settings) is dict else None

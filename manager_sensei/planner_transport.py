@@ -52,9 +52,10 @@ from .planner_contracts import (
 from .planner_methods import method_omission_references
 from .planner_evidence import current_evidence
 from .planner_provider import (
-    ProviderRefusal, UnsentProviderRefusal, bind_intent, current_provider, decimal_cost, ensure_intent,
-    route_request, usage_record,
+    ProviderRefusal, UnsentProviderRefusal, _intent as _active_provider_intent, bind_intent, current_provider,
+    decimal_cost, ensure_intent, route_request, usage_record,
 )
+from .native_effects import emit_native_event
 from .privacy_sanitizer import SanitizerSession
 
 _JSON_FENCE_RE = re.compile(r"^```(?:json)?\s*\n([\s\S]*?)\n```\s*$", re.IGNORECASE)
@@ -271,7 +272,10 @@ def evidence_paths(envelope: dict[str, Any]) -> tuple[str, ...]:
     if current_privacy() is None:
         return ()
     payload = envelope.get("payload", {})
-    if type(payload) is not dict or "attachments" in payload:
+    if (
+        type(payload) is not dict
+        or any(key in payload for key in ("attachments", "tools", "tool_choice", "tool_calls", "functions", "function_call"))
+    ):
         raise PrivacyRefusal()
     pinned = payload.get("pinned_evidence", [])
     if type(pinned) is not list or any(
@@ -445,6 +449,11 @@ class HttpStageTransport:
             wait = min(route.timeout_seconds, deadline - time.monotonic())
             if wait <= 0:
                 raise _DeadlineBeforeSend()
+        from .protected_planner import current_protected_scope
+
+        protected = current_protected_scope()
+        if protected is not None:
+            protected.verify_wire_dispatch(route, req, body_bytes, opener_factory=urllib.request.build_opener)
         ensure_intent(route_sha256, req.data, max_response_bytes, consume=True)
         if provider is not None:
             check_request_identity()
@@ -452,6 +461,14 @@ class HttpStageTransport:
             if wait <= 0:
                 raise _DeadlineBeforeSend()
         require_active_privacy(privacy)
+        active_intent = _active_provider_intent.get()
+        attempt_key = active_intent.key if active_intent is not None else hashlib.sha256(req.data).hexdigest()
+        emit_native_event(
+            "provider_dispatch",
+            attempt_id=attempt_key,
+            stage=route.stage,
+            detail=f"http:{route.provider}",
+        )
         try:
             with opener.open(req, timeout=wait) as resp:
                 while len(buffer) <= max_response_bytes:
@@ -465,12 +482,30 @@ class HttpStageTransport:
                 remaining_body = getattr(resp, "length", None)
         except urllib.error.HTTPError as exc:
             exc.close()
+            emit_native_event(
+                "provider_charge",
+                attempt_id=attempt_key,
+                stage=route.stage,
+                dedupe_key=attempt_key,
+                cost_basis="unknown",
+                settled=False,
+                detail=f"http_error:{exc.code}",
+            )
             raise Refusal(
                 "provider_http_error",
                 f"Provider {route.provider!r} returned HTTP {exc.code} for stage {route.stage!r}.",
                 3,
             ) from exc
         except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
+            emit_native_event(
+                "provider_charge",
+                attempt_id=attempt_key,
+                stage=route.stage,
+                dedupe_key=attempt_key,
+                cost_basis="unknown",
+                settled=False,
+                detail=f"transport_error:{type(exc).__name__}",
+            )
             if isinstance(exc, http.client.IncompleteRead):
                 buffer.extend(exc.partial[:max_response_bytes + 1 - len(buffer)])
             if buffer:
@@ -484,14 +519,20 @@ class HttpStageTransport:
 
         digest = hashlib.sha256(raw).hexdigest()
         if len(raw) > max_response_bytes:
+            emit_native_event("provider_charge", attempt_id=attempt_key, stage=route.stage,
+                              dedupe_key=attempt_key, cost_basis="unknown", settled=False, detail="response_byte_limit")
             return TransportResponse("", len(raw), finish_reason="response_byte_limit", response_sha256=digest)
         if isinstance(remaining_body, int) and remaining_body > 0:
+            emit_native_event("provider_charge", attempt_id=attempt_key, stage=route.stage,
+                              dedupe_key=attempt_key, cost_basis="unknown", settled=False, detail="incomplete_http_body")
             return TransportResponse("", len(raw), finish_reason="incomplete_http_body", response_sha256=digest)
         try:
             parsed = json.loads(raw.decode("utf-8"), parse_float=Decimal if provider is not None else float)
         except (ValueError, UnicodeError, RecursionError):
             parsed = None
         if not isinstance(parsed, dict):
+            emit_native_event("provider_charge", attempt_id=attempt_key, stage=route.stage,
+                              dedupe_key=attempt_key, cost_basis="unknown", settled=False, detail="invalid_envelope")
             return TransportResponse("", len(raw), finish_reason="invalid_envelope", response_sha256=digest)
         observed_model = parsed.get("model") if isinstance(parsed.get("model"), str) else None
         cached = reasoning = amount = None
@@ -501,6 +542,8 @@ class HttpStageTransport:
             if "done" in parsed and parsed["done"] is not True:
                 finish = "incomplete"
             msg = parsed.get("message")
+            if isinstance(msg, dict) and (msg.get("tool_calls") or msg.get("function_call")):
+                finish = "tool_calls"
             content = msg.get("content") if isinstance(msg, dict) else None
             p_tok = _extract_int_or_none(parsed.get("prompt_eval_count"))
             c_tok = _extract_int_or_none(parsed.get("eval_count"))
@@ -514,6 +557,8 @@ class HttpStageTransport:
             first = choices[0] if isinstance(choices, list) and choices else None
             finish = _finish_reason(first, "finish_reason") if isinstance(first, dict) else "missing_choice"
             msg = first.get("message") if isinstance(first, dict) else None
+            if isinstance(msg, dict) and (msg.get("tool_calls") or msg.get("function_call")):
+                finish = "tool_calls"
             content = msg.get("content") if isinstance(msg, dict) else None
             usage = parsed.get("usage") if isinstance(parsed.get("usage"), dict) else {}
             p_tok = _extract_int_or_none(usage.get("prompt_tokens"))
@@ -534,6 +579,17 @@ class HttpStageTransport:
                              if isinstance(completion_details, dict) else None)
         if amount is not None:
             cost = float(amount)
+        reported_cost_str = amount if amount is not None else (decimal_cost(cost) if cost is not None else None)
+        emit_native_event(
+            "provider_charge",
+            attempt_id=attempt_key,
+            stage=route.stage,
+            dedupe_key=attempt_key,
+            cost_basis="reported" if reported_cost_str is not None else "unknown",
+            reported_cost_usd=reported_cost_str,
+            settled=True,
+            detail=f"http:{route.provider}",
+        )
 
         if privacy is not None and api_key and (api_key in (observed_model or "")
                                                 or isinstance(content, str)

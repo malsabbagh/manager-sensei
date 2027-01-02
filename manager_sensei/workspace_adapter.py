@@ -30,6 +30,7 @@ from .journal_evolution import (
     import_journal_archive,
 )
 from .outbound_privacy import PrivacyRefusal, current_privacy, require_export_clean, require_saved_privacy
+from .protected_planner import current_protected_scope
 from .planner_evidence import EvidenceRefusal, current_evidence, restore_evidence
 from .planner_orchestrator import PLANNER_DRAFT_SCHEMA, run_model_planner
 from .planner_provider import require_saved_provider
@@ -2678,7 +2679,7 @@ def resume_manager_run(
                 held_resp["overlay_sha256"] = actual_overlay_sha
             return held_resp
         if synced is None:
-            if current_evidence() is not None and not executed_stages and new_rev == old_rev:
+            if (current_evidence() is not None or current_protected_scope() is not None) and not executed_stages and new_rev == old_rev:
                 if current_privacy() is not None:
                     for path in sorted(ckpt_dir.glob("*.checkpoint.json")):
                         require_export_clean(_read_json(path), destination="manager:workspace-export")
