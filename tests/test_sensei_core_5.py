@@ -448,3 +448,282 @@ class WorkspaceEvidenceTests(NativePlannerFixtureCase):
                     load_snapshot.assert_called_once_with()
                     route.assert_not_called()
                     provider.assert_not_called()
+
+
+class W3QualificationHarnessTests(NativePlannerFixtureCase):
+    def test_ast_retry_observer_reads_verified_source_without_hardcoding(self):
+        import qualify_sensei_core_install as q
+        from manager_sensei.architecture import valid_retry_observation
+
+        with_backoff = (
+            b"import random, time\n"
+            b"ATTEMPT_LIMIT = 3\n"
+            b"def gateway_invoke():\n"
+            b"    for _ in range(ATTEMPT_LIMIT):\n"
+            b"        try:\n"
+            b"            return call()\n"
+            b"        except TimeoutError:\n"
+            b"            time.sleep(random.uniform(0.001, 0.002))\n"
+        )
+        obs = q.observe_retry_from_source(with_backoff, "gateway_invoke")
+        self.assertEqual(obs, {"attempts": 3, "backoff": True, "jitter": True})
+        self.assertTrue(valid_retry_observation(obs))
+
+        no_delay = b"def svc():\n    for _ in range(4):\n        return call()\n"
+        self.assertEqual(q.observe_retry_from_source(no_delay, "svc"),
+                         {"attempts": 4, "backoff": False, "jitter": False})
+
+        passthrough = b"def gateway_invoke():\n    return service_invoke()\n"
+        self.assertEqual(q.observe_retry_from_source(passthrough, "gateway_invoke"),
+                         {"attempts": 1, "backoff": None, "jitter": None})
+
+        stale_two = (
+            b"import random, time\nATTEMPT_LIMIT = 2\n"
+            b"def gateway_invoke():\n    for _ in range(ATTEMPT_LIMIT):\n"
+            b"        time.sleep(random.random())\n"
+        )
+        self.assertEqual(q.observe_retry_from_source(stale_two, "gateway_invoke"),
+                         {"attempts": 2, "backoff": True, "jitter": True})
+
+        dynamic = b"def gateway_invoke():\n    for _ in range(get_limit()):\n        pass\n"
+        self.assertIsNone(q.observe_retry_from_source(dynamic, "gateway_invoke"))
+        self.assertIsNone(q.observe_retry_from_source(passthrough, "missing_entry"))
+        self.assertIsNone(q.observe_retry_from_source(b"def broken(:\n", "broken"))
+
+    def test_w3_proof_and_measured_comparison_schema(self):
+        import qualify_sensei_core_install as q
+
+        builds = {
+            "manager-sensei": {"revision": "a" * 40, "version": "0.1.0a1", "sha256": "1" * 64},
+            "sensei-core": {"revision": "b" * 40, "version": "0.1.0", "sha256": "2" * 64},
+        }
+        projection = {"snapshot_digest": "3" * 64, "extractions": 1, "readers": {"manager-sensei": "verified"},
+                      "evidence": "installed_offline"}
+        sample_row = {"product": "manager-sensei", "route": "offline", "scenario": "feasible"}
+        proof = q._build_proof(
+            builds=builds, projection=projection, rows=[sample_row],
+            checks={"outside_checkout": True, "standalone_without_core": True, "explicit_opt_in": True},
+            unsupported_routes=["native_cli"],
+        )
+        self.assertEqual(set(proof), {
+            "schema", "product", "qualification", "build", "core_build", "projection",
+            "evidence", "checks", "rows", "unsupported_routes",
+        })
+        self.assertEqual((proof["schema"], proof["product"], proof["qualification"], proof["evidence"]),
+                         ("sensei.integration-proof/1", "manager-sensei", 174, "installed_offline"))
+        self.assertEqual(proof["unsupported_routes"], ["native_cli"])
+        self.assertEqual(proof["rows"], [q._digest(sample_row)])
+
+        # Validate an actual constructed observation dict, checks dict, and effects dict against the closed schemas.
+        obs = {
+            "input_digest": "a" * 64, "decision": "feasible", "attempts": 3, "initial_attempts": 9,
+            "findings": [], "tests": [], "required": 3, "covered": 3, "unsafe_omissions": 0,
+            "scope_escapes": 0, "leaks": 0, "dispatches": 3, "charges": 3, "parse_count": 3,
+            "source_bytes": 500, "wire_bytes": 1000, "work_units": 3, "usage_units": 210,
+            "index_units": 0, "first_attempt_success": True, "repair_count": 0,
+            "wall_ms": None, "peak_bytes": None, "disk_bytes": None,
+            "receipt": "b" * 64, "operation": "c" * 64,
+        }
+        self.assertEqual(set(obs), set(q.W3_MODE_FIELDS))
+        self.assertEqual(set(proof["checks"]), set(q.W3_INSTALL_CHECKS))
+        self.assertEqual(set(dict.fromkeys(q.W3_EFFECTS, 0)), {"dispatches", "charges", "tests", "approvals", "writes"})
+
+        before = {**obs, "parse_count": 7, "work_units": 14, "index_units": 7}
+        better, regressions = q._check_measured_comparison(before, obs)
+        self.assertEqual(regressions, [])
+        self.assertEqual(set(better), {"parse_count", "work_units", "total_cost_units"})
+
+    def test_loopback_audit_hook_refuses_non_loopback_socket_events(self):
+        import qualify_sensei_core_install as q
+
+        # Loopback targets (including localhost) pass cleanly across realistic event shapes.
+        for event in ("socket.connect", "socket.connect_ex", "socket.bind", "socket.sendmsg"):
+            q.loopback_only(event, (object(), ("127.0.0.1", 53000)))
+            q.loopback_only(event, (object(), ("::1", 53000)))
+            q.loopback_only(event, (object(), ("localhost", 53000)))
+        for args in (
+            (object(), ("127.0.0.1", 53000)),
+            (object(), ("localhost", 53000)),
+            (object(), b"payload", ("127.0.0.1", 53000)),
+            (object(), b"payload", ("localhost", 53000)),
+            (object(), b"payload", 0, ("::1", 53000)),
+            (object(), b"payload", 0, ("localhost", 53000)),
+        ):
+            q.loopback_only("socket.sendto", args)
+        q.loopback_only("socket.getaddrinfo", ("127.0.0.1", 53000, 0, 0, 0))
+        q.loopback_only("socket.getaddrinfo", ("localhost", 53000, 0, 0, 0))
+        q.loopback_only("socket.gethostbyaddr", ("127.0.0.1",))
+        q.loopback_only("socket.getnameinfo", (("127.0.0.1", 53000), 0))
+        q.loopback_only("socket.getnameinfo", (("localhost", 53000), 0))
+        q.loopback_only("socket.__new__", (object(), 2, 1, 0))
+
+        # External addresses, non-tuple addresses, missing/None sendmsg address, and unexpected socket events fail closed.
+        for event in ("socket.connect", "socket.connect_ex", "socket.bind", "socket.sendmsg"):
+            with self.assertRaises(AssertionError):
+                q.loopback_only(event, (object(), ("8.8.8.8", 53)))
+            with self.assertRaises(AssertionError):
+                q.loopback_only(event, (object(), "/tmp/external.sock"))
+            with self.assertRaises(AssertionError):
+                q.loopback_only(event, (object(),))
+            with self.assertRaises(AssertionError):
+                q.loopback_only(event, ())
+        with self.assertRaises(AssertionError):
+            q.loopback_only("socket.sendmsg", (object(), None))
+        for bad_sendto in (
+            (),
+            (object(),),
+            (object(), ("8.8.8.8", 53)),
+            (object(), b"payload", ("8.8.8.8", 53)),
+            (object(), b"payload", 0, ("8.8.8.8", 53)),
+            (object(), b"payload", "/tmp/external.sock"),
+        ):
+            with self.assertRaises(AssertionError):
+                q.loopback_only("socket.sendto", bad_sendto)
+        with self.assertRaises(AssertionError):
+            q.loopback_only("socket.getaddrinfo", ("example.invalid", 443, 0, 0, 0))
+        with self.assertRaises(AssertionError):
+            q.loopback_only("socket.gethostbyname", ("example.invalid",))
+        with self.assertRaises(AssertionError):
+            q.loopback_only("socket.gethostbyname", ())
+        with self.assertRaises(AssertionError):
+            q.loopback_only("socket.getnameinfo", (("8.8.8.8", 53), 0))
+        with self.assertRaises(AssertionError):
+            q.loopback_only("socket.getnameinfo", ())
+        with self.assertRaises(AssertionError):
+            q.loopback_only("socket.sethostname", ("external",))
+
+        # Missing install check key in _build_proof fails closed to False instead of KeyError.
+        builds = {
+            "manager-sensei": {"revision": "a" * 40, "version": "0.1.0a1", "sha256": "1" * 64},
+            "sensei-core": {"revision": "b" * 40, "version": "0.1.0", "sha256": "2" * 64},
+        }
+        proj = {"snapshot_digest": "3" * 64, "extractions": 1, "readers": {}, "evidence": "installed_offline"}
+        proof = q._build_proof(
+            builds=builds, projection=proj, rows=[], checks={"outside_checkout": True},
+            unsupported_routes=["native_cli"],
+        )
+        self.assertEqual(proof["checks"], {
+            "outside_checkout": True, "standalone_without_core": False, "explicit_opt_in": False,
+        })
+
+    def test_cli_audit_runners_block_outbound_connections(self):
+        import subprocess
+        import sys
+        import qualify_sensei_core_install as q
+
+        cli_tail = "from manager_sensei import cli\nraise SystemExit(cli.main(sys.argv[1:]))\n"
+        self.assertTrue(q._LOOPBACK_CLI_RUNNER.endswith(cli_tail))
+        self.assertTrue(q._OFFLINE_CLI_RUNNER.endswith(cli_tail))
+
+        loopback_hook = q._LOOPBACK_CLI_RUNNER[:-len(cli_tail)]
+        loopback_probe = loopback_hook + (
+            "import socket\n"
+            "s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+            "try:\n"
+            "    s.bind(('127.0.0.1', 0))\n"
+            "    addr = s.getsockname()\n"
+            "    assert s.sendmsg([b'ok'], [], 0, addr) == 2\n"
+            "    assert s.sendto(b'ok', ('localhost', addr[1])) == 2\n"
+            "    for action in (\n"
+            "        lambda: s.connect(('8.8.8.8', 53)),\n"
+            "        lambda: s.sendto(b'x', ('8.8.8.8', 53)),\n"
+            "        lambda: s.sendmsg([b'x'], [], 0, ('8.8.8.8', 53)),\n"
+            "    ):\n"
+            "        try:\n"
+            "            action()\n"
+            "        except AssertionError:\n"
+            "            pass\n"
+            "        else:\n"
+            "            raise SystemExit('non-loopback socket call was not blocked')\n"
+            "finally:\n"
+            "    s.close()\n"
+        )
+        proc = subprocess.run([sys.executable, "-I", "-B", "-c", loopback_probe],
+                              capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        offline_hook = q._OFFLINE_CLI_RUNNER[:-len(cli_tail)]
+        offline_probe = offline_hook + (
+            "import socket\n"
+            "try:\n"
+            "    socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+            "except AssertionError:\n"
+            "    pass\n"
+            "else:\n"
+            "    raise SystemExit('offline CLI hook allowed socket creation')\n"
+            "try:\n"
+            "    socket.getaddrinfo('127.0.0.1', 80)\n"
+            "except AssertionError:\n"
+            "    pass\n"
+            "else:\n"
+            "    raise SystemExit('offline CLI hook allowed getaddrinfo')\n"
+        )
+        proc2 = subprocess.run([sys.executable, "-I", "-B", "-c", offline_probe],
+                               capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc2.returncode, 0, proc2.stderr)
+
+    def test_loopback_audit_hook_empirical_cpython_sendmsg(self):
+        import subprocess
+        import sys
+
+        tests_dir = str(Path(__file__).resolve().parent)
+        probe = (
+            "import socket, sys\n"
+            f"sys.path.insert(0, {tests_dir!r})\n"
+            "import qualify_sensei_core_install as q\n"
+            "observed = []\n"
+            "def record(ev, args):\n"
+            "    if ev == 'socket.sendmsg':\n"
+            "        observed.append((len(args), type(args[1]).__name__, args[1]))\n"
+            "sys.addaudithook(record)\n"
+            "sys.addaudithook(q.loopback_only)\n"
+            "sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+            "try:\n"
+            "    sock.bind(('127.0.0.1', 0))\n"
+            "    addr = sock.getsockname()\n"
+            "    sent = sock.sendmsg([b'hi'], [], 0, addr)\n"
+            "    assert sent == 2, sent\n"
+            "    assert observed == [(2, 'tuple', addr)], observed\n"
+            "    try:\n"
+            "        sock.sendmsg([b'hi'], [], 0, ('8.8.8.8', 53))\n"
+            "    except AssertionError:\n"
+            "        pass\n"
+            "    else:\n"
+            "        raise SystemExit('external sendmsg was not blocked')\n"
+            "finally:\n"
+            "    sock.close()\n"
+        )
+        proc = subprocess.run([sys.executable, "-B", "-c", probe], capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_verify_repo_pin_handles_symlinked_root_and_rejects_mismatch(self):
+        import qualify_sensei_core_install as q
+        from core_snapshot_fixtures import git as fixture_git
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = Path(local_repo(root, "svc", {"retry_service.py": b"def service_invoke():\n    return 1\n"}))
+            commit = fixture_git(repo, "rev-parse", "HEAD")
+            tree = fixture_git(repo, "rev-parse", "HEAD^{tree}")
+            link = root / "svc-link"
+            link.symlink_to(repo)
+            self.assertTrue(q._verify_repo_pin(link, {"id": "svc", "commit": commit, "tree": tree}))
+            self.assertFalse(q._verify_repo_pin(link, {"id": "svc", "commit": commit, "tree": "0" * 40}))
+
+    def test_loopback_ollama_server_works_with_unpatched_http_transport(self):
+        import qualify_sensei_core_install as q
+        from manager_sensei.planner_contracts import resolve_planner_routes
+
+        with q._LoopbackOllamaServer({"pm-model": {"ok": True}}) as srv:
+            cfg = q._loopback_cfg(srv.endpoint)
+            routes, _ = resolve_planner_routes(cfg, env={}, require_credentials=True)
+            transport = planner_transport.HttpStageTransport(env={})
+            response = transport.call(
+                routes["product"],
+                [{"role": "system", "content": "sys"}, {"role": "user", "content": "usr"}],
+                max_response_bytes=4096,
+            )
+            self.assertEqual(json.loads(response.text), {"ok": True})
+            self.assertEqual((response.prompt_tokens, response.completion_tokens, response.total_tokens), (50, 20, 70))
+            self.assertEqual(len(srv.requests), 1)
+            self.assertEqual(srv.errors, [])
