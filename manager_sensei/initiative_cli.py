@@ -30,6 +30,19 @@ def _add_common_flags(cmd: argparse.ArgumentParser) -> None:
     cmd.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
 
+def _add_core_activation_flags(cmd: argparse.ArgumentParser) -> None:
+    cmd.add_argument("--core-profile", default=argparse.SUPPRESS,
+                     help="Explicit local sensei.activation/1 operator profile JSON path.")
+    cmd.add_argument("--core-mode", default=argparse.SUPPRESS,
+                     help="Per-invocation activation mode override (standalone, preview, enabled).")
+    cmd.add_argument("--core-explain", action="store_true", default=argparse.SUPPRESS,
+                     help="Emit redacted workflow readiness and refusal diagnostics with zero effects.")
+    cmd.add_argument("--core-workflow", default=argparse.SUPPRESS,
+                     help="Workflow identifier for Core activation resolution (default: initiative).")
+    cmd.add_argument("--core-route-class", default=argparse.SUPPRESS,
+                     help="Route class for Core activation resolution (offline, api, native_cli).")
+
+
 def _add_planner_route_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--llm-provider", help="Override every model-backed planner stage for this invocation.")
     p.add_argument("--llm-model", help="Override the model for every model-backed planner stage for this invocation.")
@@ -51,7 +64,8 @@ def register_initiative_parser(sub) -> None:
 
     p = init_sub.add_parser("plan", help="Generate a deterministic initiative plan draft.")
     _add_common_flags(p)
-    p.add_argument("--input", required=True)
+    _add_core_activation_flags(p)
+    p.add_argument("--input", default=None)
     proposals = p.add_mutually_exclusive_group()
     proposals.add_argument("--mapping", help="Completed offline requirements worksheet bound to this input.")
     proposals.add_argument(
@@ -75,7 +89,8 @@ def register_initiative_parser(sub) -> None:
 
     p = init_sub.add_parser("impact", help="Preview scoped impact and selective story replanning offline.")
     _add_common_flags(p)
-    p.add_argument("--input", required=True, help="Trusted impact input bundle JSON.")
+    _add_core_activation_flags(p)
+    p.add_argument("--input", default=None, help="Trusted impact input bundle JSON.")
 
     p = init_sub.add_parser("plan-explain", help="Explain the effective planning persona graph and routes without making model calls.")
     _add_common_flags(p)
@@ -267,7 +282,89 @@ def _diagnostics_result(plan: dict, *, trusted_profiles, for_admission: bool) ->
     }
 
 
+def _core_options_from_args(args, *, default_route: str = "offline"):
+    core_mode = getattr(args, "core_mode", None)
+    core_profile = getattr(args, "core_profile", None)
+    core_explain = bool(getattr(args, "core_explain", False))
+    core_workflow = getattr(args, "core_workflow", None)
+    core_route_class = getattr(args, "core_route_class", None)
+    if core_mode is None and core_profile is None and not core_explain:
+        return None
+    from .core_activation import ManagerCoreOptions
+
+    return ManagerCoreOptions(
+        core_mode=core_mode,
+        core_profile=core_profile,
+        core_explain=core_explain,
+        workflow=core_workflow or "initiative",
+        route_class=core_route_class or default_route,
+    )
+
+
 def _cmd_plan(args) -> tuple[dict, int]:
+    is_preview_req = getattr(args, "core_mode", None) == "preview"
+    core_opts = _core_options_from_args(
+        args,
+        default_route="offline" if is_preview_req or args.proposal_source != "model" else "api",
+    )
+    activation = None
+    if core_opts is not None:
+        from .core_activation import resolve_manager_activation
+
+        activation = resolve_manager_activation(core_opts)
+        if activation["status"] != "ready":
+            return activation, int(activation["exit_code"])
+
+    require(bool(args.input), "invalid_cli", "--input is required.")
+    if activation is not None and activation["effective_mode"] == "preview":
+        from .core_activation import summarize_impact_preview
+        from .initiative_plan import _normalize_request
+        from .planner_impact import impact_files, plan_impact, validate_native_scope
+
+        request = load(args.input)
+        norm = _normalize_request(request, model_plan=(args.proposal_source == "model"))
+        if args.impact_input:
+            impact = plan_impact(**impact_files(args.impact_input))
+            if impact["status"] == "ready":
+                validate_native_scope(impact, norm)
+            preview = summarize_impact_preview(impact, activation=activation, norm_request=norm)
+            return preview, 3 if impact["status"] == "hold" else 0
+        return {
+            "schema": "sensei.manager.core-preview/1.0",
+            "mode": "preview",
+            "status": "ready",
+            "impact_status": None,
+            "activation": {
+                "effective_mode": activation["effective_mode"],
+                "status": activation["status"],
+                "reason_code": activation["reason_code"],
+                "core_version": activation.get("core_version"),
+                "capability_digest": activation.get("capability_digest"),
+                "config_origins": activation.get("config_origins", {}),
+            },
+            "affected_stories": [],
+            "retained_stories": [],
+            "admitted_stories": [],
+            "unresolved_peers": [],
+            "advisory_followups": [],
+            "proposed_batches": [],
+            "story_table": [],
+            "estimated_work": {
+                "ready_stories": 0,
+                "held_stories": 0,
+                "unchanged_stories": 0,
+                "preserved_admitted_stories": 0,
+                "proposed_batch_count": 0,
+                "estimated_model_calls": 3 if args.proposal_source == "model" else 0,
+            },
+            "impact": None,
+            "plan": None,
+            "calls_made": 0,
+            "authorization_granted": False,
+            "delivery_authorized": False,
+            "effects_occurred": False,
+        }, 0
+
     require(
         initiative_starts_enabled(),
         "initiative_disabled",
@@ -343,12 +440,15 @@ def _cmd_plan(args) -> tuple[dict, int]:
                 prior_draft=prior_draft,
                 replan_changed_stages=bool(args.replan_changed_stages),
                 impact_input=impact,
+                core_options=core_opts,
             )
         except PlannerDispatchHold as exc:
             failure = write_receipt(exc.receipt)
             if failure is not None:
                 exc.receipt_write_error = {"code": failure.code, "message": failure.message}
             raise
+        if "receipt" not in result:
+            return result, exit_code
         failure = write_receipt(result["receipt"])
         if failure is not None:
             raise PlannerReceiptWriteError(failure, result)
@@ -671,6 +771,17 @@ def _cmd_plan_explain(args) -> tuple[dict, int]:
 
 
 def _cmd_impact(args) -> tuple[dict, int]:
+    core_opts = _core_options_from_args(args, default_route="offline")
+    if core_opts is not None:
+        from .core_activation import resolve_manager_activation, run_initiative_impact
+        from .planner_impact import impact_files
+
+        activation = resolve_manager_activation(core_opts)
+        if activation["status"] != "ready":
+            return activation, int(activation["exit_code"])
+        require(bool(args.input), "invalid_cli", "--input is required.")
+        return run_initiative_impact(impact_files(args.input), core_options=core_opts)
+    require(bool(args.input), "invalid_cli", "--input is required.")
     from .planner_impact import preview_impact_files
     return preview_impact_files(args.input)
 

@@ -197,7 +197,27 @@ Evict derived indexes separately from immutable snapshots and Manager's native
 records. Preserve those records and use the original grants on recovery.
 A changed grant, a damaged snapshot or an unsettled attempt holds. Terminal
 replay of the scoped workspace is read-only. To roll back, start new jobs
-outside the scope and keep the compatible reader for existing jobs. Purge
+outside the scope and keep the compatible reader for existing jobs.
+
+### Per-workflow Core activation recovery and rollback (`EN-M5`)
+
+`manager-sensei workspace resume` accepts `--core-profile`, `--core-mode`,
+`--core-explain`, and `--core-workflow` (and typed `core_options` in
+`resume_manager_run`). Drafts created in `enabled` mode record
+`activation_mode: "enabled"` and their verified `core_capability_digest`.
+
+- **No silent downgrade:** Resuming an `enabled` draft with
+  `--core-mode standalone` refuses with `admitted_downgrade_forbidden` before
+  dispatch or journal mutation.
+- **Missing or incompatible adapter on recovery:** If the required `sensei-core`
+  package is removed or replaced with a same-version incompatible build, resume
+  holds with `core_absent` or `incompatible_build` while preserving the native
+  `planner-attempts.json` journal and pending reservations untouched.
+- **Per-workflow rollback:** Setting a separate workflow to `standalone` (or
+  starting new work outside activation) lets new standalone work proceed
+  normally while existing enabled workflows retain their original protection,
+  journal ownership, reservations, and receipts. Purge only disposable derived
+  indexes, never the authoritative native journal or receipts.
 disposable indexes independently of the stored evidence.
 
 ### Offline wheel qualification

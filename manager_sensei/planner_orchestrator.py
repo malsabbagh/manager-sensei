@@ -1006,8 +1006,59 @@ def run_model_planner(
     resume_stage: str | None = None,
     attempt_journal: PlannerAttemptJournal | None = None,
     impact_input: dict[str, Any] | None = None,
+    core_options: Any = None,
+    managed_projection: Any = None,
 ) -> tuple[dict[str, Any], int]:
     """Run the validated persona planning workflow with repair, clarification holds, selective replan, and zero-call replay."""
+    prior_activation_mode = (
+        prior_draft.get("activation_mode")
+        if isinstance(prior_draft, dict) and isinstance(prior_draft.get("activation_mode"), str)
+        else None
+    )
+    resolved_activation: dict[str, Any] | None = None
+    if core_options is not None or prior_activation_mode == "enabled" or managed_projection is not None:
+        from dataclasses import replace as _dc_replace
+        from .core_activation import ManagerCoreOptions, resolve_manager_activation, summarize_impact_preview
+
+        opts = core_options if core_options is not None else ManagerCoreOptions(
+            core_mode="standalone",
+            workflow="initiative",
+            route_class="api",
+        )
+        if prior_activation_mode == "enabled" and opts.admitted_mode is None:
+            opts = _dc_replace(opts, admitted_mode="enabled")
+        resolved_activation = resolve_manager_activation(opts)
+        if resolved_activation["status"] != "ready":
+            return resolved_activation, int(resolved_activation["exit_code"])
+        if resolved_activation["effective_mode"] == "preview":
+            from .planner_impact import plan_impact, validate_native_scope
+
+            norm_prev = _normalize_request(request, model_plan=True)
+            if managed_projection is not None:
+                from .managed_projection import resolve_manager_projection
+
+                proj_out, proj_code = resolve_manager_projection(managed_projection, core_options=opts)
+                if proj_out.get("impact") is not None and proj_out["impact"].get("status") == "ready":
+                    validate_native_scope(proj_out["impact"], norm_prev)
+                return proj_out, proj_code
+            if impact_input is not None:
+                prev_impact = plan_impact(**impact_input)
+                if prev_impact["status"] == "ready":
+                    validate_native_scope(prev_impact, norm_prev)
+                return summarize_impact_preview(prev_impact, activation=resolved_activation, norm_request=norm_prev), (
+                    3 if prev_impact["status"] == "hold" else 0
+                )
+            return {
+                "schema": "sensei.manager.core-preview/1.0",
+                "mode": "preview",
+                "status": "ready",
+                "activation": resolved_activation,
+                "plan": None,
+                "calls_made": 0,
+                "delivery_authorized": False,
+                "effects_occurred": False,
+            }, 0
+
     protected = current_protected_scope()
     if protected is not None:
         protected.verify_request_identity(request)
@@ -1025,9 +1076,27 @@ def run_model_planner(
         "impact_binding" in prior_draft or (isinstance(prior_stages_input, dict) and any(
             isinstance(row, dict) and "impact_sha256" in row for row in prior_stages_input.values()))
     )
-    require(not prior_impact or impact_input is not None or impact is not None, "impact_input_required",
+    require(not prior_impact or impact_input is not None or managed_projection is not None or impact is not None, "impact_input_required",
             "Recheck the required impact inputs before replaying this draft.", 3)
-    if impact_input is not None:
+    managed_proj_meta: dict[str, Any] | None = None
+    if managed_projection is not None:
+        from .managed_projection import resolve_manager_projection
+
+        proj_out, proj_code = resolve_manager_projection(managed_projection, core_options=core_options)
+        if proj_out.get("impact") is None:
+            return {
+                "valid": False, "plan": None, "impact": None, "projection": proj_out,
+                "receipt": {"schema": PLANNER_RUN_RECEIPT_SCHEMA, "status": "impact_hold",
+                            "reason": proj_out.get("reason_code"), "calls_made": 0, "delivery_authorized": False},
+                "diagnostics": [],
+            }, proj_code
+        impact = proj_out["impact"]
+        managed_proj_meta = {
+            "mode": proj_out.get("mode"),
+            "managed_outcomes": proj_out.get("managed_outcomes", {}),
+            "projection_binding_sha256": proj_out.get("projection_binding_sha256"),
+        }
+    elif impact_input is not None:
         from .planner_impact import plan_impact
 
         require(attempt_journal is None and resume_stage is None, "impact_entrypoint_unsupported",
@@ -1908,6 +1977,10 @@ def run_model_planner(
         draft["impact_binding"] = impact["binding"]
     if scoped is not None:
         draft["checkpoint_evidence"] = copy.deepcopy(scoped.record)
+    if resolved_activation is not None and resolved_activation["effective_mode"] == "enabled":
+        draft["activation_mode"] = "enabled"
+        if resolved_activation.get("capability_digest"):
+            draft["core_capability_digest"] = resolved_activation["capability_digest"]
     receipt = {
         "schema": PLANNER_RUN_RECEIPT_SCHEMA,
         "status": ("replayed" if all_reused else "ok") if valid else "invalid",
@@ -1920,6 +1993,12 @@ def run_model_planner(
         "executed_routes": _executed_routes(),
         "effective_plan_digest": eff_digest if valid else None,
         "delivery_authorized": False,
+        **({"activation": {
+            "effective_mode": resolved_activation["effective_mode"],
+            "core_version": resolved_activation.get("core_version"),
+            "capability_digest": resolved_activation.get("capability_digest"),
+        }} if resolved_activation is not None and resolved_activation["effective_mode"] == "enabled" else {}),
+        **({"managed_projection": managed_proj_meta} if managed_proj_meta is not None else {}),
     }
     if workflow.overlay_used:
         draft["recipe_id"] = workflow.recipe_id

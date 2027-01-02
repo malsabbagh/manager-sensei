@@ -20,11 +20,20 @@ class Parser(argparse.ArgumentParser):
         raise Refusal("invalid_cli", "Invalid syntax; use --help.")
 
 
+def _add_root_core_flags(root: argparse.ArgumentParser) -> None:
+    root.add_argument("--core-profile", default=None, help="Explicit local sensei.activation/1 operator profile JSON path.")
+    root.add_argument("--core-mode", default=None, help="Per-invocation activation mode override (standalone, preview, enabled).")
+    root.add_argument("--core-explain", action="store_true", help="Emit redacted workflow readiness and refusal diagnostics with zero effects.")
+    root.add_argument("--core-workflow", default=None, help="Workflow identifier for Core activation resolution (default: initiative).")
+    root.add_argument("--core-route-class", default=None, help="Route class for Core activation resolution (offline, api, native_cli).")
+
+
 def parser():
     root = Parser(prog="manager-sensei", description="Local fixed-plan coordinator with native CLI and operator handoffs.")
     root.add_argument("--version", action="version", version=__version__)
     root.add_argument("--json", action="store_true")
-    sub = root.add_subparsers(dest="command", required=True)
+    _add_root_core_flags(root)
+    sub = root.add_subparsers(dest="command", required=False)
     def command(name):
         cmd = sub.add_parser(name); cmd.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
         return cmd
@@ -237,10 +246,50 @@ def execute(args):
     finally: journal.close()
 
 
+def _core_explain_output(args):
+    from .core_activation import ManagerCoreOptions, explain_manager_activation
+
+    cmd = getattr(args, "command", None)
+    init_cmd = getattr(args, "initiative_command", None)
+    ws_cmd = getattr(args, "workspace_command", None)
+    default_wf = "workspace" if cmd == "workspace" or ws_cmd else "initiative"
+    workflow = getattr(args, "core_workflow", None) or default_wf
+    is_preview_req = getattr(args, "core_mode", None) == "preview"
+    default_route = "offline" if is_preview_req or getattr(args, "proposal_source", None) != "model" else "api"
+    route_class = getattr(args, "core_route_class", None) or default_route
+    opts = ManagerCoreOptions(
+        core_mode=getattr(args, "core_mode", None),
+        core_profile=getattr(args, "core_profile", None),
+        core_explain=True,
+        workflow=workflow,
+        route_class=route_class,
+    )
+    return explain_manager_activation(opts)
+
+
 def main(argv=None):
     cmd, exit_code = "unknown", 0
     try:
         args = parser().parse_args(argv)
+        if getattr(args, "core_explain", False):
+            doc, human, exit_code = _core_explain_output(args)
+            from .outbound_privacy import PrivacyRefusal, require_export_clean
+
+            try:
+                require_export_clean(doc, destination="manager:cli-stdout")
+                if not getattr(args, "json", False):
+                    require_export_clean(human, destination="manager:cli-stdout")
+            except PrivacyRefusal as exc:
+                err = {"schema": "sensei.manager.command/1.0", "command": "core-explain", "ok": False,
+                       "error": {"code": exc.code, "message": exc.message}}
+                print(canonical(err).decode())
+                return exc.exit_code
+            if getattr(args, "json", False):
+                print(canonical(doc).decode())
+            else:
+                print(human, end="")
+            return exit_code
+        require(args.command is not None, "invalid_cli", "Invalid syntax; use --help.")
         cmd = args.command
         data, exit_code = execute(args)
         result = {"schema": "sensei.manager.command/1.0", "command": cmd, "ok": True, "data": data}

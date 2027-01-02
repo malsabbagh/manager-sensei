@@ -171,3 +171,67 @@ The planner keeps the impact binding in the draft and rechecks it on replay.
 Changed persona projections require the existing explicit replan switch
 before fresh calls. Omit `--impact-input` for a new standalone draft that
 does not use impact evidence. Native approval and admission still apply.
+
+## Optional Sensei Core activation modes (`EN-M1` / `EN-M2`)
+
+Sensei Core is strictly optional. Unchanged invocations stay in `standalone`
+mode and never import `sensei_core`. Operator activation uses the explicit
+`sensei.activation/1` profile contract (`--core-profile PATH`), per-invocation
+override (`--core-mode standalone|preview|enabled`), and read-only diagnostic
+(`--core-explain [--json]`).
+
+### Runnable synthetic examples per mode
+
+```sh
+# 1. Explain readiness without opening credentials or performing effects (JSON or human)
+manager-sensei --core-explain --json --core-profile profile.json --core-workflow initiative
+manager-sensei --core-explain --core-profile profile.json --core-workflow initiative
+
+# 2. Standalone (default; works identically with Core absent or installed)
+manager-sensei initiative impact --input impact.json
+manager-sensei initiative plan --input initiative.json
+
+# 3. Preview (read-only verified impact, story table, batches, estimated work; zero writes/dispatches)
+manager-sensei initiative impact --input impact.json --core-mode preview
+manager-sensei initiative plan --input initiative.json --proposal-source model \
+  --impact-input impact.json --core-mode preview
+
+# 4. Enabled (requires compatible pinned sensei-core; consumes managed projection before routing)
+manager-sensei initiative plan --input initiative.json --proposal-source model \
+  --impact-input impact.json --planner-config planner.json --core-mode enabled
+```
+
+### Diagnostic fields and exit behavior
+
+`--core-explain --json` emits `sensei.activation-explain/1` (and human
+`--core-explain` renders the exact matching fields) including `product`,
+`workflow`, `route_class`, `requested_mode`, `effective_mode`, `core_version`,
+`capability_digest`, `adapter_compatibility`, `capabilities`, `config_origins`,
+`effective_limits`, `allowed_effects`, `coverage`, `cache_decision`,
+`budget_state`, `status`, `reason_code`, `next_action`,
+`authorization_granted: false`, and `effects_occurred: false`.
+
+| Condition | Exit code | Behavior |
+| --- | ---: | --- |
+| Standalone unchanged / preview ready / enabled ready | `0` | Normal result or read-only preview |
+| Activation hold (`core_absent`, `incompatible_build`, `unsupported_capability`, `stale_grant`, `admitted_downgrade_forbidden`) | `1` | Structured refusal before route resolution, credentials, or writes |
+| Malformed profile / duplicate key / invalid mode / invalid CLI | `2` | Refused before effects |
+| Native impact hold (stale pin, missing peer, retry residual violation) | `3` | Advisory hold with `delivery_authorized: false`, `calls_made: 0` |
+
+### Native fallback, explicit refresh, and per-workflow rollback
+
+- **Native fallback:** Standalone `initiative impact --input ...` and
+  `initiative plan` run entirely without `sensei_core`.
+- **Explicit refresh:** Managed projections refresh changed pins only when
+  explicitly authorized (`allow_refresh=True`), invalidating only affected
+  pending stories while preserving already admitted story identities and
+  receipts. Missing mandatory peers hold without fetching peers or inferring
+  coverage.
+- **Per-workflow rollback:** To return one workflow (e.g. `backlog`) to
+  `standalone` while keeping another (`initiative`) in `preview` or `enabled`,
+  set `"mode": "standalone"` for that workflow in the operator profile or omit
+  activation flags for new work. Previously admitted enabled drafts and
+  attempt journals remain bound to their original protection and cannot be
+  downgraded to `standalone`; if the required Core adapter is missing, resume
+  holds with `core_absent` or `incompatible_build` until the compatible build
+  is restored.

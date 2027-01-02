@@ -105,6 +105,16 @@ def register_workspace_parser(sub) -> None:
     p.add_argument("--persona-overlay", default=None, help="Optional JSON file path for a sensei.manager.persona-overlay/1 configuration.")
     p.add_argument("--replan-changed-stages", action="store_true",
                    help="Allow fresh calls for changed planner profiles in the bound draft.")
+    p.add_argument("--core-profile", default=argparse.SUPPRESS,
+                   help="Explicit local sensei.activation/1 operator profile JSON path.")
+    p.add_argument("--core-mode", default=argparse.SUPPRESS,
+                   help="Per-invocation activation mode override (standalone, preview, enabled).")
+    p.add_argument("--core-explain", action="store_true", default=argparse.SUPPRESS,
+                   help="Emit redacted workflow readiness and refusal diagnostics with zero effects.")
+    p.add_argument("--core-workflow", default=argparse.SUPPRESS,
+                   help="Workflow identifier for Core activation resolution (default: workspace).")
+    p.add_argument("--core-route-class", default=argparse.SUPPRESS,
+                   help="Route class for Core activation resolution (offline, api, native_cli).")
 
     p = ws_sub.add_parser("timeline", help="Rebuild and render read-only causal timeline across all products.")
     _add_root_flags(p)
@@ -186,6 +196,21 @@ def execute_workspace(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         planner_config = load(args.planner_config) if args.planner_config else None
         clarifications = load(args.clarifications) if args.clarifications else None
         persona_overlay = args.persona_overlay
+        core_opts = None
+        if (
+            getattr(args, "core_mode", None) is not None
+            or getattr(args, "core_profile", None) is not None
+            or getattr(args, "core_explain", False)
+        ):
+            from .core_activation import ManagerCoreOptions
+
+            core_opts = ManagerCoreOptions(
+                core_mode=getattr(args, "core_mode", None),
+                core_profile=getattr(args, "core_profile", None),
+                core_explain=bool(getattr(args, "core_explain", False)),
+                workflow=getattr(args, "core_workflow", None) or "workspace",
+                route_class=getattr(args, "core_route_class", None) or "offline",
+            )
         res = resume_manager_run(
             root,
             args.run_namespace,
@@ -199,8 +224,9 @@ def execute_workspace(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             clarifications=clarifications,
             persona_overlay=persona_overlay,
             replan_changed_stages=args.replan_changed_stages,
+            core_options=core_opts,
         )
-        code = 3 if res.get("next_safe_action") == "hold" else 0
+        code = int(res.get("exit_code") or 3) if res.get("next_safe_action") == "hold" else 0
         return res, code
     if sub == "timeline":
         root = _resolve_required_root(args)
